@@ -1,0 +1,387 @@
+namespace desk
+
+// What the mouse and the keys do on the board. Every change of a graph is made by the engine's board.
+
+/// What is under a place of the board.
+struct Hit { what: u32, node: u64, pin: u64, is_out: bool }
+
+const ON_NOTHING: u32 = 0u32
+const ON_NODE: u32 = 1u32
+const ON_PIN: u32 = 2u32
+const ON_VALUE: u32 = 3u32
+const ON_FRAME: u32 = 4u32
+
+fn App.hit(s: App, x: f64, y: f64) -> Hit {
+    let count = s.boards[0].graph.nodes.len()
+    for k in 0..count {
+        // Later nodes are drawn above earlier ones.
+        let i = count - 1 - k
+        let left = s.boards[0].graph.nodes[i].x
+        let top = s.boards[0].graph.nodes[i].y
+        let wide = s.boards[0].looks[i].wide
+        let high = s.boards[0].looks[i].high
+        if x < left - 10.0 || x > left + wide + 10.0 || y < top || y > top + high + 6.0 { continue }
+        let first = top + s.boards[0].looks[i].top()
+        if y >= first {
+            let row = ((y - first) / krew.graph.ROW_HIGH).to_u64()
+            if row < s.boards[0].looks[i].ins.len() {
+                if x < left + 12.0 { return Hit { what: ON_PIN, node: i, pin: row, is_out: false } }
+                let p = s.boards[0].looks[i].ins[row]
+                let typed = p.use_as == krew.graph.Use.Field || p.use_as == krew.graph.Use.Value && !p.wired
+                let from = left + value_left(p.label)
+                if typed && x >= from && x <= from + value_wide(p.text) { return Hit { what: ON_VALUE, node: i, pin: row, is_out: false } }
+                if p.use_as == krew.graph.Use.More && x < left + 40.0 { return Hit { what: ON_VALUE, node: i, pin: row, is_out: false } }
+            }
+            if row < s.boards[0].looks[i].outs.len() && x > left + wide - 14.0 { return Hit { what: ON_PIN, node: i, pin: row, is_out: true } }
+        }
+        if x >= left && x <= left + wide && y <= top + high { return Hit { what: ON_NODE, node: i, pin: 0, is_out: false } }
+    }
+    for k in 0..s.boards[0].graph.frames.items.len() {
+        let f = s.boards[0].graph.frames.items[k].clone()
+        let (fx, fy, fw, _) = frame_rect(f)
+        if x >= fx && x <= fx + fw && y >= fy && y <= fy + 26.0 { return Hit { what: ON_FRAME, node: k, pin: 0, is_out: false } }
+    }
+    Hit { what: ON_NOTHING, node: 0, pin: 0, is_out: false }
+}
+
+/// Left, top, width and height of a frame.
+pub fn frame_rect(f: krew.data.Value) -> (f64, f64, f64, f64) {
+    let at = f.find("at").unwrap_or(krew.data.nothing())
+    let size = f.find("size").unwrap_or(krew.data.nothing())
+    if at.size() < 2 || size.size() < 2 { return (0.0, 0.0, 0.0, 0.0) }
+    (at.items[0].x, at.items[1].x, size.items[0].x, size.items[1].x)
+}
+
+/// After a finished change the script is written anew.
+pub fn App.graph_changed(mut s: App) {
+    if s.boards.len() == 0 { return }
+    let text = s.boards[0].write()
+    let file = s.boards[0].file.clone()
+    for i in 0..s.scripts.len() {
+        if s.scripts[i].name == file && s.scripts[i].text != text { s.scripts[i].text = text.clone(); s.scripts[i].changed = true }
+    }
+    if s.boards[0].problems.len() > 0 { s.say(s.boards[0].problems[0].message.clone(), true) }
+    else if s.bad { s.say("", false) }
+}
+
+/// Keeps the places of the nodes of the shown function.
+pub fn App.keep_places(mut s: App) {
+    if s.boards.len() == 0 { return }
+    s.boards[0].keep(mut s.kept)
+}
+
+// ---- files ----
+
+fn App.source_number(s: App, file: str) -> Option<u64> {
+    for i in 0..s.scripts.len() { if s.scripts[i].name == file { return .Some(i) } }
+    .None
+}
+
+/// Shows function `piece` of a script.
+pub fn App.open_graph(mut s: App, file: str, piece: u64) {
+    let .Some(i) = s.source_number(file) else { s.say("Skrypt $file nie jest jeszcze wczytany.", true); return }
+    s.keep_places()
+    if s.boards.len() > 0 && s.boards[0].file == file {
+        if piece >= s.boards[0].script.pieces.len() { return }
+        if (try s.boards[0].show(piece, s.kept, s.catalog)) is .Err(e) { s.say("Nie da się otworzyć: ${e.message}", true); return }
+    } else {
+        match (try krew.graph.Board.open(file, s.scripts[i].text, 0, s.kept, s.catalog)) {
+            .Err(e) => { s.say("Nie da się otworzyć $file: ${e.message}", true); return }
+            .Ok(b) => {
+                s.boards = []
+                s.boards.push(move b)
+                // The file itself is often only a few lines: its first function says more.
+                let start: u64 = if piece > 0 { piece } else if s.boards[0].script.pieces.len() > 1 { 1 } else { 0 }
+                if start < s.boards[0].script.pieces.len() && (try s.boards[0].show(start, s.kept, s.catalog)) is .Err(e) { s.say(e.message.clone(), true) }
+            }
+        }
+    }
+    s.file = file.clone()
+    if !has_text(s.tabs, file) { s.tabs.push(file.clone()) }
+    s.canvas.chosen = []
+    s.canvas.pin_node = ""
+    s.see_start()
+}
+
+/// Looks at the beginning of the function.
+fn App.see_start(mut s: App) {
+    for n in s.boards[0].graph.nodes {
+        if n.kind == "start" { s.canvas.x = n.x - 30.0; s.canvas.y = n.y - 80.0 }
+    }
+    s.canvas.zoom = 1.0
+}
+
+/// Fits the chosen nodes, or all of them, into the view.
+pub fn App.fit_graph(mut s: App) {
+    if !s.graph_shown() { return }
+    let (left, top, right, bottom) = (1.0e9f64, 1.0e9f64, -1.0e9f64, -1.0e9f64)
+    for i in 0..s.boards[0].graph.nodes.len() {
+        if s.canvas.chosen.len() > 0 && !has_text(s.canvas.chosen, s.boards[0].graph.nodes[i].id) { continue }
+        let x = s.boards[0].graph.nodes[i].x
+        let y = s.boards[0].graph.nodes[i].y
+        left = left.min(x)
+        top = top.min(y)
+        right = right.max(x + s.boards[0].looks[i].wide)
+        bottom = bottom.max(y + s.boards[0].looks[i].high)
+    }
+    if right < left { return }
+    let wide = s.board_width().to_f64()
+    let high = s.board_height().to_f64()
+    let zoom = (wide / (right - left + 60.0)).min(high / (bottom - top + 60.0)).min(1.0).max(0.15)
+    s.canvas.zoom = zoom
+    s.canvas.x = (left + right) / 2.0 - wide / zoom / 2.0
+    s.canvas.y = (top + bottom) / 2.0 - high / zoom / 2.0
+}
+
+// ---- the mouse ----
+
+/// A button went down on the board: 0 left, 1 middle, 2 right.
+pub fn App.board_down(mut s: App, button: u32, x: f32, y: f32, keep: bool, clicks: u32) {
+    if !s.graph_shown() { return }
+    s.finish_pin()
+    s.canvas.down_x = x
+    s.canvas.down_y = y
+    s.canvas.at_x = x
+    s.canvas.at_y = y
+    s.canvas.moved = false
+    if button != 0u32 { s.canvas.grab = Grab.Pan; return }
+    let (bx, by) = s.to_board(x, y)
+    let hit = s.hit(bx, by)
+    if hit.what == ON_PIN {
+        s.pin_down(hit.node, hit.pin, hit.is_out, clicks)
+    } else if hit.what == ON_VALUE {
+        s.value_down(hit.node, hit.pin, clicks)
+    } else if hit.what == ON_NODE {
+        let id = s.boards[0].graph.nodes[hit.node].id.clone()
+        if keep {
+            let rest: Vec<str> = []
+            for c in s.canvas.chosen { if c != id { rest.push(c.clone()) } }
+            if rest.len() == s.canvas.chosen.len() { rest.push(id) }
+            s.canvas.chosen = rest
+        } else if !has_text(s.canvas.chosen, id) {
+            s.canvas.chosen = [id]
+        }
+        s.canvas.grab = Grab.Nodes
+    } else if hit.what == ON_FRAME {
+        s.canvas.frame = hit.node
+        s.canvas.grab = Grab.Frame
+    } else {
+        if !keep { s.canvas.chosen = [] }
+        s.canvas.grab = Grab.Box
+    }
+}
+
+fn App.pin_down(mut s: App, node: u64, row: u64, is_out: bool, clicks: u32) {
+    let id = s.boards[0].graph.nodes[node].id.clone()
+    let p = if is_out { s.boards[0].looks[node].outs[row].clone() } else { s.boards[0].looks[node].ins[row].clone() }
+    if clicks >= 2u32 && p.opens is .Some(k) { s.open_graph(s.boards[0].file.clone(), k); return }
+    if p.use_as == krew.graph.Use.Field || p.use_as == krew.graph.Use.More { s.value_down(node, row, clicks); return }
+    s.canvas.grab = Grab.Wire
+    s.canvas.wire = End { node: id.clone(), pin: p.name.clone(), is_out }
+    // Pulling at a joined input takes the wire off and keeps its other end in the hand.
+    if !is_out && p.wired {
+        for w in s.boards[0].graph.wires {
+            if w.to == id && w.pin == p.name { s.canvas.wire = End { node: w.from.clone(), pin: w.out.clone(), is_out: true } }
+        }
+        s.boards[0].disconnect(id, p.name, false, s.catalog)
+        s.graph_changed()
+    }
+}
+
+fn App.value_down(mut s: App, node: u64, row: u64, clicks: u32) {
+    if row >= s.boards[0].looks[node].ins.len() { return }
+    let id = s.boards[0].graph.nodes[node].id.clone()
+    let p = s.boards[0].looks[node].ins[row].clone()
+    if p.use_as == krew.graph.Use.More { s.boards[0].add_pin(id, s.catalog); s.graph_changed(); return }
+    if p.opens is .Some(k) { s.open_graph(s.boards[0].file.clone(), k); return }
+    s.canvas.pin_node = id
+    s.canvas.pin_name = p.name.clone()
+    s.canvas.pin_text = p.text.clone()
+    s.canvas.grab = Grab.Nothing
+}
+
+/// Puts the typed value into its pin.
+pub fn App.finish_pin(mut s: App) {
+    if s.canvas.pin_node.len() == 0 || s.boards.len() == 0 { return }
+    let id = s.canvas.pin_node.clone()
+    s.canvas.pin_node = ""
+    let .Some(i) = s.boards[0].graph.number_of(id) else { return }
+    for p in s.boards[0].looks[i].ins {
+        if p.name != s.canvas.pin_name { continue }
+        if p.text != s.canvas.pin_text {
+            s.boards[0].type_in(id, s.canvas.pin_name, s.canvas.pin_text, s.catalog)
+            s.graph_changed()
+        }
+        return
+    }
+}
+
+pub fn App.board_move(mut s: App, x: f32, y: f32) {
+    if !s.graph_shown() { return }
+    let dx = x - s.canvas.at_x
+    let dy = y - s.canvas.at_y
+    if (x - s.canvas.down_x).abs() + (y - s.canvas.down_y).abs() > 4.0 {
+        if !s.canvas.moved && s.canvas.grab == Grab.Nodes {
+            s.boards[0].move_by(s.canvas.chosen.clone(), ((x - s.canvas.down_x).to_f64()) / s.canvas.zoom, ((y - s.canvas.down_y).to_f64()) / s.canvas.zoom, true)
+        } else if s.canvas.grab == Grab.Nodes {
+            s.boards[0].move_by(s.canvas.chosen.clone(), dx.to_f64() / s.canvas.zoom, dy.to_f64() / s.canvas.zoom, false)
+        }
+        s.canvas.moved = true
+    }
+    if s.canvas.grab == Grab.Pan {
+        s.canvas.x = s.canvas.x - dx.to_f64() / s.canvas.zoom
+        s.canvas.y = s.canvas.y - dy.to_f64() / s.canvas.zoom
+    }
+    s.canvas.at_x = x
+    s.canvas.at_y = y
+}
+
+pub fn App.board_up(mut s: App, button: u32, x: f32, y: f32) {
+    if !s.graph_shown() { return }
+    let grab = s.canvas.grab
+    s.canvas.grab = Grab.Nothing
+    let (bx, by) = s.to_board(x, y)
+    if grab == Grab.Pan && !s.canvas.moved && button == 2u32 { s.open_palette(x, y); return }
+    if grab == Grab.Nodes && s.canvas.moved { s.graph_changed() }
+    if grab == Grab.Frame && s.canvas.moved { s.move_frame(x, y) }
+    if grab == Grab.Box && s.canvas.moved { s.choose_box() }
+    if grab != Grab.Wire { return }
+    let hit = s.hit(bx, by)
+    if hit.what == ON_PIN || hit.what == ON_VALUE {
+        s.join(hit.node, hit.pin, hit.is_out)
+    } else if hit.what == ON_NOTHING && s.canvas.moved {
+        s.open_palette(x, y)
+        s.canvas.waiting_wire = true
+    }
+}
+
+fn App.join(mut s: App, node: u64, row: u64, is_out: bool) {
+    let id = s.boards[0].graph.nodes[node].id.clone()
+    let from = s.canvas.wire.node.clone()
+    let pin = s.canvas.wire.pin.clone()
+    if is_out == s.canvas.wire.is_out { return }
+    let name = if is_out { s.boards[0].looks[node].outs[row].name.clone() } else { s.boards[0].looks[node].ins[row].name.clone() }
+    let wrong = if s.canvas.wire.is_out { s.boards[0].connect(from, pin, id, name, s.catalog) } else { s.boards[0].connect(id, name, from, pin, s.catalog) }
+    if wrong.len() > 0 { s.say(wrong, true) } else { s.graph_changed() }
+}
+
+fn App.move_frame(mut s: App, x: f32, y: f32) {
+    let k = s.canvas.frame
+    if k >= s.boards[0].graph.frames.items.len() { return }
+    let (fx, fy, _, _) = frame_rect(s.boards[0].graph.frames.items[k])
+    let nx = fx + (x - s.canvas.down_x).to_f64() / s.canvas.zoom
+    let ny = fy + (y - s.canvas.down_y).to_f64() / s.canvas.zoom
+    s.boards[0].change_frame(k, "at", .Some(krew.data.list([krew.data.number(nx.round()), krew.data.number(ny.round())])))
+}
+
+fn App.choose_box(mut s: App) {
+    let (ax, ay) = s.to_board(s.canvas.down_x, s.canvas.down_y)
+    let (bx, by) = s.to_board(s.canvas.at_x, s.canvas.at_y)
+    for i in 0..s.boards[0].graph.nodes.len() {
+        let x = s.boards[0].graph.nodes[i].x
+        let y = s.boards[0].graph.nodes[i].y
+        if x + s.boards[0].looks[i].wide < ax.min(bx) || x > ax.max(bx) || y + s.boards[0].looks[i].high < ay.min(by) || y > ay.max(by) { continue }
+        let id = s.boards[0].graph.nodes[i].id.clone()
+        if !has_text(s.canvas.chosen, id) { s.canvas.chosen.push(id) }
+    }
+}
+
+/// The wheel brings the place under the mouse closer or farther.
+pub fn App.board_wheel(mut s: App, x: f32, y: f32, down: f32) {
+    if !s.graph_shown() { return }
+    let (bx, by) = s.to_board(x, y)
+    let zoom = (s.canvas.zoom * if down > 0.0 { 1.0 / 1.15 } else { 1.15 }).max(0.15).min(2.0)
+    s.canvas.zoom = zoom
+    s.canvas.x = bx - x.to_f64() / zoom
+    s.canvas.y = by - y.to_f64() / zoom
+}
+
+// ---- new nodes ----
+
+/// Opens the list of new nodes at a place of the view.
+pub fn App.open_palette(mut s: App, x: f32, y: f32) {
+    let (bx, by) = s.to_board(x, y)
+    s.canvas.new_x = bx
+    s.canvas.new_y = by
+    s.canvas.waiting_wire = false
+    s.menu = Menu.Palette
+    s.menu_x = s.left_width + 4.0 + x
+    s.menu_y = BAR + TABS + GRAPH_BAR + y
+    s.answer = ""
+}
+
+/// Puts number `k` of the found nodes on the board and joins it to the wire that waits.
+pub fn App.add_node(mut s: App, k: u64) {
+    s.menu = Menu.Closed
+    if !s.graph_shown() { return }
+    let found = s.catalog.search(s.answer, PALETTE_ROWS)
+    if k >= found.len() { return }
+    let id = s.boards[0].add(found[k].node.clone(), s.canvas.new_x, s.canvas.new_y, s.catalog)
+    if s.canvas.waiting_wire { s.join_new(id) }
+    s.canvas.waiting_wire = false
+    s.canvas.chosen = [id]
+    s.graph_changed()
+}
+
+fn App.join_new(mut s: App, id: str) {
+    let .Some(i) = s.boards[0].graph.number_of(id) else { return }
+    let want_flow = false
+    for n in 0..s.boards[0].graph.nodes.len() {
+        if s.boards[0].graph.nodes[n].id != s.canvas.wire.node { continue }
+        let list = if s.canvas.wire.is_out { s.boards[0].looks[n].outs.clone() } else { s.boards[0].looks[n].ins.clone() }
+        for p in list { if p.name == s.canvas.wire.pin { want_flow = p.use_as == krew.graph.Use.Flow } }
+    }
+    let list = if s.canvas.wire.is_out { s.boards[0].looks[i].ins.clone() } else { s.boards[0].looks[i].outs.clone() }
+    for p in list {
+        let fits = if want_flow { p.use_as == krew.graph.Use.Flow } else { p.use_as == krew.graph.Use.Value }
+        if !fits { continue }
+        let row: u64 = 0
+        for q in 0..list.len() { if list[q].name == p.name { row = q } }
+        s.join(i, row, !s.canvas.wire.is_out)
+        return
+    }
+}
+
+pub const PALETTE_ROWS: u64 = 16
+
+// ---- keys ----
+
+pub fn App.graph_delete(mut s: App) {
+    if s.canvas.chosen.len() == 0 { return }
+    s.boards[0].remove(s.canvas.chosen.clone(), s.catalog)
+    s.canvas.chosen = []
+    s.graph_changed()
+}
+
+pub fn App.graph_undo(mut s: App, again: bool) {
+    let done = if again { s.boards[0].redo(s.catalog) } else { s.boards[0].undo(s.catalog) }
+    if done { s.graph_changed() }
+}
+
+pub fn App.graph_copy(mut s: App) {
+    if !s.graph_shown() || s.canvas.chosen.len() == 0 { return }
+    s.canvas.clip = s.boards[0].copy_out(s.canvas.chosen.clone())
+}
+
+pub fn App.graph_paste(mut s: App) {
+    if !s.graph_shown() || s.canvas.clip.len() == 0 { return }
+    let (x, y) = s.to_board(s.canvas.at_x, s.canvas.at_y)
+    s.canvas.chosen = s.boards[0].paste(s.canvas.clip, x, y, s.catalog)
+    s.graph_changed()
+}
+
+pub fn App.graph_duplicate(mut s: App) {
+    if s.canvas.chosen.len() == 0 { return }
+    let text = s.boards[0].copy_out(s.canvas.chosen.clone())
+    let (x, y) = (1.0e9f64, 1.0e9f64)
+    for n in s.boards[0].graph.nodes { if has_text(s.canvas.chosen, n.id) { x = x.min(n.x); y = y.min(n.y) } }
+    s.canvas.chosen = s.boards[0].paste(text, x + 30.0, y + 30.0, s.catalog)
+    s.graph_changed()
+}
+
+pub fn App.graph_tidy(mut s: App) {
+    if !s.graph_shown() { return }
+    s.boards[0].tidy(s.catalog)
+    s.graph_changed()
+    s.fit_graph()
+}

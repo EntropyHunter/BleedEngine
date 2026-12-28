@@ -1,0 +1,564 @@
+namespace krew.vm
+
+// One person in one frame: reads the script objects, lets `engine/people/` move the body, keeps the memory of the
+// person in `person.stanRuchu` (other scripts read it too) and gives every part to `Grafika.draw`. This has to do
+// exactly what `Osoba.prototype.draw` of the old game does, in the same order.
+
+/// The game around a person.
+@derive(Copy)
+struct Around { game: u64, graphics: u64, mouths: u64, motion: u64, thing_matrix: u64 }
+
+/// What a person looks like.
+@derive(Copy)
+struct Looks { value: u64, frame: krew.people.Frame, height: f64, old: bool }
+
+/// What decides how a person moves in this frame.
+@derive(Copy)
+struct Now { dt: f64, time: f64, pose: krew.people.Pose, sitting: bool, talking: bool, stride: f64, running: f64 }
+
+fn Vm.draw_person(mut vm: Vm, person: u64, tints: [u64; 2], parts: u64, around: [u64; 5]) -> u64 needs { Js } fails { Thrown } {
+    let game = Around { game: around[0], graphics: around[1], mouths: around[2], motion: around[3], thing_matrix: around[4] }
+    let looks = vm.looks_of(parts)?
+    let pose = vm.pose_of(person)?
+    let talking = vm.bn(person, vm.bind.talk)? > 0.0
+    let time = vm.bn(game.game, vm.bind.czas)?
+    let memory = vm.memory_of(person, time)?
+    let state = memory.0
+    let motion = memory.1
+    let dt = krew.people.smaller(0.1, time - motion.time)
+    motion.time = time
+    let x = vm.bn(person, vm.bind.x)?
+    let z = vm.bn(person, vm.bind.z)?
+    let sitting = pose == .Sit || pose == .Crouch
+    if dt > 0.0 {
+        let yaw = vm.bn(person, vm.bind.yaw)?
+        motion.measure(x, z, yaw, pose == .Sit, dt)
+    }
+    let running = krew.people.clamp((motion.speed - 2.0) / 1.3, 0.0, 1.0)
+    let stride = motion.step(sitting, looks.old, looks.height, dt)
+    let now = Now { dt, time, pose, sitting, talking, stride, running }
+    let body = vm.pose_body(person, state, looks, now)?
+    if stride != 0.0 && stride == stride { body.walk(motion.phase, stride, running, looks.old) }
+    let clock = vm.bn(person, vm.bind.czas)?
+    let dice = krew.people.Rng { seed: vm.seed }
+    body.stand(mut motion, clock, time, dt, stride, mut dice)
+    vm.seed = dice.seed
+    vm.gesture(person, state, parts, looks, now, game, mut motion, mut body)?
+    let scene_arms = vm.bt(person, vm.bind.rece)?
+    let at_table = pose == .Sit && vm.at_table(person)?
+    body.talk(mut motion, talking, clock, at_table, scene_arms, dt)
+    vm.scene_wishes(person, state, now, mut motion, mut body)?
+    vm.settle_body(person, looks, now, game, motion.phase, mut body)?
+    vm.glance(person, sitting, dt, mut motion, mut body)?
+    vm.draw_body(person, state, tints, parts, looks, now, game, motion, mut body)?
+    vm.remember(state, motion)?
+    UNDEF
+}
+
+fn Vm.looks_of(mut vm: Vm, parts: u64) -> Looks needs { Js } fails { Thrown } {
+    let value = vm.bf(parts, vm.bind.wyglad)?
+    let height = vm.bor(value, vm.bind.wzrost, 1.0)?
+    let girth = vm.bor(value, vm.bind.tusza, 1.0)?
+    let skirt = vm.bor(value, vm.bind.skirt, 0.0)?
+    let female = vm.bt(value, vm.bind.jest_kobieta)?
+    let old = vm.bt(value, vm.bind.laska)? || vm.old_cap(value)?
+    Looks { value, frame: krew.people.Frame { female, girth, skirt }, height, old }
+}
+
+/// Mohair berets and headscarves are worn by old people.
+fn Vm.old_cap(mut vm: Vm, looks: u64) -> bool needs { Js } fails { Thrown } {
+    let cap = vm.bf(looks, vm.bind.czapka)?
+    if !is_str(cap) { return false }
+    let u = vm.st.units(id_of(cap))
+    has_word(u, "moher") || has_word(u, "chusta")
+}
+
+fn has_word(u: [u16], w: str) -> bool {
+    let b = std.bytes.of_str(w)
+    if u.len() < b.len() { return false }
+    for at in 0..u.len() - b.len() + 1 {
+        let same = true
+        for i in 0..b.len() { if u[at + i] != b[i].to_u16() { same = false } }
+        if same { return true }
+    }
+    false
+}
+
+fn Vm.pose_of(mut vm: Vm, person: u64) -> krew.people.Pose needs { Js } fails { Thrown } {
+    let v = vm.bf(person, vm.bind.pose)?
+    let a = vm.batom(v)
+    if a == vm.bind.word_stoi { .Stand }
+    else if a == vm.bind.word_siedzi { .Sit }
+    else if a == vm.bind.word_idzie { .Walk }
+    else if a == vm.bind.word_wskazuje { .Point }
+    else if a == vm.bind.word_kuca { .Crouch }
+    else if a == vm.bind.word_lada { .Counter }
+    else if a == vm.bind.word_stol { .Table }
+    else { .Other }
+}
+
+/// `person.stanRuchu`, made anew for who appears, after a longer break or after a jump to another place.
+fn Vm.memory_of(mut vm: Vm, person: u64, time: f64) -> (u64, krew.people.Motion) needs { Js } fails { Thrown } {
+    let state = vm.bf(person, vm.bind.stan_ruchu)?
+    let x = vm.bn(person, vm.bind.x)?
+    let z = vm.bn(person, vm.bind.z)?
+    let known = vm.truthy(state)
+    if known {
+        let before = vm.bn(state, vm.bind.chwila)?
+        let sx = vm.bn(state, vm.bind.x)?
+        let sz = vm.bn(state, vm.bind.z)?
+        if !(time - before > 0.7 || time < before || std.f64.hypot(x - sx, z - sz) > 1.3) {
+            return (state, vm.read_motion(state)?)
+        }
+    }
+    let yaw = vm.bn(person, vm.bind.yaw)?
+    let clock = vm.bn(person, vm.bind.czas)?
+    let walking = vm.pose_of(person)? == .Walk
+    let dice = krew.people.Rng { seed: vm.seed }
+    let motion = krew.people.Motion.fresh(x, z, yaw, clock, time, walking, !known, mut dice)
+    vm.seed = dice.seed
+    let made = vm.new_memory(motion)
+    vm.set(person, vm.bind.stan_ruchu, made)?
+    (made, motion)
+}
+
+/// A memory object with its fields in the order of the old game.
+fn Vm.new_memory(mut vm: Vm, m: krew.people.Motion) -> u64 {
+    let o = vm.plain()
+    let n = vm.bind
+    vm.put_own(o, n.chwila, num(m.time))
+    vm.put_own(o, n.x, num(m.x))
+    vm.put_own(o, n.z, num(m.z))
+    vm.put_own(o, n.faza, num(m.phase))
+    vm.put_own(o, n.predkosc, num(m.speed))
+    vm.put_own(o, n.sila_kroku, num(m.stride))
+    vm.put_own(o, n.yaw, num(m.yaw))
+    vm.put_own(o, n.dy, num(0.0))
+    vm.put_own(o, n.katy_pozy, NULL)
+    vm.put_own(o, n.docelowy_ciezar, num(m.weight_goal))
+    vm.put_own(o, n.ciezar, num(0.0))
+    vm.put_own(o, n.do_zmiany_nogi, num(m.until_shift))
+    vm.put_own(o, n.do_gestu, num(m.until_gesture))
+    vm.put_own(o, n.waga_rak_scenki, num(0.0))
+    let turn = vm.blist([0.0, 0.0])
+    vm.put_own(o, n.zwrot_glowy, turn)
+    let goal = vm.blist([0.0, 0.0])
+    vm.put_own(o, n.cel_glowy, goal)
+    vm.put_own(o, n.do_rozejrzenia, num(0.0))
+    vm.put_own(o, n.waga_mowy, num(0.0))
+    vm.put_own(o, n.przesuniecie_czasu, num(m.offset))
+    obj_value(o)
+}
+
+fn Vm.read_motion(mut vm: Vm, state: u64) -> krew.people.Motion needs { Js } fails { Thrown } {
+    let turn = vm.bf(state, vm.bind.zwrot_glowy)?
+    let goal = vm.bf(state, vm.bind.cel_glowy)?
+    krew.people.Motion {
+        time: vm.bn(state, vm.bind.chwila)?, x: vm.bn(state, vm.bind.x)?, z: vm.bn(state, vm.bind.z)?,
+        phase: vm.bn(state, vm.bind.faza)?, speed: vm.bn(state, vm.bind.predkosc)?, stride: vm.bn(state, vm.bind.sila_kroku)?,
+        yaw: vm.bn(state, vm.bind.yaw)?, turn_rate: vm.bn(state, vm.bind.dy)?, weight_goal: vm.bn(state, vm.bind.docelowy_ciezar)?,
+        weight: vm.bn(state, vm.bind.ciezar)?, until_shift: vm.bn(state, vm.bind.do_zmiany_nogi)?,
+        until_gesture: vm.bn(state, vm.bind.do_gestu)?, scene_arms: vm.bn(state, vm.bind.waga_rak_scenki)?,
+        head_turn: [vm.batn(turn, 0)?, vm.batn(turn, 1)?], head_goal: [vm.batn(goal, 0)?, vm.batn(goal, 1)?],
+        until_glance: vm.bn(state, vm.bind.do_rozejrzenia)?, speech: vm.bn(state, vm.bind.waga_mowy)?,
+        offset: vm.bn(state, vm.bind.przesuniecie_czasu)?,
+    }
+}
+
+/// Writes back what the frame changed. The time to the next gesture is kept in the script object by `gesture`.
+fn Vm.remember(mut vm: Vm, state: u64, m: krew.people.Motion) needs { Js } fails { Thrown } {
+    let n = vm.bind
+    vm.bset(state, n.chwila, m.time)?
+    vm.bset(state, n.x, m.x)?
+    vm.bset(state, n.z, m.z)?
+    vm.bset(state, n.faza, m.phase)?
+    vm.bset(state, n.predkosc, m.speed)?
+    vm.bset(state, n.sila_kroku, m.stride)?
+    vm.bset(state, n.yaw, m.yaw)?
+    vm.bset(state, n.dy, m.turn_rate)?
+    vm.bset(state, n.docelowy_ciezar, m.weight_goal)?
+    vm.bset(state, n.ciezar, m.weight)?
+    vm.bset(state, n.do_zmiany_nogi, m.until_shift)?
+    vm.bset(state, n.waga_rak_scenki, m.scene_arms)?
+    let turn = vm.bf(state, n.zwrot_glowy)?
+    let goal = vm.bf(state, n.cel_glowy)?
+    for i in 0..2 {
+        vm.bset_at(turn, i, m.head_turn[i])?
+        vm.bset_at(goal, i, m.head_goal[i])?
+    }
+    vm.bset(state, n.do_rozejrzenia, m.until_glance)?
+    vm.bset(state, n.waga_mowy, m.speech)?
+}
+
+fn Vm.at_table(mut vm: Vm, person: u64) -> bool needs { Js } fails { Thrown } {
+    let options = vm.bf(person, vm.bind.opcje)?
+    vm.bt(options, vm.bind.stol)?
+}
+
+/// The body of the pose alone, softly changing from the one before.
+fn Vm.pose_body(mut vm: Vm, person: u64, state: u64, looks: Looks, now: Now) -> krew.people.Body needs { Js } fails { Thrown } {
+    let options = vm.bf(person, vm.bind.opcje)?
+    let wish = krew.people.PoseWish {
+        pose: now.pose, old: looks.old, talking: now.talking, clock: vm.bn(person, vm.bind.czas)?,
+        table_first: [0.0; 2], table_second: [0.0; 2], leash: vm.bt(options, vm.bind.smycz)?,
+    }
+    if now.pose == .Sit {
+        let table = vm.bf(options, vm.bind.stol)?
+        if vm.truthy(table) {
+            wish.at_table = true
+            let given = vm.bn(table, vm.names.length)?
+            if given != 0.0 && given == given {
+                let first = vm.bat(table, 0)?
+                let second = vm.bat(table, 1)?
+                wish.table_first = [vm.batn(first, 0)?, vm.batn(first, 1)?]
+                wish.table_second = [vm.batn(second, 0)?, vm.batn(second, 1)?]
+                if vm.bat(table, 2)? != UNDEF { wish.table_side = .Some(vm.batn(table, 2)?) }
+            } else {
+                wish.table_first = [-0.6, -1.2]
+                wish.table_second = [-0.57, -1.25]
+                wish.table_side = .Some(-0.02)
+            }
+        }
+    }
+    let angles = wish.angles()
+    let kept = vm.bf(state, vm.bind.katy_pozy)?
+    if !vm.truthy(kept) {
+        let l = vm.blist(angles)
+        vm.set(state, vm.bind.katy_pozy, l)?
+        return krew.people.Body.of(angles)
+    }
+    let part = krew.people.catch_up(now.dt, 7.0)
+    let smooth: [f64; 12] = [0.0; 12]
+    for i in 0..12 {
+        let old = vm.batn(kept, i)?
+        smooth[i] = old + (angles[i] - old) * part
+        vm.bset_at(kept, i, smooth[i])?
+    }
+    krew.people.Body.of(smooth)
+}
+
+/// A gesture now and then, while the person stands idle. The gestures themselves are the table `Ruch.GESTY`.
+fn Vm.gesture(mut vm: Vm, person: u64, state: u64, parts: u64, looks: Looks, now: Now, game: Around, mut motion: krew.people.Motion, mut body: krew.people.Body) needs { Js } fails { Thrown } {
+    let outside = {
+        let scene = vm.bf(game.game, vm.bind.scena)?
+        vm.truthy(scene) && vm.bt(scene, vm.bind.na_dworze)?
+    }
+    let free = vm.may_gesture(person, parts, now)?
+    let playing = vm.bf(state, vm.bind.gest)?
+    if !vm.truthy(playing) {
+        if !free { return }
+        motion.until_gesture -= now.dt
+        vm.bset(state, vm.bind.do_gestu, motion.until_gesture)?
+        if motion.until_gesture < 0.0 {
+            let pick = vm.bmethod(game.motion, vm.bind.losuj_gest, [boolean(outside)])?
+            let o = vm.plain()
+            vm.put_own(o, vm.bind.rodzaj, pick)
+            vm.put_own(o, vm.bind.czas, num(0.0))
+            vm.set(state, vm.bind.gest, obj_value(o))?
+        }
+        return
+    }
+    let gestures = vm.bf(game.motion, vm.bind.gesty)?
+    let kind = vm.bf(playing, vm.bind.rodzaj)?
+    let gesture = vm.get_index(gestures, kind)?
+    let length = vm.batn(gesture, 0)?
+    let seconds = vm.bn(playing, vm.bind.czas)? + now.dt
+    if !free { seconds = krew.people.larger(seconds, length - 0.3) }
+    vm.bset(playing, vm.bind.czas, seconds)?
+    let strength = krew.people.gesture_strength(seconds, length)
+    let options = vm.bat(gesture, 4)?
+    vm.gesture_arms(gesture, looks, seconds, length, strength, mut body)?
+    let extras = krew.people.Extras {
+        head_down: vm.bor(options, vm.bind.pochylenie_glowy, 0.0)?, head_turn: vm.bor(options, vm.bind.obrot_glowy, 0.0)?,
+        lean: vm.bor(options, vm.bind.lean, 0.0)?, looks_around: vm.bt(options, vm.bind.czy_sie_rozglada)?,
+        stamps: vm.bt(options, vm.bind.czy_tupie)?,
+    }
+    body.add_gesture(extras, strength, seconds, length)
+    if seconds >= length {
+        vm.set(state, vm.bind.gest, NULL)?
+        let dice = krew.people.Rng { seed: vm.seed }
+        motion.until_gesture = 7.0 + dice.next() * 18.0
+        vm.seed = dice.seed
+        vm.bset(state, vm.bind.do_gestu, motion.until_gesture)?
+    }
+}
+
+fn Vm.may_gesture(mut vm: Vm, person: u64, parts: u64, now: Now) -> bool needs { Js } fails { Thrown } {
+    if now.pose != .Stand || now.talking { return false }
+    if vm.bt(person, vm.bind.rece)? || vm.bt(person, vm.bind.chwyt)? { return false }
+    if vm.grip(person, 0)? != UNDEF || vm.grip(person, 1)? != UNDEF { return false }
+    if vm.bt(person, vm.bind.tuli)? || vm.bt(person, vm.bind.nogi)? { return false }
+    let options = vm.bf(person, vm.bind.opcje)?
+    if vm.bt(options, vm.bind.smycz)? || vm.bt(parts, vm.bind.laska)? || vm.bt(parts, vm.bind.z_torba)? { return false }
+    !vm.bt(person, vm.bind.ghost)? && now.stride < 0.1
+}
+
+/// Arm angles (`gesture[3]`) and places of hands (`gesture[5]`) of a gesture.
+fn Vm.gesture_arms(mut vm: Vm, gesture: u64, looks: Looks, seconds: f64, length: f64, strength: f64, mut body: krew.people.Body) needs { Js } fails { Thrown } {
+    let turn = vm.bat(gesture, 3)?
+    if vm.truthy(turn) {
+        for i in 0..2 {
+            let side = if i == 1 { -1.0 } else { 1.0 }
+            let angles = vm.bcall(turn, gesture, [num(seconds / length), num(seconds), int(i), num(side)])?
+            if vm.truthy(angles) { for k in 0..3 { body.arms[i][k] = krew.people.mix(body.arms[i][k], vm.batn(angles, k)?, strength) } }
+        }
+    }
+    let place = vm.bat(gesture, 5)?
+    if vm.truthy(place) {
+        for i in 0..2 {
+            let side = if i == 1 { -1.0 } else { 1.0 }
+            let at = vm.bcall(place, gesture, [num(seconds), int(i), num(side), looks.value])?
+            if vm.truthy(at) { body.goals[i] = .Toward { at: [vm.batn(at, 0)?, vm.batn(at, 1)?, vm.batn(at, 2)?], weight: strength } }
+        }
+    }
+}
+
+/// What the hand holds: `{ rzecz, punkt }` or nothing (as `Ruch.coTrzyma`).
+fn Vm.grip(mut vm: Vm, person: u64, hand: u64) -> u64 needs { Js } fails { Thrown } {
+    let held = vm.bf(person, vm.bind.chwyt)?
+    if vm.truthy(held) {
+        let points = vm.bf(held, vm.bind.dlonie)?
+        let point = vm.bat(points, hand)?
+        if vm.truthy(point) {
+            let o = vm.plain()
+            let thing = vm.bf(held, vm.bind.rzecz)?
+            vm.put_own(o, vm.bind.rzecz, thing)
+            vm.put_own(o, vm.bind.punkt, point)
+            return obj_value(o)
+        }
+    }
+    let carried = vm.bf(person, vm.bind.niesione)?
+    if !vm.truthy(carried) { return UNDEF }
+    let grip = vm.bat(carried, hand)?
+    if !vm.truthy(grip) { return UNDEF }
+    let thing = vm.bf(grip, vm.bind.rzecz)?
+    let where_ = vm.bf(grip, vm.bind.gdzie)?
+    let who = vm.bf(grip, vm.bind.kto_tam)?
+    let dx = vm.bn(thing, vm.bind.x)? - vm.batn(where_, 0)?
+    let dy = vm.bn(thing, vm.bind.y)? - vm.batn(where_, 1)?
+    let dz = vm.bn(thing, vm.bind.z)? - vm.batn(where_, 2)?
+    if krew.people.length3(dx, dy, dz) > 0.15 { return UNDEF }
+    if std.f64.hypot(vm.bn(person, vm.bind.x)? - vm.batn(who, 0)?, vm.bn(person, vm.bind.z)? - vm.batn(who, 1)?) > 0.25 { return UNDEF }
+    let holds = vm.bf(thing, vm.bind.warunek)?
+    if vm.truthy(holds) && !vm.truthy(vm.bcall(holds, thing, [])?) { return UNDEF }
+    grip
+}
+
+/// Arms, legs and leaning that a scene asks for; they come in and go out softly.
+fn Vm.scene_wishes(mut vm: Vm, person: u64, state: u64, now: Now, mut motion: krew.people.Motion, mut body: krew.people.Body) needs { Js } fails { Thrown } {
+    let asked = vm.bf(person, vm.bind.rece)?
+    if vm.truthy(asked) {
+        vm.set(state, vm.bind.rece_scenki, asked)?
+        motion.scene_arms = krew.people.smaller(1.0, motion.scene_arms + now.dt * 5.0)
+    } else {
+        motion.scene_arms = krew.people.larger(0.0, motion.scene_arms - now.dt * 4.0)
+    }
+    let kept = vm.bf(state, vm.bind.rece_scenki)?
+    if motion.scene_arms > 0.0 && vm.truthy(kept) {
+        for i in 0..2 {
+            let wanted = vm.bat(kept, i)?
+            if !vm.truthy(wanted) { continue }
+            let side = if vm.bat(wanted, 2)? == UNDEF { if i == 1 { -0.09 } else { 0.09 } } else { vm.batn(wanted, 2)? }
+            let goal: [f64; 3] = [vm.batn(wanted, 0)?, vm.batn(wanted, 1)?, side]
+            for k in 0..3 { body.arms[i][k] = krew.people.mix(body.arms[i][k], goal[k], motion.scene_arms) }
+        }
+    }
+    if now.pose == .Crouch { body.feet = [-(body.thighs[0] + body.shins[0]), -(body.thighs[1] + body.shins[1])] }
+    let legs = vm.bf(person, vm.bind.nogi)?
+    if vm.truthy(legs) {
+        let thighs = vm.bat(legs, 0)?
+        let shins = vm.bat(legs, 1)?
+        body.thighs = [vm.batn(thighs, 0)?, vm.batn(thighs, 1)?]
+        // The knee does not bend the other way.
+        body.shins = [krew.people.larger(0.0, vm.batn(shins, 0)?), krew.people.larger(0.0, vm.batn(shins, 1)?)]
+        body.feet = [0.0, 0.0]
+    }
+    let lean = vm.bf(person, vm.bind.pochyl)?
+    let weight = vm.bor(state, vm.bind.waga_pochylenia, 0.0)?
+    if lean != UNDEF {
+        weight = krew.people.smaller(1.0, weight + now.dt * 5.0)
+        vm.set(state, vm.bind.waga_pochylenia, num(weight))?
+        vm.set(state, vm.bind.pochyl_scenki, lean)?
+    } else {
+        weight = krew.people.larger(0.0, weight - now.dt * 4.0)
+        vm.bset(state, vm.bind.waga_pochylenia, weight)?
+    }
+    if weight > 0.0 { body.lean = krew.people.mix(body.lean, vm.bn(state, vm.bind.pochyl_scenki)?, weight) }
+}
+
+/// The height of the hips: where the lower foot lets them be, and above the seat for who sits.
+fn Vm.settle_body(mut vm: Vm, person: u64, looks: Looks, now: Now, game: Around, phase: f64, mut body: krew.people.Body) needs { Js } fails { Thrown } {
+    let legs = vm.bt(person, vm.bind.nogi)?
+    if body.standing > 0.5 && !legs { body.settle_hips(phase, now.stride, now.running) }
+    if !(now.pose == .Sit && !legs) { return }
+    let options = vm.bf(person, vm.bind.opcje)?
+    let lift = vm.bor(options, vm.bind.dy, 0.0)?
+    let thigh = if looks.frame.skirt != 0.0 { 0.1 } else { 0.074 * looks.frame.girth.sqrt() }
+    let seat = vm.seat_height(person, game)?
+    let height = looks.height
+    let level = if seat != 0.0 && seat == seat { seat - lift } else if lift != 0.0 || height >= 1.0 { 0.46 * height } else { 0.46 }
+    body.sit(level, lift, thigh, height)
+}
+
+/// `Ruch.SIEDZISKA`: seats other than the usual 46 cm, by "scene/person" or by person.
+fn Vm.seat_height(mut vm: Vm, person: u64, game: Around) -> f64 needs { Js } fails { Thrown } {
+    let seats = vm.bf(game.motion, vm.bind.siedziska)?
+    let id = vm.bf(person, vm.bind.id)?
+    let scene = vm.bf(game.game, vm.bind.scena)?
+    if vm.truthy(scene) {
+        let where_ = vm.bf(scene, vm.bind.id)?
+        let key = vm.st.units(id_of(vm.to_str(where_)?)).to_vec()
+        key.push('/')
+        let who = vm.to_str(id)?
+        for c in vm.st.units(id_of(who)) { key.push(c) }
+        let atom = vm.st.intern(key)
+        let special = vm.bf(seats, atom)?
+        if vm.truthy(special) { return vm.number_of(special)? }
+    }
+    let atom = vm.key_atom(id)?
+    let found = vm.bf(seats, atom)?
+    if found == UNDEF { 0.0 } else { vm.number_of(found)? }
+}
+
+/// The head looks around by itself when nobody is near, and does not swing with the shoulders.
+fn Vm.glance(mut vm: Vm, person: u64, sitting: bool, dt: f64, mut motion: krew.people.Motion, mut body: krew.people.Body) needs { Js } fails { Thrown } {
+    let turned = vm.bn(person, vm.bind.obrot_glowy)?.abs() > 0.06
+    let watching = vm.bn(person, vm.bind.patrzy_na_tomka)? > 0.0
+    let free = !(turned || watching || !vm.bt(person, vm.bind.look)?)
+    let dice = krew.people.Rng { seed: vm.seed }
+    motion.glance(free, dt, mut dice)
+    vm.seed = dice.seed
+    body.head_turn += motion.head_turn[0] * (if sitting { 0.6 } else { 1.0 })
+    body.head_down += motion.head_turn[1]
+}
+
+/// `Grafika.draw(part.siatka, matrix, tintA, tintB)`
+fn Vm.draw_part(mut vm: Vm, part: u64, matrix: krew.people.Mat, tints: [u64; 2], game: Around) needs { Js } fails { Thrown } {
+    let mesh = vm.bf(part, vm.bind.siatka)?
+    let value = vm.matrix_value(matrix)
+    let _ = vm.bmethod(game.graphics, vm.bind.gra_draw, [mesh, value, tints[0], tints[1]])?
+}
+
+/// The part called `name` of the body.
+fn Vm.draw_named(mut vm: Vm, parts: u64, name: u32, matrix: krew.people.Mat, tints: [u64; 2], game: Around) needs { Js } fails { Thrown } {
+    let part = vm.bf(parts, name)?
+    vm.draw_part(part, matrix, tints, game)?
+}
+
+fn Vm.draw_body(mut vm: Vm, person: u64, state: u64, tints: [u64; 2], parts: u64, looks: Looks, now: Now, game: Around, motion: krew.people.Motion, mut body: krew.people.Body) needs { Js } fails { Thrown } {
+    let options = vm.bf(person, vm.bind.opcje)?
+    let stance = krew.people.Stance {
+        x: vm.bn(person, vm.bind.x)?, y: vm.bn(person, vm.bind.y)? + vm.bor(options, vm.bind.dy, 0.0)?,
+        z: vm.bn(person, vm.bind.z)?, yaw: motion.yaw, height: looks.height, ceiling: vm.bt(options, vm.bind.sufit)?,
+        pitch: vm.bor(person, vm.bind.przech, 0.0)?,
+    }
+    let whole = stance.matrix(body.hips)
+    let trunk = body.trunk(whole, motion.speed, motion.turn_rate, vm.bn(person, vm.bind.obrot_glowy)?, vm.bn(person, vm.bind.pochylenie_glowy)?)
+    let seated = now.pose == .Sit && body.thighs[0] < -1.2
+    vm.draw_named(parts, if seated { vm.bind.torso_siedzace } else { vm.bind.torso }, trunk.drawn, tints, game)?
+    vm.draw_named(parts, vm.bind.head, trunk.head, tints, game)?
+    // Who holds something at the head sets this to null and then reads where it is.
+    if vm.bf(person, vm.bind.macierz_glowy)? != UNDEF {
+        let head = vm.matrix_value(trunk.head)
+        vm.set(person, vm.bind.macierz_glowy, head)?
+    }
+    let head = vm.matrix_value(trunk.head)
+    let _ = vm.bmethod(game.mouths, vm.bind.rysuj, [person, looks.value, head, tints[0], tints[1]])?
+    let turns = vm.hands(person, state, looks, now, game, trunk.chest, mut body)?
+    let spread = vm.bor(person, vm.bind.rozkrok, 0.0)?
+    for i in 0..2 {
+        vm.draw_arm(person, parts, options, i, motion.phase, now.stride, trunk.chest, turns[i], looks, tints, game, body)?
+        let leg = body.leg(i, trunk.hips, looks.frame.girth, spread)
+        vm.draw_named(parts, vm.bind.udo, leg.thigh, tints, game)?
+        vm.draw_named(parts, vm.bind.shin, leg.drawn, tints, game)?
+        let stain = vm.bf(options, vm.bind.plama)?
+        if vm.truthy(stain) && i == 1 { vm.draw_part(stain, leg.shin, tints, game)? }
+        vm.draw_named(parts, vm.bind.foot, leg.foot, tints, game)?
+    }
+}
+
+fn Vm.draw_arm(mut vm: Vm, person: u64, parts: u64, options: u64, arm: u64, phase: f64, stride: f64, chest: krew.people.Mat, turn: krew.people.Mat, looks: Looks, tints: [u64; 2], game: Around, body: krew.people.Body) needs { Js } fails { Thrown } {
+    let joints = body.arm(arm, chest, turn, looks.frame.shoulder(arm))
+    vm.draw_named(parts, vm.bind.siatka_reki, joints.upper, tints, game)?
+    vm.draw_named(parts, vm.bind.fore, joints.fore, tints, game)?
+    let palms = vm.bf(person, vm.bind.polozenie_dloni)?
+    if vm.truthy(palms) {
+        let at = joints.palm()
+        let value = vm.blist(at)
+        vm.set_index(palms, int(arm), value)?
+    }
+    let cane = vm.bf(parts, vm.bind.laska)?
+    if vm.truthy(cane) && arm == 0 && vm.bf(options, vm.bind.laska)? != num(0.0) { vm.draw_part(cane, body.cane(arm, joints.fore), tints, game)? }
+    let bag = vm.bf(parts, vm.bind.z_torba)?
+    if !vm.truthy(bag) { return }
+    let kind = vm.bf(options, vm.bind.torba)?
+    if kind == num(0.0) { return }
+    if arm == (if kind == num(2.0) { 1 } else { 0 }) || vm.bt(options, vm.bind.dwie)? { vm.draw_part(bag, body.bag(arm, joints.fore, phase, stride), tints, game)? }
+}
+
+/// Puts hands where they have to be (folded in the cold, a gesture, the handle of a tool), then moves the elbows away
+/// from the trunk. Returns the turns of the upper arms.
+fn Vm.hands(mut vm: Vm, person: u64, state: u64, looks: Looks, now: Now, game: Around, chest: krew.people.Mat, mut body: krew.people.Body) -> [krew.people.Mat; 2] needs { Js } fails { Thrown } {
+    // Hugging oneself against the wind.
+    let hug = vm.bor(state, vm.bind.waga_tulenia, 0.0)?
+    hug += (vm.bor(person, vm.bind.tuli, 0.0)? - hug) * krew.people.catch_up(now.dt, 5.0)
+    vm.bset(state, vm.bind.waga_tulenia, hug)?
+    if hug > 0.02 { for i in 0..2 { body.goals[i] = .Toward { at: looks.frame.folded_hand(i), weight: hug } } }
+    let spread_list = vm.bf(state, vm.bind.odwiedzenie_lokci)?
+    for i in 0..2 {
+        let grip = vm.grip(person, i)?
+        if vm.truthy(grip) {
+            let thing = vm.bf(grip, vm.bind.rzecz)?
+            let point = vm.bf(grip, vm.bind.punkt)?
+            let tool = vm.bcall(game.thing_matrix, UNDEF, [thing])?
+            let matrix = vm.matrix_of(tool)?
+            body.arms[i] = looks.frame.hold(i, matrix, [vm.batn(point, 0)?, vm.batn(point, 1)?, vm.batn(point, 2)?], chest, body.breath)
+            body.goals[i] = .Held
+        } else if body.goals[i] is .Toward { at, weight } {
+            let spread = if vm.truthy(spread_list) { vm.batn(spread_list, i)? } else { 0.0 }
+            body.arms[i] = looks.frame.lead_hand(i, body.arms[i], spread, at, weight)
+        }
+    }
+    let elbows = vm.read_elbows(state)?
+    let fixed: [bool; 2] = [is_fixed(body.goals[0]), is_fixed(body.goals[1])]
+    let turns = looks.frame.place_elbows(mut body.arms, fixed, mut elbows, krew.people.catch_up(now.dt, 14.0))
+    vm.write_elbows(state, elbows)?
+    turns
+}
+
+fn is_fixed(goal: krew.people.HandGoal) -> bool { !(goal is .Free) }
+
+/// `stan.odwiedzenieLokci` and `stan.polozenieLokci`, made at the first frame.
+fn Vm.read_elbows(mut vm: Vm, state: u64) -> krew.people.Elbows needs { Js } fails { Thrown } {
+    let spread = vm.bf(state, vm.bind.odwiedzenie_lokci)?
+    if !vm.truthy(spread) {
+        spread = vm.blist([0.0, 0.0])
+        vm.set(state, vm.bind.odwiedzenie_lokci, spread)?
+    }
+    let points = vm.bf(state, vm.bind.polozenie_lokci)?
+    if !vm.truthy(points) {
+        points = vm.blist([0.0, 0.0])
+        vm.set(state, vm.bind.polozenie_lokci, points)?
+    }
+    let e = krew.people.Elbows { spread: [vm.batn(spread, 0)?, vm.batn(spread, 1)?], point: [[0.0; 3]; 2], known: [false; 2] }
+    for i in 0..2 {
+        let p = vm.bat(points, i)?
+        if vm.truthy(p) {
+            e.point[i] = [vm.batn(p, 0)?, vm.batn(p, 1)?, vm.batn(p, 2)?]
+            e.known[i] = true
+        }
+    }
+    e
+}
+
+fn Vm.write_elbows(mut vm: Vm, state: u64, e: krew.people.Elbows) needs { Js } fails { Thrown } {
+    let spread = vm.bf(state, vm.bind.odwiedzenie_lokci)?
+    let points = vm.bf(state, vm.bind.polozenie_lokci)?
+    for i in 0..2 {
+        vm.bset_at(spread, i, e.spread[i])?
+        if e.known[i] {
+            let value = vm.blist(e.point[i])
+            vm.set_index(points, int(i), value)?
+        }
+    }
+}

@@ -1,0 +1,216 @@
+namespace krew.graph
+
+const DOOR: str = """
+/// Things about the door.
+const Door = {
+    count: 0,
+    /// Tomek presses the handle.
+    task open(who, loud = 1) {
+        // nobody else has the key
+        if not State.things.key and who != "Mietek" {
+            subtitle(Texts.door.closed)
+            return
+        }
+        self.count += 1
+
+        play("door", 0.8 * loud)
+        wait 0.5
+        let answer = wait for talk(Talks.door, () => { self.count = 0 })
+        for x in [1, 2, 3] { if x == answer { break } }
+    },
+    close(slow) { return slow ? 1 : 2 },
+}
+"""
+
+fn door() -> str { DOOR.replace("    close(slow)", "    function close(slow)") }
+
+fn opened(title: str) -> (Board, Catalog) {
+    let s = Script.open(door()) catch { e => return (nothing_open(), Catalog.new()) }
+    let c = Catalog.new()
+    c.add_script("door.krew", s)
+    let b = Board.open("door.krew", door(), s.find(title) ?? 0, krew.data.record(), c) catch { e => return (nothing_open(), c) }
+    (b, c)
+}
+
+fn nothing_open() -> Board {
+    Board { file: "", script: Script { pieces: [] }, piece: 0, talks: [], data: krew.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 0, undone: [], done: [], next_id: 0 }
+}
+
+/// The node with this title.
+fn titled(b: Board, title: str) -> str {
+    for i in 0..b.looks.len() { if b.looks[i].title == title { return b.graph.nodes[i].id.clone() } }
+    "?"
+}
+
+test "a script opened and put together is the same to the letter" {
+    let s = Script.open(door())?
+    assert s.whole(0) == door()
+    assert s.find("Door.open") is .Some(_)
+    assert s.pieces[s.find("Door.open") ?? 0].params.len() == 2
+}
+
+test "writing a function that nobody touched does not change what it means" {
+    let (b, _) = opened("Door.open")
+    let before = meaning(b.script.pieces[b.piece])?
+    let _ = b.write()
+    assert b.problems.len() == 0
+    assert meaning(b.script.pieces[b.piece])? == before
+    assert b.script.whole(0).contains("// nobody else has the key")
+}
+
+test "a value typed into a pin comes to the script and undo takes it back" {
+    let (b, c) = opened("Door.open")
+    let wait = titled(b, "wait")
+    b.type_in(wait, "seconds", "2.5", c)
+    assert b.write().contains("wait 2.5")
+    assert b.can_undo() == "wartość"
+    assert b.undo(c)
+    assert b.write().contains("wait 0.5")
+    assert b.redo(c)
+    assert b.write().contains("wait 2.5")
+}
+
+test "a node on the white wire can be taken out" {
+    let (b, c) = opened("Door.open")
+    b.remove([titled(b, "wait")], c)
+    let text = b.write()
+    assert !text.contains("wait 0.5")
+    assert text.contains("play(")
+    assert text.contains("wait for talk")
+}
+
+test "a new call put between two nodes" {
+    let (b, c) = opened("Door.open")
+    let found = c.search("door.close", 5)
+    assert found[0].title == "Door.close"
+    let id = b.add(found[0].node, 0.0, 0.0, c)
+    let wait = titled(b, "wait")
+    let talk = titled(b, "talk")
+    assert b.connect(wait, "next", id, "in", c) == ""
+    assert b.connect(id, "next", talk, "in", c) == ""
+    b.type_in(id, "0", "true", c)
+    let text = b.write()
+    assert b.problems.len() == 0
+    assert text.contains("wait 0.5\n        Door.close(true)\n        let answer = wait for talk")
+}
+
+test "the result of a call on the white wire gets a name when a wire takes it" {
+    let (b, c) = opened("Door.open")
+    let id = b.add(c.search("Door.close", 1)[0].node, 0.0, 0.0, c)
+    let play = titled(b, "play")
+    let wait = titled(b, "wait")
+    let _ = b.connect(play, "next", id, "in", c)
+    let _ = b.connect(id, "next", wait, "in", c)
+    assert b.connect(id, "value", wait, "seconds", c) == ""
+    assert b.write().contains("let closeResult = Door.close(none)\n        wait closeResult")
+}
+
+test "a value cannot be counted from itself and wires of two kinds do not mix" {
+    let (b, c) = opened("Door.close")
+    let a = b.add(c.search("+", 1)[0].node, 0.0, 0.0, c)
+    let d = b.add(c.search("-", 1)[0].node, 0.0, 0.0, c)
+    assert b.connect(a, "value", d, "a", c) == ""
+    assert b.connect(d, "value", a, "b", c) != ""
+    assert b.connect("n0", "next", a, "b", c) != ""
+}
+
+test "a wrong text shows on its node and the script keeps the last good version" {
+    let (b, c) = opened("Door.open")
+    let wait = titled(b, "wait")
+    b.type_in(wait, "seconds", "2 +", c)
+    assert b.write().contains("wait 0.5")
+    assert b.problems.len() == 1
+    assert b.problems[0].node == wait
+}
+
+test "a function in a pin has its own graph" {
+    let (b, c) = opened("Door.open")
+    let talk = titled(b, "talk")
+    let inner: u64 = 0
+    for i in 0..b.graph.nodes.len() { if b.graph.nodes[i].id == talk { for p in b.looks[i].ins { if p.opens is .Some(k) { inner = k } } } }
+    assert inner != 0
+    b.show(inner, krew.data.record(), c)?
+    b.type_in(titled(b, "set"), "value", "7", c)
+    let text = b.write()
+    assert text.contains("self.count = 7")
+    assert text.contains("wait 0.5")
+}
+
+test "arms of an if that meet again are written once" {
+    let (b, c) = opened("Door.close")
+    let start = "n0"
+    let branch = b.add(c.search("if", 1)[0].node, 0.0, 0.0, c)
+    let one = b.add(c.search("wait", 1)[0].node, 0.0, 0.0, c)
+    let last = b.add(c.search("return", 1)[0].node, 0.0, 0.0, c)
+    let _ = b.connect(start, "next", branch, "in", c)
+    let _ = b.connect(branch, "then", one, "in", c)
+    let _ = b.connect(one, "next", last, "in", c)
+    let _ = b.connect(branch, "else", last, "in", c)
+    let text = b.write()
+    assert b.problems.len() == 0
+    assert text.contains("if true {\n            wait 1\n        }\n        return")
+}
+
+test "a formula unfolds to nodes and folds back" {
+    let (b, c) = opened("Door.close")
+    let id = b.add(c.search("formula", 1)[0].node, 0.0, 0.0, c)
+    b.type_in(id, "text", "1 + slow * 2", c)
+    assert b.unfold(id, c)
+    let sum = titled(b, "+")
+    assert sum != "?"
+    assert b.fold(sum, c)
+    let text = ""
+    for n in b.graph.nodes { if n.kind == "formula" { text = n.fields.text_or("text", "") } }
+    assert text == "1 + slow * 2"
+}
+
+test "copied nodes keep their wires" {
+    let (b, c) = opened("Door.open")
+    let ids: Vec<str> = [n.id.clone() for n in b.graph.nodes]
+    let text = b.copy_out(ids)
+    let count = b.graph.nodes.len()
+    let made = b.paste(text, 5000.0, 0.0, c)
+    assert made.len() == count - 1
+    let _ = b.write()
+    assert b.problems.len() == 0
+}
+
+test "no node covers another" {
+    let (b, _) = opened("Door.open")
+    for i in 0..b.looks.len() { for k in 0..i {
+        let p = b.graph.nodes[i].clone()
+        let q = b.graph.nodes[k].clone()
+        assert p.x >= q.x + b.looks[k].wide || q.x >= p.x + b.looks[i].wide || p.y >= q.y + b.looks[k].high || q.y >= p.y + b.looks[i].high
+    } }
+}
+
+test "places set by hand come back when the function is opened again" {
+    let (b, c) = opened("Door.open")
+    let wait = titled(b, "wait")
+    b.move_by([wait.clone()], 1000.0, 77.0, true)
+    let kept = krew.data.record()
+    b.keep(mut kept)
+    let x = b.graph.nodes[b.graph.number_of(wait) ?? 0].x
+    b.show(b.piece, kept, c)?
+    assert b.graph.nodes[b.graph.number_of(wait) ?? 0].x == x
+}
+
+test "cases of a match are added and taken away with their wires" {
+    let (b, c) = opened("Door.close")
+    let id = b.add(c.search("match", 1)[0].node, 0.0, 0.0, c)
+    let wait = b.add(c.search("wait", 1)[0].node, 0.0, 0.0, c)
+    let _ = b.connect("n0", "next", id, "in", c)
+    let _ = b.connect(id, "case0", wait, "in", c)
+    b.add_pin(id, c)
+    assert b.write().contains("0 => {}\n            1 => {\n                wait 1")
+    b.remove_pin(id, 0, c)
+    assert b.write().contains("match 0 {\n            1 => {\n                wait 1")
+}
+
+test "descriptions of the engine's functions become nodes" {
+    let c = Catalog.new()
+    c.add_engine([("Geo", "box(mesh, x0): A solid."), ("Pack", "version(): Which one.")])
+    let k = c.all[c.find("Geo.box", "") ?? 9]
+    assert k.params.len() == 2 && k.params[1] == "x0" && k.note == "A solid."
+    assert c.search("solid", 3)[0].title == "Geo.box"
+}

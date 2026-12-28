@@ -1,0 +1,173 @@
+namespace krew.graph
+
+// Places the nodes of a graph read from a script. The white wire runs to the right; what an `if` or a loop holds hangs
+// lower, to the right of it; values stand to the left of what they are for. Nothing covers anything else.
+
+struct Rect { x: f64, y: f64, wide: f64, high: f64 }
+
+struct Placer {
+    looks: Vec<Look>,
+    /// Height of the comment above each node.
+    notes: Vec<f64>,
+    by_id: Map<str, u64>,
+    /// Wires that come into a node, that leave it.
+    into: Vec<Vec<u64>>,
+    from: Vec<Vec<u64>>,
+    wires: Vec<Wire>,
+    is_placed: Vec<bool>,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    taken: Vec<Rect>
+}
+
+/// Space between nodes: along the white wire, along values, between arms, between any two.
+const STEP: f64 = 60.0
+const VALUE_STEP: f64 = 36.0
+const ARM_STEP: f64 = 50.0
+const GAP: f64 = 14.0
+/// A comment stands above its node, at most this many lines of it.
+pub const NOTE_LINES: f64 = 3.0
+pub const NOTE_HIGH: f64 = 14.0
+/// A longer row goes on below.
+const LONGEST_ROW: f64 = 3600.0
+
+/// Gives every node its place; `looks` are of the same nodes.
+pub fn arrange(mut g: Graph, looks: Vec<Look>) {
+    let count = g.nodes.len()
+    let p = Placer {
+        looks: looks.clone(), notes: [note_high(n.note) for n in g.nodes], by_id: Map.new(), into: [[] for _ in 0..count], from: [[] for _ in 0..count], wires: g.wires.clone(),
+        is_placed: Vec.filled(count, false), x: Vec.filled(count, 0.0), y: Vec.filled(count, 0.0), taken: []
+    }
+    for i in 0..count { let _ = p.by_id.insert(g.nodes[i].id.clone(), i) }
+    for w in 0..g.wires.len() {
+        if (try p.by_id.get(g.wires[w].to)).ok() is .Some(i) { p.into[i].push(w) }
+        if (try p.by_id.get(g.wires[w].from)).ok() is .Some(i) { p.from[i].push(w) }
+    }
+    for i in 0..count { if g.nodes[i].kind == "start" { p.chain(i, 0.0, 0.0) } }
+    // What nothing leads to stands below, row by row.
+    let low = p.lowest(0) + 80.0
+    for i in 0..count { if !p.is_placed[i] && !p.has_flow_in(i) && p.gives_flow(i) { p.chain(i, 0.0, low); low = p.lowest(0) + 80.0 } }
+    let x: f64 = 0.0
+    for i in 0..count { if !p.is_placed[i] && p.is_top(i) { p.value(i, x + p.looks[i].wide, low); x = p.x[i] + p.looks[i].wide + 2.0 * STEP } }
+    for i in 0..count { if !p.is_placed[i] { p.put(i, x, low); x += p.looks[i].wide + STEP } }
+    for i in 0..count { g.nodes[i].x = p.x[i].round(); g.nodes[i].y = p.y[i].round() }
+}
+
+fn Placer.has_flow_in(p: Placer, i: u64) -> bool { for w in p.into[i] { if p.wires[w].pin == "in" { return true } }; false }
+fn Placer.gives_flow(p: Placer, i: u64) -> bool { for o in p.looks[i].outs { if o.use_as == Use.Flow { return true } }; false }
+fn Placer.is_top(p: Placer, i: u64) -> bool { p.from[i].len() == 0 }
+
+fn Placer.lowest(p: Placer, since: u64) -> f64 {
+    let y: f64 = 0.0
+    for i in since..p.taken.len() { y = y.max(p.taken[i].y + p.taken[i].high) }
+    y
+}
+
+fn Placer.furthest(p: Placer, since: u64) -> f64 {
+    let x: f64 = -100000.0
+    for i in since..p.taken.len() { x = x.max(p.taken[i].x + p.taken[i].wide) }
+    x
+}
+
+fn note_high(note: str) -> f64 {
+    if note.len() == 0 { return 0.0 }
+    let lines: f64 = 1.0
+    for c in std.bytes.of_str(note) { if c == '\n' { lines += 1.0 } }
+    lines.min(NOTE_LINES) * NOTE_HIGH + 4.0
+}
+
+fn Placer.put(mut p: Placer, i: u64, x: f64, y: f64) {
+    p.x[i] = x
+    p.y[i] = y
+    p.is_placed[i] = true
+    p.taken.push(Rect { x, y: y - p.notes[i], wide: p.looks[i].wide, high: p.looks[i].high + p.notes[i] })
+}
+
+/// The first free height for the node, at or below `y`.
+fn Placer.free(p: Placer, i: u64, x: f64, y: f64) -> f64 {
+    let wide = p.looks[i].wide
+    let high = p.looks[i].high + p.notes[i]
+    let at = y
+    let moved = true
+    while moved {
+        moved = false
+        for r in p.taken {
+            if x < r.x + r.wide + GAP && r.x < x + wide + GAP && at < r.y + r.high + GAP && r.y < at + high + GAP { at = r.y + r.high + GAP; moved = true }
+        }
+    }
+    at + p.notes[i]
+}
+
+/// The node that a white wire leads to.
+fn Placer.next(p: Placer, i: u64, out: str) -> Option<u64> {
+    for w in p.from[i] { if p.wires[w].out == out && p.wires[w].pin == "in" { return (try p.by_id.get(p.wires[w].to)).ok() } }
+    .None
+}
+
+/// The nodes that count what goes into the pins, from the top one.
+fn Placer.values_of(p: Placer, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for q in p.looks[i].ins {
+        if q.use_as != Use.Value { continue }
+        for w in p.into[i] {
+            if p.wires[w].pin != q.name { continue }
+            if (try p.by_id.get(p.wires[w].from)).ok() is .Some(k) { if !p.is_placed[k] && !p.gives_flow(k) { out.push(k) } }
+        }
+    }
+    out
+}
+
+/// How far to the left the values of the node reach.
+fn Placer.reach(p: Placer, i: u64, depth: u64) -> f64 {
+    let most: f64 = 0.0
+    if depth > 60 { return most }
+    for k in p.values_of(i) { most = most.max(p.looks[k].wide + VALUE_STEP + p.reach(k, depth + 1)) }
+    most
+}
+
+/// A node that counts a value, with its right side at `right`, and what it needs.
+fn Placer.value(mut p: Placer, i: u64, right: f64, y: f64) {
+    if p.is_placed[i] { return }
+    let x = right - p.looks[i].wide
+    let at = p.free(i, x, y)
+    p.put(i, x, at)
+    for k in p.values_of(i) { p.value(k, x - VALUE_STEP, at) }
+}
+
+/// Nodes one after another on the white wire.
+fn Placer.chain(mut p: Placer, first: u64, left: f64, top: f64) {
+    let since = p.taken.len()
+    let at: Option<u64> = .Some(first)
+    let x = left
+    let y = top
+    let row_since = since
+    loop {
+        let .Some(i) = at else { return }
+        if p.is_placed[i] { return }
+        // Values may stand under the node before, but not further.
+        let room = if p.taken.len() > row_since { 150.0 } else { 0.0 }
+        x += (p.reach(i, 0) - room).max(0.0)
+        if x > left + LONGEST_ROW && p.taken.len() > row_since {
+            y = p.lowest(since) + 2.0 * ARM_STEP
+            row_since = p.taken.len()
+            x = left + p.reach(i, 0)
+        }
+        let look = p.looks[i].clone()
+        let place = p.free(i, x, y - p.notes[i])
+        p.put(i, x, place)
+        for k in p.values_of(i) { p.value(k, x - VALUE_STEP, place + look.top() + ROW_HIGH) }
+        let end = x + look.wide
+        let low = place + look.top() + 2.0 * ROW_HIGH
+        for o in look.outs {
+            if o.use_as != Use.Flow || o.name == "next" { continue }
+            let .Some(k) = p.next(i, o.name) else { continue }
+            if p.is_placed[k] { continue }
+            let mine = p.taken.len()
+            p.chain(k, x + look.wide + STEP, low + ARM_STEP * 0.5)
+            low = p.lowest(mine) + ARM_STEP * 0.5
+            end = end.max(p.furthest(mine))
+        }
+        x = end + STEP
+        at = p.next(i, "next")
+    }
+}

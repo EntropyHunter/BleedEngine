@@ -1,0 +1,526 @@
+namespace desk
+
+// What every request of the views does.
+
+/// Handles one message.
+pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { krew.gl.Gl } {
+    let said = s.message_number
+    if s.menu != Menu.Closed && closes_menu(msg) { s.menu = Menu.Closed }
+    if !keeps_typing(msg) { s.editing = "" }
+    match msg {
+        .Noop => ()
+        .Menu(m) => { s.menu = m; s.menu_x = 0.0 }
+        .CloseMenu => s.menu = Menu.Closed
+        .Escape => s.escape()
+        .Scene(file) => s.show_file(file)
+        .Tool(n) => s.studio.handles.tool = match n { 0u32 => krew.editor.Tool.Choose, 1u32 => krew.editor.Tool.Move, 2u32 => krew.editor.Tool.Turn, _ => krew.editor.Tool.Resize }
+        .MoveStep(x) => s.studio.handles.step = x
+        .TurnStep(x) => s.studio.handles.turn_step = x
+        .Show(n) => s.toggle_shown(n)
+        .Undo => { if s.graph_shown() { s.graph_undo(false) } else { let _ = s.studio.undo(s.file) } }
+        .Redo => { if s.graph_shown() { s.graph_undo(true) } else { let _ = s.studio.redo(s.file) } }
+        .Save => s.save("")
+        .Export(n) => s.export(n)
+        .Play => s.play()
+        .Left(tab) => { s.tab = tab; s.search = ""; s.scroll[0] = 0.0 }
+        .Search(words) => { s.search = words; s.scroll[0] = 0.0 }
+        .Fold(path) => s.fold(path)
+        .RowDown(path, button, shift, ctrl, clicks, x, y) => s.row_down(path, button, shift, ctrl, clicks, x, y)
+        .RowMove(y) => s.row_move(y)
+        .RowUp(y) => s.row_up(y)
+        .Scroll(side, by) => s.scroll[side] = s.scroll[side] + by
+        .ScrollTo(side, y) => s.scroll_drag(side, y)
+        .OpenFile(file) => s.show_file(file)
+        .CloseTab(file) => s.close_tab(file)
+        .PlaceModel(file) => s.place_model(file)
+        .Texture(layer) => s.apply_texture(layer)
+        .Import => s.order(deed("import"))
+        .Sound(file) => s.order(file_deed("sound", file))
+        .NewScript => s.ask(Question.NewScript)
+        .Focus => { if s.graph_shown() { s.fit_graph() } else { s.studio.look_at_chosen() } }
+        .Duplicate => { if s.graph_shown() { s.graph_duplicate() } else { s.studio.duplicate() } }
+        .Floor => s.studio.drop_down()
+        .Group => { let _ = s.studio.group() }
+        .Ungroup => { let _ = s.studio.ungroup() }
+        .MakeModel => s.ask(Question.MakeModel)
+        .Take => { if s.graph_shown() { s.graph_delete() } else { s.take_chosen() } }
+        .OpenPiece(k) => { if s.graph_shown() { s.open_graph(s.file.clone(), k) } }
+        .OpenScript(file, k) => s.open_graph(file, k)
+        .BoardDown(button, x, y, keep, clicks, field) => {
+            let typing = s.canvas.pin_node.len() > 0
+            s.board_down(button, x, y, keep, clicks)
+            if s.canvas.pin_node.len() > 0 { cmds.focus(field) }
+        }
+        .BoardMove(x, y) => s.board_move(x, y)
+        .BoardUp(button, x, y) => s.board_up(button, x, y)
+        .BoardWheel(x, y, dy) => s.board_wheel(x, y, dy)
+        .PinTyped(what) => s.canvas.pin_text = what
+        .PinDone => s.finish_pin()
+        .Palette => { if s.graph_shown() { s.open_palette(s.board_width() / 2.0 - 160.0, 40.0) } }
+        .PickNode(k) => s.add_node(k)
+        .Tidy => s.graph_tidy()
+        .ToggleText => { s.canvas.show_text = !s.canvas.show_text; s.scroll[1] = 0.0 }
+        .TextScroll(dy, lines) => { let most = lines.to_f32() * 17.0 - 100.0; s.scroll[1] = (s.scroll[1] + dy).min(most).max(0.0) }
+        .Copy => s.graph_copy()
+        .Paste => s.graph_paste()
+        .Add(i) => s.add_thing(i)
+        .Press(code, x, y, shift, ctrl, alt) => {
+            let button = code % 10u32
+            s.double = code >= 10u32
+            s.looking = button == 2u32
+            s.studio.press(button, x.to_f64(), y.to_f64(), krew.editor.Keys { shift, control: ctrl, alt })
+        }
+        .Move(x, y, shift, ctrl, alt) => s.studio.move_mouse(x.to_f64(), y.to_f64(), krew.editor.Keys { shift, control: ctrl, alt })
+        .Release(x, y, shift, ctrl, alt, double) => {
+            if s.looking { s.looking = false; s.land() }
+            s.studio.let_go(x.to_f64(), y.to_f64(), krew.editor.Keys { shift, control: ctrl, alt }, double)
+        }
+        .Wheel(dy) => s.studio.wheel(if dy > 0.0 { -1.0 } else { 1.0 })
+        .Fly(way, down, fast) => { s.flight[way] = down; s.fast = fast; s.fly() }
+        .Land => s.land()
+        .Edit(path) => s.start_typing(path)
+        .Typed(path, what) => s.type_value(path, what)
+        .ScrubStart(path, x, id) => {
+            let start = s.studio.value_at(s.file, path).x
+            s.scrub = Scrub { path, start, at: x, moved: false, id }
+            s.dragging = Dragging.Number
+        }
+        .ScrubMove(x) => s.scrub_to(x)
+        .ScrubEnd => {
+            if !s.scrub.moved { s.start_typing(s.scrub.path.clone()); cmds.focus(s.scrub.id) }
+            s.dragging = Dragging.Nothing
+        }
+        .Flip(path) => s.flip(path)
+        .AddEntry(path) => s.add_entry(path)
+        .DropEntry(path) => { let _ = s.studio.take(s.file, [path]) }
+        .Pick(path, x, y, menu) => { s.pick_path = path; s.menu = menu; s.menu_x = x; s.menu_y = y; s.answer = "" }
+        .Choose(what) => s.picked_value(what)
+        .Answer(what) => s.answer = what
+        .Accept => s.accept()
+        .Splitter(side, x) => s.split(side, x)
+        .Message(n) => { if n == s.message_number && !s.bad { s.message = "" } }
+    }
+    s.absorb()
+    s.refresh()
+    if s.message_number != said && !s.bad { cmds.after(std.time.seconds(6), Msg.Message(s.message_number)) }
+    move cmds
+}
+
+fn closes_menu(msg: Msg) -> bool {
+    match msg {
+        .Menu(_) => false
+        .Pick(_, _, _, _) => false
+        .Answer(_) => false
+        .Accept => false
+        .RowDown(_, _, _, _, _, _, _) => false
+        .RowUp(_) => false
+        .RowMove(_) => false
+        .Scroll(_, _) => false
+        .ScrollTo(_, _) => false
+        .Message(_) => false
+        .Noop => false
+        .Move(_, _, _, _, _) => false
+        .Search(_) => false
+        .BoardDown(_, _, _, _, _, _) => true
+        .BoardMove(_, _) => false
+        .BoardUp(_, _, _) => false
+        .Palette => false
+        .PinTyped(_) => false
+        _ => true
+    }
+}
+
+fn keeps_typing(msg: Msg) -> bool {
+    match msg {
+        .Typed(_, _) => true
+        .Scroll(_, _) => true
+        .ScrollTo(_, _) => true
+        .Message(_) => true
+        .Noop => true
+        .Move(_, _, _, _, _) => true
+        _ => false
+    }
+}
+
+/// Takes what the studio has to tell: what is chosen and how far the light is counted.
+pub fn App.absorb(mut s: App) {
+    s.view_changed = true
+    let news = s.studio.take_news()
+    if news.len() == 0 { return }
+    let .Ok(v) = (try krew.data.parse(std.bytes.of_str(news))) else { return }
+    if v.has("light") { s.light = v.number_or("light", 1.0) }
+    if v.has("chosen") { s.scroll[1] = 0.0; s.reveal() }
+}
+
+fn App.escape(mut s: App) {
+    if s.menu != Menu.Closed { s.menu = Menu.Closed; return }
+    if s.canvas.pin_node.len() > 0 { s.finish_pin(); return }
+    if s.graph_shown() { s.canvas.chosen = []; return }
+    if s.editing.len() > 0 { s.editing = ""; return }
+    s.picked = []
+    if s.studio.chosen.len() > 0 { s.studio.choose([]) }
+}
+
+// ---- files ----
+
+/// Shows a file: a scene in the view, data in the tree, a script as a tab.
+pub fn App.show_file(mut s: App, move file: str) needs { krew.gl.Gl } {
+    s.menu = Menu.Closed
+    let .Some(i) = s.file_number(file) else { return }
+    if file.ends_with(".krew") { s.open_graph(file, 0); return }
+    let scene = file.starts_with("scenes/")
+    if !s.files[i].loaded {
+        if scene { s.next_scene = file.clone() } else { s.file = file.clone(); s.add_tab(file.clone()) }
+        s.waiting += 1
+        s.order(file_deed("read", file))
+        s.say("Wczytuję $file…", false)
+        return
+    }
+    if scene {
+        if s.studio.scene != file { let _ = s.studio.enter(file) }
+    } else {
+        s.add_tab(file.clone())
+    }
+    if s.file != file {
+        s.file = file.clone()
+        s.open = ["actors"]
+        s.picked = []
+        s.scroll = [0.0, 0.0]
+    }
+    if !file.starts_with("models/") && !scene { s.tab = Tab.Scene }
+}
+
+fn App.add_tab(mut s: App, move file: str) { if !has_text(s.tabs, file) { s.tabs.push(move file) } }
+
+/// Position of a file in the list of files.
+pub fn App.file_number(s: App, file: str) -> Option<u64> {
+    for i in 0..s.files.len() { if s.files[i].name == file { return .Some(i) } }
+    .None
+}
+
+fn App.close_tab(mut s: App, file: str) {
+    let rest: Vec<str> = []
+    for t in s.tabs { if t != file { rest.push(t.clone()) } }
+    s.tabs = rest
+    if s.file == file { s.file = s.studio.scene.clone(); s.picked = []; s.open = ["actors"] }
+}
+
+/// Sends the changed files to the page; `then` says what follows when they are written.
+pub fn App.save(mut s: App, then: str) {
+    s.after_save = then.clone()
+    s.finish_pin()
+    s.keep_places()
+    let changed = s.studio.changed_files()
+    for f in s.scripts {
+        if !f.changed || has_text(s.writing, f.name) { continue }
+        s.order(file_deed("write", f.name).with("text", krew.data.text(f.text.clone())))
+        s.writing.push(f.name.clone())
+    }
+    if s.writing.len() > 0 {
+        s.order(file_deed("write", "graphs/nodes.json").with("text", krew.data.text(s.kept.write())))
+    }
+    if changed.len() == 0 && s.writing.len() == 0 {
+        if then.len() == 0 { s.say("Nie ma nic do zapisania", false) } else { s.after_saved() }
+        return
+    }
+    for f in changed {
+        s.order(file_deed("write", f).with("text", krew.data.text(s.studio.text_of(f))))
+        s.writing.push(f.clone())
+    }
+    s.order(deed("save"))
+}
+
+/// Files that differ from what was saved.
+pub fn App.unsaved_count(s: App) -> u64 {
+    let n = s.studio.changed_files().len()
+    for f in s.scripts { if f.changed { n += 1 } }
+    n
+}
+
+/// What waited for the files to be written.
+pub fn App.after_saved(mut s: App) {
+    let then = s.after_save.clone()
+    s.after_save = ""
+    if then == "folder" { s.order(deed("folder")) }
+    if then == "download" { s.order(deed("download")) }
+    if then == "play" {
+        s.playing = true
+        s.order(deed("play").with("scene", krew.data.text(short_name(s.studio.scene))))
+    }
+}
+
+fn App.export(mut s: App, n: u32) {
+    s.menu = Menu.Closed
+    if n == 1u32 { s.save("folder") } else if n == 2u32 { s.save("download") } else { s.menu = Menu.Sure; s.question = Question.DropChanges }
+}
+
+fn App.play(mut s: App) {
+    if s.playing { s.playing = false; s.order(deed("stop")); return }
+    s.save("play")
+}
+
+// ---- the tree ----
+
+fn App.fold(mut s: App, move path: str) {
+    if has_text(s.open, path) {
+        let rest: Vec<str> = []
+        for p in s.open { if p != path { rest.push(p.clone()) } }
+        s.open = rest
+    } else { s.open.push(move path) }
+}
+
+/// Chooses these paths of the shown file.
+pub fn App.pick_paths(mut s: App, move paths: Vec<str>) {
+    if s.in_scene() { s.studio.choose(paths.clone()) } else { s.picked = move paths }
+    s.scroll[1] = 0.0
+}
+
+fn App.row_number(s: App, path: str) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i].path == path { return .Some(i) } }
+    .None
+}
+
+fn App.row_down(mut s: App, move path: str, button: u32, shift: bool, ctrl: bool, clicks: u32, x: f32, y: f32) {
+    let chosen = s.chosen()
+    if button == 1u32 {
+        if !has_text(chosen, path) { s.pick_paths([path.clone()]) }
+        s.menu = Menu.Context
+        s.menu_x = x
+        s.menu_y = y
+        return
+    }
+    s.menu = Menu.Closed
+    if clicks == 2u32 {
+        if s.in_scene() { s.pick_paths([path.clone()]); s.studio.look_at_chosen() }
+        return
+    }
+    if shift && s.row_number(s.anchor) is .Some(a) && s.row_number(path) is .Some(b) {
+        let (from, to) = if a < b { (a, b) } else { (b, a) }
+        let range: Vec<str> = []
+        for i in from..to + 1 { range.push(s.rows[i].path.clone()) }
+        s.pick_paths(range)
+        return
+    }
+    s.anchor = path.clone()
+    if ctrl {
+        let rest: Vec<str> = []
+        for p in chosen { if p != path { rest.push(p.clone()) } }
+        if rest.len() == chosen.len() { rest.push(path.clone()) }
+        s.pick_paths(rest)
+        return
+    }
+    if !has_text(chosen, path) { s.pick_paths([path.clone()]) }
+    if s.in_scene() && path.starts_with("actors/") { s.dragging = Dragging.Rows; s.drag_from = path.clone(); s.drag_y = y; s.drop_at = .None }
+}
+
+/// The row under a place of the window.
+fn App.row_at(s: App, y: f32) -> Option<u64> {
+    let inside = y - (BAR + TABS + 32.0) + s.scroll[0]
+    if inside < 0.0 { return .None }
+    let i = (inside / ROW).to_u64()
+    if i < s.rows.len() { .Some(i) } else { .None }
+}
+
+fn App.row_move(mut s: App, y: f32) {
+    if s.dragging != Dragging.Rows { return }
+    if (y - s.drag_y).abs() < 6.0 && s.drop_at is .None { return }
+    s.drop_at = s.row_at(y)
+}
+
+fn App.row_up(mut s: App, y: f32) {
+    let was = s.dragging
+    s.dragging = Dragging.Nothing
+    let target = s.drop_at
+    s.drop_at = .None
+    if was != Dragging.Rows { return }
+    let .Some(i) = target else {
+        // A plain click on one of many chosen rows leaves only that one.
+        if s.chosen().len() > 1 { s.pick_paths([s.drag_from.clone()]) }
+        return
+    }
+    if i >= s.rows.len() { return }
+    let path = s.rows[i].path.clone()
+    let from = s.drag_from.clone()
+    if path == from || path.starts_with("$from/") { return }
+    let to = if path == "actors" { "actors/${s.studio.value_at(s.file, path).size()}" }
+        else if s.rows[i].kind == "group" { "$path/parts/${s.studio.value_at(s.file, "$path/parts").size()}" }
+        else { path.clone() }
+    if !to.starts_with("actors") { return }
+    let _ = s.studio.move_in_tree(from, to)
+}
+
+// ---- things ----
+
+fn App.take_chosen(mut s: App) {
+    if s.in_scene() { let _ = s.studio.take_chosen(); return }
+    if s.picked.len() == 0 { return }
+    let paths = s.picked.clone()
+    s.picked = []
+    let _ = s.studio.take(s.file, paths)
+}
+
+fn App.add_thing(mut s: App, i: u64) needs { krew.gl.Gl } {
+    let things = new_things()
+    if i >= things.len() || s.studio.scene.len() == 0 { return }
+    let .Ok(node) = (try krew.data.parse(std.bytes.of_str(things[i].value))) else { return }
+    if !s.in_scene() { s.show_file(s.studio.scene.clone()) }
+    let _ = s.studio.add(things[i].list, things[i].name, move node, 0.5, 0.5)
+}
+
+fn App.place_model(mut s: App, file: str) needs { krew.gl.Gl } {
+    if s.studio.scene.len() == 0 { return }
+    let name = short_name(file)
+    let node = krew.data.record().with("name", krew.data.text(name.clone())).with("model", krew.data.text(krew.editor.model_name(file)))
+        .with("at", krew.data.point(krew.space.Vec3.new(0.0, 0.0, 0.0)))
+    if !s.in_scene() { s.show_file(s.studio.scene.clone()) }
+    let _ = s.studio.add("actors", "", move node, 0.5, 0.5)
+}
+
+fn takes_texture(node: krew.data.Value) -> Option<str> {
+    for shape in ["box", "quad", "lathe", "tube", "cross"] { if node.has(shape) { return .Some(shape.clone()) } }
+    .None
+}
+
+/// Puts the texture on the chosen shapes.
+fn App.apply_texture(mut s: App, layer: u64) {
+    let name = ""
+    for t in s.textures { if t.layer == layer { name = t.name.clone() } }
+    if name.len() == 0 { return }
+    let put = false
+    if s.in_scene() {
+        for p in s.studio.chosen.clone() {
+            if takes_texture(s.studio.value_at(s.file, p)) is .Some(shape) {
+                if s.studio.put(s.file, "$p/$shape/texture", krew.data.text(name.clone()), "Tekstura", put) { put = true }
+            }
+        }
+    }
+    if !put { s.say("Najpierw wybierz w scenie bryłę, która ma dostać teksturę.", true) }
+}
+
+// ---- the view ----
+
+fn App.toggle_shown(mut s: App, n: u32) {
+    match n {
+        0u32 => s.studio.shown.light = !s.studio.shown.light
+        1u32 => s.studio.shown.fog = !s.studio.shown.fog
+        2u32 => s.studio.shown.points = !s.studio.shown.points
+        3u32 => s.studio.shown.lamps = !s.studio.shown.lamps
+        4u32 => s.studio.shown.solids = !s.studio.shown.solids
+        5u32 => s.studio.shown.floors = !s.studio.shown.floors
+        6u32 => s.studio.shown.covers = !s.studio.shown.covers
+        7u32 => s.studio.shown.grid = !s.studio.shown.grid
+        _ => s.order(deed("blunt"))
+    }
+}
+
+fn axis(plus: bool, minus: bool, speed: f64) -> f64 { if plus == minus { 0.0 } else if plus { speed } else { -speed } }
+
+fn App.fly(mut s: App) {
+    let speed = if s.fast { 3.0 } else { 1.0 }
+    s.studio.set_flight(axis(s.flight[3], s.flight[2], speed), axis(s.flight[5], s.flight[4], speed), axis(s.flight[0], s.flight[1], speed))
+}
+
+/// Stops flying.
+pub fn App.land(mut s: App) {
+    s.flight = [false; 6]
+    s.studio.set_flight(0.0, 0.0, 0.0)
+}
+
+// ---- properties ----
+
+fn App.start_typing(mut s: App, move path: str) {
+    let v = s.studio.value_at(s.file, path)
+    s.typed = if v.kind == krew.data.Kind.Number { krew.data.number_text(v.x) } else { v.s.clone() }
+    s.editing = move path
+}
+
+/// The number written in the text, with a comma or a point.
+fn read_number(what: str) -> Option<f64> {
+    let bytes: Vec<u8> = []
+    for i in 0..what.len() { if what.byte(i) != ' ' { bytes.push(if what.byte(i) == ',' { '.' } else { what.byte(i) }) } }
+    match (try std.num.parse_f64_bytes(bytes.view_of())) {
+        .Ok(x) => .Some(x)
+        .Err(_) => .None
+    }
+}
+
+fn App.type_value(mut s: App, move path: str, move what: str) {
+    s.typed = what.clone()
+    s.editing = path.clone()
+    let old = s.studio.value_at(s.file, path)
+    if old.kind == krew.data.Kind.Number {
+        if read_number(what) is .Some(x) { let _ = s.studio.put(s.file, path, krew.data.number(x), "Zmiana wartości", true) }
+    } else {
+        let _ = s.studio.put(s.file, path, krew.data.text(move what), "Zmiana wartości", true)
+    }
+}
+
+fn App.scrub_to(mut s: App, x: f32) {
+    if s.dragging != Dragging.Number { return }
+    let by = x - s.scrub.at
+    if !s.scrub.moved && by.abs() < 4.0 { return }
+    s.scrub.moved = true
+    let speed = (s.scrub.start.abs() * 0.005).max(0.005)
+    let value = ((s.scrub.start + by.to_f64() * speed) * 1000.0).round() / 1000.0
+    let _ = s.studio.put(s.file, s.scrub.path, krew.data.number(value), "Zmiana wartości", true)
+}
+
+fn App.flip(mut s: App, move path: str) {
+    if s.studio.value_at(s.file, path).kind == krew.data.Kind.Truth {
+        let now = s.studio.value_at(s.file, path).x != 0.0
+        let _ = s.studio.put(s.file, path, krew.data.truth(!now), "Zmiana wartości", false)
+        return
+    }
+    if has_text(s.flipped, path) {
+        let rest: Vec<str> = []
+        for p in s.flipped { if p != path { rest.push(p.clone()) } }
+        s.flipped = rest
+    } else { s.flipped.push(move path) }
+}
+
+fn App.add_entry(mut s: App, path: str) {
+    let list = s.studio.value_at(s.file, path)
+    if list.size() == 0 { return }
+    let _ = s.studio.insert(s.file, "$path/${list.size()}", list.items[list.size() - 1].clone(), "Nowy wpis")
+}
+
+fn App.picked_value(mut s: App, move what: str) {
+    s.menu = Menu.Closed
+    let _ = s.studio.put(s.file, s.pick_path, krew.data.text(move what), "Zmiana wartości", false)
+}
+
+// ---- dialogs and layout ----
+
+fn App.ask(mut s: App, question: Question) {
+    s.menu = Menu.Ask
+    s.question = question
+    s.answer = ""
+}
+
+fn App.accept(mut s: App) {
+    let menu = s.menu
+    s.menu = Menu.Closed
+    if menu == Menu.Sure && s.question == Question.DropChanges { s.order(deed("reset")); return }
+    if menu != Menu.Ask || s.answer.len() == 0 { return }
+    if s.question == Question.MakeModel {
+        if !s.studio.make_model(s.answer) { s.say("Model można zrobić z jednej wybranej rzeczy, a jego nazwa musi być wolna.", true) }
+        else {
+            let file = "models/${s.answer}.json"
+            s.files.push(File { name: file, size: 0, loaded: true })
+        }
+    }
+}
+
+fn App.split(mut s: App, side: u32, x: f32) {
+    let want = if side == 0u32 { x } else { s.width - x }
+    let held = if want < 180.0 { 180.0 } else if want > 560.0 { 560.0 } else { want }
+    if side == 0u32 { s.left_width = held } else { s.right_width = held }
+}
+
+fn App.scroll_drag(mut s: App, side: u32, y: f32) {
+    let top = BAR + if side == 0u32 { TABS + 32.0 } else { 0.0 }
+    let room = s.scroll_room(side)
+    let total = s.scroll_count(side).to_f32() * s.row_height(side)
+    if room <= 0.0 || total <= room { return }
+    s.scroll[side] = (y - top) / room * total - room / 2.0
+}

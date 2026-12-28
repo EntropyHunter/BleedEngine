@@ -1,0 +1,124 @@
+namespace desk
+
+// The properties of the chosen thing as flat rows: any JSON value can be shown and changed.
+
+@derive(Copy, Eq)
+pub enum PropKind { Title, Actions, Help, Number, Point, Colour, Text, Truth, Texture, Model, Nothing, Parts, Group, Add }
+
+/// One row of the properties.
+pub struct PropRow {
+    pub kind: PropKind,
+    pub path: str,
+    pub label: str,
+    pub depth: u64,
+    pub text: str,
+    pub n: [f64; 3],
+    pub open: bool
+}
+
+fn row(kind: PropKind, path: str, label: str) -> PropRow {
+    PropRow { kind, path: path.clone(), label: label.clone(), depth: 0, text: "", n: [0.0; 3], open: false }
+}
+
+/// The rows of the properties of what is chosen.
+pub fn App.property_rows(s: App) -> Vec<PropRow> {
+    let out: Vec<PropRow> = []
+    let chosen = s.chosen()
+    if chosen.len() == 0 {
+        help_rows(mut out)
+        return out
+    }
+    let path = chosen[0].clone()
+    let node = s.studio.value_at(s.file, path)
+    let title = if chosen.len() > 1 { "${chosen.len()} rzeczy" } else { title_for(node, path) }
+    let head = row(PropKind.Title, path, title)
+    head.text = if chosen.len() > 1 { "" } else { path.clone() }
+    out.push(move head)
+    if s.in_scene() { out.push(row(PropKind.Actions, path, "")) }
+    if chosen.len() > 1 { return out }
+    if node.kind == krew.data.Kind.Record || (node.kind == krew.data.Kind.List && !is_point(node)) {
+        s.field_rows(node, path, 0, mut out)
+    } else {
+        s.value_row(node, path, path_label(krew.data.last_step(path)), krew.data.last_step(path), 0, mut out)
+    }
+    out
+}
+
+fn title_for(node: krew.data.Value, path: str) -> str {
+    for field in ["name", "imie", "etykieta"] {
+        let t = node.text_or(field, "")
+        if t.len() > 0 { return t }
+    }
+    list_title(krew.data.last_step(path))
+}
+
+fn help_rows(mut out: Vec<PropRow>) {
+    let head = row(PropKind.Title, "", "Nic nie jest wybrane")
+    head.text = "Kliknij rzecz w widoku albo w drzewie."
+    out.push(move head)
+    let lines: [(str, str); 10] = [
+        ("prawy przycisk", "rozglądanie; z W A S D Q E lot"), ("kółko", "bliżej i dalej; w locie prędkość"), ("środkowy", "przesuwanie widoku"),
+        ("Alt + lewy", "krążenie wokół rzeczy"), ("dwa kliknięcia", "wejście do środka grupy"), ("Shift + klik", "wybór kilku rzeczy"),
+        ("W, E, R", "przesuwanie, obrót, wielkość"), ("Alt + strzałka", "przeciągnięcie kopii"), ("F", "pokaż wybraną rzecz"), ("End", "postaw na podłodze")
+    ]
+    for i in 0..10u64 {
+        let (keys, does) = lines[i]
+        let line = row(PropKind.Help, "", keys)
+        line.text = does.clone()
+        out.push(move line)
+    }
+}
+
+fn path_label(name: str) -> str {
+    if krew.data.index_of(name) is .Some(i) { "${i + 1}." } else { field_name(name) }
+}
+
+fn is_point(v: krew.data.Value) -> bool {
+    v.kind == krew.data.Kind.List && v.size() == 3 && v.items[0].kind == krew.data.Kind.Number
+        && v.items[1].kind == krew.data.Kind.Number && v.items[2].kind == krew.data.Kind.Number
+}
+
+fn App.field_rows(s: App, node: krew.data.Value, path: str, depth: u64, mut out: Vec<PropRow>) {
+    for i in 0..node.items.len() {
+        let name = if node.kind == krew.data.Kind.Record { node.names[i].clone() } else { "$i" }
+        let own = krew.data.join(path, name)
+        s.value_row(node.items[i], own, path_label(name), name, depth, mut out)
+    }
+    if node.kind == krew.data.Kind.List && node.size() > 0 {
+        let add = row(PropKind.Add, path, "+ jeszcze jedno")
+        add.depth = depth
+        out.push(move add)
+    }
+}
+
+fn App.value_row(s: App, v: krew.data.Value, path: str, label: str, name: str, depth: u64, mut out: Vec<PropRow>) {
+    let r = row(PropKind.Nothing, path, label)
+    r.depth = depth
+    let inside = false
+    match v.kind {
+        .Number => { r.kind = PropKind.Number; r.n[0] = v.x }
+        .Truth => { r.kind = PropKind.Truth; r.n[0] = v.x }
+        .Text => {
+            r.kind = if name == "texture" || path.contains("/texture/") { PropKind.Texture } else if name == "model" { PropKind.Model } else { PropKind.Text }
+            r.text = v.s.clone()
+        }
+        .Nothing => { r.kind = PropKind.Nothing; r.text = "brak" }
+        _ => {
+            if is_point(v) {
+                r.kind = if is_colour(name) { PropKind.Colour } else { PropKind.Point }
+                for i in 0..3u64 { r.n[i] = v.items[i].x }
+            } else if name == "parts" {
+                r.kind = PropKind.Parts
+                r.text = "${v.size()} (w drzewie)"
+            } else {
+                r.kind = PropKind.Group
+                r.text = "${v.size()}"
+                let by_default = v.size() <= 12 && depth < 5
+                r.open = by_default != has_text(s.flipped, path)
+                inside = r.open
+            }
+        }
+    }
+    out.push(move r)
+    if inside { s.field_rows(v, path, depth + 1, mut out) }
+}

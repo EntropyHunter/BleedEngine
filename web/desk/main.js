@@ -1,0 +1,185 @@
+/* The editor's page: only what a browser must do. What is shown and what happens is decided in Blood (krew/desk). */
+import { EV } from '../ui/abi.js';
+import { openWindow } from '../ui/window.js';
+import { renderer } from '../ui/render.js';
+import { semantics, ensureOverlayCanvases, ensureHostStyle } from '../ui/host.js';
+import { Editor } from './wasm.js';
+import { listen } from './input.js';
+import { Files } from './files.js';
+import { Places } from './places.js';
+
+const byId = (id) => document.getElementById(id);
+const query = new URLSearchParams(location.search);
+const PACKS = query.get('packs') ?? 'packs/packs.json';
+
+const surface = byId('surface');
+const access = byId('access');
+const view3d = byId('view3d');
+const labels = byId('labels');
+
+async function start() {
+  const { overlayBack, overlayLabels, accessOverlay } = ensureOverlayCanvases(surface, access);
+  ensureHostStyle();
+  const files = new Files();
+  const gl = view3d.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+  if (!gl) throw new Error('Ta przeglądarka nie ma WebGL2.');
+  const module = await Editor.load('editor.wasm');
+  const editor = new Editor(module, gl, files.pictures);
+  await files.open(PACKS, module);
+  const ui = await openWindow(editor.surface(), innerWidth, innerHeight, false);
+  const [, draw] = await renderer(byId('back'), (error) => console.error(error), overlayBack);
+  const places = new Places(files, view3d, byId('game'), byId('thumbs'));
+  const inks = { baseInk: labels.getContext('2d'), overlayInk: overlayLabels.getContext('2d'), showShapes: true, showLabels: true };
+
+  let width = 0;
+  let height = 0;
+  let timer = 0;
+  let waiting = 0;
+  let viewing = 0;
+  let last = 0;
+  let unsaved = false;
+  let syncControls = null;
+  const stats = { steps: 0, step: 0, views: 0, view: 0 };
+
+  function step(kind = 0, mods = 0, a = 0, b = 0) {
+    const from = performance.now();
+    const frame = ui.step(from, kind, mods, a, b);
+    frame.pointerFocus = true;
+    draw(frame, width, height, devicePixelRatio, inks);
+    syncControls(frame, kind === EV.down);
+    places.put(frame.surfaces, (w, h) => editor.wasm.desk_view(editor.handle, w, h));
+    stats.steps++;
+    stats.step = performance.now() - from;
+    clearTimeout(timer);
+    cancelAnimationFrame(waiting);
+    if (frame.wakeup.kind === 'now') waiting = requestAnimationFrame(() => step());
+    else if (frame.wakeup.kind === 'at') timer = setTimeout(step, Math.max(0, frame.wakeup.deadline - performance.now()));
+    obey();
+    look();
+    return frame;
+  }
+
+  /** The 3D picture is drawn only when something changed, and while it changes by itself. */
+  function look() {
+    if (viewing) return;
+    viewing = requestAnimationFrame((now) => {
+      viewing = 0;
+      const passed = last ? Math.min((now - last) / 1000, 0.1) : 0.016;
+      const from = performance.now();
+      const state = editor.wasm.desk_frame(editor.handle, passed);
+      if (state) {
+        stats.views++;
+        stats.view = performance.now() - from;
+      }
+      last = state & 1 ? now : 0;
+      if (state & 2) step();
+      if (state & 1) look();
+    });
+  }
+
+  // One deed after another, so that files arrive in the order they were asked for.
+  const deeds = [];
+  let working = false;
+  function obey() {
+    deeds.push(...editor.take());
+    work();
+  }
+  async function work() {
+    if (working) return;
+    working = true;
+    while (deeds.length) {
+      await deed(deeds.shift()).catch((error) => tell(`${error.message}`, true));
+    }
+    working = false;
+  }
+
+  function hear(what) {
+    editor.say(what);
+    step();
+  }
+
+  const tell = (text, bad = false) => hear({ do: 'toast', text, bad });
+
+  async function deed(order) {
+    const { do: name, file } = order;
+    if (name === 'read') {
+      const content = await files.read(file);
+      editor.file(file, content);
+      step();
+    } else if (name === 'write') {
+      files.write(file, order.text);
+    } else if (name === 'save') {
+      await files.save().then(
+        () => hear({ do: 'saved' }),
+        (error) => hear({ do: 'saved', error: error.message }),
+      );
+    } else if (name === 'folder') {
+      const count = await files.toFolder();
+      tell(`Zapisane pliki: ${count}`);
+    } else if (name === 'download') {
+      const count = await files.download();
+      tell(count ? `Pobrane paczki: ${count}` : 'Nie ma jeszcze żadnych zmian do wyniesienia.');
+    } else if (name === 'reset') {
+      unsaved = false;
+      await files.reset();
+      location.reload();
+    } else if (name === 'sound') {
+      const seconds = await files.play(file);
+      tell(`${file} – ${seconds.toFixed(1)} s`);
+    } else if (name === 'import') {
+      const texture = await files.importPicture();
+      if (texture) tell(`Tekstura „${texture}” jest w paczce. Wczytaj edytor ponownie, żeby ją zobaczyć.`);
+    } else if (name === 'play') {
+      byId('game').src = `index.html?packs=${encodeURIComponent(PACKS)}&scene=${encodeURIComponent(order.scene)}`;
+    } else if (name === 'stop') {
+      byId('game').removeAttribute('src');
+      surface.focus();
+    } else if (name === 'blunt') {
+      places.sharp = places.sharp === 1 ? 0.4 : 1;
+      places.size = '';
+      step();
+    } else if (name === 'type') {
+      const field = document.querySelector(`input[aria-label="${order.label}"]`);
+      field?.focus({ preventScroll: true });
+      field?.select();
+    } else if (name === 'dirty') {
+      unsaved = order.on;
+    }
+  }
+
+  const send = (kind, mods, a, b) => step(kind, mods, a, b);
+  syncControls = semantics(access, accessOverlay, send, (id, op, anchor, caret, text, basis) => {
+    const done = ui.edit(performance.now(), id, op, anchor, caret, text, basis);
+    step();
+    return done;
+  }, () => true);
+
+  function resize() {
+    width = innerWidth;
+    height = innerHeight;
+    // Without WebGPU the renderer puts new canvases in place of the ones it was given.
+    if (!byId("back") || !byId("overlay")) console.log("ids", [...surface.children].map((c) => c.tagName + "#" + c.id).join());
+    for (const canvas of [byId("back"), labels, byId("overlay"), overlayLabels]) {
+      canvas.width = Math.round(width * devicePixelRatio);
+      canvas.height = Math.round(height * devicePixelRatio);
+    }
+    step(EV.resize, 0, width * 16, height * 16);
+  }
+
+  listen(surface, send);
+  addEventListener('resize', resize);
+  addEventListener('beforeunload', (e) => {
+    if (unsaved) e.preventDefault();
+  });
+  resize();
+  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '' });
+  byId('start').hidden = true;
+  surface.focus();
+  // For tests of the page.
+  window.desk = { stats, editor };
+}
+
+start().catch((error) => {
+  console.error(error);
+  byId('start-text').textContent = `Edytor nie wystartował: ${error.message}`;
+});

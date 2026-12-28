@@ -1,0 +1,106 @@
+namespace desk
+
+// What the page tells the window.
+
+/// A message of the page.
+pub fn App.hear(mut s: App, what: krew.data.Value) needs { krew.gl.Gl } {
+    match what.text_or("do", "") {
+        "start" => { s.catalog.add_engine(krew.vm.engine_functions()); s.start(what) }
+        "saved" => s.saved(what)
+        "toast" => s.say(what.text_or("text", ""), what.truth_or("bad", false))
+        "stopped" => s.playing = false
+        "texture" => s.textures.push(Texture { name: what.text_or("name", ""), layer: what.number_or("layer", 0.0).to_u64(), file: what.text_or("file", "") })
+        _ => ()
+    }
+}
+
+/// The list of the pack's files, its textures and the scene to show.
+fn App.start(mut s: App, what: krew.data.Value) needs { krew.gl.Gl } {
+    for f in what.find("files").unwrap_or(krew.data.nothing()).items {
+        s.files.push(File { name: f.text_or("file", ""), size: f.number_or("size", 0.0).to_u64(), loaded: false })
+    }
+    let names: Vec<str> = []
+    let density: Vec<u8> = []
+    for t in what.find("textures").unwrap_or(krew.data.nothing()).items {
+        let layer = t.number_or("layer", 0.0).to_u64()
+        while names.len() <= layer { names.push("?${names.len()}"); density.push(255u8) }
+        names[layer] = t.text_or("name", "")
+        density[layer] = (t.number_or("coverage", 1.0) * 255.0).round().max(0.0).min(255.0).to_u8()
+        s.textures.push(Texture { name: t.text_or("name", ""), layer, file: t.text_or("file", "") })
+    }
+    if names.len() > 0 { s.studio.use_textures(names, move density, what.number_or("side", 128.0).to_u32()) }
+    s.pick_first_scene(what.text_or("scene", ""))
+}
+
+fn App.pick_first_scene(mut s: App, wanted: str) {
+    let first = ""
+    let dom = ""
+    let found = ""
+    for f in s.files {
+        if !f.name.starts_with("scenes/") { continue }
+        if first.len() == 0 { first = f.name.clone() }
+        if f.name == "scenes/dom.json" { dom = f.name.clone() }
+        if f.name == "scenes/$wanted.json" { found = f.name.clone() }
+    }
+    s.next_scene = if found.len() > 0 { found } else if dom.len() > 0 { dom } else { first }
+    for i in 0..s.files.len() {
+        let name = s.files[i].name.clone()
+        if name.starts_with("models/") || name.ends_with(".krew") || name.starts_with("graphs/") || name == s.next_scene {
+            s.waiting += 1
+            s.order(file_deed("read", s.files[i].name))
+        }
+    }
+    if s.waiting == 0 { s.say("W paczkach nie ma żadnej sceny.", true) }
+}
+
+/// A file that was asked for has come.
+pub fn App.arrived(mut s: App, name: str, content: [u8]) needs { krew.gl.Gl } {
+    if s.file_number(name) is .Some(i) { s.files[i].loaded = true }
+    if name.ends_with(".krew") {
+        s.add_source(name, content)
+    } else if name.starts_with("graphs/") {
+        if (try krew.data.parse(content)) is .Ok(v) { for k in 0..v.names.len() { let _ = s.kept.put(v.names[k], v.items[k].clone()) } }
+    } else if name.ends_with(".json") {
+        let wrong = s.studio.open(name, content)
+        if wrong.len() > 0 { s.say(wrong, true) }
+    }
+    if s.waiting > 0 { s.waiting -= 1 }
+    if s.waiting > 0 { return }
+    if s.next_scene.len() > 0 {
+        let scene = s.next_scene.clone()
+        s.next_scene = ""
+        if s.studio.enter(scene) {
+            s.file = scene.clone()
+            s.open = ["actors"]
+            s.picked = []
+            s.scroll = [0.0, 0.0]
+            s.tab = Tab.Scene
+            if !s.ready { s.studio.handles.step = 0.05; s.studio.handles.turn_step = 15.0 }
+            s.ready = true
+        }
+    }
+    if !s.bad { s.say(if s.ready { "" } else { "Nie udało się otworzyć sceny." }, !s.ready) }
+}
+
+fn App.add_source(mut s: App, name: str, content: [u8]) {
+    let text = std.text.from_utf8_lossy(content)
+    s.catalog.drop_script(name)
+    if (try krew.graph.Script.open(text)) is .Ok(script) { s.catalog.add_script(name, script) }
+    s.scripts.push(Source { name: name.clone(), text, changed: false })
+}
+
+fn App.saved(mut s: App, what: krew.data.Value) {
+    let wrong = what.text_or("error", "")
+    if wrong.len() > 0 {
+        s.writing = []
+        s.after_save = ""
+        s.say("Nie udało się zapisać: $wrong", true)
+        return
+    }
+    let count = s.writing.len()
+    for f in s.writing { s.studio.saved(f) }
+    for i in 0..s.scripts.len() { if has_text(s.writing, s.scripts[i].name) { s.scripts[i].changed = false } }
+    s.writing = []
+    if count > 0 { s.say("Zapisane pliki: $count", false) }
+    s.after_saved()
+}

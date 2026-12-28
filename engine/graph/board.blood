@@ -1,0 +1,515 @@
+namespace krew.graph
+
+// A function open in the node editor: its graph, what was done to it, and the script it belongs to. After every change
+// the board writes the function anew; when something is wrong it says what, and the script keeps the last good version.
+
+struct Step { graph: Graph, name: str }
+
+pub struct Board {
+    pub file: str,
+    pub script: Script,
+    /// Which function of the script, or which talk of the file, is shown.
+    pub piece: u64,
+    /// The talks of a data file; a script has none.
+    pub talks: Vec<Talk>,
+    /// The data file with the talks.
+    pub data: krew.data.Value,
+    pub graph: Graph,
+    pub looks: Vec<Look>,
+    pub problems: Vec<Problem>,
+    /// `Door` when the function is `Door.open`.
+    pub owner: str,
+    /// Grows with every change; the page draws anew when it does.
+    pub version: u64,
+    undone: Vec<Step>,
+    done: Vec<Step>,
+    next_id: u64
+}
+
+/// Opens a function of a script. `kept` are the graphs whose nodes someone placed by hand.
+pub fn Board.open(file: str, text: str, piece: u64, kept: krew.data.Value, c: Catalog) -> Board fails { Wrong } {
+    let script = Script.open(text)?
+    let b = Board {
+        file: file.clone(), script: move script, piece, talks: [], data: krew.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0
+    }
+    b.show(piece, kept, c)?
+    b
+}
+
+/// Opens a talk of a data file.
+pub fn Board.open_talk(file: str, move data: krew.data.Value, talk: u64, kept: krew.data.Value, c: Catalog) -> Board fails { Wrong } {
+    let talks = talks_in(data)
+    if talk >= talks.len() { fail Wrong { message: "W tym pliku nie ma takiej rozmowy.", at: 0 } }
+    let b = Board {
+        file: file.clone(), script: Script { pieces: [] }, piece: talk, talks, data: move data, graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0
+    }
+    b.show(talk, kept, c)?
+    b
+}
+
+pub fn Board.is_talk(b: Board) -> bool { b.talks.len() > 0 }
+
+/// What can be put on this board.
+pub fn Board.choices(b: Board, words: str, most: u64, c: Catalog) -> Vec<Choice> { if b.is_talk() { search_steps(words, most) } else { c.search(words, most) } }
+
+/// The number of a function by its title.
+pub fn Script.find(s: Script, title: str) -> Option<u64> {
+    for k in 0..s.pieces.len() { if s.pieces[k].title == title { return .Some(k) } }
+    .None
+}
+
+/// Shows another function of the same script.
+pub fn Board.show(mut b: Board, piece: u64, kept: krew.data.Value, c: Catalog) fails { Wrong } {
+    b.piece = piece
+    b.owner = if b.is_talk() { "" } else { owner_of(b.script, piece) }
+    b.done = []
+    b.undone = []
+    let saved = if kept.where_is(b.kept_name()) is .Some(i) { Option<Graph>.Some(Graph.of_value(kept.items[i])) } else { Option<Graph>.None }
+    match saved {
+        .Some(g) => b.graph = move g
+        .None => {
+            b.graph = if b.is_talk() { graph_of_talk(b.talks[piece], b.data.find(b.talks[piece].path).unwrap_or(krew.data.nothing())) } else { graph_of(b.script.pieces[piece])? }
+            arrange(mut b.graph, looks(b.graph, c, b.owner))
+        }
+    }
+    b.next_id = 0
+    for n in b.graph.nodes { if krew.data.index_of(n.id[1..n.id.len()].clone()) is .Some(i) { b.next_id = larger(b.next_id, i + 1) } }
+    b.look_again(c)
+}
+
+/// The object whose function it is; a function inside of a function belongs to the same one.
+fn owner_of(s: Script, piece: u64) -> str {
+    let k = piece
+    while s.pieces[k].parent != 0 { k = s.pieces[k].parent }
+    let b = std.bytes.of_str(s.pieces[k].title)
+    let i = b.len()
+    while i > 0 && b[i - 1] != '.' { i -= 1 }
+    if i == 0 { "" } else { s.pieces[k].title[0..i - 1].clone() }
+}
+
+/// Under this name the places of nodes are kept: it depends on what the function does, so a function changed elsewhere
+/// is arranged anew.
+fn Board.kept_name(b: Board) -> str {
+    let h: u64 = 14695981039346656037
+    let text = if b.is_talk() { b.data.find(b.talks[b.piece].path).unwrap_or(krew.data.nothing()).write_short() } else { b.script.whole(b.piece) }
+    for c in std.bytes.of_str(text) { if c != ' ' && c != '\n' { h = mixed(h, c) } }
+    "${b.file}#$h"
+}
+
+@overflow(wrap)
+fn mixed(h: u64, c: u8) -> u64 { (h ^ c.to_u64()) * 1099511628211 }
+
+/// Remembers where the nodes stand; loose nodes and frames too.
+pub fn Board.keep(b: Board, mut kept: krew.data.Value) { let _ = kept.put(b.kept_name(), b.graph.as_value()) }
+
+fn Board.look_again(mut b: Board, c: Catalog) {
+    b.looks = looks(b.graph, c, b.owner)
+    b.version += 1
+}
+
+/// The whole script or data file with the function as the graph says; the old one when the graph has problems.
+pub fn Board.write(mut b: Board) -> str {
+    if b.is_talk() { b.write_talk(); return b.data.write() }
+    let (text, problems) = text_of(b.graph, b.script.pieces[b.piece].indent)
+    b.problems = move problems
+    if b.problems.len() == 0 {
+        let made = b.script.pieces[b.piece].clone()
+        made.text = text.clone()
+        match (try meaning(made)) {
+            .Ok(_) => b.script.pieces[b.piece].text = text
+            .Err(e) => b.problems.push(Problem { node: "", message: e.message })
+        }
+    }
+    b.script.whole(0)
+}
+
+fn Board.write_talk(mut b: Board) {
+    let path = b.talks[b.piece].path.clone()
+    let (list, problems) = talk_of_graph(b.graph, path)
+    b.problems = move problems
+    if b.problems.len() == 0 { let _ = b.data.put(path, list) }
+}
+
+// ---- changes ----
+
+/// Remembers the graph as it was before a change with this name.
+fn Board.begin(mut b: Board, name: str) {
+    b.done.push(Step { graph: b.graph.clone(), name: name.clone() })
+    if b.done.len() > 200 { let _ = (try b.done.remove(0)).ok() }
+    b.undone = []
+}
+
+/// The name of the change that `undo` would take back.
+pub fn Board.can_undo(b: Board) -> str { if b.done.len() == 0 { "" } else { b.done[b.done.len() - 1].name.clone() } }
+pub fn Board.can_redo(b: Board) -> str { if b.undone.len() == 0 { "" } else { b.undone[b.undone.len() - 1].name.clone() } }
+
+pub fn Board.undo(mut b: Board, c: Catalog) -> bool {
+    let .Some(s) = (try b.done.pop()).ok() else { return false }
+    b.undone.push(Step { graph: b.graph.clone(), name: s.name.clone() })
+    b.graph = s.graph
+    b.look_again(c)
+    true
+}
+
+pub fn Board.redo(mut b: Board, c: Catalog) -> bool {
+    let .Some(s) = (try b.undone.pop()).ok() else { return false }
+    b.done.push(Step { graph: b.graph.clone(), name: s.name.clone() })
+    b.graph = s.graph
+    b.look_again(c)
+    true
+}
+
+fn Board.place(b: Board, id: str) -> Option<u64> { b.graph.number_of(id) }
+
+/// Puts a node from the list of new ones; says its name.
+pub fn Board.add(mut b: Board, node: krew.data.Value, x: f64, y: f64, c: Catalog) -> str {
+    b.begin("nowy węzeł")
+    let id = b.add_quietly(node, x, y)
+    b.look_again(c)
+    id
+}
+
+fn Board.add_quietly(mut b: Board, node: krew.data.Value, x: f64, y: f64) -> str {
+    let id = "n${b.next_id}"
+    b.next_id += 1
+    let one = Graph.of_value(krew.data.record().with("nodes", krew.data.record().with(id, node.clone())))
+    let n = one.nodes[0].clone()
+    n.x = x.round()
+    n.y = y.round()
+    b.graph.nodes.push(move n)
+    id
+}
+
+/// Takes nodes away with their wires; the beginning of the function stays. A white wire that went through one is joined.
+pub fn Board.remove(mut b: Board, ids: Vec<str>, c: Catalog) {
+    b.begin("usunięcie")
+    for id in ids {
+        let .Some(i) = b.place(id) else { continue }
+        if b.graph.nodes[i].kind == "start" { continue }
+        let after = ""
+        for w in b.graph.wires { if w.from == id && w.out == "next" { after = w.to.clone() } }
+        let wires: Vec<Wire> = []
+        for w in b.graph.wires {
+            if w.from == id { continue }
+            if w.to != id { wires.push(w.clone()) } else if w.pin == "in" && after.len() > 0 { wires.push(Wire { from: w.from.clone(), out: w.out.clone(), to: after.clone(), pin: "in" }) }
+        }
+        b.graph.wires = move wires
+        let _ = (try b.graph.nodes.remove(i)).ok()
+    }
+    b.look_again(c)
+}
+
+/// Moves nodes; `begins` at the start of a drag, so that the whole drag is one change.
+pub fn Board.move_by(mut b: Board, ids: Vec<str>, dx: f64, dy: f64, begins: bool) {
+    if begins { b.begin("przesunięcie") }
+    for id in ids { if b.place(id) is .Some(i) { b.graph.nodes[i].x += dx; b.graph.nodes[i].y += dy } }
+    b.version += 1
+}
+
+fn Board.is_flow(b: Board, id: str, out: str) -> bool {
+    let .Some(i) = b.place(id) else { return false }
+    for o in b.looks[i].outs { if o.name == out { return o.use_as == Use.Flow } }
+    false
+}
+
+/// The value of `from` comes, one way or another, from `to`.
+fn Board.comes_from(b: Board, from: str, to: str, depth: u64) -> bool {
+    if from == to { return true }
+    if depth > 100 { return true }
+    for w in b.graph.wires { if w.to == from && w.pin != "in" && b.comes_from(w.from, to, depth + 1) { return true } }
+    false
+}
+
+/// Joins two pins; "" when done, otherwise why not.
+pub fn Board.connect(mut b: Board, from: str, out: str, to: str, pin: str, c: Catalog) -> str {
+    let flow = b.is_flow(from, out)
+    if from == to { return "Węzeł nie może prowadzić do samego siebie." }
+    if flow != (pin == "in") { return if flow { "Biały drut łączy się tylko z białym pinem." } else { "Wartość nie wchodzi do białego pinu." } }
+    let pure = b.place(from) is .Some(i) && !b.runs(i)
+    if !flow && pure && b.comes_from(from, to, 0) { return "Wartość liczyłaby się z samej siebie." }
+    b.begin("połączenie")
+    let wires: Vec<Wire> = []
+    // One white wire leaves a pin; one value comes into a pin.
+    for w in b.graph.wires { if !(flow && w.from == from && w.out == out) && !(!flow && w.to == to && w.pin == pin) { wires.push(w.clone()) } }
+    wires.push(Wire { from: from.clone(), out: out.clone(), to: to.clone(), pin: pin.clone() })
+    b.graph.wires = move wires
+    b.look_again(c)
+    ""
+}
+
+/// The node has a white wire coming in.
+fn Board.runs(b: Board, i: u64) -> bool {
+    let id = b.graph.nodes[i].id.clone()
+    if b.graph.nodes[i].kind == "start" { return true }
+    for w in b.graph.wires { if w.to == id && w.pin == "in" { return true } }
+    false
+}
+
+/// Takes away the wires of one pin.
+pub fn Board.disconnect(mut b: Board, id: str, pin: str, is_out: bool, c: Catalog) {
+    b.begin("rozłączenie")
+    let wires: Vec<Wire> = []
+    for w in b.graph.wires { if !(if is_out { w.from == id && w.out == pin } else { w.to == id && w.pin == pin }) { wires.push(w.clone()) } }
+    b.graph.wires = move wires
+    b.look_again(c)
+}
+
+/// Types a value into a pin or a setting of the node.
+pub fn Board.type_in(mut b: Board, id: str, pin: str, text: str, c: Catalog) {
+    let .Some(i) = b.place(id) else { return }
+    let is_field = false
+    for p in b.looks[i].ins { if p.name == pin { is_field = p.use_as == Use.Field } }
+    b.begin("wartość")
+    if b.graph.nodes[i].kind == "step" { type_in_step(mut b.graph.nodes[i], pin, text); return b.look_again(c) }
+    if !is_field { let _ = b.graph.nodes[i].pins.put(pin, krew.data.text(text.clone())) } else {
+        // The sign of `set` is shown with `=`.
+        let clean = if b.graph.nodes[i].kind == "set" && pin == "op" { without_equals(text) } else { text.clone() }
+        let _ = b.graph.nodes[i].fields.put(pin, krew.data.text(clean))
+    }
+    if pin == "name" || pin == "result" { b.rename_outs(id, i) }
+    b.look_again(c)
+}
+
+fn without_equals(s: str) -> str { let t = s.trim(); if t.ends_with("=") { t[0..t.len() - 1].clone() } else { "$t" } }
+
+/// The pin that gives a variable has its name, so wires follow when it changes.
+fn Board.rename_outs(mut b: Board, id: str, i: u64) {
+    if b.graph.nodes[i].kind == "call" { return }
+    let name = b.graph.nodes[i].fields.text_or("name", "")
+    for w in 0..b.graph.wires.len() {
+        if b.graph.wires[w].from == id && !b.is_flow(id, b.graph.wires[w].out) { b.graph.wires[w].out = name.clone() }
+    }
+}
+
+/// The word on the node: what it calls, its sign or the name of a field.
+pub fn Board.retitle(mut b: Board, id: str, text: str, c: Catalog) {
+    let .Some(i) = b.place(id) else { return }
+    let field = match b.graph.nodes[i].kind { "call" => "call", "op" => "op", "field" => "name", "start" => "head", _ => return }
+    b.begin("nazwa")
+    let _ = b.graph.nodes[i].fields.put(field, krew.data.text(text.clone()))
+    b.look_again(c)
+}
+
+/// Parameters of the function, written as in a script: `a, b = 1`.
+pub fn Board.set_parameters(mut b: Board, params: Vec<str>, c: Catalog) {
+    for i in 0..b.graph.nodes.len() {
+        if b.graph.nodes[i].kind != "start" { continue }
+        b.begin("parametry")
+        let _ = b.graph.nodes[i].fields.put("params", krew.data.list([krew.data.text(p.clone()) for p in params]))
+    }
+    b.look_again(c)
+}
+
+/// Turns on or off a setting that is only there or not: `wait`, `new`, `const`, `maybe`.
+pub fn Board.switch_flag(mut b: Board, id: str, name: str, c: Catalog) {
+    let .Some(i) = b.place(id) else { return }
+    b.begin("ustawienie")
+    if b.graph.nodes[i].fields.has(name) { let _ = b.graph.nodes[i].fields.take(name) } else { let _ = b.graph.nodes[i].fields.put(name, krew.data.truth(true)) }
+    b.look_again(c)
+}
+
+pub fn Board.set_note(mut b: Board, id: str, note: str, c: Catalog) {
+    let .Some(i) = b.place(id) else { return }
+    b.begin("komentarz")
+    b.graph.nodes[i].note = note.clone()
+    b.look_again(c)
+}
+
+/// The `+` of a node: one more argument, element, field or case.
+pub fn Board.add_pin(mut b: Board, id: str, c: Catalog) {
+    let .Some(i) = b.place(id) else { return }
+    b.begin("nowy pin")
+    let kind = b.graph.nodes[i].kind.clone()
+    if kind == "step" {
+        let k = add_to_step(mut b.graph.nodes[i])
+        for w in 0..b.graph.wires.len() { if b.graph.wires[w].from == id { b.graph.wires[w].out = shifted(b.graph.wires[w].out, "arm", k, 1) } }
+        return b.look_again(c)
+    }
+    if kind == "match" {
+        let cases = b.graph.nodes[i].fields.find("cases").unwrap_or(krew.data.list([]))
+        // The one for everything else stays last.
+        let _ = cases.insert("0", krew.data.record().with("values", krew.data.text("0")), .None)
+        let _ = b.graph.nodes[i].fields.put("cases", cases)
+        for w in 0..b.graph.wires.len() { if b.graph.wires[w].from == id { b.graph.wires[w].out = shifted(b.graph.wires[w].out, "case", 0, 1) } }
+        return b.look_again(c)
+    }
+    let count: u64 = 0
+    for p in b.looks[i].ins { if krew.data.index_of(p.name) is .Some(k) { count = larger(count, k + 1) } }
+    if kind == "record" {
+        let keys = b.graph.nodes[i].fields.find("keys").unwrap_or(krew.data.list([]))
+        keys.items.push(krew.data.text("name$count"))
+        let _ = b.graph.nodes[i].fields.put("keys", keys)
+    }
+    let _ = b.graph.nodes[i].pins.put("$count", krew.data.text(if kind == "record" { "0" } else { "none" }))
+    b.look_again(c)
+}
+
+/// `case3` → `case4` when a case came in before it.
+fn shifted(name: str, word: str, from: u64, by: i64) -> str {
+    if !name.starts_with(word) { return name.clone() }
+    let .Some(k) = krew.data.index_of(name[word.len()..name.len()].clone()) else { return name.clone() }
+    if k < from { return name.clone() }
+    "$word${k.to_i64() + by}"
+}
+
+/// Takes away argument, element, field or case number `k`; the ones after it move up.
+pub fn Board.remove_pin(mut b: Board, id: str, k: u64, c: Catalog) {
+    let .Some(i) = b.place(id) else { return }
+    b.begin("usunięcie pinu")
+    let kind = b.graph.nodes[i].kind.clone()
+    let of_step = kind == "step"
+    let of_case = kind == "match" || of_step
+    let word = if of_step { "arm" } else { "case" }
+    let wires: Vec<Wire> = []
+    for w in b.graph.wires {
+        if of_case && w.from == id && w.out == "$word$k" || !of_case && w.to == id && w.pin == "$k" { continue }
+        let moved = w.clone()
+        if of_case && w.from == id { moved.out = shifted(w.out, word, k, -1) }
+        if !of_case && w.to == id { moved.pin = shifted(w.pin, "", k, -1) }
+        wires.push(move moved)
+    }
+    b.graph.wires = move wires
+    if of_step { take_from_step(mut b.graph.nodes[i], k); return b.look_again(c) }
+    let list = if of_case { "cases" } else { "keys" }
+    let _ = b.graph.nodes[i].fields.take("$list/$k")
+    if !of_case {
+        let pins = krew.data.record()
+        let old = b.graph.nodes[i].pins.clone()
+        for q in 0..old.names.len() { if old.names[q] != "$k" { pins = pins.with(shifted(old.names[q], "", k, -1), old.items[q].clone()) } }
+        b.graph.nodes[i].pins = move pins
+    }
+    b.look_again(c)
+}
+
+/// The name of field `k` of a node "fields".
+pub fn Board.set_key(mut b: Board, id: str, k: u64, key: str, c: Catalog) {
+    let .Some(i) = b.place(id) else { return }
+    b.begin("nazwa pola")
+    let _ = b.graph.nodes[i].fields.put("keys/$k", krew.data.text(key.clone()))
+    b.look_again(c)
+}
+
+/// Nodes and the wires between them, as a text for the clipboard.
+pub fn Board.copy_out(b: Board, ids: Vec<str>) -> str {
+    let some = Graph.new()
+    for id in ids { if b.place(id) is .Some(i) { if b.graph.nodes[i].kind != "start" { some.nodes.push(b.graph.nodes[i].clone()) } } }
+    for w in b.graph.wires { if some.number_of(w.from) is .Some(_) && some.number_of(w.to) is .Some(_) { some.wires.push(w.clone()) } }
+    some.as_value().write_short()
+}
+
+/// Puts copied nodes with their left top corner at this place; says their new names.
+pub fn Board.paste(mut b: Board, text: str, x: f64, y: f64, c: Catalog) -> Vec<str> {
+    let .Some(v) = (try krew.data.parse(std.bytes.of_str(text))).ok() else { return [] }
+    let some = Graph.of_value(v)
+    if some.nodes.len() == 0 { return [] }
+    b.begin("wklejenie")
+    let left = some.nodes[0].x
+    let top = some.nodes[0].y
+    for n in some.nodes { left = left.min(n.x); top = top.min(n.y) }
+    let names: Map<str, str> = Map.new()
+    let made: Vec<str> = []
+    for n in some.nodes {
+        let id = "n${b.next_id}"
+        b.next_id += 1
+        let _ = names.insert(n.id.clone(), id.clone())
+        let m = n.clone()
+        m.id = id.clone()
+        m.x += x - left
+        m.y += y - top
+        b.graph.nodes.push(move m)
+        made.push(id)
+    }
+    for w in some.wires {
+        let .Some(from) = (try names.get(w.from)).ok() else { continue }
+        let .Some(to) = (try names.get(w.to)).ok() else { continue }
+        b.graph.wires.push(Wire { from, out: w.out.clone(), to, pin: w.pin.clone() })
+    }
+    b.look_again(c)
+    made
+}
+
+/// A formula turned into nodes.
+pub fn Board.unfold(mut b: Board, id: str, c: Catalog) -> bool {
+    let .Some(i) = b.place(id) else { return false }
+    if b.graph.nodes[i].kind != "formula" { return false }
+    let made = match (try spread_out(b.graph.nodes[i].fields.text_or("text", ""), b.next_id)) { .Ok(m) => m, .Err(_) => return false }
+    if made.0.nodes.len() < 2 { return false }
+    b.begin("rozwinięcie")
+    let (x, y) = (b.graph.nodes[i].x, b.graph.nodes[i].y)
+    let g = made.0
+    arrange(mut g, looks(g, c, b.owner))
+    let .Some(t) = g.number_of(made.1) else { return false }
+    let (dx, dy) = (x - g.nodes[t].x, y - g.nodes[t].y)
+    for n in g.nodes { let m = n.clone(); m.x += dx; m.y += dy; b.graph.nodes.push(move m) }
+    for w in g.wires { b.graph.wires.push(w.clone()) }
+    for w in 0..b.graph.wires.len() { if b.graph.wires[w].from == id { b.graph.wires[w].from = made.1.clone() } }
+    b.next_id += g.nodes.len() + 1
+    let _ = (try b.graph.nodes.remove(i)).ok()
+    b.look_again(c)
+    true
+}
+
+/// Nodes that count a value turned into one formula.
+pub fn Board.fold(mut b: Board, id: str, c: Catalog) -> bool {
+    let .Some(i) = b.place(id) else { return false }
+    if b.runs(i) || b.looks[i].outs.len() != 1 { return false }
+    let (text, problems) = formula_of(b.graph, id)
+    if problems.len() > 0 { return false }
+    b.begin("zwinięcie")
+    b.drop_values(id)
+    let .Some(k) = b.place(id) else { return false }
+    b.graph.nodes[k].kind = "formula"
+    b.graph.nodes[k].fields = krew.data.record().with("text", krew.data.text(text))
+    b.graph.nodes[k].pins = krew.data.record()
+    b.look_again(c)
+    true
+}
+
+/// Takes away the nodes that only this one asks for a value.
+fn Board.drop_values(mut b: Board, id: str) {
+    let from: Vec<str> = []
+    let wires: Vec<Wire> = []
+    for w in b.graph.wires { if w.to == id && w.pin != "in" { from.push(w.from.clone()) } else { wires.push(w.clone()) } }
+    b.graph.wires = move wires
+    for f in from {
+        let used = false
+        for w in b.graph.wires { if w.from == f { used = true } }
+        let .Some(i) = b.place(f) else { continue }
+        if used || b.runs(i) { continue }
+        b.drop_values(f)
+        if b.place(f) is .Some(k) { let _ = (try b.graph.nodes.remove(k)).ok() }
+    }
+}
+
+/// Places all nodes anew.
+pub fn Board.tidy(mut b: Board, c: Catalog) {
+    b.begin("ułożenie")
+    arrange(mut b.graph, b.looks)
+    b.look_again(c)
+}
+
+/// Puts a new function into a pin and says its number, so that it can be opened.
+pub fn Board.add_function(mut b: Board, id: str, pin: str, waits: bool, c: Catalog) -> u64 {
+    let k = b.script.add(b.piece, if waits { "task () => {}" } else { "() => {}" }, krew.vm.Written.Value, pin)
+    b.type_in(id, pin, hole(k), c)
+    k
+}
+
+// ---- frames with titles ----
+
+pub fn Board.add_frame(mut b: Board, title: str, x: f64, y: f64, wide: f64, high: f64) {
+    b.begin("ramka")
+    b.graph.frames.items.push(krew.data.record().with("title", krew.data.text(title.clone())).with("at", krew.data.list([krew.data.number(x), krew.data.number(y)])).with("size", krew.data.list([krew.data.number(wide), krew.data.number(high)])))
+    b.version += 1
+}
+
+/// Changes `title`, `at` or `size` of a frame, or takes it away when there is no value.
+pub fn Board.change_frame(mut b: Board, k: u64, name: str, value: Option<krew.data.Value>) {
+    if k >= b.graph.frames.items.len() { return }
+    b.begin("ramka")
+    match value {
+        .Some(v) => { let _ = b.graph.frames.put("$k/$name", v.clone()) }
+        .None => { let _ = b.graph.frames.take("$k") }
+    }
+    b.version += 1
+}

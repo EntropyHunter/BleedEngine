@@ -1,0 +1,603 @@
+namespace krew.vm
+
+// Shadows of lamps over the objects of scripts: things, lamps, pairs of them and the boxes that stand in the light.
+// Each function does exactly what the method of `CienieLamp` of the old game does.
+
+/// A list of six numbers.
+fn Vm.box_of(mut vm: Vm, v: u64) -> [f64; 6] needs { Js } fails { Thrown } {
+    [vm.batn(v, 0)?, vm.batn(v, 1)?, vm.batn(v, 2)?, vm.batn(v, 3)?, vm.batn(v, 4)?, vm.batn(v, 5)?]
+}
+
+fn Vm.triple(mut vm: Vm, v: u64) -> [f64; 3] needs { Js } fails { Thrown } { [vm.batn(v, 0)?, vm.batn(v, 1)?, vm.batn(v, 2)?] }
+
+/// `[v.x, v.y, v.z]`
+fn Vm.coords(mut vm: Vm, v: u64) -> [f64; 3] needs { Js } fails { Thrown } { [vm.bn(v, vm.bind.x)?, vm.bn(v, vm.bind.y)?, vm.bn(v, vm.bind.z)?] }
+
+/// The number of elements of a list, 0 for anything else.
+fn Vm.list_length(mut vm: Vm, v: u64) -> u64 needs { Js } fails { Thrown } {
+    if is_obj(v) && vm.objs[id_of(v).to_u64()].kind == Kind.Array { return vm.objs[id_of(v).to_u64()].list.len() }
+    let l = vm.bor(v, vm.names.length, 0.0)?
+    if l > 0.0 { l.to_u64() } else { 0 }
+}
+
+/// Does any of the boxes of the list stand on the way?
+fn Vm.covered(mut vm: Vm, from: [f64; 3], to: [f64; 3], boxes: u64) -> bool needs { Js } fails { Thrown } {
+    for i in 0..vm.list_length(boxes)? {
+        let box = vm.bat(boxes, i)?
+        if krew.shade.blocks(vm.box_of(box)?, from, to) { return true }
+    }
+    false
+}
+
+/// The sphere that holds a whole thing made of `meshes`, and its bottom.
+fn Vm.measure(mut vm: Vm, thing: u64, meshes: u64) -> u64 needs { Js } fails { Thrown } {
+    let outline = krew.shade.empty_box()
+    for i in 0..vm.list_length(meshes)? {
+        let entry = vm.bat(meshes, i)?
+        let part = vm.bat(entry, 4)?
+        if !vm.truthy(part) {
+            let mesh = vm.bat(entry, 0)?
+            part = vm.bf(mesh, vm.bind.gabaryt)?
+        }
+        let matrix = vm.bat(entry, 1)?
+        let box = vm.box_of(part)?
+        let m = vm.matrix_of(matrix)?
+        krew.shade.include_moved(mut outline, box, m.m)
+    }
+    let list = vm.blist(outline)
+    vm.set(thing, vm.bind.obrys, list)?
+    vm.bset(thing, vm.bind.x, (outline[0] + outline[3]) / 2.0)?
+    vm.bset(thing, vm.bind.y, (outline[1] + outline[4]) / 2.0)?
+    vm.bset(thing, vm.bind.z, (outline[2] + outline[5]) / 2.0)?
+    vm.bset(thing, vm.bind.promien, krew.people.length3(outline[3] - outline[0], outline[4] - outline[1], outline[5] - outline[2]) / 2.0)?
+    vm.bset(thing, vm.bind.y0, outline[1])?
+    UNDEF
+}
+
+/// Puts a thing on the list when it is near enough to the eye, with how far it is.
+fn Vm.add_near(mut vm: Vm, thing: u64, result: u64, eye: u64, ahead: u64, reach: f64) -> u64 needs { Js } fails { Thrown } {
+    let at = vm.triple(eye)?
+    let look = vm.triple(ahead)?
+    vm.near(thing, result, at, look, reach)?
+    UNDEF
+}
+
+/// The small things of a scene that are within 44 m, those near enough.
+fn Vm.near_all(mut vm: Vm, things: u64, result: u64, eye: u64, ahead: u64, reach: f64) -> u64 needs { Js } fails { Thrown } {
+    let at = vm.triple(eye)?
+    let look = vm.triple(ahead)?
+    for i in 0..vm.list_length(things)? {
+        let thing = vm.bat(things, i)?
+        if (vm.bn(thing, vm.bind.x)? - at[0]).abs() < 44.0 && (vm.bn(thing, vm.bind.z)? - at[2]).abs() < 44.0 {
+            vm.near(thing, result, at, look, reach)?
+        }
+    }
+    UNDEF
+}
+
+fn Vm.near(mut vm: Vm, thing: u64, result: u64, eye: [f64; 3], ahead: [f64; 3], reach: f64) needs { Js } fails { Thrown } {
+    let dx = vm.bn(thing, vm.bind.x)? - eye[0]
+    let dz = vm.bn(thing, vm.bind.z)? - eye[2]
+    let distance = std.f64.hypot(dx, dz)
+    let radius = vm.bn(thing, vm.bind.promien)?
+    // A post is seen from farther than a bucket.
+    let range = reach + krew.people.smaller(radius * 3.0, 14.0)
+    if distance - radius > range || (distance > 4.0 + radius && dx * ahead[0] + dz * ahead[2] < -3.0 - radius) { return }
+    let y = vm.bn(thing, vm.bind.y)?
+    vm.bset(thing, vm.bind.dystans, std.f64.hypot(distance, krew.people.larger(0.0, (y - eye[1]).abs() - 1.5)))?
+    vm.bset(thing, vm.bind.bliskosc, krew.people.clamp((range - distance + radius) / 4.0, 0.0, 1.0))?
+    let length = vm.list_length(result)?
+    vm.set_index(result, int(length), thing)?
+}
+
+// ---------- which lamps light a thing ----------
+
+/// The scene and the light around, as the lamps need them.
+struct Lit { scene: u64, lamp_colour: [f64; 3], around_colour: [f64; 3], around: f64, sky: f64 }
+
+/// How bright a lamp is now, without the fading with distance.
+fn Vm.lamp_power(mut vm: Vm, lit: Lit, lamp: u64) -> f64 needs { Js } fails { Thrown } {
+    let colour_value = vm.bf(lamp, vm.bind.kolor)?
+    let colour: [f64; 3] = if vm.truthy(colour_value) { vm.triple(colour_value)? } else { [0.8, 0.8, 0.8] }
+    let mains = vm.bt(lamp, vm.bind.na_prad)?
+    let tint = if mains { lit.lamp_colour } else { lit.around_colour }
+    let blink: f64 = 1.0
+    let number = vm.bf(lamp, vm.bind.numer_lampy)?
+    if vm.truthy(number) {
+        let blinking = vm.bf(lit.scene, vm.bind.mrugajace)?
+        let entry = vm.bat(blinking, vm.number_of(number)?.to_u64() - 1)?
+        blink = vm.bor(entry, vm.bind.jasnosc, 0.0)?
+    }
+    (vm.bor(lamp, vm.bind.natezenie, 1.0)? / 3.0) * krew.people.dot(colour, tint) * blink
+}
+
+/// How much light a lamp gives at a point: on the floor, or (`air`) on something that stands facing it.
+fn Vm.light_at(mut vm: Vm, lit: Lit, lamp: u64, point: [f64; 3], air: bool) -> f64 needs { Js } fails { Thrown } {
+    if vm.bt(lamp, vm.bind.czy_ksiezyc)? { return vm.bn(lamp, vm.bind.natezenie)? * lit.around * lit.sky * 0.46 }
+    let at = vm.coords(lamp)?
+    let dx = at[0] - point[0]
+    let dy = at[1] - point[1]
+    let dz = at[2] - point[2]
+    let distance = krew.people.length3(dx, dy, dz)
+    let range = vm.bn(lamp, vm.bind.zasieg)?
+    if distance >= range { return 0.0 }
+    let power = vm.lamp_power(lit, lamp)?
+    power * krew.shade.fade(distance / range) * (if air { 1.0 } else { krew.shade.floor_share(dy, distance) })
+}
+
+/// Is the lamp inside the thing or right at it, like a candle on a table? Then the thing casts no shadow from it.
+fn Vm.lamp_in_thing(mut vm: Vm, thing: u64, lamp: [f64; 3], distance: f64) -> bool needs { Js } fails { Thrown } {
+    let list = vm.bf(thing, vm.bind.obrys)?
+    let o = vm.box_of(list)?
+    distance < vm.bn(thing, vm.bind.promien)? * 0.55 ||
+        (lamp[0] > o[0] - 0.06 && lamp[0] < o[3] + 0.06 && lamp[2] > o[2] - 0.06 && lamp[2] < o[5] + 0.06 && lamp[1] < o[4] + 0.3 && lamp[1] > o[1])
+}
+
+/// The boxes between a lamp and the world, without the one the lamp sits in (a shade, the case of a neon sign);
+/// remembered in `lamp.zaslony`.
+fn Vm.lamp_boxes(mut vm: Vm, scene: u64, lamp: u64) -> u64 needs { Js } fails { Thrown } {
+    let builder = vm.bf(scene, vm.bind.budowniczy)?
+    let all = vm.bf(builder, vm.bind.zaslony)?
+    if vm.bt(lamp, vm.bind.czy_ksiezyc)? { return all }
+    let kept = vm.bf(lamp, vm.bind.zaslony)?
+    if vm.truthy(kept) { return kept }
+    let at = vm.coords(lamp)?
+    let out: Vec<u64> = []
+    let count = vm.list_length(all)?
+    for i in 0..count {
+        let value = vm.bat(all, i)?
+        if !krew.shade.holds(vm.box_of(value)?, at, 0.05) { out.push(value) }
+    }
+    let same = out.len() == count
+    let made = if same { all } else { vm.array(move out) }
+    vm.set(lamp, vm.bind.zaslony, made)?
+    made
+}
+
+/// Which lamps reach a thing and whether something hides them. Done a few times a second, as it costs.
+fn Vm.find_lamps(mut vm: Vm, scene: u64, thing: u64, lamps: u64, time: f64) needs { Js } fails { Thrown } {
+    let x = vm.bn(thing, vm.bind.x)?
+    let y = vm.bn(thing, vm.bind.y)?
+    let z = vm.bn(thing, vm.bind.z)?
+    let wait: f64 = 0.07
+    if !vm.bt(thing, vm.bind.gracz)? { wait = 0.14 + vm.random() * 0.06 }
+    vm.bset(thing, vm.bind.czas_sprawdzenia, time + wait)?
+    let where_ = vm.blist([x, y, z])
+    vm.set(thing, vm.bind.sprawdzone_miejsce, where_)?
+    let found: Vec<u64> = []
+    let radius = vm.bn(thing, vm.bind.promien)?
+    for i in 0..vm.list_length(lamps)? {
+        let lamp = vm.bat(lamps, i)?
+        let moon = vm.bt(lamp, vm.bind.czy_ksiezyc)?
+        let source: [f64; 3] = [0.0; 3]
+        let inside = false
+        if moon {
+            let direction_value = vm.bf(lamp, vm.bind.zwrot)?
+            let direction = vm.triple(direction_value)?
+            source = [x + direction[0] * 30.0, y + direction[1] * 30.0, z + direction[2] * 30.0]
+        } else {
+            source = vm.coords(lamp)?
+            let distance = krew.people.length3(source[0] - x, source[1] - y, source[2] - z)
+            if distance >= vm.bn(lamp, vm.bind.zasieg)? { continue }
+            inside = vm.lamp_in_thing(thing, source, distance)?
+        }
+        let seen: f64 = 0.0
+        if !inside {
+            let boxes = vm.lamp_boxes(scene, lamp)?
+            if !vm.covered(source, [x, y + krew.people.smaller(radius * 0.4, 0.4), z], boxes)? { seen = 1.0 }
+        }
+        let entry = vm.plain()
+        vm.put_own(entry, vm.bind.lampa, lamp)
+        vm.put_own(entry, vm.bind.czy_widac, num(seen))
+        found.push(obj_value(entry))
+    }
+    let list = vm.array(move found)
+    vm.set(thing, vm.bind.kandydaci, list)?
+}
+
+/// Light that is everywhere in the scene, also where no lamp reaches.
+fn Vm.base_light(mut vm: Vm, lit: Lit) -> f64 needs { Js } fails { Thrown } {
+    let back = vm.bf(lit.scene, vm.bind.swiatlo_tla)?
+    let strength_value = vm.bf(lit.scene, vm.bind.sila_otoczenia)?
+    let strength = if strength_value == UNDEF { 0.6 } else { vm.number_of(strength_value)? }
+    let total: f64 = 0.0
+    let above = vm.bf(back, vm.bind.z_gory)?
+    for i in 0..vm.list_length(above)? { total += vm.batn(above, i)? }
+    let below = vm.bf(back, vm.bind.od_dolu)?
+    for i in 0..vm.list_length(below)? { total += vm.batn(below, i)? }
+    (total / 6.0) * strength * lit.around
+}
+
+/// `parts`: the object `CienieLamp`, the scene, the thing, the lamps of the scene, `Gra` and `Grafika`. Returns the
+/// lamps that light the thing, the strongest first, each with the strength of the shadow it gives.
+fn Vm.lamps_of(mut vm: Vm, parts: [u64; 6], clear_sky: f64) -> u64 needs { Js } fails { Thrown } {
+    let shadows = parts[0]
+    let scene = parts[1]
+    let thing = parts[2]
+    let lamps = parts[3]
+    let graphics = parts[5]
+    let time = vm.bn(parts[4], vm.bind.czas)?
+    let lamp_colour = vm.bf(shadows, vm.bind.barwy_lamp)?
+    let around_colour = vm.bf(shadows, vm.bind.barwy_otoczenia)?
+    let lit = Lit {
+        scene, lamp_colour: vm.triple(lamp_colour)?, around_colour: vm.triple(around_colour)?,
+        around: vm.bn(shadows, vm.bind.barwa_otoczenia)?, sky: clear_sky,
+    }
+    let x = vm.bn(thing, vm.bind.x)?
+    let z = vm.bn(thing, vm.bind.z)?
+    let bottom = vm.bn(thing, vm.bind.y0)?
+    let middle = vm.bn(thing, vm.bind.y)?
+    let checked = vm.bf(thing, vm.bind.sprawdzone_miejsce)?
+    let elsewhere = !vm.truthy(checked)
+    if !elsewhere {
+        let p = vm.triple(checked)?
+        elsewhere = krew.people.length3(x - p[0], middle - p[1], z - p[2]) > 0.03
+    }
+    let alive = vm.bt(thing, vm.bind.zywa)?
+    let standing = vm.bt(thing, vm.bind.stala)?
+    let known = vm.bt(thing, vm.bind.kandydaci)?
+    if !known || (!standing && time > vm.bn(thing, vm.bind.czas_sprawdzenia)? && (alive || elsewhere)) {
+        vm.find_lamps(scene, thing, lamps, time)?
+    }
+    let total = vm.base_light(lit)?
+    let player = vm.bt(thing, vm.bind.gracz)?
+    let flash = vm.bf(shadows, vm.bind.latarka)?
+    let from_flashlight: f64 = 0.0
+    let power = vm.bn(flash, vm.bind.moc)?
+    if power != 0.0 && power == power && !player {
+        let eye_value = vm.bf(graphics, vm.bind.oko)?
+        let eye = vm.triple(eye_value)?
+        let ahead_value = vm.bf(graphics, vm.bind.przod)?
+        let ahead = vm.triple(ahead_value)?
+        from_flashlight = krew.shade.flashlight_on([x - eye[0], middle - eye[1], z - eye[2]], ahead, vm.bn(thing, vm.bind.promien)?, power)
+    }
+    let lights: Vec<f64> = []
+    let sources: Vec<u64> = []
+    let candidates = vm.bf(thing, vm.bind.kandydaci)?
+    for i in 0..vm.list_length(candidates)? {
+        let entry = vm.bat(candidates, i)?
+        let lamp = vm.bf(entry, vm.bind.lampa)?
+        // A candle on a table hardly reaches the floor, but its shadow falls on the wall.
+        let low = vm.light_at(lit, lamp, [x, bottom, z], false)?
+        let high = vm.light_at(lit, lamp, [x, middle, z], true)? * 0.55
+        let brightness = if low != low || high != high { std.f64.NAN } else { krew.people.larger(low, high) }
+        if !vm.bt(entry, vm.bind.czy_widac)? {
+            total += brightness * 0.25
+            continue
+        }
+        total += brightness
+        if brightness > 0.004 {
+            // Kept from the brightest; equal ones stay in the order of the lamps.
+            let at = lights.len()
+            while at > 0 && lights[at - 1] < brightness { at -= 1 }
+            put_number(mut lights, at, brightness)
+            put_word(mut sources, at, lamp)
+        }
+    }
+    let most: u64 = if player { 5 } else if alive { 4 } else { 3 }
+    lights.truncate(most)
+    sources.truncate(most)
+    vm.bset(thing, vm.bind.jasnosc, total)?
+    let outside = vm.bt(scene, vm.bind.na_dworze)?
+    let nearness = vm.bn(thing, vm.bind.bliskosc)?
+    let caster = krew.shade.Caster { total, alive, player, standing, outside, nearness }
+    let powers: Vec<f64> = []
+    krew.shade.strengths(caster, lights, mut powers)
+    let pairs: Vec<u64> = []
+    for i in 0..powers.len() {
+        if powers[i] == krew.shade.LEFT_OUT { continue }
+        let pair = vm.array([num(powers[i]), sources[i]])
+        pairs.push(pair)
+    }
+    // In the shade of a block, where neither the moon nor any lantern reaches, a soft patch from the bright sky stays.
+    if pairs.len() == 0 && outside {
+        let sky = vm.bf(shadows, vm.bind.niebo)?
+        let pair = vm.array([num(0.3 * nearness), sky])
+        pairs.push(pair)
+    }
+    // What the shadow of the flashlight really takes is counted by the card at every point.
+    if from_flashlight > 0.02 {
+        let pair = vm.array([num(krew.people.clamp(from_flashlight * 12.0, 0.0, 1.0) * nearness), flash])
+        pairs.push(pair)
+    }
+    vm.array(move pairs)
+}
+
+// ---------- where shadows fall ----------
+
+/// The longest shadow of a pair, in metres.
+fn Vm.longest_shadow(mut vm: Vm, shadows: u64, pair: u64, thing: u64) -> f64 needs { Js } fails { Thrown } {
+    let outside = vm.bt(pair, vm.bind.daleko)?
+    if !outside {
+        let scene = vm.bf(shadows, vm.bind.poprzednia_scena)?
+        outside = vm.bt(scene, vm.bind.na_dworze)?
+    }
+    if outside { krew.shade.longest_outside(vm.bn(thing, vm.bind.promien)?) } else { 9.0 }
+}
+
+/// The box that holds the thing of a pair and its whole shadow.
+fn Vm.shadow_of(mut vm: Vm, shadows: u64, pair: u64) -> [f64; 6] needs { Js } fails { Thrown } {
+    let thing = vm.bf(pair, vm.bind.rzecz)?
+    let lamp = vm.bf(pair, vm.bind.lampa)?
+    let list = vm.bf(thing, vm.bind.obrys)?
+    let outline = vm.box_of(list)?
+    let middle = vm.coords(thing)?
+    let moon = vm.bt(lamp, vm.bind.czy_ksiezyc)?
+    let away: [f64; 3] = [0.0; 3]
+    if moon {
+        let direction_value = vm.bf(lamp, vm.bind.zwrot)?
+        let direction = vm.triple(direction_value)?
+        away = [-direction[0], -direction[1], -direction[2]]
+    } else {
+        let at = vm.coords(lamp)?
+        away = [middle[0] - at[0], middle[1] - at[1], middle[2] - at[2]]
+    }
+    let longest = vm.longest_shadow(shadows, pair, thing)?
+    krew.shade.shadow_box(outline, middle, vm.bn(thing, vm.bind.promien)?, away, longest, moon)
+}
+
+/// For every field of the screen that needs it: its rectangle and the numbers of the shadows that may reach it.
+fn Vm.fields_of(mut vm: Vm, shadows: u64, drawn: u64, graphics: u64) -> u64 needs { Js } fails { Thrown } {
+    let across_value = vm.bn(shadows, vm.bind.pola_w_poziomie)?
+    let up_value = vm.bn(shadows, vm.bind.pola_w_pionie)?
+    let across = across_value.to_u64()
+    let up = up_value.to_u64()
+    let most = vm.bn(shadows, vm.bind.w_polu)?.to_u64()
+    let view_value = vm.bf(graphics, vm.bind.macierz_widoku)?
+    let view = vm.matrix_of(view_value)?
+    let fields: Vec<Vec<u64>> = []
+    for i in 0..across * up {
+        let empty: Vec<u64> = []
+        fields.push(move empty)
+    }
+    let count = vm.list_length(drawn)?
+    let weights: Vec<f64> = []
+    for number in 0..count {
+        let pair = vm.bat(drawn, number)?
+        weights.push(vm.bn(pair, vm.bind.waznosc)?)
+        let box = vm.shadow_of(shadows, pair)?
+        let r = krew.shade.screen_rect(view.m, box)
+        if r[0] > 1.0 || r[2] < -1.0 || r[1] > 1.0 || r[3] < -1.0 { continue }
+        for y in krew.shade.field_of(r[1], up)..krew.shade.field_of(r[3], up) + 1 {
+            for x in krew.shade.field_of(r[0], across)..krew.shade.field_of(r[2], across) + 1 { fields[y * across + x].push(number) }
+        }
+    }
+    let walls = vm.bf(shadows, vm.bind.mury)?
+    let any_walls = vm.list_length(walls)? > 0
+    let width = vm.bn(graphics, vm.bind.szerokosc)?
+    let height = vm.bn(graphics, vm.bind.wysokosc)?
+    let out: Vec<u64> = []
+    for which in 0..across * up {
+        if fields[which].len() == 0 && !any_walls { continue }
+        let kept = keep_weightiest(fields[which], weights, most)
+        let numbers: Vec<u64> = Vec.with_capacity(kept.len())
+        for k in kept { numbers.push(int(k)) }
+        let x = (which % across).to_f64()
+        let y = (which / across).to_f64()
+        let left = std.f64.floor((x * width) / across.to_f64())
+        let bottom = std.f64.floor((y * height) / up.to_f64())
+        let rect = vm.blist([left, bottom, std.f64.floor(((x + 1.0) * width) / across.to_f64()) - left, std.f64.floor(((y + 1.0) * height) / up.to_f64()) - bottom])
+        let list = vm.array(move numbers)
+        let entry = vm.plain()
+        vm.put_own(entry, vm.bind.numery, list)
+        vm.put_own(entry, vm.bind.prostokat, rect)
+        out.push(obj_value(entry))
+    }
+    vm.array(move out)
+}
+
+/// At most `most` shadows of a field: the weightiest ones, in their own order, as those of one lamp do not add up.
+fn keep_weightiest(numbers: Vec<u64>, weights: Vec<f64>, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in numbers {
+        let at = out.len()
+        if numbers.len() > most {
+            while at > 0 && weights[out[at - 1]] < weights[n] { at -= 1 }
+        }
+        put_word(mut out, at, n)
+    }
+    out.truncate(most)
+    if numbers.len() > most {
+        let ordered: Vec<u64> = []
+        for n in out {
+            let at = ordered.len()
+            while at > 0 && ordered[at - 1] > n { at -= 1 }
+            put_word(mut ordered, at, n)
+        }
+        return ordered
+    }
+    out
+}
+
+/// Sets the view of the lamp of a pair at its thing. `towards` (from the lamp to the thing) comes back with length 1.
+fn Vm.eye_of_lamp(mut vm: Vm, pair: u64, thing: u64, towards: u64, distance: f64) -> u64 needs { Js } fails { Thrown } {
+    let t = vm.triple(towards)?
+    let eye: [f64; 3] = [vm.bn(pair, vm.bind.lampa_x)?, vm.bn(pair, vm.bind.lampa_y)?, vm.bn(pair, vm.bind.lampa_z)?]
+    let list = vm.bf(thing, vm.bind.obrys)?
+    let outline = vm.box_of(list)?
+    let lamp = vm.bf(pair, vm.bind.lampa)?
+    let e = krew.shade.lamp_eye(mut t, distance, eye, outline, vm.bn(thing, vm.bind.promien)?, vm.bn(pair, vm.bind.wielkosc_lampy)?, vm.bt(lamp, vm.bind.czy_niebo)?)
+    for i in 0..3 { vm.bset_at(towards, i, t[i])? }
+    vm.bset(pair, vm.bind.tangens, e.wide)?
+    vm.bset(pair, vm.bind.tangens_w_pionie, e.tall)?
+    let blur = vm.blist(e.blur)
+    vm.set(pair, vm.bind.rozmycie, blur)?
+    vm.bset(pair, vm.bind.od, e.distance)?
+    vm.bset(pair, vm.bind.najblizej, e.nearest)?
+    vm.bset(pair, vm.bind.najdalej, e.farthest)?
+    let matrix = vm.matrix_value(e.matrix)
+    vm.set(pair, vm.bind.macierz, matrix)?
+    UNDEF
+}
+
+/// The walls in the light that falls on the thing of a pair and farther, on its shadow; the nearest to the thing first.
+fn Vm.walls_in_the_way(mut vm: Vm, shadows: u64, scene: u64, pair: u64, towards_value: u64) -> u64 needs { Js } fails { Thrown } {
+    let thing = vm.bf(pair, vm.bind.rzecz)?
+    let lamp_value = vm.bf(pair, vm.bind.lampa)?
+    let matrix_value = vm.bf(pair, vm.bind.macierz)?
+    let matrix = vm.matrix_of(matrix_value)?
+    let lamp: [f64; 3] = [vm.bn(pair, vm.bind.lampa_x)?, vm.bn(pair, vm.bind.lampa_y)?, vm.bn(pair, vm.bind.lampa_z)?]
+    let towards = vm.triple(towards_value)?
+    let middle = vm.coords(thing)?
+    let list = vm.bf(thing, vm.bind.obrys)?
+    let outline = vm.box_of(list)?
+    let thing_at = vm.bn(pair, vm.bind.od)?
+    let farthest = thing_at + vm.longest_shadow(shadows, pair, thing)?
+    let distant = vm.bt(pair, vm.bind.daleko)?
+    // The flashlight and the lamp of a cut scene move, so they have no list of their own.
+    let moving = vm.bt(lamp_value, vm.bind.czy_latarka)? || distant
+    let boxes = if moving {
+        let builder = vm.bf(scene, vm.bind.budowniczy)?
+        vm.bf(builder, vm.bind.zaslony)?
+    } else {
+        vm.lamp_boxes(scene, lamp_value)?
+    }
+    let around = vm.shadow_of(shadows, pair)?
+    for axis in 0..3 {
+        around[axis] = krew.people.smaller(around[axis], lamp[axis])
+        around[axis + 3] = krew.people.larger(around[axis + 3], lamp[axis])
+    }
+    let nearest = if distant { thing_at } else { 0.05 }
+    let ranks: Vec<f64> = []
+    let found: Vec<u64> = []
+    for i in 0..vm.list_length(boxes)? {
+        let value = vm.bat(boxes, i)?
+        let box = vm.box_of(value)?
+        if !krew.shade.touches(box, around) { continue }
+        if krew.shade.in_cone(box, lamp, towards, matrix.m, nearest, farthest, thing_at) is .Some(rank) {
+            let is_the_thing = true
+            for axis in 0..3 { if !(box[axis] > outline[axis] - 0.06 && box[axis + 3] < outline[axis + 3] + 0.06) { is_the_thing = false } }
+            if is_the_thing || krew.shade.holds(box, lamp, 0.0) || krew.shade.holds(box, middle, 0.0) { continue }
+            let at = ranks.len()
+            while at > 0 && ranks[at - 1] > rank { at -= 1 }
+            put_number(mut ranks, at, rank)
+            put_word(mut found, at, value)
+        }
+    }
+    let most = vm.bn(shadows, vm.bind.najwiecej_scian)?.to_u64()
+    found.truncate(most)
+    vm.array(move found)
+}
+
+/// The brightest lamps that see things with shadows; their light makes shadows of all other lamps paler.
+fn Vm.brightening(mut vm: Vm, shadows: u64, scene: u64, chosen: u64, eye_value: u64) -> u64 needs { Js } fails { Thrown } {
+    let eye = vm.triple(eye_value)?
+    let lamp_colour = vm.bf(shadows, vm.bind.barwy_lamp)?
+    let around_colour = vm.bf(shadows, vm.bind.barwy_otoczenia)?
+    let lit = Lit { scene, lamp_colour: vm.triple(lamp_colour)?, around_colour: vm.triple(around_colour)?, around: 0.0, sky: 0.0 }
+    let seen: Vec<u64> = []
+    let weights: Vec<f64> = []
+    let found: Vec<u64> = []
+    for i in 0..vm.list_length(chosen)? {
+        let pair = vm.bat(chosen, i)?
+        let thing = vm.bf(pair, vm.bind.rzecz)?
+        let candidates = vm.bf(thing, vm.bind.kandydaci)?
+        if !vm.truthy(candidates) { continue }
+        for j in 0..vm.list_length(candidates)? {
+            let entry = vm.bat(candidates, j)?
+            if !vm.bt(entry, vm.bind.czy_widac)? { continue }
+            let lamp = vm.bf(entry, vm.bind.lampa)?
+            if vm.bt(lamp, vm.bind.czy_ksiezyc)? || seen.contains(lamp) { continue }
+            seen.push(lamp)
+            let power = vm.lamp_power(lit, lamp)?
+            let at_lamp = vm.coords(lamp)?
+            let distance = krew.people.length3(at_lamp[0] - eye[0], at_lamp[1] - eye[1], at_lamp[2] - eye[2])
+            let weight = (power * vm.bn(lamp, vm.bind.zasieg)?) / (6.0 + distance)
+            if !(power > 0.01) { continue }
+            let made = vm.plain()
+            vm.put_own(made, vm.bind.lampa, lamp)
+            vm.put_own(made, vm.bind.sila, num(power))
+            vm.put_own(made, vm.bind.waznosc, num(weight))
+            let at = weights.len()
+            while at > 0 && weights[at - 1] < weight { at -= 1 }
+            put_number(mut weights, at, weight)
+            put_word(mut found, at, obj_value(made))
+        }
+    }
+    let most = vm.bn(shadows, vm.bind.najwiecej_lamp)?.to_u64()
+    found.truncate(most)
+    vm.array(move found)
+}
+
+/// Light of the chosen lamps at one point, the way the program that lays shadows counts it.
+fn Vm.lamp_light(mut vm: Vm, lamps: u64, point: [f64; 3]) -> f64 needs { Js } fails { Thrown } {
+    let total: f64 = 0.0
+    for i in 0..vm.list_length(lamps)? {
+        let entry = vm.bat(lamps, i)?
+        let lamp = vm.bf(entry, vm.bind.lampa)?
+        let at = vm.coords(lamp)?
+        let distance = krew.people.length3(at[0] - point[0], at[1] - point[1], at[2] - point[2])
+        let part = distance / vm.bn(lamp, vm.bind.zasieg)?
+        if part >= 1.0 { continue }
+        let down = krew.shade.floor_share(at[1] - point[1], distance)
+        total += vm.bn(entry, vm.bind.sila)? * krew.shade.fade(part) * down
+    }
+    total
+}
+
+/// Walls that may hide the light of the flashlight from what the player sees: the nearest, as behind them the shadow
+/// is the widest.
+fn Vm.flashlight_walls(mut vm: Vm, shadows: u64, scene: u64, eye_value: u64, ahead_value: u64) -> u64 needs { Js } fails { Thrown } {
+    let flash = vm.bf(shadows, vm.bind.latarka)?
+    let eye = vm.triple(eye_value)?
+    let ahead = vm.triple(ahead_value)?
+    let at_flash = vm.coords(flash)?
+    let builder = vm.bf(scene, vm.bind.budowniczy)?
+    let lists: [u64; 2] = [vm.bf(builder, vm.bind.zaslony)?, vm.bf(scene, vm.bind.framugi)?]
+    let distances: Vec<f64> = []
+    let found: Vec<u64> = []
+    for boxes in lists {
+        if !vm.truthy(boxes) { continue }
+        for i in 0..vm.list_length(boxes)? {
+            let value = vm.bat(boxes, i)?
+            let box = vm.box_of(value)?
+            let near: [f64; 3] = [0.0; 3]
+            for axis in 0..3 { near[axis] = krew.people.clamp(eye[axis], box[axis], box[axis + 3]) - eye[axis] }
+            let distance = krew.people.length3(near[0], near[1], near[2])
+            if distance > 7.0 { continue }
+            let before = -krew.people.dot(eye, ahead)
+            for axis in 0..3 { before += krew.people.larger(box[axis] * ahead[axis], box[axis + 3] * ahead[axis]) }
+            let inside = true
+            for axis in 0..3 { if !(at_flash[axis] > box[axis] && at_flash[axis] < box[axis + 3]) { inside = false } }
+            if before > 0.05 && !inside {
+                let at = distances.len()
+                while at > 0 && distances[at - 1] > distance { at -= 1 }
+                put_number(mut distances, at, distance)
+                put_word(mut found, at, value)
+            }
+        }
+    }
+    let most = vm.bn(shadows, vm.bind.najwiecej_murow)?.to_u64()
+    found.truncate(most)
+    // Copies, as the script gives them to the card.
+    let out: Vec<u64> = []
+    for value in found {
+        let box = vm.box_of(value)?
+        out.push(vm.blist(box))
+    }
+    vm.array(move out)
+}
+
+/// Puts a number into a list at a place; what was there and after it moves one place on.
+fn put_number(mut list: Vec<f64>, at: u64, value: f64) {
+    list.push(value)
+    let i = list.len() - 1
+    while i > at {
+        let moved: f64 = list[i - 1]
+        list[i] = moved
+        i -= 1
+    }
+    list[at] = value
+}
+
+/// Puts a number into a list at a place; what was there and after it moves one place on.
+fn put_word(mut list: Vec<u64>, at: u64, value: u64) {
+    list.push(value)
+    let i = list.len() - 1
+    while i > at {
+        let moved: u64 = list[i - 1]
+        list[i] = moved
+        i -= 1
+    }
+    list[at] = value
+}

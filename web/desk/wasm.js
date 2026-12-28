@@ -1,0 +1,75 @@
+/* The editor's module: the engine and the window, both written in Blood. */
+const STACK = 16 << 20;
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+export class Editor {
+  /** `pictures` are the images of the textures, by their number. */
+  static async load(address) {
+    const answer = await fetch(address);
+    if (!answer.ok) throw new Error(`Nie ma edytora ${address} (${answer.status})`);
+    return WebAssembly.compile(await answer.arrayBuffer());
+  }
+
+  constructor(module, gl, pictures) {
+    const given = {
+      ...glForEngine(gl, this, pictures),
+      js_address: (at) => at,
+      js_address_of_text: (at) => at,
+      js_address_of_words: (at) => at,
+    };
+    const env = {};
+    // The window asks for nothing of the rest: scripts are not run here and text is measured inside.
+    for (const { name } of WebAssembly.Module.imports(module)) env[name] = given[name] ?? (() => 0);
+    this.wasm = new WebAssembly.Instance(module, { env }).exports;
+    this.wasm.stack.value = ((this.wasm.blood_alloc(STACK, 16) + STACK) & ~15) >>> 0;
+    this.handle = 0n;
+  }
+
+  /** The exports in the shape that the host of `ui` asks for. */
+  surface() {
+    const wasm = this.wasm;
+    const names = ['text', 'quads', 'tris', 'icons', 'runs', 'glyphs', 'strokes', 'images', 'clips', 'controls', 'names', 'surfaces'];
+    const out = {
+      get memory() { return wasm.memory; },
+      blood_alloc: wasm.blood_alloc,
+      blood_free: wasm.blood_free,
+      __wasm_call_ctors: wasm.__wasm_call_ctors,
+      open_surface: (width, height) => (this.handle = wasm.desk_open(width, height)),
+      close_surface: () => {},
+      step_surface: wasm.desk_step,
+      edit_surface: wasm.desk_edit,
+    };
+    for (const name of names) out[`read_surface_${name}`] = wasm[`desk_read_${name}`];
+    return out;
+  }
+
+  put(bytes) {
+    const at = Number(this.wasm.desk_room(this.handle, bytes.length));
+    new Uint8Array(this.wasm.memory.buffer, at, bytes.length).set(bytes);
+  }
+
+  /** Tells the window something. */
+  say(what) {
+    this.put(encoder.encode(JSON.stringify(what)));
+    this.wasm.desk_say(this.handle);
+  }
+
+  /** Gives the window a file it asked for. */
+  file(name, content) {
+    const head = encoder.encode(name);
+    const whole = new Uint8Array(head.length + content.byteLength);
+    whole.set(head);
+    whole.set(new Uint8Array(content), head.length);
+    this.put(whole);
+    this.wasm.desk_file(this.handle, head.length);
+  }
+
+  /** What the window asks of the page. */
+  take() {
+    const answer = BigInt.asUintN(64, this.wasm.desk_take(this.handle));
+    if (!answer) return [];
+    const at = Number(answer & 0xffffffffn);
+    return JSON.parse(decoder.decode(new Uint8Array(this.wasm.memory.buffer, at, Number(answer >> 32n))));
+  }
+}

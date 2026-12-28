@@ -1,0 +1,585 @@
+namespace krew.graph
+
+// From nodes back to a script. The white wire gives the order of the statements; the values are read back from the pins.
+
+pub struct Problem { pub node: str, pub message: str }
+
+/// Where a white wire may lead back: the place after an `if`, the next turn of a loop, the place after a loop.
+@derive(Copy, Eq)
+enum Way { After, Turn, Out }
+
+struct Stop { node: str, way: Way }
+
+struct Writer {
+    graph: Graph,
+    by_id: Map<str, u64>,
+    /// The wire that comes into a pin: "node pin".
+    into: Map<str, u64>,
+    /// The wires that leave: "node out".
+    from: Map<str, Vec<u64>>,
+    /// Names given to the results of calls that other nodes ask about.
+    results: Map<str, str>,
+    st: krew.vm.Strings,
+    out: Vec<u8>,
+    stops: Vec<Stop>,
+    /// Statements on the way to the one being written; a wire back to them would never end.
+    trail: Map<str, bool>,
+    problems: Vec<Problem>,
+    statements: u64,
+    /// Where the statement being written begins; comments of its values go above it.
+    begin: u64,
+    asides: Vec<str>
+}
+
+/// The text of the piece whose graph this is, and what is wrong with it.
+pub fn text_of(graph: Graph, indent: u64) -> (str, Vec<Problem>) {
+    let w = open_writer(graph)
+    let start = ""
+    for n in graph.nodes { if n.kind == "start" { start = n.id.clone() } }
+    if start.len() == 0 { return ("", [Problem { node: "", message: "Brakuje węzła początku funkcji." }]) }
+    let i = w.place(start)
+    let head = w.graph.nodes[i].fields.find("head")
+    if head is .None {
+        // The file itself: statements from the first column.
+        w.flow(start, "next", 0)
+        let Writer { out, problems, .. } = move w
+        let from: u64 = if out.len() > 0 && out[0] == '\n' { 1 } else { 0 }
+        let text = std.text.from_utf8_lossy(out[from..out.len()])
+        return ("$text\n", problems)
+    }
+    w.put(w.head_line(start))
+    w.put(" ")
+    w.block(start, "next", indent)
+    let Writer { out, problems, .. } = move w
+    (std.text.from_utf8_lossy(out), problems)
+}
+
+/// The value that a node counts, in one text; for turning a few nodes into a formula.
+pub fn formula_of(graph: Graph, id: str) -> (str, Vec<Problem>) {
+    let w = open_writer(graph)
+    let v = w.node_value(id, 0)
+    let text = v.one_line()
+    let Writer { problems, .. } = move w
+    (text, problems)
+}
+
+fn open_writer(graph: Graph) -> Writer {
+    let by_id: Map<str, u64> = Map.new()
+    let into: Map<str, u64> = Map.new()
+    let from: Map<str, Vec<u64>> = Map.new()
+    for i in 0..graph.nodes.len() { let _ = by_id.insert(graph.nodes[i].id.clone(), i) }
+    for i in 0..graph.wires.len() {
+        let w = graph.wires[i]
+        let _ = into.insert("${w.to} ${w.pin}", i)
+        let key = "${w.from} ${w.out}"
+        let all = (try from.get(key)).ok().unwrap_or([])
+        all.push(i)
+        let _ = from.insert(key, all)
+    }
+    let w = Writer {
+        graph: graph.clone(), by_id, into, from, results: Map.new(), st: krew.vm.Strings.new(), out: [], stops: [],
+        trail: Map.new(), problems: [], statements: 0, begin: 0, asides: []
+    }
+    w.name_results()
+    w
+}
+
+/// A call on the white wire that is asked for its value keeps it under a name.
+fn Writer.name_results(mut w: Writer) {
+    for i in 0..w.graph.nodes.len() {
+        let n = w.graph.nodes[i]
+        if n.kind != "call" { continue }
+        let id = n.id.clone()
+        let given = n.fields.text_or("result", "")
+        if given.len() > 0 { let _ = w.results.insert(id, given); continue }
+        if !w.into.contains("$id in") || !w.from.contains("$id value") { continue }
+        let name = "${last_name(n.fields.text_or("call", ""))}Result"
+        let count: u64 = 1
+        while w.name_is_taken(if count == 1 { name.clone() } else { "$name$count" }) { count += 1 }
+        let _ = w.results.insert(id, if count == 1 { name } else { "$name$count" })
+    }
+}
+
+fn Writer.name_is_taken(w: Writer, name: str) -> bool {
+    for r in w.results.values() { if r == name { return true } }
+    for n in w.graph.nodes { if n.fields.text_or("name", "") == name { return true } }
+    false
+}
+
+/// `Door.open` → `open`.
+fn last_name(call: str) -> str {
+    let b = std.bytes.of_str(call)
+    let to = b.len()
+    while to > 0 && !krew.vm.is_name_char(b[to - 1]) { to -= 1 }
+    let from = to
+    while from > 0 && krew.vm.is_name_char(b[from - 1]) { from -= 1 }
+    if from == to { "call" } else { call[from..to].clone() }
+}
+
+// ---- small things ----
+
+fn Writer.put(mut w: Writer, s: str) { put(mut w.out, s) }
+
+fn Writer.place(w: Writer, id: str) -> u64 { (try w.by_id.get(id)).ok() ?? 0 }
+
+fn Writer.field(w: Writer, id: str, name: str) -> str { w.graph.nodes[w.place(id)].fields.text_or(name, "") }
+
+fn Writer.flag(w: Writer, id: str, name: str) -> bool { w.graph.nodes[w.place(id)].fields.find(name) is .Some(_) }
+
+fn Writer.wrong(mut w: Writer, id: str, message: str) {
+    for p in w.problems { if p.node == id && p.message == message { return } }
+    w.problems.push(Problem { node: id.clone(), message: message.clone() })
+}
+
+fn Writer.has_pin(w: Writer, id: str, pin: str) -> bool {
+    w.into.contains("$id $pin") || w.graph.nodes[w.place(id)].pins.find(pin) is .Some(_)
+}
+
+/// How many pins 0, 1, 2… the node has.
+fn Writer.count_pins(w: Writer, id: str) -> u64 {
+    let most: u64 = 0
+    for name in w.graph.nodes[w.place(id)].pins.names { if krew.data.index_of(name) is .Some(i) { most = larger(most, i + 1) } }
+    for x in w.graph.wires { if x.to == id { if krew.data.index_of(x.pin) is .Some(i) { most = larger(most, i + 1) } } }
+    most
+}
+
+/// The node at the end of a white wire.
+fn Writer.next_of(w: Writer, id: str, out: str) -> str {
+    match (try w.from.get("$id $out")).ok() {
+        .Some(all) => w.graph.wires[all[0]].to.clone()
+        .None => ""
+    }
+}
+
+// ---- statements ----
+
+/// `{ … }` with what the white wire leads to.
+fn Writer.block(mut w: Writer, id: str, out: str, indent: u64) {
+    w.put("{")
+    let before = w.out.len()
+    w.flow(id, out, indent + 4)
+    if w.out.len() > before { new_line(mut w.out, indent) }
+    w.put("}")
+}
+
+fn Writer.flow(mut w: Writer, id: str, out: str, indent: u64) {
+    let at = w.next_of(id, out)
+    let passed: Vec<str> = []
+    while at.len() > 0 {
+        if w.ends_here(at, indent) { break }
+        if w.trail.contains(at) || w.statements > 20000 { w.wrong(at, "Biały drut wraca do tego węzła i nigdy się nie kończy."); break }
+        let _ = w.trail.insert(at.clone(), true)
+        passed.push(at.clone())
+        w.statements += 1
+        at = w.statement(at, indent)
+    }
+    for p in passed { let _ = w.trail.remove(p) }
+}
+
+/// The wire leads out of the block: nothing more to write, or a jump.
+fn Writer.ends_here(mut w: Writer, at: str, indent: u64) -> bool {
+    let i = w.stops.len()
+    let jumped = false
+    let loops: u64 = 0
+    while i > 0 {
+        i -= 1
+        let s = w.stops[i]
+        if s.node == at {
+            if !jumped { return true }
+            if s.way == Way.Turn && loops == 0 { new_line(mut w.out, indent); put(mut w.out, "continue"); return true }
+            if s.way == Way.Out && loops == 1 { new_line(mut w.out, indent); put(mut w.out, "break"); return true }
+            let id = s.node.clone()
+            w.wrong(id, "Biały drut wchodzi tu z głębi innego węzła. Użyj węzła `break` albo `continue`.")
+            return true
+        }
+        if s.way == Way.Turn { loops += 1; jumped = true } else if s.node.len() > 0 { jumped = true }
+    }
+    false
+}
+
+/// Writes a node; gives the next one.
+fn Writer.statement(mut w: Writer, id: str, indent: u64) -> str {
+    let n = w.graph.nodes[w.place(id)].clone()
+    if n.fields.find("gap") is .Some(_) { w.out.push('\n') }
+    pour_note(mut w.out, n.note, indent)
+    w.begin = w.out.len()
+    new_line(mut w.out, indent)
+    let label = n.fields.text_or("label", "")
+    if label.len() > 0 && n.kind != "break" && n.kind != "continue" { w.put("$label: ") }
+    match n.kind {
+        "if" | "match" | "try" => return w.branches(n, indent)
+        "while" | "repeat" | "each" | "count" | "for" => return w.turns(n, indent)
+        "let" => {
+            w.put("${if n.fields.find("const") is .Some(_) { "const" } else { "let" }} ${n.fields.text_or("name", "x")}")
+            if w.has_pin(id, "value") { w.put(" = "); w.pour_pin(id, "value", 0, indent) }
+        }
+        "call" => {
+            let r = (try w.results.get(id)).ok() ?? ""
+            if r.len() > 0 { w.put("let $r = ") }
+            w.pour(w.call(id, 0), indent)
+        }
+        "set" => w.assignment(id, indent)
+        "wait" => { w.put("wait "); w.pour_pin(id, "seconds", 0, indent) }
+        "return" => { w.put("return"); if w.has_pin(id, "value") { w.put(" "); w.pour_pin(id, "value", 0, indent) } }
+        "throw" => { w.put("throw "); w.pour_pin(id, "value", 0, indent) }
+        "break" | "continue" => { w.put(n.kind); if label.len() > 0 { w.put(" $label") } }
+        "do" => {
+            let v = w.value(id, "value", 0)
+            let begins_block = v.text.starts_with("{")
+            w.pour(if begins_block { bracket(move v) } else { move v }, indent)
+        }
+        "block" => w.block(id, "body", indent)
+        "text" => w.put(n.fields.text_or("text", ""))
+        _ => w.wrong(id, "Tego węzła nie można postawić na białym drucie.")
+    }
+    w.next_of(id, "next")
+}
+
+fn Writer.assignment(mut w: Writer, id: str, indent: u64) {
+    let target = w.field(id, "target")
+    if target.len() == 0 { w.wrong(id, "Nie wiadomo, co zmienić.") }
+    let takes_apart = target.starts_with("{")
+    if takes_apart { w.put("(") }
+    w.put("$target ${w.field(id, "op")}= ")
+    w.pour_pin(id, "value", 0, indent)
+    if takes_apart { w.put(")") }
+}
+
+/// Where the arms of a node meet: at its `next`, or at the first node that two arms lead to.
+fn Writer.meeting(w: Writer, id: str, arms: Vec<str>) -> str {
+    let next = w.next_of(id, "next")
+    if next.len() > 0 { return next }
+    let seen: Map<str, u64> = Map.new()
+    for k in 0..arms.len() {
+        let queue: Vec<str> = [w.next_of(id, arms[k])]
+        let i: u64 = 0
+        while i < queue.len() && i < 2000 {
+            let at = queue[i].clone()
+            i += 1
+            if at.len() == 0 || at == id { continue }
+            match (try seen.get(at)).ok() {
+                .Some(arm) => { if arm != k && !w.is_stop(at) { return at }; continue }
+                .None => {}
+            }
+            let _ = seen.insert(at.clone(), k)
+            for x in w.graph.wires { if x.from == at && x.pin == "in" { queue.push(x.to.clone()) } }
+        }
+    }
+    ""
+}
+
+fn Writer.is_stop(w: Writer, id: str) -> bool { for s in w.stops { if s.node == id { return true } }; false }
+
+fn Writer.arm(mut w: Writer, id: str, out: str, after: str, indent: u64) {
+    w.stops.push(Stop { node: after.clone(), way: Way.After })
+    w.block(id, out, indent)
+    let _ = (try w.stops.pop()).ok()
+}
+
+/// `if`, `match`, `try`.
+fn Writer.branches(mut w: Writer, n: Node, indent: u64) -> str {
+    let id = n.id.clone()
+    match n.kind {
+        "if" => {
+            let after = w.meeting(id, ["then", "else"])
+            w.if_node(id, after, indent)
+            after
+        }
+        "match" => {
+            let cases = n.fields.find("cases").unwrap_or(krew.data.list([])).items
+            let after = w.meeting(id, ["case$i" for i in 0..cases.len()])
+            w.put("match ")
+            w.pour_head(id, "value", indent)
+            w.put(" {")
+            for i in 0..cases.len() {
+                pour_note(mut w.out, cases[i].text_or("note", ""), indent + 4)
+                new_line(mut w.out, indent + 4)
+                w.put("${cases[i].text_or("values", "else")} => ")
+                w.arm(id, "case$i", after, indent + 4)
+            }
+            new_line(mut w.out, indent)
+            w.put("}")
+            after
+        }
+        _ => {
+            let after = w.meeting(id, ["body", "catch", "finally"])
+            w.put("try ")
+            w.arm(id, "body", after, indent)
+            let error = n.fields.text_or("error", "")
+            let always = n.fields.find("always") is .Some(_) || w.next_of(id, "finally").len() > 0
+            if n.fields.find("error") is .Some(_) || w.next_of(id, "catch").len() > 0 || !always {
+                w.put(if error.len() > 0 { " catch $error " } else { " catch " })
+                w.arm(id, "catch", after, indent)
+            }
+            if always { w.put(" finally "); w.arm(id, "finally", after, indent) }
+            after
+        }
+    }
+}
+
+fn Writer.if_node(mut w: Writer, id: str, after: str, indent: u64) {
+    let begin = w.begin
+    w.put("if ")
+    w.pour_head(id, "if", indent)
+    w.put(" ")
+    w.arm(id, "then", after, indent)
+    let other = w.next_of(id, "else")
+    if other.len() == 0 || other == after { return }
+    w.put(" else ")
+    if w.is_else_if(other, after) {
+        w.stops.push(Stop { node: after.clone(), way: Way.After })
+        let _ = w.trail.insert(other.clone(), true)
+        w.begin = begin
+        w.if_node(other, w.meeting(other, ["then", "else"]), indent)
+        let _ = w.trail.remove(other)
+        let _ = (try w.stops.pop()).ok()
+        return
+    }
+    w.arm(id, "else", after, indent)
+}
+
+/// The arm holds one `if` and nothing else.
+fn Writer.is_else_if(w: Writer, id: str, after: str) -> bool {
+    let n = w.graph.nodes[w.place(id)]
+    if n.kind != "if" || n.note.len() > 0 || n.fields.find("label") is .Some(_) || w.trail.contains(id) { return false }
+    let next = w.meeting(id, ["then", "else"])
+    next.len() == 0 || next == after
+}
+
+/// Loops.
+fn Writer.turns(mut w: Writer, n: Node, indent: u64) -> str {
+    let id = n.id.clone()
+    let name = n.fields.text_or("name", "x")
+    let begin = w.begin
+    match n.kind {
+        "while" => { w.put("while "); w.pour_head(id, "while", indent) }
+        "repeat" => w.put("repeat")
+        "each" => { w.put("for $name in "); w.pour_head(id, "list", indent) }
+        "count" => { w.put("for $name in "); w.pour_head(id, "from", indent); w.put(".."); w.pour_head(id, "to", indent) }
+        _ => w.put("for ${n.fields.text_or("start", "")}; ${n.fields.text_or("while", "")}; ${n.fields.text_or("step", "")}")
+    }
+    w.put(" ")
+    let after = w.next_of(id, "next")
+    w.stops.push(Stop { node: after.clone(), way: Way.Out })
+    w.stops.push(Stop { node: id.clone(), way: Way.Turn })
+    w.block(id, "body", indent)
+    let _ = (try w.stops.pop()).ok()
+    let _ = (try w.stops.pop()).ok()
+    w.begin = begin
+    if n.kind == "repeat" { w.put(" while "); w.pour_pin(id, "while", 0, indent) }
+    after
+}
+
+/// Everything before the body of the function.
+fn Writer.head_line(w: Writer, id: str) -> str {
+    let n = w.graph.nodes[w.place(id)]
+    let head = n.fields.text_or("head", "")
+    let params = n.fields.find("params").unwrap_or(krew.data.list([])).items
+    let list = ""
+    for p in params { list = if list.len() == 0 { p.s.clone() } else { "$list, ${p.s}" } }
+    if n.fields.text_or("word", "") == "prop" { return if head.ends_with("=") { "$head $list" } else { head } }
+    let is_arrow = head == "" || head == "task"
+    let word = if head == "task" { "task " } else { head.clone() }
+    if !is_arrow { return if head == "function" || head == "generator" || head == "task function" { "$head ($list)" } else { "$head($list)" } }
+    if params.len() == 1 && is_name(list) { "$word$list =>" } else { "$word($list) =>" }
+}
+
+fn is_name(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() == 0 || !krew.vm.is_name_start(b[0]) { return false }
+    for c in b { if !krew.vm.is_name_char(c) { return false } }
+    true
+}
+
+// ---- values ----
+
+fn Writer.pour(mut w: Writer, v: Laid, indent: u64) {
+    v.pour(mut w.out, indent)
+    if w.asides.len() == 0 { return }
+    let line = w.out[w.begin..w.out.len()].to_vec()
+    w.out.truncate(w.begin)
+    for a in w.asides { pour_note(mut w.out, a, indent) }
+    w.asides.clear()
+    w.begin = w.out.len()
+    for x in line { w.out.push(x) }
+}
+
+fn Writer.pour_pin(mut w: Writer, id: str, pin: str, strength: u64, indent: u64) { w.pour(at_least(w.value(id, pin, 0), strength), indent) }
+
+/// A value in the head of a statement, where a bare `{` would start the body.
+fn Writer.pour_head(mut w: Writer, id: str, pin: str, indent: u64) {
+    let v = w.value(id, pin, 0)
+    let bare = has_bare_brace(v.one_line())
+    w.pour(if bare { bracket(move v) } else { move v }, indent)
+}
+
+/// What a pin gets.
+fn Writer.value(mut w: Writer, id: str, pin: str, depth: u64) -> Laid {
+    if (try w.into.get("$id $pin")).ok() is .Some(k) {
+        let x = w.graph.wires[k]
+        let from = x.from.clone()
+        let out = x.out.clone()
+        if out != "value" { return plain(out, WHOLE) }
+        if (try w.results.get(from)).ok() is .Some(name) { return plain(name, WHOLE) }
+        return w.node_value(from, depth + 1)
+    }
+    match w.graph.nodes[w.place(id)].pins.find(pin) {
+        .Some(v) => w.typed(id, v.s)
+        .None => { w.wrong(id, "Brakuje wartości: $pin."); plain("none", WHOLE) }
+    }
+}
+
+/// A text typed in by hand.
+fn Writer.typed(mut w: Writer, id: str, text: str) -> Laid {
+    if is_simple(text) { return plain(text, if text == "yield" { 0 } else { WHOLE }) }
+    if hole_number(text) is .Some(_) { return plain(text, 0) }
+    match (try read(std.bytes.of_str("($text)"), mut w.st)) {
+        .Ok(ast) => {
+            let s = ast.at(ast.item(ast.at(ast.funcs[0].body).a, 0))
+            let strength = strength_of(ast.at(s.a), text)
+            // A line break outside of brackets could end the statement.
+            if strength > 0 && strength < WHOLE && text.contains("\n") { return bracket(plain(text, strength)) }
+            plain(text, strength)
+        }
+        .Err(e) => { w.wrong(id, "`$text`: ${e.message}"); plain(text, 0) }
+    }
+}
+
+/// A name, a number, names joined with dots.
+fn is_simple(text: str) -> bool {
+    for c in std.bytes.of_str(text) { if !(krew.vm.is_name_char(c) && c != 0xC6) && c != '.' { return false } }
+    text.len() > 0
+}
+
+fn strength_of(x: krew.vm.Node, text: str) -> u64 {
+    match x.k {
+        .Func | .Assign | .Yield | .Cond => 0
+        .Await => if text.starts_with("wait for") { 14 } else { 0 }
+        .Num => if x.num < 0.0 { 14 } else { WHOLE }
+        .Unary => if x.op == krew.vm.op1('!') { 4 } else { 14 }
+        .Update | .Delete => 14
+        .Coalesce => 1
+        .Or => 2
+        .And => 3
+        .Binary => strength_of_sign(krew.vm.op_text(x.op))
+        _ => WHOLE
+    }
+}
+
+/// As in `Parser.strength`.
+fn strength_of_sign(op: str) -> u64 {
+    match op {
+        "??" => 1
+        "or" => 2
+        "and" => 3
+        "|" => 5
+        "^" => 6
+        "&" => 7
+        "==" | "!=" => 8
+        "<" | ">" | "<=" | ">=" | "is" => 9
+        "<<" | ">>" | ">>>" => 10
+        "+" | "-" => 11
+        "*" | "/" | "%" => 12
+        "**" => 13
+        _ => 0
+    }
+}
+
+/// The value counted by a node.
+fn Writer.node_value(mut w: Writer, id: str, depth: u64) -> Laid {
+    if depth > 200 { w.wrong(id, "Drut z wartością wraca do tego samego węzła."); return plain("none", WHOLE) }
+    let n = w.graph.nodes[w.place(id)].clone()
+    if n.note.len() > 0 { w.asides.push(n.note.clone()) }
+    match n.kind {
+        "op" => w.operation(n, depth)
+        "choose" => {
+            let c = at_least(w.value(id, "if", depth), 1)
+            let a = w.value(id, "then", depth)
+            let b = w.value(id, "else", depth)
+            row([move c, move a, move b], "?", 0)
+        }
+        "list" => { let (parts, notes) = w.items(id, depth); group("[", move parts, move notes, "]") }
+        "record" => w.record(n, depth)
+        "field" => row([w.owner(id, depth), plain(n.fields.text_or("name", ""), WHOLE)], "", WHOLE)
+        "item" => {
+            let maybe = if n.fields.find("maybe") is .Some(_) { "?.[" } else { "[" }
+            row([w.owner(id, depth), plain(maybe, WHOLE), w.value(id, "key", depth), plain("]", WHOLE)], "", WHOLE)
+        }
+        "call" => w.call(id, depth)
+        "formula" => w.typed(id, n.fields.text_or("text", "none"))
+        _ => { w.wrong(id, "Ten węzeł nie daje wartości."); plain("none", WHOLE) }
+    }
+}
+
+/// What stands before a dot or `[`.
+fn Writer.owner(mut w: Writer, id: str, depth: u64) -> Laid {
+    let v = at_least(w.value(id, "of", depth), 15)
+    if v.shape == Shape.Plain && v.text.len() > 0 && krew.vm.is_digit(std.bytes.of_str(v.text)[0]) { return bracket(move v) }
+    move v
+}
+
+fn Writer.operation(mut w: Writer, n: Node, depth: u64) -> Laid {
+    let op = n.fields.text_or("op", "+")
+    if !w.has_pin(n.id, "a") && (op == "not" || op == "-" || op == "+" || op == "~") {
+        let need: u64 = if op == "not" { 4 } else { 14 }
+        let v = at_least(w.value(n.id, "b", depth), need)
+        let same_sign = op != "not" && v.one_line().starts_with(op)
+        return row([plain(if op == "not" { "not " } else { op }, WHOLE), if same_sign { bracket(move v) } else { move v }], "", need)
+    }
+    let s = strength_of_sign(op)
+    let a = at_least(w.value(n.id, "a", depth), if s == 13 { 14 } else { s })
+    let b = at_least(w.value(n.id, "b", depth), if s == 13 { 13 } else { s + 1 })
+    if (op == "and" || op == "or") && a.shape == Shape.Row && a.strength == s && a.text == " $op " {
+        a.size += b.size + op.len() + 2
+        if b.tall { a.tall = true }
+        a.parts.push(move b)
+        return move a
+    }
+    row([move a, move b], " $op ", s)
+}
+
+/// Pins 0, 1, 2… and the comments above them.
+fn Writer.items(mut w: Writer, id: str, depth: u64) -> (Vec<Laid>, Vec<str>) {
+    let n = w.graph.nodes[w.place(id)].clone()
+    let spread: Vec<str> = [x.s.clone() for x in n.fields.find("spread").unwrap_or(krew.data.list([])).items]
+    let parts: Vec<Laid> = []
+    let notes: Vec<str> = []
+    for i in 0..w.count_pins(id) {
+        let pin = "$i"
+        let v = w.value(id, pin, depth)
+        let is_spread = false
+        for s in spread { if s == pin { is_spread = true } }
+        parts.push(if is_spread { row([plain("..", WHOLE), move v], "", WHOLE) } else { move v })
+        notes.push(n.notes.text_or(pin, ""))
+    }
+    (parts, notes)
+}
+
+fn Writer.record(mut w: Writer, n: Node, depth: u64) -> Laid {
+    let keys = n.fields.find("keys").unwrap_or(krew.data.list([])).items
+    let parts: Vec<Laid> = []
+    let notes: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i].s.clone()
+        let v = w.value(n.id, "$i", depth)
+        let short = v.shape == Shape.Plain && v.text == key && is_name(key)
+        parts.push(if key == "" || short { move v } else { row([plain(if key == ".." { ".." } else { "$key: " }, WHOLE), move v], "", WHOLE) })
+        notes.push(n.notes.text_or("$i", ""))
+    }
+    group("{", move parts, move notes, "}")
+}
+
+fn Writer.call(mut w: Writer, id: str, depth: u64) -> Laid {
+    let what = w.field(id, "call")
+    let is_new = w.flag(id, "new")
+    let parts: Vec<Laid> = []
+    if w.flag(id, "wait") { parts.push(plain("wait for ", WHOLE)) }
+    if is_new { parts.push(plain("new ", WHOLE)) }
+    if w.has_pin(id, "of") { parts.push(w.owner(id, depth)) } else if what.len() == 0 { w.wrong(id, "Nie wiadomo, co wywołać.") }
+    if hole_number(what) is .Some(_) || (is_new && !is_simple(what)) { parts.push(plain("($what)", WHOLE)) } else { parts.push(plain(what, WHOLE)) }
+    let (items, notes) = w.items(id, depth)
+    parts.push(group("(", move items, move notes, ")"))
+    row(move parts, "", if w.flag(id, "wait") { 14 } else { WHOLE })
+}
+
+fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }

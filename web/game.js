@@ -1,11 +1,13 @@
 /*
  * Starts the game: loads the engine and gives scripts what the page itself has to do.
- * The page says where the scripts are: <script src="game.js" data-scripts="scripts/">.
+ * The page says where the scripts and the packs are:
+ * <script src="packs.js"></script><script src="game.js" data-scripts="scripts/" data-packs="packs/packs.json">.
  */
 'use strict';
 
 const Game = {
   scripts: document.currentScript.dataset.scripts,
+  packs: document.currentScript.dataset.packs ?? 'packs/packs.json',
   /** Texts of the scripts by name, as they were compiled. */
   sources: new Map(),
 
@@ -24,10 +26,66 @@ const Game = {
     });
   },
 
+  /** A canvas with a texture from the packs, or a loud one when the packs have no such texture. */
+  async textureCanvas(entry) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 128;
+    const pen = canvas.getContext('2d', { willReadFrequently: true });
+    if (!entry) {
+      pen.fillStyle = '#f0f';
+      pen.fillRect(0, 0, 128, 128);
+      return canvas;
+    }
+    const picture = await Packs.image(entry.name);
+    canvas.width = picture.width;
+    canvas.height = picture.height;
+    pen.drawImage(picture, 0, 0);
+    picture.close();
+    return canvas;
+  },
+
+  /**
+   * The textures with these names, as canvases in the same order. A name that stands in the list twice takes the
+   * textures of that name in the order of their layers. `progress` gets the part that is done, 0 to 1.
+   */
+  async loadTextures(names, progress) {
+    await Packs.load('textures');
+    const byName = new Map();
+    const entries = Packs.list('textures').map(Packs.info);
+    for (const entry of entries.sort((a, b) => a.layer - b.layer)) {
+      const name = entry.texture ?? entry.name.slice('textures/'.length, -'.png'.length);
+      if (!byName.has(name)) byName.set(name, []);
+      byName.get(name).push(entry);
+    }
+    const chosen = names.map((name) => {
+      const entry = byName.get(name)?.shift();
+      if (!entry) console.warn(`W kontenerach nie ma tekstury „${name}”`);
+      return entry;
+    });
+    const canvases = [];
+    for (let at = 0; at < chosen.length; at += 100) {
+      canvases.push(...(await Promise.all(chosen.slice(at, at + 100).map(Game.textureCanvas))));
+      progress?.(canvases.length / chosen.length);
+    }
+    return canvases;
+  },
+
+  /** What scripts can ask of the packs. */
+  givePacks(machine) {
+    /** The entries of a folder: { name, size, …extra data }. */
+    machine.globals.packIndex = (folder) => Packs.list(folder).map(Packs.info);
+    machine.globals.loadPack = (folder) => Packs.load(folder);
+    machine.globals.packBytes = (name) => Packs.bytes(name);
+    machine.globals.loadTextures = Game.loadTextures;
+  },
+
   async start(engine) {
-    const machine = new Krew.Machine(await Krew.load(engine));
+    const module = await Krew.load(engine);
+    await Packs.open(Game.packs, { engine: module });
+    const machine = new Krew.Machine(module);
     Game.machine = machine;
     machine.globals.runScripts = Game.runScripts;
+    Game.givePacks(machine);
     await Game.runScripts(['start']);
   },
 };

@@ -1,0 +1,153 @@
+namespace desk
+
+// The boundary with the page: the page brings events, files and time; it takes back requests and the picture.
+
+struct Desk { app: App, surface: ui.web.Surface<Msg>, room: Vec<u8>, answer: Vec<u8> }
+
+@export("desk_open")
+pub fn desk_open(width: f32, height: f32) -> u64 {
+    provide { krew.gl.Gl } {
+        let desk = Desk { app: App.new(), surface: ui.web.Surface.open<Msg>(width, height, false), room: [], answer: [] }
+        std.hot.box_new(move desk)
+    }
+}
+
+/// A place of `len` bytes for a text or a file; its address.
+@export("desk_room")
+pub fn desk_room(handle: u64, len: u32) -> u64 {
+    let .Some(d) = std.hot.try_box_take<Desk>(handle) else { return 0u64 }
+    defer { std.hot.box_put<Desk>(handle, move d) }
+    provide { krew.vm.Js } {
+        d.room = Vec.filled(len.to_u64(), 0u8)
+        krew.vm.Js.address(d.room.view_of()).to_u64()
+    }
+}
+
+/// Makes a step of the window: an event of the pointer, a key, a new size or the time.
+@export("desk_step")
+pub fn desk_step(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Desk>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Desk>(handle, move d) }
+    if kind == ui.engine.EV_RESIZE { d.app.width = a.to_f32() / 16.0; d.app.height = b.to_f32() / 16.0; d.app.refresh() }
+    provide { krew.gl.Gl } {
+        let h = d.surface.step_with(mut d.app, now_ns, kind, mods, a, b, draw, { app, move msg, move cmds => update(mut app, move msg, move cmds) })
+        ui.web.write_header(h, mut header)
+    }
+}
+
+@export("desk_edit")
+pub fn desk_edit(handle: u64, id: u64, now_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Desk>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Desk>(handle, move d) }
+    provide { krew.gl.Gl } {
+        let done = d.surface.edit_with(mut d.app, id, now_ns, basis, command, anchor, caret, data, draw, { app, move msg, move cmds => update(mut app, move msg, move cmds) })
+        if done { 1u32 } else { 0u32 }
+    }
+}
+
+/// A message of the page, as JSON in the room.
+@export("desk_say")
+pub fn desk_say(handle: u64) {
+    let .Some(d) = std.hot.try_box_take<Desk>(handle) else { return }
+    defer { std.hot.box_put<Desk>(handle, move d) }
+    provide { krew.gl.Gl } {
+        if (try krew.data.parse(d.room.view_of())) is .Ok(what) { d.app.hear(what) }
+        d.app.absorb()
+        d.app.refresh()
+    }
+    d.surface.win.invalidate()
+}
+
+/// A file read by the page: the room holds its name (`name_len` bytes) and then its content.
+@export("desk_file")
+pub fn desk_file(handle: u64, name_len: u32) {
+    let .Some(d) = std.hot.try_box_take<Desk>(handle) else { return }
+    defer { std.hot.box_put<Desk>(handle, move d) }
+    let n = name_len.to_u64()
+    if n > d.room.len() { return }
+    let name = std.text.from_utf8_lossy(d.room[0..n])
+    provide { krew.gl.Gl } {
+        d.app.arrived(name, d.room[n..d.room.len()])
+        d.app.absorb()
+        d.app.refresh()
+    }
+    d.surface.win.invalidate()
+}
+
+/// The requests gathered for the page, as a JSON list; the address of the text and its length.
+@export("desk_take")
+pub fn desk_take(handle: u64) -> u64 {
+    let .Some(d) = std.hot.try_box_take<Desk>(handle) else { return 0u64 }
+    defer { std.hot.box_put<Desk>(handle, move d) }
+    if d.app.orders.len() == 0 { return 0u64 }
+    let all: Vec<krew.data.Value> = []
+    for o in d.app.orders { all.push(o.clone()) }
+    d.app.orders = []
+    let written = krew.data.list(move all).write_short()
+    d.answer.clear()
+    for i in 0..written.len() { d.answer.push(written.byte(i)) }
+    provide { krew.vm.Js } { (d.answer.len() << 32u64) | krew.vm.Js.address(d.answer.view_of()).to_u64() }
+}
+
+/// Draws the view of the scene when something changed. Bit 0: draw again soon; bit 1: the window changed.
+@export("desk_frame")
+pub fn desk_frame(handle: u64, passed: f64) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Desk>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Desk>(handle, move d) }
+    if d.app.studio.scene.len() == 0 { return 0u32 }
+    if !d.app.view_changed && !d.app.studio.is_busy() { return 0u32 }
+    d.app.view_changed = false
+    let seen = d.app.studio.version_of(d.app.studio.scene)
+    let changed = false
+    provide { krew.gl.Gl } {
+        let light = d.app.light
+        d.app.studio.frame(passed)
+        d.app.absorb()
+        d.app.view_changed = false
+        if d.app.light != light { changed = true }
+    }
+    if changed { d.app.refresh(); d.surface.win.invalidate() }
+    (if d.app.studio.is_busy() { 1u32 } else { 0u32 }) | (if changed { 2u32 } else { 0u32 })
+}
+
+/// The picture of the view has a new size in pixels.
+@export("desk_view")
+pub fn desk_view(handle: u64, width: u32, height: u32) {
+    let .Some(d) = std.hot.try_box_take<Desk>(handle) else { return }
+    defer { std.hot.box_put<Desk>(handle, move d) }
+    provide { krew.gl.Gl } { d.app.studio.resize_view(width, height) }
+    d.app.view_changed = true
+}
+
+// ---- planes of the frame ----
+
+fn with_surface<T>(handle: u64, move otherwise: T, f: |ui.web.Surface<Msg>| -> T) -> T {
+    let .Some(d) = std.hot.try_box_take<Desk>(handle) else { return otherwise }
+    defer { std.hot.box_put<Desk>(handle, move d) }
+    f(d.surface)
+}
+
+@export("desk_read_text")
+pub fn desk_read_text(handle: u64, mut out: [u8]) -> u32 { with_surface(handle, 0u32, { s => s.copy_text(mut out) }) }
+@export("desk_read_quads")
+pub fn desk_read_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 { with_surface(handle, 0u32, { s => s.copy_quads(mut out) }) }
+@export("desk_read_tris")
+pub fn desk_read_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 { with_surface(handle, 0u32, { s => s.copy_tris(mut out) }) }
+@export("desk_read_icons")
+pub fn desk_read_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 { with_surface(handle, 0u32, { s => s.copy_icons(mut out) }) }
+@export("desk_read_runs")
+pub fn desk_read_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 { with_surface(handle, 0u32, { s => s.copy_runs(mut out) }) }
+@export("desk_read_glyphs")
+pub fn desk_read_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 { with_surface(handle, 0u32, { s => s.copy_glyphs(mut out) }) }
+@export("desk_read_strokes")
+pub fn desk_read_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 { with_surface(handle, 0u32, { s => s.copy_strokes(mut out) }) }
+@export("desk_read_images")
+pub fn desk_read_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 { with_surface(handle, 0u32, { s => s.copy_images(mut out) }) }
+@export("desk_read_clips")
+pub fn desk_read_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 { with_surface(handle, 0u32, { s => s.copy_clips(mut out) }) }
+@export("desk_read_controls")
+pub fn desk_read_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 { with_surface(handle, 0u32, { s => s.copy_controls(mut out) }) }
+@export("desk_read_names")
+pub fn desk_read_names(handle: u64, mut out: [u8]) -> u32 { with_surface(handle, 0u32, { s => s.copy_names(mut out) }) }
+@export("desk_read_surfaces")
+pub fn desk_read_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 { with_surface(handle, 0u32, { s => s.copy_surfaces(mut out) }) }

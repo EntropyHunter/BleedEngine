@@ -1,0 +1,390 @@
+namespace krew.people
+
+// How a person moves. A step comes from the distance walked, so feet do not slide; hips, shoulders and head work
+// apart, poses turn into each other, and who stands still shifts the weight from leg to leg. Angles of one arm are
+// [shoulder, elbow, to the side]. The functions here add layers to a `Body` one after another.
+
+@derive(Copy, Eq)
+pub enum Pose {
+    Stand
+    Sit
+    Walk
+    Point
+    Crouch
+    /// Leaning on a shop counter.
+    Counter
+    /// Working at a table.
+    Table
+    Other
+}
+
+/// What a person remembers from frame to frame.
+@derive(Copy)
+pub struct Motion {
+    /// Moment of the last frame.
+    time: f64 = 0.0
+    x: f64 = 0.0
+    z: f64 = 0.0
+    phase: f64 = 0.0
+    speed: f64 = 0.0
+    stride: f64 = 0.0
+    yaw: f64 = 0.0
+    turn_rate: f64 = 0.0
+    weight_goal: f64 = 1.0
+    weight: f64 = 0.0
+    until_shift: f64 = 0.0
+    until_gesture: f64 = 0.0
+    scene_arms: f64 = 0.0
+    head_turn: [f64; 2]
+    head_goal: [f64; 2]
+    until_glance: f64 = 0.0
+    speech: f64 = 0.0
+    offset: f64 = 0.0
+}
+
+/// The memory of a person seen for the first time, or again after a while.
+pub fn Motion.fresh(x: f64, z: f64, yaw: f64, clock: f64, now: f64, walking: bool, first: bool, mut rng: Rng) -> Motion {
+    let goal = if rng.next() < 0.5 { 1.0 } else { -1.0 }
+    let shift = 3.0 + rng.next() * 6.0
+    let gesture = 3.0 + rng.next() * 14.0
+    let offset = rng.next() * 9.0
+    Motion {
+        time: now, x, z, phase: clock % FULL_TURN, speed: if first && walking { 1.0 } else { 0.0 },
+        stride: if walking { 0.8 } else { 0.0 }, yaw, weight_goal: goal, until_shift: shift, until_gesture: gesture,
+        head_turn: [0.0; 2], head_goal: [0.0; 2], offset,
+    }
+}
+
+/// How much of the way to a goal is covered in this frame, at the given pace.
+pub fn catch_up(dt: f64, rate: f64) -> f64 { 1.0 - std.f64.exp(-dt * rate) }
+
+/// Speed and turning from the way covered since the last frame.
+pub fn Motion.measure(mut m: Motion, x: f64, z: f64, yaw: f64, sitting: bool, dt: f64) {
+    let speed = std.f64.hypot(x - m.x, z - m.z) / dt
+    m.speed += (smaller(speed, 6.0) - m.speed) * catch_up(dt, 9.0)
+    m.x = x
+    m.z = z
+    let turn = (((yaw - m.yaw + HALF_TURN * 5.0) % FULL_TURN) + FULL_TURN) % FULL_TURN - HALF_TURN
+    let part = if sitting { 1.0 } else { catch_up(dt, 11.0) }
+    m.yaw += turn * part
+    m.turn_rate += (clamp((turn * part) / dt, -5.0, 5.0) - m.turn_rate) * catch_up(dt, 6.0)
+}
+
+/// Advances the length and the phase of steps. Returns the length used by this frame.
+pub fn Motion.step(mut m: Motion, sitting: bool, old: bool, height: f64, dt: f64) -> f64 {
+    let goal = if sitting { 0.0 } else { clamp(m.speed / (if old { 0.9 } else { 1.15 }), 0.0, 1.25) }
+    m.stride += (goal - m.stride) * catch_up(dt, 8.0)
+    let stride = if m.stride < 0.03 { 0.0 } else { m.stride }
+    m.phase += (FULL_TURN * m.speed * dt) / (height * (if old { 0.82 } else { 1.02 }) + 0.3 * height * smaller(m.speed, 4.0))
+    stride
+}
+
+/// What a pose asks for.
+pub struct PoseWish {
+    pose: Pose
+    old: bool
+    talking: bool
+    /// The clock of the person.
+    clock: f64
+    /// Who sits at a table: both arms and how far to the side.
+    at_table: bool = false
+    table_first: [f64; 2]
+    table_second: [f64; 2]
+    table_side: Option<f64> = .None
+    leash: bool = false
+}
+
+/// [hip height, lean, thighs ×2, shins ×2, first arm ×3, second arm ×3].
+pub fn PoseWish.angles(w: PoseWish) -> [f64; 12] {
+    let a: [f64; 12] = [0.845, if w.old { 0.1 } else { 0.02 }, 0.0, 0.0, 0.0, 0.0, 0.05, -0.14, 0.09, 0.05, -0.14, -0.09]
+    if w.pose == .Sit {
+        a[0] = 0.46
+        a[1] = 0.06
+        a[2] = -1.5
+        a[3] = -1.42
+        a[4] = 1.5
+        a[5] = 1.38
+        // At a table the hands lie on the top.
+        if w.at_table { set_arms(mut a, w.table_first, w.table_second, w.table_side) } else { set_arms(mut a, [-0.55, -0.75], [-0.52, -0.8], .None) }
+    }
+    if w.pose == .Crouch {
+        // Both feet flat on the ground.
+        a[0] = 0.36
+        a[1] = 0.32
+        a[2] = -1.49
+        a[3] = -1.68
+        a[4] = 2.21
+        a[5] = 2.05
+        set_arms(mut a, [-0.9, -0.5], [-1.1, -0.35], .None)
+    }
+    if w.pose == .Counter {
+        a[1] = 0.05
+        set_arms(mut a, [-0.5, -1.02], [-0.46, -1.08], .None)
+    }
+    if w.pose == .Point { set_arms(mut a, [0.05, -0.1], [-2.35, -0.1], .None) }
+    if w.pose == .Table {
+        a[1] = 0.14
+        let wave = std.f64.sin(w.clock * 5.0) * 0.16
+        set_arms(mut a, [-0.75, -0.85 + wave], [-0.7, -0.9 - wave], .None)
+    }
+    if w.leash && !w.talking {
+        a[9] = -0.5
+        a[10] = -0.35
+    }
+    a
+}
+
+fn set_arms(mut a: [f64; 12], first: [f64; 2], second: [f64; 2], side: Option<f64>) {
+    a[6] = first[0]
+    a[7] = first[1]
+    a[9] = second[0]
+    a[10] = second[1]
+    if side is .Some(s) {
+        a[8] = s
+        a[11] = -s
+    }
+}
+
+/// Where a hand has to go.
+@derive(Copy)
+pub enum HandGoal {
+    Free
+    /// Its place is given already: a held tool.
+    Held
+    /// On the way to a place in the frame of the trunk.
+    Toward { at: [f64; 3], weight: f64 }
+}
+
+/// The body of one frame.
+pub struct Body {
+    /// The smoothed pose angles.
+    pose: [f64; 12]
+    lean: f64
+    arms: [[f64; 3]; 2]
+    thighs: [f64; 2]
+    shins: [f64; 2]
+    feet: [f64; 2]
+    forward: f64 = 0.0
+    aside: f64 = 0.0
+    hip_roll: f64 = 0.0
+    hip_twist: f64 = 0.0
+    chest_twist: f64 = 0.0
+    head_down: f64 = 0.0
+    head_turn: f64 = 0.0
+    /// 1 on straight legs, 0 sitting or crouching.
+    standing: f64
+    breath: f64 = 0.0
+    goals: [HandGoal; 2]
+    hips: f64
+    /// Longer shins of who sits on something high.
+    shin: f64 = 1.0
+}
+
+/// The body of the pose alone.
+pub fn Body.of(pose: [f64; 12]) -> Body {
+    Body {
+        pose, lean: pose[1], arms: [[pose[6], pose[7], pose[8]], [pose[9], pose[10], pose[11]]], thighs: [pose[2], pose[3]],
+        shins: [pose[4], pose[5]], feet: [0.0; 2], standing: 1.0 - clamp((0.845 - pose[0]) / 0.3, 0.0, 1.0),
+        goals: [HandGoal.Free; 2], hips: pose[0],
+    }
+}
+
+/// Walking and running: legs, swinging arms and hips.
+pub fn Body.walk(mut b: Body, phase: f64, stride: f64, running: f64, old: bool) {
+    let swing = (if old { 0.36 } else { 0.47 }) + running * 0.22
+    for i in 0..2 {
+        let at = phase + i.to_f64() * HALF_TURN
+        let s = std.f64.sin(at)
+        let c = std.f64.cos(at)
+        let thigh = -(s * swing + 0.05 + running * 0.16) * stride
+        let shin = (std.f64.pow(larger(0.0, c), 1.15) * (0.88 + running * 0.75) + 0.07) * stride
+        let back = larger(0.0, -std.f64.sin(at - 0.55))
+        let ahead = larger(0.0, s)
+        let foot = (0.6 * std.f64.pow(back, 2.0) - 0.3 * std.f64.pow(ahead, 3.0)) * stride
+        b.thighs[i] += thigh * b.standing
+        b.shins[i] += shin * b.standing
+        b.feet[i] = (foot - thigh - shin) * b.standing
+        let reach = (if old { 0.3 } else { 0.42 }) + running * 0.3
+        b.arms[i][0] += s * reach * stride
+        b.arms[i][1] -= (0.12 + larger(0.0, -s) * 0.34 + running * 1.1) * stride
+    }
+    b.aside = -std.f64.cos(phase) * 0.02 * stride
+    b.hip_roll = std.f64.cos(phase) * 0.028 * stride
+    b.hip_twist = std.f64.sin(phase) * (0.1 + running * 0.06) * stride
+    b.chest_twist = -b.hip_twist * 1.7
+    b.lean += (0.035 + running * 0.15) * stride
+    b.forward = -std.f64.sin(phase * 2.0) * 0.012 * stride
+}
+
+/// Every few seconds who stands moves the weight to the other leg.
+fn Motion.shift_weight(mut m: Motion, dt: f64, mut rng: Rng) {
+    m.until_shift -= dt
+    if m.until_shift < 0.0 {
+        m.until_shift = 4.0 + rng.next() * 8.0
+        m.weight_goal = -m.weight_goal * (0.6 + rng.next() * 0.4)
+        if m.weight_goal.abs() < 0.5 {
+            m.weight_goal = if m.weight_goal < 0.0 { -1.0 } else { 1.0 }
+        }
+    }
+    m.weight += (m.weight_goal - m.weight) * catch_up(dt, 1.8)
+}
+
+/// Standing: weight on one leg, breathing, moving the feet while turning.
+pub fn Body.stand(mut b: Body, mut m: Motion, clock: f64, now: f64, dt: f64, stride: f64, mut rng: Rng) {
+    let calm = (1.0 - clamp(stride * 3.0, 0.0, 1.0)) * b.standing
+    b.breath = std.f64.sin(clock * 1.7)
+    let breath = b.breath
+    m.shift_weight(dt, mut rng)
+    if calm > 0.01 {
+        let weight = m.weight * calm
+        let loose: u64 = if weight > 0.0 { 1 } else { 0 }
+        b.aside += weight * 0.03
+        b.hip_roll += weight * 0.03
+        b.chest_twist += weight * 0.05
+        let much = weight.abs()
+        b.thighs[loose] -= 0.13 * much
+        b.shins[loose] += 0.24 * much
+        b.feet[loose] -= 0.1 * much
+        let turning = clamp(m.turn_rate.abs() - 0.5, 0.0, 1.6) * calm
+        if turning > 0.0 {
+            for i in 0..2 {
+                let lift = larger(0.0, std.f64.sin(now * 11.0 + i.to_f64() * HALF_TURN)) * turning
+                b.thighs[i] -= lift * 0.22
+                b.shins[i] += lift * 0.4
+            }
+        }
+    }
+    b.lean += breath * 0.007
+    for i in 0..2 {
+        let side = if i == 1 { -1.0 } else { 1.0 }
+        b.arms[i][2] += side * (0.012 * breath + 0.01)
+        b.arms[i][0] += std.f64.sin(clock * 0.9 + i.to_f64() * 1.7 + m.offset) * 0.02
+    }
+}
+
+/// How strongly a gesture that lasts `length` shows after `seconds`: it comes in and out softly.
+pub fn gesture_strength(seconds: f64, length: f64) -> f64 {
+    let part = clamp(smaller(seconds / 0.45, (length - seconds) / 0.45), 0.0, 1.0)
+    part * part * (3.0 - 2.0 * part)
+}
+
+/// What a gesture does besides moving the arms.
+@derive(Copy)
+pub struct Extras {
+    head_down: f64 = 0.0
+    head_turn: f64 = 0.0
+    lean: f64 = 0.0
+    looks_around: bool = false
+    stamps: bool = false
+}
+
+pub fn Body.add_gesture(mut b: Body, e: Extras, strength: f64, seconds: f64, length: f64) {
+    b.head_down += e.head_down * strength
+    b.head_turn += e.head_turn * strength
+    b.lean += e.lean * strength
+    if e.looks_around { b.head_turn += std.f64.sin((seconds / length) * FULL_TURN) * 1.0 * strength }
+    if e.stamps {
+        for i in 0..2 {
+            let stamp = larger(0.0, std.f64.sin(seconds * 10.0 + i.to_f64() * HALF_TURN)) * strength
+            b.thighs[i] -= stamp * 0.5
+            b.shins[i] += stamp * 0.85
+            b.feet[i] -= stamp * 0.3
+        }
+    }
+}
+
+/// Talking: one hand, then the other, in the rhythm of the sentence.
+pub fn Body.talk(mut b: Body, mut m: Motion, talking: bool, clock: f64, at_table: bool, scene_arms: bool, dt: f64) {
+    m.speech += ((if talking { 1.0 } else { 0.0 }) - m.speech) * catch_up(dt, 6.0)
+    if !(m.speech > 0.01) || scene_arms { return }
+    let seconds = clock + m.offset
+    let speaking: u64 = if std.f64.sin(seconds * 0.9) > 0.0 { 0 } else { 1 }
+    for i in 0..2 {
+        let n = i.to_f64()
+        let strength = (if i == speaking { 1.0 } else { 0.35 }) * m.speech * (if at_table { 0.55 } else { 1.0 })
+        let wave = larger(0.0, std.f64.sin(seconds * 5.2 + n))
+        let accent = std.f64.pow(wave, 3.0)
+        b.arms[i][0] += (-0.3 - accent * 0.28 - std.f64.sin(seconds * 2.3 + n) * 0.1) * strength
+        b.arms[i][1] += (-0.78 - std.f64.sin(seconds * 3.7 + n * 2.0) * 0.24 + accent * 0.3) * strength
+        b.arms[i][2] += (if i == 1 { -1.0 } else { 1.0 }) * (0.06 + std.f64.sin(seconds * 2.9) * 0.07) * strength
+    }
+    b.chest_twist += std.f64.sin(seconds * 1.3) * 0.05 * m.speech
+    b.head_down += (std.f64.sin(seconds * 6.1) * 0.035 + std.f64.sin(seconds * 2.2) * 0.04) * m.speech
+    b.head_turn += std.f64.sin(seconds * 1.6) * 0.07 * m.speech
+}
+
+/// [thigh, shin] of a leg of two bones: hips at this height, the foot this far in front; the knee always bends forward
+/// (for a person of height 1).
+pub fn leg_angles(hips: f64, foot: f64) -> [f64; 2] {
+    let thigh = 0.41
+    let shin = 0.435
+    let far = clamp(std.f64.hypot(hips, foot), 0.12, thigh + shin - 0.004)
+    [
+        -(std.f64.atan2(foot, hips) + std.f64.acos(clamp((thigh * thigh + far * far - shin * shin) / (2.0 * thigh * far), -1.0, 1.0))),
+        HALF_TURN - std.f64.acos(clamp((thigh * thigh + shin * shin - far * far) / (2.0 * thigh * shin), -1.0, 1.0)),
+    ]
+}
+
+/// Puts the hips where the lower foot lets them be.
+pub fn Body.settle_hips(mut b: Body, phase: f64, stride: f64, running: f64) {
+    let first = 0.41 * std.f64.cos(b.thighs[0]) + 0.435 * std.f64.cos(b.thighs[0] + b.shins[0])
+    let second = 0.41 * std.f64.cos(b.thighs[1]) + 0.435 * std.f64.cos(b.thighs[1] + b.shins[1])
+    b.hips = mix(b.pose[0], larger(first, second) + running * std.f64.cos(phase).abs() * 0.05 * stride, b.standing)
+}
+
+/// Sitting on a seat, not in it: the middle of the thigh goes up by its thickness and the feet still stand on the
+/// ground. `level` is the height of the seat above the person, `lift` how high the person is raised.
+pub fn Body.sit(mut b: Body, level: f64, lift: f64, thigh: f64, height: f64) {
+    b.hips = level / height + thigh
+    let knees = (level + lift) / height + thigh - 0.06
+    if knees < 0.425 {
+        let first = leg_angles(knees + 0.06, 0.44)
+        let second = leg_angles(knees + 0.06, 0.39)
+        b.thighs = [first[0], second[0]]
+        b.shins = [first[1], second[1]]
+    } else {
+        b.thighs = [b.thighs[0] + 0.075, b.thighs[1] + 0.075]
+        b.shins = [b.shins[0] - 0.075, b.shins[1] - 0.075]
+        if knees < 0.53 { b.shin = smaller(1.13, knees / 0.435) }
+    }
+}
+
+/// When nobody is near, the head picks a new direction every few seconds and slowly looks there.
+pub fn Motion.glance(mut m: Motion, free: bool, dt: f64, mut rng: Rng) {
+    m.until_glance -= dt
+    if m.until_glance < 0.0 {
+        m.until_glance = 1.2 + rng.next() * 4.5
+        if rng.next() < 0.35 { m.head_goal = [0.0, 0.0] } else {
+            let side = (rng.next() - 0.5) * 1.1
+            let down = (rng.next() - 0.5) * 0.22
+            m.head_goal = [side, down]
+        }
+    }
+    for i in 0..2 {
+        let goal = if free { m.head_goal[i] } else { 0.0 }
+        m.head_turn[i] += (goal - m.head_turn[i]) * catch_up(dt, 3.2)
+    }
+}
+
+test "walking swings the legs against each other" {
+    let w = PoseWish { pose: .Walk, old: false, talking: false, clock: 0.0, table_first: [0.0; 2], table_second: [0.0; 2] }
+    let b = Body.of(w.angles())
+    b.walk(HALF_TURN / 2.0, 1.0, 0.0, false)
+    assert b.thighs[0] < 0.0
+    assert b.thighs[1] > 0.0
+    assert b.standing == 1.0
+}
+
+test "a sitting body does not stand" {
+    let w = PoseWish { pose: .Sit, old: false, talking: false, clock: 0.0, table_first: [0.0; 2], table_second: [0.0; 2] }
+    let b = Body.of(w.angles())
+    assert b.standing == 0.0
+    b.sit(0.46, 0.0, 0.07, 1.0)
+    assert (b.hips - 0.53).abs() < 1e-12
+}
+
+test "legs reach the ground" {
+    let a = leg_angles(0.8, 0.0)
+    let down = 0.41 * std.f64.cos(a[0]) + 0.435 * std.f64.cos(a[0] + a[1])
+    assert (down - 0.8).abs() < 1e-12
+}

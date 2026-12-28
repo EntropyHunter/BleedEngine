@@ -1,0 +1,104 @@
+namespace krew.people
+
+// Joints of a person as matrices: what has to be drawn where.
+
+/// Where and how the whole person stands.
+pub struct Stance {
+    x: f64
+    /// Already with the lift the script asked for.
+    y: f64
+    z: f64
+    yaw: f64
+    /// Height, 1 is ordinary.
+    height: f64
+    /// Hanging head down from the ceiling.
+    ceiling: bool = false
+    /// Leaning with a sledge or a slope.
+    pitch: f64 = 0.0
+}
+
+/// The matrix of the whole person; `hips` is the hip height.
+pub fn Stance.matrix(s: Stance, hips: f64) -> Mat {
+    let turn = if s.ceiling {
+        Mat.turn_z(HALF_TURN).times(Mat.turn_y(-s.yaw)).times(Mat.scaling(0.87, 0.87, 0.87))
+    } else if s.pitch != 0.0 && s.pitch == s.pitch {
+        Mat.turn_y(s.yaw).times(Mat.translation(0.0, hips * s.height, 0.0).times(Mat.turn_x(s.pitch)).times(Mat.translation(0.0, -hips * s.height, 0.0)))
+    } else {
+        Mat.turn_y(s.yaw)
+    }
+    Mat.translation(s.x, s.y, s.z).times(turn).times(Mat.scaling(s.height, s.height, s.height))
+}
+
+/// A part of the body: moved from its parent, then turned around z and x.
+pub fn joint(at: [f64; 3], turn_x: f64, turn_z: f64, parent: Mat) -> Mat {
+    let out = parent.times(Mat.translation(at[0], at[1], at[2]))
+    if turn_z != 0.0 && turn_z == turn_z { out = out.times(Mat.turn_z(turn_z)) }
+    if turn_x != 0.0 && turn_x == turn_x { out = out.times(Mat.turn_x(turn_x)) }
+    out
+}
+
+/// Matrices of hips, trunk (as a parent and as drawn) and head.
+pub struct Trunk { hips: Mat, chest: Mat, drawn: Mat, head: Mat }
+
+/// `head_turn` and `head_down` are where the person looks; `speed` and `turn_rate` lean the hips into a bend.
+pub fn Body.trunk(b: Body, person: Mat, speed: f64, turn_rate: f64, head_turn: f64, head_down: f64) -> Trunk {
+    let roll = b.hip_roll
+    let lean = b.lean
+    let sway = Mat.translation(b.aside, b.hips, b.forward)
+        .times(Mat.turn_z(roll - clamp(turn_rate * 0.02 * speed, -0.12, 0.12)))
+        .times(Mat.turn_y(b.hip_twist))
+    let hips = person.times(sway)
+    let chest = hips.times(Mat.turn_y(b.chest_twist)).times(Mat.turn_x(lean)).times(Mat.turn_z(-roll * 1.6))
+    let drawn = chest.times(Mat.scaling(1.0 + b.breath * 0.004, 1.0, 1.0 + b.breath * 0.014))
+    let head = chest
+        .times(Mat.translation(0.0, 0.63 + b.breath * 0.003, 0.01))
+        .times(Mat.turn_z(roll * 0.5))
+        .times(Mat.turn_y(head_turn + b.head_turn - (b.hip_twist + b.chest_twist) * 0.8))
+        .times(Mat.turn_x(head_down + b.head_down - lean * 0.6))
+    Trunk { hips, chest, drawn, head }
+}
+
+/// Upper arm and forearm of one side.
+pub struct Arm { upper: Mat, fore: Mat }
+
+/// `spread` turns the elbow out, `shoulder` is how far the arm sits from the middle.
+pub fn Body.arm(b: Body, arm: u64, chest: Mat, spread: Mat, shoulder: f64) -> Arm {
+    let at = chest.times(Mat.translation(shoulder, 0.47 + b.breath * 0.003, 0.0)).times(spread)
+    let upper = joint([0.0, 0.0, 0.0], b.arms[arm][0], b.arms[arm][2], at)
+    Arm { upper, fore: joint([0.0, -0.29, 0.0], b.arms[arm][1], 0.0, upper) }
+}
+
+/// The hand at the end of a forearm, in the world.
+pub fn Arm.palm(a: Arm) -> [f64; 3] {
+    let m = a.fore.m
+    [m[12] - m[4] * 0.33, m[13] - m[5] * 0.33, m[14] - m[6] * 0.33]
+}
+
+/// A cane in the hand hangs straight down.
+pub fn Body.cane(b: Body, arm: u64, fore: Mat) -> Mat { joint([0.0, -0.3, 0.02], -b.arms[arm][0] - b.arms[arm][1] - b.lean, 0.0, fore) }
+
+/// A bag in the hand swings a little with the steps.
+pub fn Body.bag(b: Body, arm: u64, fore: Mat, phase: f64, stride: f64) -> Mat {
+    joint([0.0, -0.32, 0.0], -b.arms[arm][0] - b.arms[arm][1] - b.lean + std.f64.sin(phase + 0.6) * 0.12 * stride, 0.0, fore)
+}
+
+/// Thigh, shin and foot of one side; `drawn` is the shin stretched for high seats.
+pub struct Leg { thigh: Mat, shin: Mat, drawn: Mat, foot: Mat }
+
+pub fn Body.leg(b: Body, leg: u64, hips: Mat, girth: f64, apart: f64) -> Leg {
+    let side = if leg == 1 { -1.0 } else { 1.0 }
+    let thigh = joint([side * 0.09 * girth.sqrt(), 0.0, 0.0], b.thighs[leg], -b.aside / 0.85 - b.hip_roll + side * apart, hips)
+    let shin = joint([0.0, -0.41, 0.0], b.shins[leg], 0.0, thigh)
+    let drawn = if b.shin > 1.0 { shin.times(Mat.scaling(1.0, b.shin, 1.0)) } else { shin }
+    Leg { thigh, shin, drawn, foot: joint([0.0, -0.39 * b.shin, 0.0], b.feet[leg], 0.0, shin) }
+}
+
+test "the head is above the hips" {
+    let w = PoseWish { pose: .Stand, old: false, talking: false, clock: 0.0, table_first: [0.0; 2], table_second: [0.0; 2] }
+    let b = Body.of(w.angles())
+    let s = Stance { x: 1.0, y: 0.0, z: 2.0, yaw: 0.5, height: 1.0 }
+    let t = b.trunk(s.matrix(b.hips), 0.0, 0.0, 0.0, 0.0)
+    assert t.head.m[13] > t.hips.m[13] + 0.5
+    let leg = b.leg(0, t.hips, 1.0, 0.0)
+    assert leg.foot.m[13] < 0.1
+}

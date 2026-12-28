@@ -1,0 +1,78 @@
+namespace krew.shade
+
+// How much light a lamp gives. The program of the card that lays shadows uses the same formulas.
+
+/// How a lamp fades: `part` is the distance divided by its reach, below 1.
+pub fn fade(part: f64) -> f64 {
+    let left = 1.0 - part
+    left * left * (0.62 + 0.95 * std.f64.exp(-3.4 * part))
+}
+
+/// A lit floor takes the more light the higher the lamp hangs: `rise` is its height over the point, `far` the distance.
+pub fn floor_share(rise: f64, far: f64) -> f64 { krew.people.clamp(0.16 + (0.84 * rise) / far, 0.1, 1.0) }
+
+/// Brightness of the beam of the flashlight in the direction with this cosine to its axis.
+pub fn beam(cosine: f64) -> f64 { smooth(0.84, 0.95, cosine) * 0.9 + smooth(0.62, 0.86, cosine) * 0.16 }
+
+fn smooth(start: f64, end: f64, x: f64) -> f64 {
+    let part = krew.people.clamp((x - start) / (end - start), 0.0, 1.0)
+    part * part * (3.0 - 2.0 * part)
+}
+
+/// What the flashlight gives to a thing: `to` is the way from the eye to it, `ahead` where the eye looks.
+pub fn flashlight_on(to: [f64; 3], ahead: [f64; 3], radius: f64, power: f64) -> f64 {
+    let far = krew.people.length3(to[0], to[1], to[2])
+    let distance = if far == 0.0 || far != far { 1.0 } else { far }
+    let cosine = (to[0] * ahead[0] + to[1] * ahead[1] + to[2] * ahead[2]) / distance
+    // A big thing catches light with its side although its middle is outside the beam.
+    let spare = krew.people.smaller(0.3, (radius / distance) * 0.5)
+    (beam(krew.people.smaller(1.0, cosine + spare)) * power * krew.people.clamp(1.25 - distance / 13.0, 0.0, 1.0)) / (1.15 + distance * 0.1)
+}
+
+/// Stands for a lamp that is left out.
+pub const LEFT_OUT: f64 = -1.0
+
+/// What one shadow of a thing may take.
+pub struct Caster {
+    /// All the light that reaches the thing.
+    total: f64
+    /// The thing walks (people, animals).
+    alive: bool
+    player: bool
+    standing: bool
+    outside: bool
+    /// Fades shadows of far things.
+    nearness: f64
+}
+
+/// Turns the brightest lamps of a thing into strengths of their shadows. `lights` are sorted from the brightest; the
+/// result keeps their order, `LEFT_OUT` in place of a lamp that gives no shadow.
+pub fn strengths(c: Caster, lights: [f64], mut out: Vec<f64>) {
+    let darkest = if c.player { 0.76 } else if c.alive { 0.68 } else if c.outside { 0.52 } else { 0.42 }
+    let steep = if c.alive { 2.2 } else if c.outside { 3.2 } else { 1.8 }
+    for light in lights {
+        out.push((1.0 - std.f64.pow(1.0 - light / (c.total + 0.02), steep)) * darkest * c.nearness)
+    }
+    if out.len() == 0 { return }
+    // In scattered light every lamp takes little, but the strongest shadow still has to show.
+    let weakest = (if c.standing && !c.outside { 0.2 } else { 0.3 }) * c.nearness
+    let boost = krew.people.clamp(weakest / (out[0] + 1e-4), 1.0, 2.6)
+    let skipped = out[0] * (if c.standing { 0.45 } else { 0.2 })
+    for i in 0..out.len() {
+        let at = out.len() - 1 - i
+        if out[at] < skipped { out[at] = LEFT_OUT } else { out[at] = out[at] * boost }
+    }
+}
+
+test "one lamp gives the darkest shadow, two equal ones two paler" {
+    let c = Caster { total: 1.0, alive: true, player: false, standing: false, outside: false, nearness: 1.0 }
+    let one: Vec<f64> = []
+    let lights: [f64; 1] = [1.0]
+    strengths(c, lights, mut one)
+    let two: Vec<f64> = []
+    let pair = Caster { total: 2.0, alive: true, player: false, standing: false, outside: false, nearness: 1.0 }
+    let both: [f64; 2] = [1.0, 1.0]
+    strengths(pair, both, mut two)
+    assert one[0] > two[0]
+    assert two[0] == two[1]
+}

@@ -1,0 +1,94 @@
+namespace krew.shade
+
+// The view of a lamp at one thing, so that the thing fills its tile of the atlas.
+
+/// What the eye of a lamp is made of.
+pub struct LampEye {
+    matrix: krew.people.Mat
+    /// Half angles of the view as tangents.
+    wide: f64
+    tall: f64
+    /// How soft the edge of the shadow may be, as parts of the view.
+    blur: [f64; 2]
+    distance: f64
+    nearest: f64
+    farthest: f64
+}
+
+/// `towards` is the way from the lamp to the middle of the thing (it comes back with length 1), `eye` where the lamp
+/// is, `lamp_size` how big its light is and `sky` whether it is the glow of the sky.
+pub fn lamp_eye(mut towards: [f64; 3], distance: f64, eye: [f64; 3], outline: [f64; 6], radius: f64, lamp_size: f64, sky: bool) -> LampEye {
+    for i in 0..3 { towards[i] = towards[i] / distance }
+    let up: [f64; 3] = if towards[1].abs() > 0.95 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let right = krew.people.cross(towards, up)
+    let length = krew.people.length3(right[0], right[1], right[2])
+    for i in 0..3 { right[i] = right[i] / length }
+    let top = krew.people.cross(right, towards)
+    // The angle just takes the corners of the thing, apart sideways and upwards, so that a post does not get one
+    // column of dots from a whole tile.
+    let tangents: [f64; 2] = [0.0, 0.0]
+    for i in 0..8 {
+        let p = corner(outline, i)
+        let to: [f64; 3] = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]]
+        let depth = krew.people.dot(to, towards)
+        if depth < 0.05 {
+            tangents = [9.0, 9.0]
+            break
+        }
+        tangents[0] = krew.people.larger(tangents[0], krew.people.dot(to, right).abs() / depth)
+        tangents[1] = krew.people.larger(tangents[1], krew.people.dot(to, top).abs() / depth)
+    }
+    // Room around for the soft edge.
+    let margins: [f64; 2] = [0.0; 2]
+    let views: [f64; 2] = [0.0; 2]
+    for i in 0..2 {
+        let t = tangents[i]
+        margins[i] = krew.people.larger(t * 0.07, krew.people.smaller(lamp_size / distance, t * (if sky { 0.07 } else { 0.4 })))
+        views[i] = krew.people.smaller(t + margins[i] + 0.002, 6.0)
+    }
+    let nearest = krew.people.larger(0.04, distance - radius)
+    let farthest = distance + radius + 0.02
+    let turn = krew.people.Mat { m: [
+        right[0], top[0], -towards[0], 0.0,
+        right[1], top[1], -towards[1], 0.0,
+        right[2], top[2], -towards[2], 0.0,
+        -krew.people.dot(right, eye), -krew.people.dot(top, eye), krew.people.dot(towards, eye), 1.0,
+    ] }
+    let view = krew.people.Mat.perspective(2.0 * std.f64.atan(views[1]), views[0] / views[1], nearest, farthest)
+    LampEye {
+        matrix: view.times(turn), wide: views[0], tall: views[1],
+        blur: [krew.people.larger(0.09, margins[0] / views[0]), krew.people.larger(0.09, margins[1] / views[1])],
+        distance, nearest, farthest,
+    }
+}
+
+/// Can the box stand in the light that goes from the lamp through the thing and on to the end of its shadow? Returns
+/// how far the box is from the thing along the light, or `.None` when it is out of the way. The first two rows of the
+/// matrix of the lamp are the sides of its cone.
+pub fn in_cone(box: [f64; 6], lamp: [f64; 3], towards: [f64; 3], matrix: [f64; 16], nearest: f64, farthest: f64, thing_at: f64) -> Option<f64> {
+    let middle: [f64; 3] = [0.0; 3]
+    let half: [f64; 3] = [0.0; 3]
+    for axis in 0..3 {
+        middle[axis] = (box[axis] + box[axis + 3]) / 2.0 - lamp[axis]
+        half[axis] = (box[axis + 3] - box[axis]) / 2.0
+    }
+    let depth = krew.people.dot(middle, towards)
+    let deep = half[0] * towards[0].abs() + half[1] * towards[1].abs() + half[2] * towards[2].abs()
+    if depth + deep < nearest || depth - deep > farthest { return .None }
+    let last = krew.people.smaller(depth + deep, farthest)
+    for side in 0..2 {
+        let direction: [f64; 3] = [matrix[side], matrix[side + 4], matrix[side + 8]]
+        let wide = half[0] * direction[0].abs() + half[1] * direction[1].abs() + half[2] * direction[2].abs()
+        if krew.people.dot(middle, direction).abs() - wide > last { return .None }
+    }
+    .Some(krew.people.larger(0.0, (depth - thing_at).abs() - deep))
+}
+
+test "the thing is in the middle of the view of its lamp" {
+    let towards: [f64; 3] = [0.0, -2.0, 0.0]
+    let outline: [f64; 6] = [-0.3, 0.0, -0.3, 0.3, 0.6, 0.3]
+    let e = lamp_eye(mut towards, 2.0, [0.0, 2.3, 0.0], outline, 0.5, 0.1, false)
+    let m = e.matrix.m
+    assert (m[1] * 0.0 + m[5] * 0.3 + m[13]).abs() < 1e-9
+    assert towards[1] == -1.0
+}

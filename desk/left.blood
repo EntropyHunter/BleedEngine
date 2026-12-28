@@ -1,0 +1,195 @@
+namespace desk
+
+// The left side: the tree of the shown file and the lists of the pack's files.
+
+fn tab_button(s: App, mut v: ui.View<Msg>, key: str, label: str, tab: Tab) {
+    let on = s.tab == tab
+    let style = v.style(ui.Style {
+        font: face(12.0, on), text_align: .Some(.Center), pad: ui.Insets.xy(1.0, 2.0), color: .Some(rgb(if on { AMBER } else { DIM })),
+        bg: .Some(rgb(if on { BACK } else { PANEL })), hover_bg: .Some(rgb(HOVER))
+    })
+    v.button_box(key, label, ui.Sizing.Fixed { pt: wide(label) + 8.0 }, ui.Sizing.Fixed { pt: TABS }, style, Msg.Left(tab))
+}
+
+/// The panel on the left.
+pub fn left_panel(s: App, mut v: ui.View<Msg>, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    v.col("left", ui.Box { style, w: ui.Sizing.Fixed { pt: s.left_width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        v.row("tabs", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TABS } }) { mut v =>
+            tab_button(s, mut v, "scene", "Scena", Tab.Scene)
+            tab_button(s, mut v, "graphs", "Grafy", Tab.Graphs)
+            tab_button(s, mut v, "data", "Dane", Tab.Data)
+            tab_button(s, mut v, "models", "Modele", Tab.Models)
+            tab_button(s, mut v, "textures", "Tekstury", Tab.Textures)
+            tab_button(s, mut v, "sounds", "Dźwięki", Tab.Sounds)
+        }
+        let inset = v.style(ui.Style { pad: ui.Insets.xy(6.0, 3.0) })
+        v.row("search", ui.Box { style: inset, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 32.0 } }) { mut v =>
+            v.field("search", "Szukaj", s.search, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 26.0 }, font: .Some(face(12.5, false)) }, { move t => Msg.Search(t.clone()) })
+        }
+        if s.tab == Tab.Graphs || s.tab == Tab.Textures {
+            v.row("extra", ui.Box { style: inset, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 30.0 } }) { mut v =>
+                if s.tab == Tab.Graphs { small(mut v, "new", "+ Nowy graf", false, Msg.NewScript) }
+                else { small(mut v, "import", "Wgraj obrazek…", false, Msg.Import) }
+            }
+        }
+        scrolled(s, mut v, 0u32, s.left_width, s.left_room())
+    }
+}
+
+/// A list of equal rows that moves with the wheel and has a bar to drag.
+pub fn scrolled(s: App, mut v: ui.View<Msg>, side: u32, width: f32, room: f32) {
+    if room <= 0.0 { return }
+    let step = s.row_height(side)
+    let count = s.scroll_count(side)
+    let offset = s.scroll[side]
+    let first = (offset / step).to_u64()
+    let last = ((offset + room) / step).to_u64() + 2
+    let end = if last > count { count } else { last }
+    let start = if first > end { end } else { first }
+    let at = ui.ListAt { first: start, end, anchor: start, top: start.to_f32() * step - offset, sticky: .None, count }
+    let key_name = if side == 0u32 { "list0" } else { "list1" }
+    v.row(key_name, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: room } }) { mut v =>
+        v.list("rows", ui.Box { w: ui.Sizing.Fixed { pt: width - 8.0 }, h: ui.Sizing.Fixed { pt: room } }, at) { mut v =>
+            for i in start..end {
+                if side == 1u32 { property_line(s, mut v, i, width - 8.0) }
+                else if s.tab == Tab.Scene { tree_line(s, mut v, i, width - 8.0) }
+                else { item_line(s, mut v, i, width - 8.0) }
+            }
+        }
+        scroll_bar(s, mut v, side, room, count.to_f32() * step, offset)
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Wheel { dx, dy, precise } => .Send(Msg.Scroll(side, dy))
+            _ => .Pass
+        }
+    })
+}
+
+fn scroll_bar(s: App, mut v: ui.View<Msg>, side: u32, room: f32, total: f32, offset: f32) {
+    let shown = total > room
+    let size = if shown { (room * room / total).max(24.0) } else { 0.0 }
+    let top = if shown { (room - size) * offset / (total - room) } else { 0.0 }
+    v.col("bar", ui.Box { w: ui.Sizing.Fixed { pt: 8.0 }, h: ui.Sizing.Fixed { pt: room } }) { mut v =>
+        v.spacer("above", ui.Sizing.Fixed { pt: 8.0 }, ui.Sizing.Fixed { pt: top })
+        if shown {
+            let style = v.style(ui.Style { bg: .Some(rgb(0x3A4048)), radius: 3.0 })
+            v.rect("thumb", ui.Box { style, w: ui.Sizing.Fixed { pt: 6.0 }, h: ui.Sizing.Fixed { pt: size } })
+        }
+    }
+    let held = s.dragging == Dragging.Scroll
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.ScrollTo(side, ev.rect.y + ev.y))
+            .Move => if held || ev.mods.ctrl { .Send(Msg.ScrollTo(side, ev.rect.y + ev.y)) } else { .Pass }
+            .Up { button } => .Send(Msg.Land)
+            _ => .Pass
+        }
+    })
+}
+
+/// The colour of the dot that says what a row is.
+fn dot_colour(kind: str) -> (u32, bool) {
+    match kind {
+        "group" => (0x7B8794, true)
+        "model" => (0x5B9DD9, false)
+        "solid" => (0xE5484D, false)
+        "limit" => (0xE5484D, false)
+        "cover" => (0x8E6BE8, false)
+        "floor" => (0x5BB98B, false)
+        "point" => (0xF06292, true)
+        _ => (0x56606B, false)
+    }
+}
+
+fn tree_line(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
+    if i >= s.rows.len() { return }
+    let path = s.rows[i].path.clone()
+    let chosen = if s.in_scene() { has_text(s.studio.chosen, path) } else { has_text(s.picked, path) }
+    let target = s.drop_at is .Some(at) && at == i
+    let indent = 6.0 + s.rows[i].depth.to_f32() * 13.0
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(if target { 0x4A3E1E } else if chosen { CHOSEN } else { PANEL })), hover_bg: .Some(rgb(if chosen { CHOSEN } else { HOVER })),
+        clip_children: true
+    })
+    v.row_ix(i, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: ROW }, gap: 5.0, align: ui.Align.Center }) { mut v =>
+        v.spacer("indent", ui.Sizing.Fixed { pt: indent - 5.0 }, ui.Sizing.Fixed { pt: 1.0 })
+        let dim = ink(mut v, DIM)
+        v.text_box("open", if s.rows[i].size == 0 { "" } else if s.rows[i].open { "▾" } else { "▸" }, ui.Sizing.Fixed { pt: 10.0 }, ui.Sizing.Hug, dim)
+        let (colour, round) = dot_colour(s.rows[i].kind)
+        let lamp = path.starts_with("lights/")
+        let dot = v.style(ui.Style { bg: .Some(rgb(if lamp { 0xFFD84D } else { colour })), radius: if round || lamp { 4.5 } else { 2.0 } })
+        v.rect("dot", ui.Box { style: dot, w: ui.Sizing.Fixed { pt: 9.0 }, h: ui.Sizing.Fixed { pt: 9.0 } })
+        let top = !path.contains("/")
+        let label = if top && s.rows[i].kind != "text" && s.rows[i].kind != "number" { list_title(s.rows[i].title) } else { s.rows[i].title.clone() }
+        let room = width - indent - 40.0
+        let written = ink(mut v, if chosen { CHOSEN_INK } else { INK })
+        v.text_box("title", label, ui.Sizing.Fixed { pt: room.max(20.0) }, ui.Sizing.Hug, written)
+    }
+    let size = s.rows[i].size
+    let dragging = s.dragging == Dragging.Rows
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                let b: u32 = match button { .Left => 0u32, .Right => 1u32, .Middle => 2u32 }
+                if b == 0u32 && size > 0 && ev.x >= indent - 3.0 && ev.x < indent + 14.0 { .Send(Msg.Fold(path.clone())) }
+                else { .Send(Msg.RowDown(path.clone(), b, ev.mods.shift, ev.mods.cmd || ev.mods.ctrl, clicks, ev.rect.x + ev.x, ev.rect.y + ev.y)) }
+            }
+            .Move => if dragging { .Send(Msg.RowMove(ev.rect.y + ev.y)) } else { .Pass }
+            .Up { button } => .Send(Msg.RowUp(ev.rect.y + ev.y))
+            _ => .Pass
+        }
+    })
+}
+
+/// The number of the slot of a picture of a texture: where it is shown and which texture.
+pub fn picture_slot(place: u32, layer: u64) -> u32 { place * 100000u32 + layer.to_u32() }
+
+fn layer_of(s: App, label: str) -> u64 {
+    for t in s.textures { if t.name == label { return t.layer } }
+    0
+}
+
+fn item_line(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
+    if i >= s.items.len() { return }
+    let path = s.items[i].path.clone()
+    let label = s.items[i].label.clone()
+    let height = s.row_height(0u32)
+    let shown = s.file == path && !(s.tab == Tab.Graphs && s.boards.len() > 0 && s.boards[0].piece != 0)
+    let msg = match s.tab {
+        .Textures => Msg.Texture(layer_of(s, label))
+        .Sounds => Msg.Sound(path.clone())
+        _ => Msg.OpenFile(path.clone())
+    }
+    let parts = path.split("#")
+    let inner = s.tab == Tab.Graphs && parts.len() == 2
+    let shown = shown || inner && s.graph_shown() && path == "${s.file}#${s.boards[0].piece}"
+    if inner {
+        if krew.data.index_of(parts[1].clone()) is .Some(k) { msg = Msg.OpenScript(parts[0].clone(), k) }
+    }
+    let style = v.style(ui.Style { bg: .Some(rgb(if shown { CHOSEN } else { PANEL })), hover_bg: .Some(rgb(if shown { CHOSEN } else { HOVER })), clip_children: true })
+    v.row_ix(i, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, gap: 8.0, align: ui.Align.Center }) { mut v =>
+        v.spacer("indent", ui.Sizing.Fixed { pt: if inner { 16.0 } else { 1.0 } }, ui.Sizing.Fixed { pt: 1.0 })
+        if s.tab == Tab.Textures {
+            if s.menu == Menu.Closed { v.surface("picture", picture_slot(1u32, layer_of(s, label)), ui.Sizing.Fixed { pt: 32.0 }, ui.Sizing.Fixed { pt: 32.0 }) }
+            else { v.spacer("no-picture", ui.Sizing.Fixed { pt: 32.0 }, ui.Sizing.Fixed { pt: 32.0 }) }
+        }
+        if s.tab == Tab.Sounds { text(mut v, "note", "♪", DIM) }
+        let written = ink(mut v, if shown { CHOSEN_INK } else { INK })
+        let room = width - if s.tab == Tab.Textures { 60.0 } else if s.tab == Tab.Models { 76.0 } else { 36.0 }
+        v.text_box("label", label, ui.Sizing.Fixed { pt: room }, ui.Sizing.Hug, written)
+        if s.tab == Tab.Models {
+            v.text_box("place", "wstaw", ui.Sizing.Fixed { pt: 40.0 }, ui.Sizing.Hug, ink(mut v, AMBER))
+        }
+    }
+    let models = s.tab == Tab.Models
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                if models && (clicks == 2u32 || ev.x > width - 50.0) { .Send(Msg.PlaceModel(path.clone())) } else { .Send(msg.clone()) }
+            }
+            _ => .Pass
+        }
+    })
+}

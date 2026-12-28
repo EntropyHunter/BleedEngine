@@ -1,0 +1,182 @@
+namespace krew.graph
+
+// How a value is laid out in lines: short ones in one line, long lists and calls one element under another.
+
+@derive(Copy, Eq)
+enum Shape {
+    /// `text` as it is.
+    Plain
+    /// `text`, then `parts` with commas, then `close`.
+    Group
+    /// `parts` one after another, with `text` between them; `?` stands for `a ? b : c`.
+    Row
+}
+
+/// A value of the script before it is cut into lines.
+struct Laid {
+    shape: Shape,
+    text: str,
+    parts: Vec<Laid>,
+    /// Comments above the parts of a group.
+    notes: Vec<str>,
+    close: str,
+    /// How strongly the last sign binds; a weaker value needs a bracket.
+    strength: u64,
+    /// Length in one line.
+    size: u64,
+    /// Has comments inside, so one line is not enough.
+    tall: bool
+}
+
+/// The strength of names, numbers and everything in brackets.
+const WHOLE: u64 = 16
+const WIDTH: u64 = 120
+
+fn plain(text: str, strength: u64) -> Laid {
+    Laid { shape: Shape.Plain, text: text.clone(), parts: [], notes: [], close: "", strength, size: text.len(), tall: false }
+}
+
+fn group(open: str, move parts: Vec<Laid>, move notes: Vec<str>, close: str) -> Laid {
+    let size = open.len() + close.len() + 2
+    let tall = false
+    for p in parts { size += p.size + 2; if p.tall { tall = true } }
+    for n in notes { if n.len() > 0 { tall = true } }
+    Laid { shape: Shape.Group, text: open.clone(), parts: move parts, notes: move notes, close: close.clone(), strength: WHOLE, size, tall }
+}
+
+fn row(move parts: Vec<Laid>, between: str, strength: u64) -> Laid {
+    let size: u64 = 0
+    let tall = false
+    for p in parts { size += p.size + between.len(); if p.tall { tall = true } }
+    Laid { shape: Shape.Row, text: between.clone(), parts: move parts, notes: [], close: "", strength, size, tall }
+}
+
+fn bracket(move v: Laid) -> Laid { row([plain("(", WHOLE), move v, plain(")", WHOLE)], "", WHOLE) }
+
+/// The value ready to stand next to a sign of this strength.
+fn at_least(move v: Laid, strength: u64) -> Laid { if v.strength < strength { bracket(move v) } else { move v } }
+
+fn put(mut out: Vec<u8>, s: str) { for x in std.bytes.of_str(s) { out.push(x) } }
+
+fn new_line(mut out: Vec<u8>, indent: u64) { out.push('\n'); for _ in 0..indent { out.push(' ') } }
+
+fn column(out: Vec<u8>) -> u64 { out.len() - line_start(out, out.len()) }
+
+/// Writes the value at the end of `out`; lines that follow start at `indent`.
+fn Laid.pour(v: Laid, mut out: Vec<u8>, indent: u64) {
+    match v.shape {
+        .Plain => put(mut out, v.text)
+        .Row => v.pour_row(mut out, indent)
+        .Group => v.pour_group(mut out, indent)
+    }
+}
+
+fn Laid.pour_row(v: Laid, mut out: Vec<u8>, indent: u64) {
+    if v.text == "?" { return v.pour_choice(mut out, indent) }
+    let is_chain = v.text == " and " || v.text == " or "
+    let cut = is_chain && !v.tall && column(out) + v.size > WIDTH
+    for i in 0..v.parts.len() {
+        if i > 0 {
+            if cut { new_line(mut out, indent + 4); put(mut out, v.text[1..v.text.len()]) } else { put(mut out, v.text) }
+        }
+        v.parts[i].pour(mut out, if cut { indent + 4 } else { indent })
+    }
+}
+
+fn Laid.pour_choice(v: Laid, mut out: Vec<u8>, indent: u64) {
+    let cut = column(out) + v.size > WIDTH && !v.parts[1].tall && !v.parts[2].tall
+    let deeper = if cut { indent + 4 } else { indent }
+    v.parts[0].pour(mut out, indent)
+    if cut { new_line(mut out, deeper) } else { out.push(' ') }
+    put(mut out, "? ")
+    v.parts[1].pour(mut out, deeper)
+    if cut { new_line(mut out, deeper) } else { out.push(' ') }
+    put(mut out, ": ")
+    v.parts[2].pour(mut out, deeper)
+}
+
+fn Laid.pour_group(v: Laid, mut out: Vec<u8>, indent: u64) {
+    put(mut out, v.text)
+    let count = v.parts.len()
+    if count == 0 { return put(mut out, v.close) }
+    let pad = v.close == "}"
+    if !v.tall && column(out) + v.size <= WIDTH || v.hugs(column(out)) {
+        if pad { out.push(' ') }
+        for i in 0..count {
+            if i > 0 { put(mut out, ", ") }
+            v.parts[i].pour(mut out, indent)
+        }
+        if pad { out.push(' ') }
+        return put(mut out, v.close)
+    }
+    if v.is_small_change() { return v.pour_dense(mut out, indent) }
+    for i in 0..count {
+        if v.notes.len() > i { pour_note(mut out, v.notes[i], indent + 4) }
+        new_line(mut out, indent + 4)
+        v.parts[i].pour(mut out, indent + 4)
+        if i + 1 < count || v.close != ")" { out.push(',') }
+    }
+    new_line(mut out, indent)
+    put(mut out, v.close)
+}
+
+/// `f(a, { … })`: only the last part is long, so its bracket stays in the line of the call.
+fn Laid.hugs(v: Laid, at: u64) -> bool {
+    for n in v.notes { if n.len() > 0 { return false } }
+    if v.close != ")" { return false }
+    let last = v.parts.len() - 1
+    if v.parts[last].shape != Shape.Group { return false }
+    let before = at
+    for i in 0..last { if v.parts[i].tall { return false }; before += v.parts[i].size + 2 }
+    before + v.parts[last].text.len() < WIDTH
+}
+
+/// A list of numbers and short names goes many in a line.
+fn Laid.is_small_change(v: Laid) -> bool {
+    if v.tall || v.close != "]" { return false }
+    for p in v.parts { if p.shape != Shape.Plain || p.size > 14 { return false } }
+    true
+}
+
+fn Laid.pour_dense(v: Laid, mut out: Vec<u8>, indent: u64) {
+    new_line(mut out, indent + 4)
+    for i in 0..v.parts.len() {
+        if column(out) + v.parts[i].size + 2 > WIDTH { new_line(mut out, indent + 4) }
+        put(mut out, v.parts[i].text)
+        out.push(',')
+        if i + 1 < v.parts.len() && column(out) + v.parts[i + 1].size + 2 <= WIDTH { out.push(' ') }
+    }
+    new_line(mut out, indent)
+    put(mut out, v.close)
+}
+
+/// Lines of a comment, each under `//`; the third dash of `///` was kept in the text.
+fn pour_note(mut out: Vec<u8>, note: str, indent: u64) {
+    if note.len() == 0 { return }
+    for line in note.split("\n") {
+        new_line(mut out, indent)
+        put(mut out, "//")
+        if line.len() > 0 && !line.starts_with("/") { out.push(' ') }
+        put(mut out, line)
+    }
+}
+
+/// A `{` or a function that no bracket covers; the head of `if` and the like must not have one.
+fn has_bare_brace(text: str) -> bool {
+    let t = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '"' { i = krew.vm.skip_string(t, i); continue }
+        if c == '(' || c == '[' { i = krew.vm.skip_balanced(t, i); continue }
+        if c == '{' || (c == 0xC6 && krew.vm.peek_at(t, i + 1) == 0x92) { return true }
+        i += 1
+    }
+    false
+}
+
+fn Laid.one_line(v: Laid) -> str {
+    let out: Vec<u8> = []
+    v.pour(mut out, 0)
+    std.text.from_utf8_lossy(out)
+}

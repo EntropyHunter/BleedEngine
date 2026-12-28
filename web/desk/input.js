@@ -1,0 +1,85 @@
+/* Mouse, wheel and keys of the page, given to the window as events of `ui`. */
+import { EV } from '../ui/abi.js';
+
+const KEY_UP = 18;
+/** Keys that are not letters, in the codes of the window. */
+const KEYS = {
+  Tab: 9, Enter: 13, Escape: 27, Backspace: 127, ' ': 32, ArrowUp: 63232, ArrowDown: 63233, ArrowLeft: 63234,
+  ArrowRight: 63235, F1: 63236, F2: 63237, F5: 63240, Insert: 63271, Delete: 63272, Home: 63273, End: 63275,
+  PageUp: 63276, PageDown: 63277,
+};
+/** Buttons of the browser (left, middle, right) as the window counts them. */
+const BUTTONS = [0, 2, 1];
+
+const held = (e) => (e.ctrlKey || e.metaKey ? 1 : 0) | (e.shiftKey ? 2 : 0) | (e.altKey ? 4 : 0);
+const isInput = (node) => node instanceof HTMLInputElement;
+
+function keyCode(e) {
+  if (e.key in KEYS) return KEYS[e.key];
+  // By the place of the key, so that shortcuts work with any layout of letters.
+  if (/^Key[A-Z]$/.test(e.code) && (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1 || e.key.codePointAt(0) > 127)) {
+    return e.code.codePointAt(3) + 32;
+  }
+  if (e.key.length !== 1) return 0;
+  return e.ctrlKey || e.metaKey ? e.key.toLowerCase().codePointAt(0) : e.key.codePointAt(0);
+}
+
+/** `send(kind, mods, a, b)` passes an event on. */
+export function listen(surface, send) {
+  const point = (e) => [Math.round(e.clientX * 16), Math.round(e.clientY * 16)];
+  let button = -1;
+
+  surface.addEventListener('contextmenu', (e) => e.preventDefault());
+  surface.addEventListener('pointerdown', (e) => {
+    if (button >= 0 || e.button > 2) return;
+    if (!isInput(e.target)) {
+      e.preventDefault();
+      surface.setPointerCapture(e.pointerId);
+    }
+    button = e.button;
+    send(EV.down, held(e) | (BUTTONS[button] << 16), ...point(e));
+    if (isInput(e.target)) {
+      button = -1;
+      send(EV.blur, 0, 0, 0);
+    }
+  });
+  surface.addEventListener('pointermove', (e) => {
+    if (isInput(e.target) && button < 0) return;
+    send(EV.move, held(e) | (button > 0 ? BUTTONS[button] << 16 : 0), ...point(e));
+  });
+  surface.addEventListener('pointerup', (e) => {
+    if (e.button !== button) return;
+    send(EV.up, held(e) | (BUTTONS[button] << 16), ...point(e));
+    button = -1;
+  });
+  surface.addEventListener('pointercancel', () => {
+    button = -1;
+    send(EV.blur, 0, 0, 0);
+  });
+  surface.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 24 : 1;
+    send(EV.move, held(e), ...point(e));
+    send(EV.scroll, held(e), Math.round(-e.deltaX * unit * 16), Math.round(-e.deltaY * unit * 16));
+  }, { passive: false });
+  surface.addEventListener('dragstart', (e) => e.preventDefault());
+
+  addEventListener('keydown', (e) => {
+    const command = e.ctrlKey || e.metaKey;
+    const always = e.key === 'F5' || (command && e.code === 'KeyS');
+    // A field keeps its keys, but the end of typing is for the window.
+    const ends = e.key === 'Enter' || e.key === 'Escape';
+    if (isInput(e.target) && !always && !ends) return;
+    if (ends && isInput(e.target)) surface.focus({ preventScroll: true });
+    const code = keyCode(e);
+    if (!code) return;
+    e.preventDefault();
+    e.stopPropagation();
+    send(EV.key, held(e), code, 0);
+  }, true);
+  addEventListener('keyup', (e) => {
+    const code = keyCode(e);
+    if (code && !isInput(e.target)) send(KEY_UP, held(e), code, 0);
+  }, true);
+  addEventListener('blur', () => send(EV.blur, 0, 0, 0));
+}

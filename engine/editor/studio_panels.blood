@@ -1,0 +1,175 @@
+namespace krew.editor
+
+// What the panels of an editor read: files and their states, rows of the tree and facts about the scene.
+
+/// One row of the tree of a file.
+pub struct TreeRow {
+    pub path: str,
+    pub title: str,
+    /// Shape, "group", "model", "point" or the kind of the value.
+    pub kind: str,
+    /// How many things or entries are inside.
+    pub size: u64,
+    pub depth: u64,
+    pub open: bool
+}
+
+/// Numbers about the built scene.
+pub struct Facts { pub triangles: u64, pub things: u64, pub lamps: u64, pub solids: u64, pub problems: u64 }
+
+/// True when the file is open.
+pub fn Studio.has(s: Studio, file: str) -> bool { s.number_of(file) is .Some(_) }
+
+/// A copy of the value at `path`; nothing when there is none. An empty path is the whole file.
+pub fn Studio.value_at(s: Studio, file: str, path: str) -> krew.data.Value {
+    let .Some(i) = s.number_of(file) else { return krew.data.nothing() }
+    if path.len() == 0 { return s.documents[i].value.clone() }
+    s.documents[i].value.find(path).unwrap_or(krew.data.nothing())
+}
+
+/// The file as it would be written to disk.
+pub fn Studio.text_of(s: Studio, file: str) -> str {
+    let .Some(i) = s.number_of(file) else { return "" }
+    s.documents[i].value.write()
+}
+
+/// Grows with every change of the file.
+pub fn Studio.version_of(s: Studio, file: str) -> u64 {
+    let .Some(i) = s.number_of(file) else { return 0 }
+    s.documents[i].version
+}
+
+/// True when the file differs from what was saved.
+pub fn Studio.is_changed(s: Studio, file: str) -> bool {
+    let .Some(i) = s.number_of(file) else { return false }
+    s.documents[i].is_changed()
+}
+
+/// All open files that differ from what was saved.
+pub fn Studio.changed_files(s: Studio) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.names.len() { if s.documents[i].is_changed() { out.push(s.names[i].clone()) } }
+    out
+}
+
+/// Remembers that the file was saved as it is now.
+pub fn Studio.saved(mut s: Studio, file: str) {
+    if s.number_of(file) is .Some(i) { s.documents[i].mark_saved() }
+}
+
+/// The name of the change that would be taken back, "" when there is none.
+pub fn Studio.undo_title(s: Studio, file: str) -> str {
+    let .Some(i) = s.number_of(file) else { return "" }
+    s.documents[i].undo_title()
+}
+
+/// The name of the change that would be done again, "" when there is none.
+pub fn Studio.redo_title(s: Studio, file: str) -> str {
+    let .Some(i) = s.number_of(file) else { return "" }
+    s.documents[i].redo_title()
+}
+
+/// The rows of the tree that are seen when the things under `open` are opened.
+pub fn Studio.tree_rows(s: Studio, file: str, open: [str]) -> Vec<TreeRow> {
+    let out: Vec<TreeRow> = []
+    if s.number_of(file) is .Some(i) { rows_of(s.documents[i].value, "", 0, open, mut out) }
+    out
+}
+
+fn is_listed(open: [str], path: str) -> bool {
+    for i in 0..open.len() { if open[i] == path { return true } }
+    false
+}
+
+fn rows_of(node: krew.data.Value, path: str, depth: u64, open: [str], mut out: Vec<TreeRow>) {
+    // Inside a group only its parts are of interest.
+    if node.kind == krew.data.Kind.Record && path.len() > 0 && node.has("parts") {
+        if node.find("parts") is .Some(parts) { list_rows(parts, krew.data.join(path, "parts"), depth, open, mut out) }
+        return
+    }
+    list_rows(node, path, depth, open, mut out)
+}
+
+fn list_rows(node: krew.data.Value, path: str, depth: u64, open: [str], mut out: Vec<TreeRow>) {
+    for i in 0..node.items.len() {
+        let name = if node.kind == krew.data.Kind.Record { node.names[i].clone() } else { "$i" }
+        let own = krew.data.join(path, name)
+        let row = row_of(own.clone(), name, node.items[i])
+        row.depth = depth
+        row.open = row.size > 0 && is_listed(open, own)
+        let inside = row.open
+        out.push(move row)
+        if inside { rows_of(node.items[i], own, depth + 1, open, mut out) }
+    }
+}
+
+fn row_of(move path: str, name: str, v: krew.data.Value) -> TreeRow {
+    let is_thing = v.kind == krew.data.Kind.Record && (place_of(v) is .Some(_))
+    let title = if is_thing { title_of(v) } else { name.clone() }
+    if is_thing && title == "obiekt" { title = name.clone() }
+    let kind = match v.kind {
+        .Record => if is_thing { kind_of(v) } else { "record" }
+        .List => "list"
+        .Text => "text"
+        .Number => "number"
+        .Truth => "truth"
+        .Nothing => "nothing"
+    }
+    let size = if v.has("parts") { v.find("parts").unwrap_or(krew.data.nothing()).size() } else if is_thing { 0 } else { v.size() }
+    TreeRow { path: move path, title: move title, kind: move kind, size, depth: 0, open: false }
+}
+
+/// Things and texts whose title or value holds `words`, at most 300.
+pub fn Studio.found_rows(s: Studio, file: str, words: str) -> Vec<TreeRow> {
+    let out: Vec<TreeRow> = []
+    if s.number_of(file) is .Some(i) { find_rows(s.documents[i].value, "", words.lower(), mut out) }
+    out
+}
+
+fn find_rows(v: krew.data.Value, path: str, words: str, mut out: Vec<TreeRow>) {
+    for i in 0..v.items.len() {
+        if out.len() >= MOST_FOUND { return }
+        let name = if v.kind == krew.data.Kind.Record { v.names[i].clone() } else { "$i" }
+        let own = krew.data.join(path, name)
+        let is_text = v.items[i].kind == krew.data.Kind.Text && v.items[i].s.lower().contains(words)
+        let is_thing = v.items[i].kind == krew.data.Kind.Record && place_of(v.items[i]) is .Some(_)
+        // Fields of a thing that say its title would only repeat it.
+        if is_thing && (title_of(v.items[i]).lower().contains(words) || name.lower().contains(words)) { out.push(row_of(own.clone(), name.clone(), v.items[i])) }
+        else if is_text && !(name == "name" || name == "texture") { out.push(row_of(own.clone(), name.clone(), v.items[i])) }
+        find_rows(v.items[i], own, words, mut out)
+    }
+}
+
+/// True while the view changes by itself: flying, a changed file or light that is being counted.
+pub fn Studio.is_busy(s: Studio) -> bool {
+    if s.scene.len() == 0 { return false }
+    s.flight[0] != 0.0 || s.flight[1] != 0.0 || s.flight[2] != 0.0 || s.relight is .Some(_) || (s.light_in >= 0.0 && s.drag is .None)
+        || (s.scene_version != s.current_version() && s.drag is .None)
+}
+
+/// Turns the camera to the chosen things, or to the whole scene when nothing is chosen.
+pub fn Studio.look_at_chosen(mut s: Studio) {
+    let b = s.chosen_bounds()
+    s.viewer.show(if b.is_nothing() { s.solid.bounds } else { b })
+}
+
+/// Sets the size of the picture of the view in pixels.
+pub fn Studio.resize_view(mut s: Studio, width: u32, height: u32) needs { krew.gl.Gl } {
+    s.renderer.resize(if width > 0 { width } else { 1 }, if height > 0 { height } else { 1 })
+}
+
+/// Makes the stack of textures; the pictures wait on the page under the same numbers.
+pub fn Studio.use_textures(mut s: Studio, names: Vec<str>, move density: Vec<u8>, side: u32) needs { krew.gl.Gl } {
+    s.renderer.make_textures(names.len().to_u32(), side)
+    for i in 0..names.len() { s.renderer.set_texture(i.to_u32(), i.to_u32()) }
+    s.renderer.textures_ready()
+    s.set_textures(names, move density)
+}
+
+/// Numbers about the scene for a status line.
+pub fn Studio.facts(s: Studio) -> Facts {
+    Facts {
+        triangles: (s.solid.count / 3).to_u64(), things: s.built.pieces.len(), lamps: s.built.lamps.len(),
+        solids: s.built.mesh.solids.len(), problems: s.built.problems.len()
+    }
+}

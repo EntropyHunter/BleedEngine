@@ -1,0 +1,376 @@
+namespace krew.people
+
+// Arms that do not go through the trunk. The trunk is an ellipse at every height (the same sizes as the solids of a
+// body). A hand stays where it has to be and the elbow swings around the line from shoulder to hand, as people do;
+// only when the hand itself falls into the belly the whole arm moves away from the body.
+
+/// What the arms need to know about the body they hang on.
+@derive(Copy)
+pub struct Frame {
+    female: bool
+    /// 1 is an ordinary build.
+    girth: f64 = 1.0
+    /// Length of a skirt below the hips, 0 without one.
+    skirt: f64 = 0.0
+}
+
+/// What has to be remembered about the elbows from one frame to the next.
+@derive(Copy)
+pub struct Elbows {
+    /// How far each arm has moved away from the body.
+    spread: [f64; 2]
+    /// Where each elbow pointed, when it is known.
+    point: [[f64; 3]; 2]
+    known: [bool; 2]
+}
+
+/// How far from the middle of the trunk the shoulder of an arm is (0 left, 1 right).
+pub fn Frame.shoulder(f: Frame, arm: u64) -> f64 {
+    let side = if arm == 1 { -1.0 } else { 1.0 }
+    side * (if f.female { 0.2 } else { 0.245 }) * f.girth
+}
+
+/// Half widths (to the side and to the front) of the trunk at this height; `.None` above and below it.
+pub fn Frame.outline(f: Frame, height: f64) -> Option<[f64; 2]> {
+    let hips = (if f.female { 0.19 } else { 0.21 }) * f.girth
+    let shoulders = (if f.female { 0.19 } else { 0.235 }) * f.girth
+    if height > 0.53 || height < -larger(f.skirt, 0.02) { return .None }
+    if height < 0.0 {
+        let below = if f.skirt != 0.0 { -height / f.skirt } else { 0.0 }
+        return .Some([hips * mix(0.99, 1.22, below), hips * mix(0.75, 1.0, below)])
+    }
+    let sections: [[f64; 3]; 4] = [
+        [0.0, hips * 0.98, hips * 0.74],
+        [0.16, hips * (if f.female { 0.88 } else { 0.98 }), hips * 0.72],
+        [0.4, shoulders, hips * 0.74],
+        [0.53, shoulders * 0.92, hips * 0.56],
+    ]
+    let k: u64 = 0
+    while k < 2 && height > sections[k + 1][0] { k += 1 }
+    let part = (height - sections[k][0]) / (sections[k + 1][0] - sections[k][0])
+    .Some([mix(sections[k][1], sections[k + 1][1], part), mix(sections[k][2], sections[k + 1][2], part)])
+}
+
+/// How deep a point sits in the trunk; negative when it is outside.
+pub fn Frame.depth(f: Frame, x: f64, y: f64, z: f64, margin: f64) -> f64 {
+    match f.outline(y) {
+        .Some(o) => (1.0 - std.f64.hypot(x / (o[0] + margin), z / (o[1] + margin))) * (smaller(o[0], o[1]) + margin)
+        .None => -1.0
+    }
+}
+
+/// How far in front of the axis of the body the trunk ends, this far from the middle and at this height.
+pub fn Frame.front(f: Frame, from_middle: f64, height: f64) -> f64 {
+    match f.outline(height) {
+        .Some(o) => {
+            let q = from_middle / o[0]
+            o[1] * larger(0.05, 1.0 - q * q).sqrt()
+        }
+        .None => 0.1
+    }
+}
+
+/// Where the hand of a folded arm is.
+pub fn Frame.folded_hand(f: Frame, arm: u64) -> [f64; 3] {
+    let side = if arm == 1 { -1.0 } else { 1.0 }
+    [-side * larger(0.02, 0.1 - (f.girth - 1.0).abs() * 0.3), if arm == 1 { 0.33 } else { 0.27 }, f.front(0.0, 0.3) + (if arm == 1 { 0.115 } else { 0.062 })]
+}
+
+/// Elbow and hand of an arm, counted from the shoulder.
+pub struct Reach { elbow: [f64; 3], hand: [f64; 3] }
+
+fn bone(forward: f64, side: f64, length: f64) -> [f64; 3] {
+    [std.f64.cos(forward) * std.f64.sin(side) * length, -std.f64.cos(forward) * std.f64.cos(side) * length, -std.f64.sin(forward) * length]
+}
+
+/// Where elbow and hand are at these angles [shoulder, elbow, to the side].
+pub fn arm_points(angles: [f64; 3]) -> Reach {
+    let elbow = bone(angles[0], angles[2], 0.29)
+    let fore = bone(angles[0] + angles[1], angles[2], 0.31)
+    Reach { elbow, hand: [elbow[0] + fore[0], elbow[1] + fore[1], elbow[2] + fore[2]] }
+}
+
+/// The same with the elbow turned around the line from shoulder to hand.
+pub fn arm_points_turned(angles: [f64; 3], axis: [f64; 3], turn: f64) -> Reach {
+    let p = arm_points(angles)
+    if turn == 0.0 || turn != turn { return p }
+    let c = std.f64.cos(turn)
+    let s = std.f64.sin(turn)
+    let e = p.elbow
+    let along = (axis[0] * e[0] + axis[1] * e[1] + axis[2] * e[2]) * (1.0 - c)
+    Reach {
+        elbow: [
+            e[0] * c + (axis[1] * e[2] - axis[2] * e[1]) * s + axis[0] * along,
+            e[1] * c + (axis[2] * e[0] - axis[0] * e[2]) * s + axis[1] * along,
+            e[2] * c + (axis[0] * e[1] - axis[1] * e[0]) * s + axis[2] * along,
+        ],
+        hand: p.hand,
+    }
+}
+
+/// How deep an arm goes into the body: only the hand, or the whole of both bones.
+pub fn Frame.arm_depth(f: Frame, shoulder: f64, p: Reach, hand_only: bool) -> f64 {
+    let thickness = 0.045 * f.girth.sqrt()
+    let e = p.elbow
+    let h = p.hand
+    let zero: [f64; 3] = [0.0, 0.0, 0.0]
+    if hand_only { return f.point_depth(shoulder, e, h, 1.0, 0.035) }
+    let worst = f.point_depth(shoulder, zero, e, 0.6, thickness * 0.8)
+    worst = larger(worst, f.point_depth(shoulder, zero, e, 0.8, thickness * 0.85))
+    worst = larger(worst, f.point_depth(shoulder, e, h, 0.0, thickness))
+    worst = larger(worst, f.point_depth(shoulder, e, h, 0.35, thickness))
+    larger(worst, f.point_depth(shoulder, e, h, 0.65, thickness * 0.7))
+}
+
+fn Frame.point_depth(f: Frame, shoulder: f64, from: [f64; 3], to: [f64; 3], at: f64, margin: f64) -> f64 {
+    f.depth(shoulder + mix(from[0], to[0], at), 0.47 + mix(from[1], to[1], at), mix(from[2], to[2], at), margin)
+}
+
+/// The part of a vector across a direction, of length 1; `.None` when nothing is left of it.
+pub fn across(v: [f64; 3], direction: [f64; 3]) -> Option<[f64; 3]> {
+    let along = dot(v, direction)
+    let x = v[0] - direction[0] * along
+    let y = v[1] - direction[1] * along
+    let z = v[2] - direction[2] * along
+    let n = length3(x, y, z)
+    if n > 0.0015 { .Some([x / n, y / n, z / n]) } else { .None }
+}
+
+/// The line from shoulder to hand: elbow, hand, direction of the hand and to which side of it the elbow sticks out.
+struct Axis { elbow: [f64; 3], hand: [f64; 3], to_hand: [f64; 3], out: Option<[f64; 3]> }
+
+fn arm_axis(angles: [f64; 3]) -> Axis {
+    let p = arm_points(angles)
+    let n = length3(p.hand[0], p.hand[1], p.hand[2])
+    let d = if n == 0.0 || n != n { 1.0 } else { n }
+    let to_hand: [f64; 3] = [p.hand[0] / d, p.hand[1] / d, p.hand[2] / d]
+    Axis { elbow: p.elbow, hand: p.hand, to_hand, out: across(p.elbow, to_hand) }
+}
+
+/// An arm whose hand has to stay: looks for a place beside the body for the elbow on its circle.
+fn Frame.elbow_of_fixed_hand(f: Frame, shoulder: f64, side: f64, axis: Axis) -> [f64; 3] {
+    let up = clamp((axis.to_hand[1] - 0.55) * 2.4, 0.0, 1.0)
+    let down_want: [f64; 3] = [side * (0.6 + 1.6 * up), -1.0, -0.3 + 0.5 * up]
+    let down: [f64; 3] = match across(down_want, axis.to_hand) {
+        .Some(v) => v
+        .None => match axis.out {
+            .Some(v) => v
+            .None => [side, 0.0, 0.0]
+        }
+    }
+    let sideways = cross(axis.to_hand, down)
+    let middle = dot(axis.elbow, axis.to_hand)
+    let radius = larger(0.0, 0.0841 - middle * middle).sqrt()
+    let best: f64 = 1000000000.0
+    let best_turn: f64 = 0.0
+    if radius > 0.01 {
+        let trial: u64 = 0
+        while trial <= 32 && trial.to_f64() * 0.024 < best {
+            let ways: u64 = if trial == 0 { 1 } else { 2 }
+            for way in 0..ways {
+                let turn = (if way == 0 { 1.0 } else { -1.0 }) * trial.to_f64() * 0.08
+                let d = circle_direction(down, sideways, turn)
+                let elbow: [f64; 3] = [
+                    axis.to_hand[0] * middle + d[0] * radius,
+                    axis.to_hand[1] * middle + d[1] * radius,
+                    axis.to_hand[2] * middle + d[2] * radius,
+                ]
+                let score =
+                    larger(0.0, f.arm_depth(shoulder, Reach { elbow, hand: axis.hand }, false)) * 45.0 +
+                    turn.abs() * 0.3 +
+                    larger(0.0, elbow[1] + 0.02) * mix(5.0, 1.0, up) +
+                    larger(0.0, shoulder * side * 0.65 - side * (shoulder + elbow[0])) * 9.0
+                if score < best {
+                    best = score
+                    best_turn = turn
+                }
+            }
+            trial += 1
+        }
+    }
+    circle_direction(down, sideways, best_turn)
+}
+
+fn circle_direction(down: [f64; 3], sideways: [f64; 3], turn: f64) -> [f64; 3] {
+    let c = std.f64.cos(turn)
+    let s = std.f64.sin(turn)
+    [down[0] * c + sideways[0] * s, down[1] * c + sideways[1] * s, down[2] * c + sideways[2] * s]
+}
+
+struct Elbow { axis: Axis, target: Option<[f64; 3]> }
+
+/// An arm with a free hand: swings the elbow and, when that does not help, moves the whole arm away from the body.
+fn Frame.elbow_of_free_arm(f: Frame, shoulder: f64, side: f64, mut angles: [f64; 3], mut memory: Elbows, arm: u64, rate: f64) -> Elbow {
+    let start = angles[2]
+    let spread: f64 = 0.0
+    let turn: f64 = 0.0
+    while spread < 1.0 && f.arm_depth(shoulder, arm_points(angles), true) > 0.0 {
+        spread += 0.03
+        angles[2] = start + side * spread
+    }
+    let to_hand = arm_axis(angles).to_hand
+    let one = arm_points_turned(angles, to_hand, 0.2)
+    let other = arm_points_turned(angles, to_hand, -0.2)
+    let way = if side * one.elbow[0] >= side * other.elbow[0] { 1.0 } else { -1.0 }
+    while turn < 1.35 && f.arm_depth(shoulder, arm_points_turned(angles, to_hand, way * turn), false) > 0.0 { turn += 0.04 }
+    if turn >= 1.35 {
+        turn = 0.0
+        while spread < 1.2 && f.arm_depth(shoulder, arm_points(angles), false) > 0.0 {
+            spread += 0.03
+            angles[2] = start + side * spread
+        }
+    }
+    memory.spread[arm] += (spread - memory.spread[arm]) * rate
+    angles[2] = start + side * memory.spread[arm]
+    let axis = arm_axis(angles)
+    // The side and the angle are counted for the line before smoothing; the elbow already aims along the new one.
+    let target = across(arm_points_turned(angles, axis.to_hand, way * turn).elbow, axis.to_hand)
+    Elbow { axis, target }
+}
+
+/// The elbow moves softly from where it was to where it should be, while the hand stays. Returns the turn around the
+/// line from shoulder to hand.
+fn Frame.guide_elbow(f: Frame, shoulder: f64, angles: [f64; 3], axis: Axis, goal: Option<[f64; 3]>, mut memory: Elbows, arm: u64, rate: f64) -> Mat {
+    let d = axis.to_hand
+    let target = goal
+    let turn = angle_from(axis, target)
+    if target is .Some(want) && memory.known[arm] {
+        let allowed = larger(0.0, f.arm_depth(shoulder, arm_points_turned(angles, d, turn), false)) + 0.008
+        let steps: [f64; 4] = [rate, 0.4, 0.7, 1.0]
+        for k in 0..4 {
+            let part = steps[k]
+            let old = memory.point[arm]
+            let between: [f64; 3] = [mix(old[0], want[0], part), mix(old[1], want[1], part), mix(old[2], want[2], part)]
+            let half: [f64; 3] = match across(between, d) {
+                .Some(v) => v
+                .None => want
+            }
+            let trial = angle_from(axis, .Some(half))
+            if part == 1.0 || f.arm_depth(shoulder, arm_points_turned(angles, d, trial), false) <= allowed {
+                target = .Some(half)
+                turn = trial
+                break
+            }
+        }
+    }
+    if target is .Some(point) {
+        memory.point[arm] = point
+        memory.known[arm] = true
+    }
+    let c = std.f64.cos(turn)
+    let s = std.f64.sin(turn)
+    let rest = 1.0 - c
+    let x = d[0]
+    let y = d[1]
+    let z = d[2]
+    Mat { m: [
+        rest * x * x + c, rest * x * y + s * z, rest * x * z - s * y, 0.0,
+        rest * x * y - s * z, rest * y * y + c, rest * y * z + s * x, 0.0,
+        rest * x * z + s * y, rest * y * z - s * x, rest * z * z + c, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+/// The turn that brings the elbow from where it sticks out now to the wanted direction.
+fn angle_from(axis: Axis, want: Option<[f64; 3]>) -> f64 {
+    match want {
+        .Some(to) => match axis.out {
+            .Some(now) => std.f64.atan2(dot(cross(now, to), axis.to_hand), dot(now, to))
+            .None => 0.0
+        }
+        .None => 0.0
+    }
+}
+
+/// Turns both elbows away from the body; `fixed[arm]`: the hand of this arm has to stay where it is. The angles may
+/// move to the side; returns the two turns for the upper arms.
+pub fn Frame.place_elbows(f: Frame, mut arms: [[f64; 3]; 2], fixed: [bool; 2], mut memory: Elbows, rate: f64) -> [Mat; 2] {
+    let turns: [Mat; 2] = [Mat.identity(); 2]
+    for arm in 0..2 {
+        let side = if arm == 1 { -1.0 } else { 1.0 }
+        let shoulder = f.shoulder(arm)
+        let angles = arms[arm]
+        if fixed[arm] {
+            let axis = arm_axis(angles)
+            let target = f.elbow_of_fixed_hand(shoulder, side, axis)
+            turns[arm] = f.guide_elbow(shoulder, angles, axis, .Some(target), mut memory, arm, rate)
+        } else {
+            let e = f.elbow_of_free_arm(shoulder, side, mut angles, mut memory, arm, rate)
+            turns[arm] = f.guide_elbow(shoulder, angles, e.axis, e.target, mut memory, arm, rate)
+        }
+        arms[arm] = angles
+    }
+    turns
+}
+
+/// Angles of an arm whose hand has to be at the given place, counted from the shoulder; too far: the arm is straight.
+pub fn angles_to_hand(to: [f64; 3]) -> [f64; 3] {
+    let upper = 0.29
+    let fore = 0.31
+    let upright = std.f64.hypot(to[0], to[1])
+    let far = std.f64.hypot(upright, to[2])
+    let reach = larger(0.12, smaller(upper + fore - 0.004, far))
+    let shoulder = std.f64.acos(smaller(1.0, (upper * upper + reach * reach - fore * fore) / (2.0 * upper * reach)))
+    let elbow = std.f64.acos(larger(-1.0, smaller(1.0, (upper * upper + fore * fore - reach * reach) / (2.0 * upper * fore))))
+    [std.f64.atan2(-to[2], upright) + shoulder, elbow - HALF_TURN, std.f64.atan2(to[0], -to[1])]
+}
+
+/// Leads a hand from where it is to a goal (in the frame of the trunk), `part` from 0 to 1, in an arc in front of the
+/// belly, never through it. `spread` is how far the arm has moved away from the body.
+pub fn Frame.lead_hand(f: Frame, arm: u64, angles: [f64; 3], spread: f64, goal: [f64; 3], part: f64) -> [f64; 3] {
+    let shoulder = f.shoulder(arm)
+    let side = if arm == 1 { -1.0 } else { 1.0 }
+    let now = arm_points([angles[0], angles[1], angles[2] + side * spread]).hand
+    let x = mix(now[0] + shoulder, goal[0], part)
+    let y = mix(now[1] + 0.47, goal[1], part)
+    let z = mix(now[2], goal[2], part) + std.f64.sin(HALF_TURN * part) * 0.07
+    let margin = 0.06 * 4.0 * part * (1.0 - part)
+    let away: f64 = 1.0
+    if f.outline(smaller(y, 0.52)) is .Some(o) && margin != 0.0 {
+        let near = std.f64.hypot(x / (o[0] + margin), z / (o[1] + margin))
+        if near < 1.0 { away = mix(1.0 / larger(near, 0.2), 1.0, clamp((y - 0.52) / 0.2, 0.0, 1.0)) }
+    }
+    angles_to_hand([x * away - shoulder, y - 0.47, z * away])
+}
+
+/// Angles of an arm that holds a point of a thing: `tool` is where the thing is, `point` is on it, `trunk` is the
+/// matrix of the trunk and `breath` lifts the shoulders a little.
+pub fn Frame.hold(f: Frame, arm: u64, tool: Mat, point: [f64; 3], trunk: Mat, breath: f64) -> [f64; 3] {
+    let t = trunk.m
+    let square = t[0] * t[0] + t[1] * t[1] + t[2] * t[2]
+    let from: [f64; 3] = [0.0; 3]
+    for j in 0..3 {
+        from[j] = tool.m[j] * point[0] + tool.m[4 + j] * point[1] + tool.m[8 + j] * point[2] + tool.m[12 + j] - t[12 + j]
+    }
+    let to: [f64; 3] = [0.0; 3]
+    for j in 0..3 { to[j] = (from[0] * t[j * 4] + from[1] * t[j * 4 + 1] + from[2] * t[j * 4 + 2]) / square }
+    to[0] -= f.shoulder(arm)
+    to[1] -= 0.47 + breath * 0.003
+    angles_to_hand(to)
+}
+
+test "a straight arm hangs down" {
+    let p = arm_points([0.0, 0.0, 0.0])
+    assert (p.hand[1] + 0.6).abs() < 1e-12
+    assert p.hand[0] == 0.0
+}
+
+test "angles lead the hand to the place" {
+    let want: [f64; 3] = [0.1, -0.3, 0.2]
+    let angles = angles_to_hand(want)
+    let got = arm_points(angles).hand
+    let far = length3(want[0], want[1], want[2])
+    let reached = length3(got[0], got[1], got[2])
+    assert (far - reached).abs() < 0.03
+}
+
+test "elbows stay out of the trunk" {
+    let f = Frame { female: false, girth: 1.3 }
+    let arms: [[f64; 3]; 2] = [[0.0, -0.1, 0.0], [0.0, -0.1, 0.0]]
+    let memory = Elbows { spread: [0.0; 2], point: [[0.0; 3]; 2], known: [false; 2] }
+    let turns = f.place_elbows(mut arms, [false, false], mut memory, 1.0)
+    assert arms[0][2] > 0.0
+    assert arms[1][2] < 0.0
+    assert turns[0].m[15] == 1.0
+    assert f.arm_depth(f.shoulder(0), arm_points(arms[0]), true) <= 0.0
+}

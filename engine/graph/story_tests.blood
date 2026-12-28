@@ -1,0 +1,102 @@
+namespace krew.graph
+
+const TALKS: str = r#"{
+  "envelope": {
+    "description": "Mum gives a letter.",
+    "steps": [
+      { "who": "Mama", "text": "Weź to." },
+      { "question": "Pójdziesz?", "answers": [{ "text": "Tak", "steps": [{ "give": "letter", "badge": "List" }, { "stage": 2 }] }, { "text": "Nie" }] },
+      { "narration": "Idę." }
+    ]
+  },
+  "door": { "variants": [{ "when": { "stage": "<1", "wasNot": ["metMum"] }, "steps": [{ "pause": 1 }] }, { "descriptions": ["Drzwi.", "Nadal drzwi.", [{ "sound": "knock", "volume": 0.5 }]] }] }
+}"#
+
+fn talk_board(title: str) -> (Board, Catalog) {
+    let c = Catalog.new()
+    let v = parsed(TALKS)
+    let k: u64 = 0
+    let all = talks_in(v)
+    for i in 0..all.len() { if all[i].title == title { k = i } }
+    (Board.open_talk("telegram.json", v, k, krew.data.record(), c) catch { _ => nothing_open() }, c)
+}
+
+fn parsed(s: str) -> krew.data.Value { match (try krew.data.parse(std.bytes.of_str(s))) { .Ok(v) => v, .Err(_) => krew.data.nothing() } }
+
+test "talks of a file come back the same from nodes" {
+    let v = parsed(TALKS)
+    let all = talks_in(v)
+    assert all.len() == 2
+    for t in all {
+        let was = v.find(t.path) ?? krew.data.nothing()
+        let (back, problems) = talk_of_graph(graph_of_talk(t, was), t.path)
+        assert problems.len() == 0
+        assert same_value(back, was)
+    }
+}
+
+test "a new line of a talk stands between two others" {
+    let (b, c) = talk_board("envelope")
+    let line = b.add(b.choices("line", 1, c)[0].node, 0.0, 0.0, c)
+    b.type_in(line, "step/who", "Tomek", c)
+    b.type_in(line, "step/text", "Dobrze, mamo.", c)
+    let first = titled(b, "line")
+    let _ = b.connect("n1", "next", line, "in", c)
+    assert first == "n1"
+    assert b.connect(line, "next", titled(b, "question"), "in", c) == ""
+    let _ = b.write()
+    assert b.problems.len() == 0
+    assert (b.data.find("envelope/steps/1/text") ?? krew.data.nothing()).s == "Dobrze, mamo."
+    assert (b.data.find("envelope/steps/2/question") ?? krew.data.nothing()).s == "Pójdziesz?"
+}
+
+test "answers added and taken away keep the ways of the others" {
+    let (b, c) = talk_board("envelope")
+    let q = titled(b, "question")
+    b.add_pin(q, c)
+    b.type_in(q, "step/answers/2/text", "Może", c)
+    b.remove_pin(q, 1, c)
+    let _ = b.write()
+    let answers = b.data.find("envelope/steps/1/answers") ?? krew.data.nothing()
+    assert answers.items.len() == 2
+    assert answers.items[1].text_or("text", "") == "Może"
+    assert (answers.find("0/steps/0/give") ?? krew.data.nothing()).s == "letter"
+}
+
+test "a condition typed as a line" {
+    let (b, c) = talk_board("door")
+    let v = titled(b, "choose by condition")
+    b.type_in(v, "step/variants/0/when", "stage >= 3 and has key and not was metMum and (money > 5 or scene yard)", c)
+    let _ = b.write()
+    let when = b.data.find("door/variants/0/when") ?? krew.data.nothing()
+    assert same_value(when, parsed(r#"{"stage":">=3","has":["key"],"wasNot":["metMum"],"any":[{"money":">5"},{"scene":"yard"}]}"#))
+    assert condition_text(when) == "stage >= 3 and has key and not was metMum and (money > 5 or scene yard)"
+    b.type_in(v, "step/variants/0/when", "stage 3", c)
+    let _ = b.write()
+    assert b.problems.len() == 1
+}
+
+test "a word where a number should be is shown as a problem" {
+    let (b, c) = talk_board("envelope")
+    let stage = titled(b, "stage of the story")
+    b.type_in(stage, "step/stage", "trzy", c)
+    let _ = b.write()
+    assert b.problems.len() == 1
+    assert (b.data.find("envelope/steps/1/answers/0/steps/1/stage") ?? krew.data.nothing()).x == 2.0
+    b.type_in(stage, "step/stage", "3", c)
+    let _ = b.write()
+    assert b.problems.len() == 0
+    assert (b.data.find("envelope/steps/1/answers/0/steps/1/stage") ?? krew.data.nothing()).x == 3.0
+}
+
+test "a new way comes before the one for everything else" {
+    let (b, c) = talk_board("door")
+    b.add_option(titled(b, "wait"), "when", c)
+    let _ = b.write()
+    assert b.data.find("door/variants/0/steps/0/when") is .Some(_)
+    let look = titled(b, "next each time")
+    b.add_pin(look, c)
+    let _ = b.write()
+    assert (b.data.find("door/variants/1/descriptions") ?? krew.data.nothing()).items.len() == 4
+    assert (b.data.find("door/variants/1/descriptions/0") ?? krew.data.nothing()).s == "Drzwi."
+}

@@ -1,0 +1,146 @@
+namespace krew.graph
+
+// The list of what can be put on a board: functions of the scripts, functions of the engine and the nodes of the language.
+
+/// One position of the list of new nodes.
+pub struct Choice {
+    pub title: str,
+    pub group: str,
+    pub note: str,
+    /// The node as it will be put: `kind`, fields and `in`.
+    pub node: krew.data.Value
+}
+
+/// Adds the functions of a script.
+pub fn Catalog.add_script(mut c: Catalog, file: str, s: Script) {
+    for k in 1..s.pieces.len() {
+        let p = s.pieces[k]
+        // Functions inside of functions are nobody else's business.
+        if p.title.len() == 0 || p.written == krew.vm.Written.Value || (p.parent != 0 && p.word != "") && s.pieces[p.parent].parent != 0 { continue }
+        if p.parent != 0 && s.pieces[p.parent].word != "" { continue }
+        if p.word == "prop" { continue }
+        c.add(Known { name: p.title.clone(), params: p.params.clone(), note: without_dash(p.note), is_task: p.word == "task", file: file.clone(), piece: k })
+    }
+}
+
+/// Forgets the functions of a script, before its new ones are added.
+pub fn Catalog.drop_script(mut c: Catalog, file: str) {
+    let old = c.all.clone()
+    c.all.clear()
+    c.by_name = Map.new()
+    for k in old { if k.file != file { c.add(k.clone()) } }
+}
+
+/// Adds what the engine itself can do; the descriptions come from comments in its code.
+pub fn Catalog.add_engine(mut c: Catalog, functions: Vec<(str, str)>) {
+    for f in functions {
+        let name = krew.vm.called(f.1)
+        let (params, note) = signature(f.1)
+        c.add(Known { name: "${f.0}.$name", params, note, is_task: false, file: "", piece: 0 })
+    }
+}
+
+/// `box(mesh, x0): A solid.` → ["mesh", "x0"], "A solid."
+fn signature(d: str) -> (Vec<str>, str) {
+    let from = krew.vm.called(d).len()
+    let b = std.bytes.of_str(d)
+    let to = from
+    while to < b.len() && b[to] != ')' { to += 1 }
+    let params: Vec<str> = []
+    let inside: str = if to > from + 1 { d[from + 1..to].clone() } else { "" }
+    if inside.len() > 0 { for p in inside.split(",") { params.push(p.trim().clone()) } }
+    let after = to + 1
+    while after < b.len() && (b[after] == ':' || b[after] == ' ') { after += 1 }
+    (params, if after < b.len() { d[after..b.len()].clone() } else { "" })
+}
+
+fn without_dash(note: str) -> str {
+    let out = ""
+    for line in note.split("\n") { let l = if line.starts_with("/ ") { line[2..line.len()].clone() } else { line.clone() }; out = if out.len() == 0 { l } else { "$out $l" } }
+    out
+}
+
+fn sheet(kind: str) -> krew.data.Value { krew.data.record().with("kind", krew.data.text(kind.clone())) }
+
+fn with_pins(pins: [(str, str)]) -> krew.data.Value {
+    let r = krew.data.record()
+    for p in pins { r = r.with(p.0, krew.data.text(p.1.clone())) }
+    r
+}
+
+fn choice(title: str, group: str, note: str, move node: krew.data.Value) -> Choice { Choice { title: title.clone(), group: group.clone(), note: note.clone(), node: move node } }
+
+/// Nodes of the language.
+fn plain_nodes() -> Vec<Choice> {
+    let flow = "Przebieg"
+    let values = "Wartości"
+    let names = "Zmienne"
+    let two_cases = krew.data.list([krew.data.record().with("values", krew.data.text("1")), krew.data.record().with("values", krew.data.text("else"))])
+    let out: Vec<Choice> = [
+        choice("if", flow, "Jedna z dwóch dróg, zależnie od warunku.", sheet("if").with("in", with_pins([("if", "true")]))),
+        choice("match", flow, "Jedna z wielu dróg, zależnie od wartości.", sheet("match").with("cases", two_cases).with("in", with_pins([("value", "0")]))),
+        choice("for each", flow, "To samo dla każdej rzeczy z listy.", sheet("each").with("name", krew.data.text("thing")).with("in", with_pins([("list", "[]")]))),
+        choice("count", flow, "Kilka razy, z licznikiem.", sheet("count").with("name", krew.data.text("i")).with("in", with_pins([("from", "0"), ("to", "10")]))),
+        choice("while", flow, "Powtarza, póki warunek jest prawdą.", sheet("while").with("in", with_pins([("while", "false")]))),
+        choice("repeat while", flow, "Robi raz, a potem powtarza, póki warunek jest prawdą.", sheet("repeat").with("in", with_pins([("while", "false")]))),
+        choice("wait", flow, "Zatrzymuje scenkę na tyle sekund.", sheet("wait").with("in", with_pins([("seconds", "1")]))),
+        choice("return", flow, "Kończy funkcję i oddaje wartość.", sheet("return")),
+        choice("break", flow, "Kończy pętlę.", sheet("break")),
+        choice("continue", flow, "Przechodzi do następnego obrotu pętli.", sheet("continue")),
+        choice("try", flow, "Gdy coś się nie uda, idzie drugą drogą.", sheet("try").with("error", krew.data.text("error"))),
+        choice("throw", flow, "Zgłasza błąd.", sheet("throw").with("in", with_pins([("value", "new Error(\"\")")]))),
+        choice("new variable", names, "Zapamiętuje wartość pod nową nazwą.", sheet("let").with("name", krew.data.text("value")).with("in", with_pins([("value", "0")]))),
+        choice("set", names, "Zmienia zapamiętaną wartość.", sheet("set").with("target", krew.data.text("value")).with("in", with_pins([("value", "0")]))),
+        choice("call", flow, "Wywołuje funkcję o wpisanej nazwie.", sheet("call").with("call", krew.data.text("console.log")).with("in", with_pins([("0", "\"\"")]))),
+        choice("choose", values, "Jedna z dwóch wartości.", sheet("choose").with("in", with_pins([("if", "true"), ("then", "1"), ("else", "0")]))),
+        choice("formula", values, "Całe działanie wpisane ręką.", sheet("formula").with("text", krew.data.text("0"))),
+        choice("list", values, "Lista wartości.", sheet("list").with("in", with_pins([("0", "0")]))),
+        choice("fields", values, "Rzecz z nazwanymi polami.", sheet("record").with("keys", krew.data.list([krew.data.text("x")])).with("in", with_pins([("0", "0")]))),
+        choice("field", values, "Pole rzeczy.", sheet("field").with("name", krew.data.text(".x")).with("in", with_pins([("of", "self")]))),
+        choice("[ ]", values, "Element listy albo pole o liczonej nazwie.", sheet("item").with("in", with_pins([("of", "list"), ("key", "0")]))),
+        choice("not", values, "Odwrotność.", sheet("op").with("op", krew.data.text("not")).with("in", with_pins([("b", "true")]))),
+        choice("script", flow, "Kilka wierszy skryptu wpisanych ręką.", sheet("text").with("text", krew.data.text("")))
+    ]
+    let signs = ["+", "-", "*", "/", "%", "**", "==", "!=", "<", ">", "<=", ">=", "and", "or", "??", "is"]
+    for s in signs { out.push(choice(s, "Działania", "", sheet("op").with("op", krew.data.text(s.clone())).with("in", with_pins([("a", "0"), ("b", "0")])))) }
+    out
+}
+
+/// A call of a known function, with a pin for every parameter that has no value of its own.
+fn call_of(k: Known) -> krew.data.Value {
+    let pins = krew.data.record()
+    for i in 0..k.params.len() {
+        if k.params[i].contains("=") || k.params[i].starts_with("..") { break }
+        pins = pins.with("$i", krew.data.text("none"))
+    }
+    sheet("call").with("call", krew.data.text(k.name.clone())).with("in", pins)
+}
+
+/// New nodes whose name or description has all the words, best first, at most `most` of them.
+pub fn Catalog.search(c: Catalog, words: str, most: u64) -> Vec<Choice> {
+    let wanted: Vec<str> = []
+    for w in words.lower().split(" ") { if w.len() > 0 { wanted.push(w.clone()) } }
+    let found: Vec<(u64, Choice)> = []
+    for x in plain_nodes() { if fits(x.title, x.note, wanted) is .Some(rank) { found.push((rank, x.clone())) } }
+    for k in c.all {
+        let .Some(rank) = fits(k.name, k.note, wanted) else { continue }
+        let group = if k.file.len() == 0 { "Silnik" } else { k.file.clone() }
+        found.push((rank + 1, choice(k.name, group, k.note, call_of(k))))
+    }
+    found.sort_by_key { f => f.0 }
+    let out: Vec<Choice> = []
+    for f in found { if out.len() == most { break }; out.push(f.1.clone()) }
+    out
+}
+
+/// Nothing when a word is missing; the smaller the better.
+fn fits(name: str, note: str, wanted: Vec<str>) -> Option<u64> {
+    let low = name.lower()
+    let more = note.lower()
+    let rank: u64 = 0
+    for w in wanted {
+        if low == w { continue }
+        if low.starts_with(w) || low.contains(".$w") { rank += 2 } else if low.contains(w) { rank += 4 } else if more.contains(w) { rank += 10 } else { return .None }
+    }
+    .Some(rank)
+}

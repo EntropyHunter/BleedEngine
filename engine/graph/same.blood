@@ -1,0 +1,118 @@
+namespace krew.graph
+
+// Do two texts mean the same? The text made from a graph is laid out anew, so what counts is how the language reads it.
+
+/// The meaning of a piece written down: every node of the tree with its parts, without places, comments and brackets.
+pub fn meaning(p: Piece) -> str fails { Wrong } {
+    let (text, _) = as_file(p)
+    let st = krew.vm.Strings.new()
+    let ast = read(std.bytes.of_str(text), mut st)?
+    let m = Meaning { ast, st, out: [] }
+    m.func(0)
+    std.text.from_utf8_lossy(m.out)
+}
+
+struct Meaning { ast: krew.vm.Ast, st: krew.vm.Strings, out: Vec<u8> }
+
+fn Meaning.put(mut m: Meaning, s: str) { put(mut m.out, s) }
+fn Meaning.word(mut m: Meaning, atom: u32) { m.put(word(m.st, atom)) }
+
+fn Meaning.list(mut m: Meaning, list: u32) {
+    m.put("(")
+    for i in 0..m.ast.count(list) { m.node(m.ast.item(list, i)); m.put(",") }
+    m.put(")")
+}
+
+/// Statements of a block; `let a, b` counts as two.
+fn Meaning.body(mut m: Meaning, n: u32) {
+    let x = m.ast.at(n)
+    m.put("{")
+    if x.k == krew.vm.Nk.Block { for i in 0..m.ast.count(x.a) { m.statement(m.ast.item(x.a, i)) } } else { m.statement(n) }
+    m.put("}")
+}
+
+fn Meaning.statement(mut m: Meaning, n: u32) {
+    if n == 0 { return }
+    let x = m.ast.at(n)
+    if x.k != krew.vm.Nk.Let { m.node(n); m.put(";"); return }
+    for i in 0..m.ast.count(x.a) { m.put("let "); m.node(m.ast.item(x.a, i)); m.put(";") }
+}
+
+fn Meaning.func(mut m: Meaning, id: u64) {
+    let f = m.ast.funcs[id]
+    let params = f.params.clone()
+    let body = f.body
+    let short = f.expr_body
+    let (name, arrow, is_task, is_generator) = (f.name, f.arrow, f.is_task, f.is_generator)
+    m.put("fn "); if name != 0 { m.word(name) }; m.put(" $arrow $is_task $is_generator $short (")
+    for q in params { m.node(q); m.put(",") }
+    m.put(")")
+    if short { m.node(body) } else { m.body(body) }
+}
+
+fn Meaning.class(mut m: Meaning, id: u64) {
+    let c = m.ast.classes[id]
+    let parent = c.parent
+    let ctor = c.ctor
+    let members = c.members.clone()
+    m.word(c.name)
+    m.node(parent)
+    if ctor > 0 { m.func(ctor.to_u64() - 1) }
+    for x in members {
+        m.put("${x.flag} ${x.is_static}")
+        if x.flag & krew.vm.PROP_COMPUTED != 0 { m.node(x.key) } else { m.word(x.key) }
+        m.func(x.func.to_u64())
+    }
+}
+
+fn Meaning.node(mut m: Meaning, n: u32) {
+    if n == 0 { m.put("_"); return }
+    let x = m.ast.at(n)
+    m.put("[${name_of(x.k)} ${x.flag} ${x.op} ")
+    match x.k {
+        .Num => m.put("${x.num}")
+        .Str => { let text = std.text.from_utf8_lossy(krew.vm.utf8_of_units(m.st.units(x.a))); m.put(text) }
+        .Ident => m.word(x.a)
+        .Template | .Array | .Object | .Seq | .PArray | .PObject | .Let => m.list(x.a)
+        .Prop => { m.key(x); m.node(x.b) }
+        .PProp => { m.key(x); m.node(x.b); m.node(x.c) }
+        .Member => { m.node(x.a); m.word(x.b) }
+        .SuperMember => m.word(x.b)
+        .SuperCall => m.list(x.b)
+        .Call | .New => { m.node(x.a); m.list(x.b) }
+        .Func | .FuncDecl => m.func(x.a.to_u64())
+        .Class | .ClassDecl => m.class(x.a.to_u64())
+        .If => { m.node(x.a); m.body(x.b); if x.c != 0 { m.body(x.c) } }
+        .While | .Repeat => { m.node(x.a); m.body(x.b) }
+        .ForIn => { m.node(x.a); m.node(x.b); m.body(x.c) }
+        .ForRange | .For => {
+            m.node(x.a)
+            m.node(x.b)
+            m.node(m.ast.item(x.c, 0))
+            m.body(m.ast.item(x.c, 1))
+        }
+        .Match => { m.node(x.a); m.list(x.b) }
+        .Case => { m.list(x.a); m.body(x.b) }
+        .Try => { m.body(x.a); m.node(x.b); if x.c != 0 { m.body(m.ast.item(m.ast.at(x.c).a, 0)) }; if x.d != 0 { m.body(x.d) } }
+        .Break | .Continue => m.word(x.a)
+        .Label => { m.word(x.a); m.node(x.b) }
+        .Block => m.body(n)
+        .Empty | .Undef | .Null | .True | .False => {}
+        _ => { m.node(x.a); m.node(x.b); m.node(x.c) }
+    }
+    m.put("]")
+}
+
+fn Meaning.key(mut m: Meaning, x: krew.vm.Node) { if x.flag & krew.vm.PROP_COMPUTED != 0 { m.node(x.a) } else if x.a != 0 { m.word(x.a) } }
+
+fn name_of(k: krew.vm.Nk) -> str { "$k" }
+
+/// All comments of a text, one under another in alphabetical order: moving one is fine, losing one is not.
+pub fn comments_in(text: str) -> str {
+    let src = std.bytes.of_str(text)
+    let lines: Vec<str> = [comment_text(src[c.from..c.to]) for c in comments_of(src)]
+    lines.sort_by_key { l => l.clone() }
+    let out: Vec<u8> = []
+    for l in lines { put(mut out, l); out.push('\n') }
+    std.text.from_utf8_lossy(out)
+}
