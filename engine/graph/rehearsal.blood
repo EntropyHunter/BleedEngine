@@ -1,0 +1,191 @@
+namespace krew.graph
+
+// A talk played on the board without the game: line after line, answer after answer. Nothing but the situation changes.
+
+@derive(Copy, Eq)
+pub enum Spoken { Line, Narration, Question, Answer, Deed, End }
+
+/// What was said or done, in order. `node` is lit on the board.
+pub struct Heard { pub kind: Spoken, pub who: str, pub text: str, pub node: str }
+
+pub struct Rehearsal {
+    graph: Graph,
+    pub situation: Situation,
+    pub heard: Vec<Heard>,
+    /// Wires the talk went through: "n3:next".
+    pub trail: Vec<str>,
+    /// The node that will be played next; empty when the talk is over.
+    pub at: str,
+    /// Steps whose way is being played; their `next` comes after it.
+    inside: Vec<str>,
+    /// How many times something that changes with every visit was seen.
+    visits: Map<str, u64>
+}
+
+/// So many steps without a line mean that the talk goes round and round.
+const ENDLESS: u64 = 500
+
+pub fn Rehearsal.new(g: Graph, situation: Situation) -> Rehearsal {
+    let r = Rehearsal { graph: g.clone(), situation: situation.clone(), heard: [], trail: [], at: "", inside: [], visits: Map.new() }
+    r.again()
+    r
+}
+
+/// From the beginning, with everything that has changed since: the next visit may sound different.
+pub fn Rehearsal.again(mut r: Rehearsal) {
+    r.heard.clear()
+    r.trail.clear()
+    r.inside.clear()
+    r.at = ""
+    for n in r.graph.nodes { if n.kind == "start" { let _ = r.follow(n.id, "next"); return } }
+}
+
+/// The talk waits for an answer.
+pub fn Rehearsal.is_asking(r: Rehearsal) -> bool { r.heard.len() > 0 && r.heard[r.heard.len() - 1].kind == Spoken.Question }
+
+/// Answers to choose from.
+pub fn Rehearsal.answers(r: Rehearsal) -> Vec<str> {
+    let out: Vec<str> = []
+    if !r.is_asking() { return out }
+    for a in (r.field(r.at, "answers") ?? krew.data.nothing()).items { out.push(a.text_or("text", "")) }
+    out
+}
+
+pub fn Rehearsal.answer(mut r: Rehearsal, k: u64) {
+    let all = r.answers()
+    if k >= all.len() { return }
+    let node = r.at.clone()
+    r.heard.push(Heard { kind: Spoken.Answer, who: "Tomek", text: all[k].clone(), node: node.clone() })
+    r.enter(node, k)
+}
+
+/// Goes on to the next line, question or the end.
+pub fn Rehearsal.go_on(mut r: Rehearsal) {
+    if r.is_asking() { return }
+    for _ in 0..ENDLESS {
+        if r.at == "" {
+            if r.heard.len() == 0 || r.heard[r.heard.len() - 1].kind != Spoken.End { r.heard.push(Heard { kind: Spoken.End, who: "", text: "Koniec rozmowy.", node: "" }) }
+            return
+        }
+        if r.play_one() { return }
+    }
+    r.heard.push(Heard { kind: Spoken.End, who: "", text: "Ta rozmowa kręci się w kółko.", node: r.at.clone() })
+    r.at = ""
+}
+
+fn Rehearsal.field(r: Rehearsal, id: str, name: str) -> Option<krew.data.Value> {
+    for n in r.graph.nodes { if n.id == id { return n.fields.find(if name == "" { "step" } else { "step/$name" }) } }
+    .None
+}
+
+fn Rehearsal.follow(mut r: Rehearsal, from: str, out: str) -> bool {
+    for w in r.graph.wires {
+        if w.from != from || w.out != out { continue }
+        r.trail.push("$from:$out")
+        r.at = w.to.clone()
+        return true
+    }
+    false
+}
+
+/// After a step: the next one, or what comes after the way the step stands in.
+fn Rehearsal.leave(mut r: Rehearsal, node: str) {
+    if r.follow(node, "next") { return }
+    while r.inside.len() > 0 {
+        let outside = (try r.inside.pop()).ok() ?? ""
+        if r.follow(outside, "next") { return }
+    }
+    r.at = ""
+}
+
+/// Into one of the ways of a step.
+fn Rehearsal.enter(mut r: Rehearsal, node: str, k: u64) {
+    if r.follow(node, "arm$k") { r.inside.push(node.clone()) } else { r.leave(node) }
+}
+
+/// How many times this was seen before now.
+fn Rehearsal.visit(mut r: Rehearsal, what: str) -> u64 {
+    let n = (try r.visits.get(what)).ok() ?? 0
+    r.visits.insert(what.clone(), n + 1)
+    n
+}
+
+/// Plays the node `at`. `true` when the person has something to read or answer.
+fn Rehearsal.play_one(mut r: Rehearsal) -> bool {
+    let node = r.at.clone()
+    let .Some(step) = r.field(node, "") else { r.leave(node); return false }
+    let quiet = step.find("when") is .Some(c) && !r.situation.meets(c)
+    if quiet { r.leave(node); return false }
+    if step.has("question") {
+        r.heard.push(Heard { kind: Spoken.Question, who: step.text_or("who", ""), text: r.filled(step.text_or("question", "")), node })
+        return true
+    }
+    if step.find("variants") is .Some(ways) {
+        for k in 0..ways.items.len() {
+            if ways.items[k].find("when") is .Some(c) && !r.situation.meets(c) { continue }
+            r.enter(node, k)
+            return false
+        }
+        r.leave(node)
+        return false
+    }
+    if step.find("descriptions") is .Some(looks) {
+        let n = r.visit(node)
+        if looks.items.len() == 0 { r.leave(node) } else { r.enter(node, n % looks.items.len()) }
+        return false
+    }
+    let said = r.words(node, step)
+    if said is .Some(text) {
+        let kind = if step.has("narration") { Spoken.Narration } else { Spoken.Line }
+        r.heard.push(Heard { kind, who: step.text_or("who", ""), text: r.filled(text), node: node.clone() })
+        r.leave(node)
+        return true
+    }
+    r.deed(step)
+    r.heard.push(Heard { kind: Spoken.Deed, who: "", text: step.write_short(), node: node.clone() })
+    if step.truth_or("end", false) { r.at = ""; r.inside.clear() } else { r.leave(node) }
+    false
+}
+
+/// What the step says now; `None` when it says nothing.
+fn Rehearsal.words(mut r: Rehearsal, node: str, step: krew.data.Value) -> Option<str> {
+    if step.find("texts") is .Some(texts) {
+        for k in 0..texts.items.len() {
+            if texts.items[k].find("when") is .Some(c) && !r.situation.meets(c) { continue }
+            return r.words("$node/$k", texts.items[k])
+        }
+        return .Some("")
+    }
+    if step.find("inTurn") is .Some(list) {
+        if list.items.len() == 0 { return .Some("") }
+        return .Some(list.items[r.visit(node) % list.items.len()].s.clone())
+    }
+    let name = if step.has("narration") { "narration" } else if step.has("text") { "text" } else { return .None }
+    let first = step.text_or(name, "")
+    let .Some(more) = step.find("rephrased") else { return .Some(first) }
+    let n = r.visit(node) % (more.items.len() + 1)
+    if n == 0 { .Some(first) } else { .Some(more.items[n - 1].s.clone()) }
+}
+
+/// `{name}` of a text becomes the answer given in the situation, if there is one.
+fn Rehearsal.filled(r: Rehearsal, text: str) -> str {
+    let out = text.clone()
+    for i in 0..r.situation.answers.names.len() {
+        let x = r.situation.answers.items[i].clone()
+        let word = if x.kind == krew.data.Kind.Text { x.s.clone() } else { x.write_short() }
+        out = out.replace("{${r.situation.answers.names[i]}}", word)
+    }
+    out
+}
+
+/// What the step changes for the conditions that come later.
+fn Rehearsal.deed(mut r: Rehearsal, step: krew.data.Value) {
+    if step.find("remember") is .Some(flags) { for i in 0..flags.names.len() { let _ = r.situation.flags.put(flags.names[i], flags.items[i].clone()) } }
+    if step.has("give") { let _ = r.situation.things.put(step.text_or("give", ""), krew.data.number(1.0)) }
+    if step.has("take") { let _ = r.situation.things.put(step.text_or("take", ""), krew.data.number(0.0)) }
+    if step.has("money") { r.situation.money += step.number_or("money", 0.0) }
+    if step.has("purse") { r.situation.money = step.number_or("purse", 0.0) }
+    if step.has("stage") { r.situation.stage = step.number_or("stage", 0.0) }
+    if step.has("chapter") { r.situation.chapter = step.number_or("chapter", 0.0) }
+    if step.find("go") is .Some(go) { r.situation.scene = go.text_or("scene", "") }
+}

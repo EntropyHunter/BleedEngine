@@ -5,10 +5,12 @@ namespace desk
 /// A message of the page.
 pub fn App.hear(mut s: App, what: krew.data.Value) needs { krew.gl.Gl } {
     match what.text_or("do", "") {
-        "start" => { s.catalog.add_engine(krew.vm.engine_functions()); s.start(what) }
-        "saved" => s.saved(what)
+        "start" => { s.catalog.add_engine(krew.vm.engine_functions()); s.load_history(what.text_or("history", "")); s.start(what) }
+        "saved" => { s.saved(what); if !what.has("error") { s.order(deed("moment").with("why", krew.data.text("save"))) } }
+        "moment" => s.moment(what)
         "toast" => s.say(what.text_or("text", ""), what.truth_or("bad", false))
         "stopped" => s.playing = false
+        "longtext" => s.long_typed(what.text_or("key", ""), what.text_or("text", ""))
         "texture" => s.textures.push(Texture { name: what.text_or("name", ""), layer: what.number_or("layer", 0.0).to_u64(), file: what.text_or("file", "") })
         _ => ()
     }
@@ -16,6 +18,7 @@ pub fn App.hear(mut s: App, what: krew.data.Value) needs { krew.gl.Gl } {
 
 /// The list of the pack's files, its textures and the scene to show.
 fn App.start(mut s: App, what: krew.data.Value) needs { krew.gl.Gl } {
+    for t in what.find("textures").unwrap_or(krew.data.nothing()).items { s.whole.known.textures.push(t.text_or("name", "")) }
     for f in what.find("files").unwrap_or(krew.data.nothing()).items {
         s.files.push(File { name: f.text_or("file", ""), size: f.number_or("size", 0.0).to_u64(), loaded: false })
     }
@@ -39,17 +42,20 @@ fn App.pick_first_scene(mut s: App, wanted: str) {
     for f in s.files {
         if !f.name.starts_with("scenes/") { continue }
         if first.len() == 0 { first = f.name.clone() }
-        if f.name == "scenes/dom.json" { dom = f.name.clone() }
+        if f.name == "scenes/house.json" { dom = f.name.clone() }
         if f.name == "scenes/$wanted.json" { found = f.name.clone() }
     }
+    let wanted: Vec<krew.data.Value> = []
     s.next_scene = if found.len() > 0 { found } else if dom.len() > 0 { dom } else { first }
     for i in 0..s.files.len() {
         let name = s.files[i].name.clone()
-        if name.starts_with("models/") || name.ends_with(".krew") || name.starts_with("graphs/") || name == s.next_scene {
+        if name.ends_with(".json") && !name.starts_with("sounds/") && !name.starts_with("textures/") || name.ends_with(".krew") {
             s.waiting += 1
-            s.order(file_deed("read", s.files[i].name))
+            wanted.push(krew.data.text(name))
         }
     }
+    // All of them at once: the index of the project has to know every file.
+    s.order(deed("readall").with("files", krew.data.list(wanted)))
     if s.waiting == 0 { s.say("W paczkach nie ma żadnej sceny.", true) }
 }
 
@@ -61,10 +67,18 @@ pub fn App.arrived(mut s: App, name: str, content: [u8]) needs { krew.gl.Gl } {
     } else if name.starts_with("graphs/") {
         if (try krew.data.parse(content)) is .Ok(v) { for k in 0..v.names.len() { let _ = s.kept.put(v.names[k], v.items[k].clone()) } }
     } else if name.ends_with(".json") {
+        if name == "recordings.json" && (try krew.data.parse(content)) is .Ok(v) { s.whole.known.add_recordings(v) }
+        if name.starts_with("models/") { s.whole.known.models.push(krew.editor.model_name(name)) }
         let wrong = s.studio.open(name, content)
         if wrong.len() > 0 { s.say(wrong, true) }
     }
     if s.waiting > 0 { s.waiting -= 1 }
+    if name == s.wanted_talk {
+        s.wanted_talk = ""
+        s.say("", false)
+        s.open_talks(name, 0)
+        s.refresh()
+    }
     if s.waiting > 0 { return }
     if s.next_scene.len() > 0 {
         let scene = s.next_scene.clone()
@@ -79,6 +93,7 @@ pub fn App.arrived(mut s: App, name: str, content: [u8]) needs { krew.gl.Gl } {
             s.ready = true
         }
     }
+    s.refresh()
     if !s.bad { s.say(if s.ready { "" } else { "Nie udało się otworzyć sceny." }, !s.ready) }
 }
 
@@ -86,7 +101,7 @@ fn App.add_source(mut s: App, name: str, content: [u8]) {
     let text = std.text.from_utf8_lossy(content)
     s.catalog.drop_script(name)
     if (try krew.graph.Script.open(text)) is .Ok(script) { s.catalog.add_script(name, script) }
-    s.scripts.push(Source { name: name.clone(), text, changed: false })
+    s.scripts.push(Source { name: name.clone(), text, changed: false, version: 0 })
 }
 
 fn App.saved(mut s: App, what: krew.data.Value) {

@@ -57,8 +57,9 @@ pub fn App.graph_changed(mut s: App) {
     if s.boards.len() == 0 { return }
     let text = s.boards[0].write()
     let file = s.boards[0].file.clone()
+    if s.boards[0].is_talk() { s.put_talk() }
     for i in 0..s.scripts.len() {
-        if s.scripts[i].name == file && s.scripts[i].text != text { s.scripts[i].text = text.clone(); s.scripts[i].changed = true }
+        if s.scripts[i].name == file && s.scripts[i].text != text { s.scripts[i].text = text.clone(); s.scripts[i].changed = true; s.scripts[i].version += 1 }
     }
     if s.boards[0].problems.len() > 0 { s.say(s.boards[0].problems[0].message.clone(), true) }
     else if s.bad { s.say("", false) }
@@ -79,10 +80,21 @@ fn App.source_number(s: App, file: str) -> Option<u64> {
 
 /// Shows function `piece` of a script.
 pub fn App.open_graph(mut s: App, file: str, piece: u64) {
+    if is_talk_file(file) {
+        if s.boards.len() > 0 && s.boards[0].file == file && piece < s.piece_count() {
+            s.keep_places()
+            if (try s.boards[0].show(piece, s.kept, s.catalog)) is .Err(e) { s.say(e.message.clone(), true); return }
+            s.file = file.clone()
+            s.add_tab(file.clone())
+            s.canvas.chosen = []
+            s.see_start()
+        } else { s.open_talks(file, piece) }
+        return
+    }
     let .Some(i) = s.source_number(file) else { s.say("Skrypt $file nie jest jeszcze wczytany.", true); return }
     s.keep_places()
     if s.boards.len() > 0 && s.boards[0].file == file {
-        if piece >= s.boards[0].script.pieces.len() { return }
+        if piece >= s.piece_count() { return }
         if (try s.boards[0].show(piece, s.kept, s.catalog)) is .Err(e) { s.say("Nie da się otworzyć: ${e.message}", true); return }
     } else {
         match (try krew.graph.Board.open(file, s.scripts[i].text, 0, s.kept, s.catalog)) {
@@ -104,7 +116,9 @@ pub fn App.open_graph(mut s: App, file: str, piece: u64) {
 }
 
 /// Looks at the beginning of the function.
-fn App.see_start(mut s: App) {
+pub fn App.see_start(mut s: App) {
+    s.canvas.x = -40.0
+    s.canvas.y = -80.0
     for n in s.boards[0].graph.nodes {
         if n.kind == "start" { s.canvas.x = n.x - 30.0; s.canvas.y = n.y - 80.0 }
     }
@@ -241,7 +255,11 @@ pub fn App.board_up(mut s: App, button: u32, x: f32, y: f32) {
     let grab = s.canvas.grab
     s.canvas.grab = Grab.Nothing
     let (bx, by) = s.to_board(x, y)
-    if grab == Grab.Pan && !s.canvas.moved && button == 2u32 { s.open_palette(x, y); return }
+    if grab == Grab.Pan && !s.canvas.moved && button == 2u32 {
+        let under = s.hit(bx, by)
+        if under.what == ON_NODE || under.what == ON_VALUE { s.open_node_menu(under.node, x, y) } else { s.open_palette(x, y) }
+        return
+    }
     if grab == Grab.Nodes && s.canvas.moved { s.graph_changed() }
     if grab == Grab.Frame && s.canvas.moved { s.move_frame(x, y) }
     if grab == Grab.Box && s.canvas.moved { s.choose_box() }
@@ -310,11 +328,28 @@ pub fn App.open_palette(mut s: App, x: f32, y: f32) {
     s.answer = ""
 }
 
+/// Opens what can be done with a node.
+fn App.open_node_menu(mut s: App, node: u64, x: f32, y: f32) {
+    let id = s.boards[0].graph.nodes[node].id.clone()
+    if !has_text(s.canvas.chosen, id) { s.canvas.chosen = [id] }
+    s.menu = Menu.Node
+    s.menu_x = s.left_width + 4.0 + x
+    s.menu_y = BAR + TABS + GRAPH_BAR + y
+}
+
+/// Adds a setting to the chosen step.
+pub fn App.add_option(mut s: App, name: str) {
+    if s.chosen_node() is .None { return }
+    s.boards[0].add_option(s.canvas.chosen[0], name, s.catalog)
+    s.picked_pin = "step/$name"
+    s.graph_changed()
+}
+
 /// Puts number `k` of the found nodes on the board and joins it to the wire that waits.
 pub fn App.add_node(mut s: App, k: u64) {
     s.menu = Menu.Closed
     if !s.graph_shown() { return }
-    let found = s.catalog.search(s.answer, PALETTE_ROWS)
+    let found = s.boards[0].choices(s.answer, PALETTE_ROWS, s.catalog)
     if k >= found.len() { return }
     let id = s.boards[0].add(found[k].node.clone(), s.canvas.new_x, s.canvas.new_y, s.catalog)
     if s.canvas.waiting_wire { s.join_new(id) }

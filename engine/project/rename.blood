@@ -1,0 +1,91 @@
+namespace krew.project
+
+// New names. A name changes everywhere at once, in scripts and in data, so nothing loses what it leads to.
+
+/// A file after a change; `was` differs from `path` when the file itself got a new name.
+pub struct Change { pub was: str, pub path: str, pub text: str }
+
+/// Names of the code are one family: `run` in the data leads to a function, a function may stand in a variable.
+fn in_family(sort: Sort, other: Sort) -> bool {
+    if is_code(sort) { is_code(other) } else { sort == other }
+}
+
+fn is_code(s: Sort) -> bool { s == Sort.Function || s == Sort.Variable || s == Sort.Field }
+
+/// What the files look like with the new name. Fails when that name cannot be used; says why.
+pub fn Project.rename(p: Project, sort: Sort, old: str, new: str) -> Vec<Change> fails { Refused } {
+    check_name(sort, new)?
+    if old == new { return [] }
+    let .Some(n) = (try p.numbers.get(old)).ok() else { fail Refused { message: "Nikt nie używa nazwy „$old”." } }
+    if (try p.numbers.get(new)).ok() is .Some(taken) {
+        for f in p.files { for u in f.uses { if u.name == taken && in_family(sort, u.sort) {
+            fail Refused { message: "Nazwa „$new” jest już zajęta: ${f.path}." }
+        } } }
+    }
+    let out: Vec<Change> = []
+    for f in p.files {
+        let path = renamed_path(f.path, sort, old, new)
+        let places: Vec<Use> = []
+        for u in f.uses { if u.name == n && in_family(sort, u.sort) { places.push(u) } }
+        if places.len() == 0 && path == f.path { continue }
+        let text = if f.is_script() { in_script(f.text, places, old, new) } else { in_data(f.text, places, new) }
+        out.push(Change { was: f.path.clone(), path, text })
+    }
+    out
+}
+
+pub struct Refused { pub message: str }
+
+fn check_name(sort: Sort, name: str) fails { Refused } {
+    let b = std.bytes.of_str(name)
+    if b.len() == 0 { fail Refused { message: "Nazwa nie może być pusta." } }
+    for i in 0..b.len() {
+        if krew.vm.is_name_char(b[i]) && (i > 0 || krew.vm.is_name_start(b[i])) { continue }
+        fail Refused { message: "Nazwa ma się składać z liter, cyfr i podkreśleń i nie może zaczynać się cyfrą." }
+    }
+    if sort == Sort.Text || sort == Sort.Stage { fail Refused { message: "Zwykłego tekstu nie da się przemianować wszędzie naraz." } }
+}
+
+/// A scene or a model has a file of its own.
+fn renamed_path(path: str, sort: Sort, old: str, new: str) -> str {
+    let folder = match sort { .Scene => "scenes", .Model => "models", _ => return path.clone() }
+    if !in_folder(path, folder) || base_name(path) != old { return path.clone() }
+    let end = path.len() - "$old.json".len()
+    "${path[0..end]}$new.json"
+}
+
+fn in_script(text: str, places: Vec<Use>, old: str, new: str) -> str {
+    let order = places.clone()
+    order.sort_by_key { u => u.at }
+    let out = ""
+    let from: u64 = 0
+    for u in order {
+        let at = u.at.to_u64()
+        out.push(text[from..at])
+        out.push(new)
+        from = at + old.len()
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+fn in_data(text: str, places: Vec<Use>, new: str) -> str {
+    let v = (try krew.data.parse(std.bytes.of_str(text))).ok() ?? krew.data.nothing()
+    // Paths first: the numbers count on the old names.
+    let paths: Vec<(str, bool)> = []
+    for u in places { if u.at > 0 { paths.push((path_of(v, u.at), u.field)) } }
+    // The deepest first, so that a renamed field doesn't change the way to the next ones.
+    paths.sort_by { a, b => krew.data.steps(b.0).len().cmp(krew.data.steps(a.0).len()) }
+    for (path, field) in paths {
+        if field { rename_field(mut v, path, new) } else { let _ = v.put(path, krew.data.text(new.clone())) }
+    }
+    v.write()
+}
+
+fn rename_field(mut v: krew.data.Value, path: str, new: str) {
+    let parent = krew.data.parent_path(path)
+    let name = krew.data.last_step(path)
+    let r = if parent == "" { v.clone() } else { v.find(parent) ?? krew.data.nothing() }
+    if r.where_is(name) is .Some(i) { r.names[i] = new.clone() }
+    if parent == "" { v = r } else { let _ = v.put(parent, r) }
+}

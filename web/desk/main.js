@@ -28,7 +28,9 @@ async function start() {
   await files.open(PACKS, module);
   const ui = await openWindow(editor.surface(), innerWidth, innerHeight, false);
   const [, draw] = await renderer(byId('back'), (error) => console.error(error), overlayBack);
-  const places = new Places(files, view3d, byId('game'), byId('thumbs'));
+  const places = new Places(files, view3d, byId('game'), byId('thumbs'), byId('long'));
+  const long = byId('long');
+  long.addEventListener('change', () => hear({ do: 'longtext', key: long.dataset.key, text: long.value }));
   const inks = { baseInk: labels.getContext('2d'), overlayInk: overlayLabels.getContext('2d'), showShapes: true, showLabels: true };
 
   let width = 0;
@@ -100,9 +102,20 @@ async function start() {
 
   const tell = (text, bad = false) => hear({ do: 'toast', text, bad });
 
+  /** Blood has no clock of its own: the page says what time it is. */
+  const moment = (more) => {
+    const now = new Date();
+    const stamp = now.toLocaleString('pl-PL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return { ...more, do: 'moment', time: now.getTime(), stamp };
+  };
+  setInterval(() => unsaved && hear(moment({ why: 'auto' })), 60000);
+
   async function deed(order) {
     const { do: name, file } = order;
-    if (name === 'read') {
+    if (name === 'readall') {
+      for (const one of order.files) editor.file(one, await files.read(one));
+      step();
+    } else if (name === 'read') {
       const content = await files.read(file);
       editor.file(file, content);
       step();
@@ -119,13 +132,17 @@ async function start() {
     } else if (name === 'download') {
       const count = await files.download();
       tell(count ? `Pobrane paczki: ${count}` : 'Nie ma jeszcze żadnych zmian do wyniesienia.');
+    } else if (name === 'keep') {
+      await files.keep(order.text);
+    } else if (name === 'moment') {
+      hear(moment(order));
     } else if (name === 'reset') {
       unsaved = false;
       await files.reset();
       location.reload();
     } else if (name === 'sound') {
       const seconds = await files.play(file);
-      tell(`${file} – ${seconds.toFixed(1)} s`);
+      if (!order.quiet) tell(`${file} – ${seconds.toFixed(1)} s`);
     } else if (name === 'import') {
       const texture = await files.importPicture();
       if (texture) tell(`Tekstura „${texture}” jest w paczce. Wczytaj edytor ponownie, żeby ją zobaczyć.`);
@@ -138,6 +155,10 @@ async function start() {
       places.sharp = places.sharp === 1 ? 0.4 : 1;
       places.size = '';
       step();
+    } else if (name === 'longtext') {
+      const long = byId('long');
+      long.dataset.key = order.key;
+      long.value = order.text;
     } else if (name === 'type') {
       const field = document.querySelector(`input[aria-label="${order.label}"]`);
       field?.focus({ preventScroll: true });
@@ -172,7 +193,7 @@ async function start() {
     if (unsaved) e.preventDefault();
   });
   resize();
-  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '' });
+  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '', history: await files.recall() });
   byId('start').hidden = true;
   surface.focus();
   // For tests of the page.

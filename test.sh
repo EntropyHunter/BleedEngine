@@ -6,13 +6,13 @@ cd "$(dirname "$0")/engine"
 export PATH="$HOME/.blood/bin:$PATH"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-for part in "${@:-space data gl draw geo people shade sound pack editor graph}"; do
+for part in "${@:-space data gl draw geo people shade sound pack editor picture graph project}"; do
   for folder in $part; do
     [ -d "$folder" ] && cp -r "$folder" "$out/"
     # The nodes need only the part of the language that reads scripts.
-    if [ "$folder" = graph ]; then
+    if [ "$folder" = graph ] || [ "$folder" = project ]; then
       mkdir -p "$out/vm"
-      for file in ast lexer parser strings shapes value; do cp "vm/$file.blood" "$out/vm/"; done
+      for file in ast lexer parser strings shapes value check; do cp "vm/$file.blood" "$out/vm/"; done
     fi
   done
 done

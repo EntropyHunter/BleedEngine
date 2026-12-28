@@ -71,7 +71,7 @@ pub fn Studio.rebuild(mut s: Studio) needs { krew.gl.Gl } {
     s.show_light(move lit)
     let glass = krew.geo.bake_glass(s.built, s.documents[i].value)
     krew.gl.Gl.drop_mesh(s.glass.gl)
-    s.glass = drawable(glass)
+    s.glass = drawable(cut_off(glass, s.shown.cut))
     s.marks = find_marks(s.documents[i].value)
     s.around = surroundings_of(s.documents[i].value)
     s.relight = .None
@@ -79,6 +79,20 @@ pub fn Studio.rebuild(mut s: Studio) needs { krew.gl.Gl } {
     s.scene_version = s.current_version()
     s.place_handles()
     s.tell("problems", krew.data.list([krew.data.text(p.clone()) for p in s.built.problems]))
+}
+
+/// The mesh without what is above the height: such triangles shrink to a point, so that the numbers of the rest stay.
+fn cut_off(b: krew.geo.Baked, height: f64) -> krew.geo.Baked {
+    let out = b.clone()
+    if height == 0.0 { return out }
+    let one = 3 * krew.geo.LIT
+    for t in 0..out.data.len() / one {
+        let low = 1.0e9_f32
+        for k in 0..3 { let y = out.data[t * one + k * krew.geo.LIT + 1]; if y < low { low = y } }
+        if low.to_f64() < height - 0.001 { continue }
+        for k in 1..3 { for j in 0..3 { out.data[t * one + k * krew.geo.LIT + j] = out.data[t * one + j] } }
+    }
+    out
 }
 
 fn drawable(b: krew.geo.Baked) -> krew.draw.Drawable needs { krew.gl.Gl } {
@@ -92,7 +106,7 @@ fn drawable(b: krew.geo.Baked) -> krew.draw.Drawable needs { krew.gl.Gl } {
 
 fn Studio.show_light(mut s: Studio, move lit: krew.geo.Baked) needs { krew.gl.Gl } {
     krew.gl.Gl.drop_mesh(s.solid.gl)
-    s.solid = drawable(lit)
+    s.solid = drawable(cut_off(lit, s.shown.cut))
     s.lit = move lit
 }
 
@@ -155,11 +169,11 @@ fn tint(v: krew.data.Value, name: str, otherwise: [f64; 3]) -> [f64; 3] {
 
 /// Fog and colours of the sky from the description of the scene.
 fn surroundings_of(scene: krew.data.Value) -> krew.draw.Surroundings {
-    let mood = scene.find("nastroj").unwrap_or(krew.data.record())
+    let mood = scene.find("atmosphere").unwrap_or(krew.data.record())
     let around = krew.draw.Surroundings {}
-    around.fog_tint = tint(mood, "kolorMgly", around.fog_tint)
+    around.fog_tint = tint(mood, "fogColor", around.fog_tint)
     around.sky_tint = around.fog_tint
-    if mood.find("mgla") is .Some(fog) { around.fog = [fog.number_or("od", 10.0), fog.number_or("do", 60.0)] }
+    if mood.find("fog") is .Some(fog) { around.fog = [fog.number_or("from", 10.0), fog.number_or("to", 60.0)] }
     around
 }
 
@@ -177,7 +191,7 @@ fn find_marks(scene: krew.data.Value) -> Vec<Mark> {
             let inside = if scene.items[i].kind == krew.data.Kind.Record { scene.items[i].names[j].clone() } else { "$j" }
             if !(is_lamp && scene.items[i].items[j].has("at") || scene.items[i].items[j].has("x") && scene.items[i].items[j].has("z")) { continue }
             let at = place_of(scene.items[i].items[j]).unwrap_or(krew.space.Vec3.new(0.0, 0.0, 0.0))
-            let turn: Option<f64> = if scene.items[i].items[j].has("obrot") { .Some(scene.items[i].items[j].number_or("obrot", 0.0)) } else if scene.items[i].items[j].has("turn") { .Some(scene.items[i].items[j].number_or("turn", 0.0)) } else { .None }
+            let turn: Option<f64> = if scene.items[i].items[j].has("rotation") { .Some(scene.items[i].items[j].number_or("rotation", 0.0)) } else if scene.items[i].items[j].has("turn") { .Some(scene.items[i].items[j].number_or("turn", 0.0)) } else { .None }
             let colour = if is_lamp { LAMP_COLOUR } else { colours[group % 6] }
             out.push(Mark { path: "$name/$inside", at, turn, colour, is_lamp, range: scene.items[i].items[j].number_or("range", 0.0) })
             some = true
@@ -196,9 +210,14 @@ pub fn Studio.frame(mut s: Studio, passed: f64) needs { krew.gl.Gl } {
     if s.scene_version != s.current_version() && s.drag is .None { s.rebuild() }
     s.count_light(passed)
     let around = s.around.clone()
+    let outdoors = if s.number_of(s.scene) is .Some(i) { is_outside(s.documents[i].value) } else { false }
+    if s.follow_moment && outdoors { s.moment.change_sky(mut around) }
+    s.renew_cover()
     if !s.shown.fog { around.fog = [900.0, 1000.0] }
     s.renderer.begin(s.viewer.camera, around, s.time)
-    s.draw_scene()
+    s.draw_scene(if s.follow_moment { s.moment.surround_tint(outdoors) } else { [1.0, 1.0, 1.0] })
+    if s.cover == Cover.Dark { s.renderer.draw(s.cover_mesh, krew.space.Matrix.identity(), [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]) }
+    if s.follow_moment && s.moment.snow > 0.0 { s.renderer.snow([0.8, 0.84, 0.95], s.moment.snow, 1.0, passed) }
     s.lines.empty()
     s.add_helpers()
     s.lines.draw(s.renderer.view, 0.25)
@@ -209,10 +228,16 @@ pub fn Studio.frame(mut s: Studio, passed: f64) needs { krew.gl.Gl } {
 }
 
 /// Turns the view of the light on or off: without it things get only the shading of their own shape.
-fn Studio.lamps(s: Studio) -> [f64; 3] { if s.shown.light { [1.0, 1.0, 1.0] } else { [0.0, 0.0, 0.0] } }
+fn Studio.lamps(s: Studio) -> [f64; 3] {
+    let power = if !s.shown.light { 0.0 } else if s.follow_moment { s.moment.power } else { 1.0 }
+    [power, power, power]
+}
 
-fn Studio.draw_scene(mut s: Studio) needs { krew.gl.Gl } {
-    let white: [f64; 3] = [1.0, 1.0, 1.0]
+fn Studio.draw_scene(mut s: Studio, white: [f64; 3]) needs { krew.gl.Gl } {
+    if s.cover == Cover.Triangles && s.drag is .None {
+        s.renderer.draw(s.cover_mesh, krew.space.Matrix.identity(), [1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+        return
+    }
     let still = krew.space.Matrix.identity()
     match s.drag {
         .None => s.renderer.draw(s.solid, still, white, s.lamps())
@@ -295,6 +320,9 @@ fn Studio.add_helpers(mut s: Studio) {
             s.lines.add(d, a, FLOOR_COLOUR)
         }
     }
+    s.add_measure()
+    s.add_wall()
+    s.add_sight()
     s.add_marks()
     s.add_chosen()
 }
@@ -327,7 +355,9 @@ fn Studio.add_marks(mut s: Studio) {
         s.lines.add_box(krew.space.Bounds { low: at.minus(r), high: at.plus(r) }, krew.space.Matrix.identity(), colour)
         if s.marks[i].turn is .Some(degrees) {
             let angle = degrees * 0.017453292519943295
-            let nose = krew.space.Vec3.new(std.f64.sin(angle), 0.0, -std.f64.cos(angle))
+            // People and things look along +z when their turn is 0; an entrance is turned like the eye of the player, along -z.
+            let ahead: f64 = if s.marks[i].path.starts_with("entrances/") { -1.0 } else { 1.0 }
+            let nose = krew.space.Vec3.new(std.f64.sin(angle), 0.0, ahead * std.f64.cos(angle))
             s.lines.add(at, at.plus(krew.space.Vec3.new(0.0, 1.7, 0.0)), colour)
             s.lines.add(at, at.plus(nose.times(0.5)), colour)
             s.lines.add(at.plus(nose.times(0.5)), at.plus(nose.times(0.35)).plus(krew.space.Vec3.new(0.0, 0.12, 0.0)), colour)

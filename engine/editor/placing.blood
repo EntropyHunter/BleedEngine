@@ -1,0 +1,128 @@
+namespace krew.editor
+
+// Putting things from the catalogue into the scene: on the floor, on a table, with the back to a wall; and the measure.
+
+/// The surface under the mouse.
+pub struct Surface {
+    pub path: str,
+    pub at: krew.space.Vec3,
+    /// The way it faces, towards the eye.
+    pub normal: krew.space.Vec3
+}
+
+/// The triangle that the ray meets first between two vertices: how far and which way it faces.
+fn Studio.meet(s: Studio, from: u64, to: u64, eye: krew.space.Vec3, way: krew.space.Vec3) -> Option<(f64, krew.space.Vec3)> {
+    let best: Option<(f64, krew.space.Vec3)> = .None
+    let i = from
+    while i + 3 <= to {
+        if s.is_cut_off(i) { i += 3; continue }
+        let (a, b, c) = (s.vertex(i), s.vertex(i + 1), s.vertex(i + 2))
+        i += 3
+        let .Some(d) = ray_to_triangle(eye, way, a, b, c) else { continue }
+        if best is .Some(old) && old.0 <= d { continue }
+        let normal = b.minus(a).cross(c.minus(a)).unit()
+        best = .Some((d, if normal.dot(way) > 0.0 { normal.times(-1.0) } else { normal }))
+    }
+    best
+}
+
+/// What is under this place of the picture; people, lamps and other marks don't count.
+pub fn Studio.surface(s: Studio, x: f64, y: f64) -> Option<Surface> { s.surface_along(s.viewer.camera.at, s.ray(x, y), "") }
+
+/// The first surface on the way, without the thing `but` and what is inside it.
+fn Studio.surface_along(s: Studio, from: krew.space.Vec3, way: krew.space.Vec3, but: str) -> Option<Surface> {
+    let best: Option<Surface> = .None
+    let nearest: f64 = 1.0e9
+    for i in 0..s.built.pieces.len() {
+        if s.built.pieces[i].to == s.built.pieces[i].from || s.has_children(i) { continue }
+        let path = s.built.pieces[i].path.clone()
+        if but.len() > 0 && (path == but || path.starts_with("$but/")) { continue }
+        let .Some(near) = ray_to_box(from, way, s.built.pieces[i].bounds) else { continue }
+        if near > nearest { continue }
+        let .Some(hit) = s.meet(s.built.pieces[i].from, s.built.pieces[i].to, from, way) else { continue }
+        if hit.0 >= nearest { continue }
+        nearest = hit.0
+        best = .Some(Surface { path, at: from.plus(way.times(hit.0)), normal: hit.1 })
+    }
+    best
+}
+
+/// Where the middle of a thing's floor comes and how it is turned, so that it touches the surface and doesn't go into it.
+/// Things look along +z when their turn is 0, so with the back to a wall they look where the wall does.
+fn seat(size: krew.space.Bounds, at: krew.space.Vec3, normal: krew.space.Vec3, step: f64) -> (krew.space.Vec3, f64) {
+    let place = if step > 0.0 { snapped(at, normal, step) } else { at }
+    if normal.y > 0.7 { return (place.plus(krew.space.Vec3.new(0.0, -size.low.y, 0.0)), 0.0) }
+    if normal.y < -0.7 { return (place.plus(krew.space.Vec3.new(0.0, -size.high.y, 0.0)), 0.0) }
+    let flat = krew.space.Vec3.new(normal.x, 0.0, normal.z).unit()
+    let turn = std.f64.atan2(flat.x, flat.z) * 57.29577951308232
+    (place.plus(flat.times(-size.low.z)), tidy(turn))
+}
+
+/// Rounded to the grid, but never off the surface.
+fn snapped(at: krew.space.Vec3, normal: krew.space.Vec3, step: f64) -> krew.space.Vec3 {
+    krew.space.Vec3.new(near(at.x, normal.x, step), near(at.y, normal.y, step), near(at.z, normal.z, step))
+}
+
+fn near(x: f64, normal: f64, step: f64) -> f64 { if normal.abs() > 0.7 { x } else { (x / step).round() * step } }
+
+/// How big a model is, standing at the beginning of the world.
+fn Studio.size_of(s: Studio, node: krew.data.Value) -> krew.space.Bounds {
+    let scene = krew.data.record().with("actors", krew.data.list([node.clone()]))
+    let built = krew.geo.build(scene, s.models(), s.textures)
+    let out = krew.space.Bounds.nothing()
+    for p in built.pieces { if p.path == "actors/0" { out = p.bounds } }
+    out
+}
+
+/// Puts a thing where the mouse points, standing on the surface or with its back to the wall. Returns its path.
+pub fn Studio.place(mut s: Studio, move node: krew.data.Value, x: f64, y: f64) -> str {
+    let .Some(i) = s.number_of(s.scene) else { return "" }
+    let ahead = s.viewer.camera.at.plus(s.ray(x, y).times(4.0))
+    let surface = s.surface(x, y).unwrap_or(Surface { path: "", at: ahead, normal: krew.space.Vec3.new(0.0, 1.0, 0.0) })
+    let size = s.size_of(node)
+    if size.is_nothing() { size.add(krew.space.Vec3.new(0.0, 0.0, 0.0)) }
+    let (at, turn) = seat(size, surface.at, surface.normal, s.handles.step)
+    let v = if turn != 0.0 { turned(node, turn) } else { node.clone() }
+    s.documents[i].start("Nowa rzecz", false)
+    if !s.documents[i].value.has("actors") { let _ = s.documents[i].put("actors", krew.data.list([])) }
+    let path = "actors/${s.documents[i].value.find("actors").unwrap_or(krew.data.nothing()).size()}"
+    let done = s.documents[i].insert(path, shifted(v, at))
+    s.documents[i].finish()
+    if done { s.chosen = [path.clone()] }
+    s.after_change(i)
+    if done { path } else { "" }
+}
+
+/// Puts the one chosen thing against the surface under the mouse, without what is inside it.
+pub fn Studio.seat_chosen(mut s: Studio, x: f64, y: f64) -> bool {
+    if s.chosen.len() != 1 { return false }
+    let path = s.chosen[0].clone()
+    let .Some(surface) = s.surface_along(s.viewer.camera.at, s.ray(x, y), path) else { return false }
+    let .Some(place) = s.world_place(path) else { return false }
+    let b = s.bounds_at(path)
+    let size = krew.space.Bounds { low: b.low.minus(place), high: b.high.minus(place) }
+    // On a wall it keeps its own turn; only its nearest side touches the wall.
+    let reach = krew.space.Vec3.new(if surface.normal.x > 0.0 { -size.low.x } else { -size.high.x }, 0.0, if surface.normal.z > 0.0 { -size.low.z } else { -size.high.z })
+    let at = if surface.normal.y.abs() > 0.7 { seat(size, surface.at, surface.normal, s.handles.step).0 } else { surface.at.plus(krew.space.Vec3.new(surface.normal.x.abs() * reach.x, 0.0, surface.normal.z.abs() * reach.z)) }
+    s.shift_each([path], [at.minus(place)], "Dostawienie")
+}
+
+// ---- measuring ----
+
+/// Sets one end of the measure where the mouse points; the third end begins again. Answers with the distance.
+pub fn Studio.measure_at(mut s: Studio, x: f64, y: f64) -> krew.data.Value {
+    let .Some(surface) = s.surface(x, y) else { return krew.data.record().with("ok", krew.data.truth(false)) }
+    if s.measure.len() >= 2 { s.measure = [] }
+    s.measure.push(surface.at)
+    let out = krew.data.record().with("ok", krew.data.truth(true)).with("points", krew.data.list([tidy_point(p) for p in s.measure]))
+    if s.measure.len() < 2 { return out }
+    let way = s.measure[1].minus(s.measure[0])
+    (move out).with("distance", krew.data.number(tidy(way.length()))).with("by", tidy_point(way))
+}
+
+fn Studio.add_measure(mut s: Studio) {
+    let still = krew.space.Matrix.identity()
+    let r = krew.space.Vec3.new(0.02, 0.02, 0.02)
+    for k in 0..s.measure.len() { s.lines.add_box(krew.space.Bounds { low: s.measure[k].minus(r), high: s.measure[k].plus(r) }, still, YELLOW) }
+    if s.measure.len() == 2 { s.lines.add(s.measure[0], s.measure[1], YELLOW) }
+}

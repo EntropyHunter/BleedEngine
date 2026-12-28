@@ -1,0 +1,154 @@
+namespace krew.picture
+
+// The painter: the picture, the chosen tool and colour, strokes of the mouse and steps to take back.
+
+@derive(Copy, Eq)
+pub enum Brush { Pencil, Rubber, Line, Rectangle, Ellipse, Fill, Pick, Choose, Move }
+
+pub struct Painter {
+    pub picture: Picture,
+    pub brush: Brush = Brush.Pencil,
+    pub colour: u32 = 0xFFFFFFFF,
+    pub size: i64 = 1,
+    pub round: bool = true,
+    /// Rectangles and ellipses are full; filling reaches the whole picture.
+    pub full: bool = false,
+    /// How different colours one filling takes, 0–255.
+    pub like: i64 = 0,
+    pub wraps: bool = true,
+    /// Every point is repeated on the other half.
+    pub mirror: bool = false,
+    pub chosen: Option<Part> = .None,
+    /// Changes with every change of the picture.
+    pub version: u64 = 1,
+    /// The colour under the last stroke was picked up.
+    pub picked: bool = false,
+
+    past: Vec<Picture>,
+    future: Vec<Picture>,
+    stroke: Option<Stroke>
+}
+
+struct Stroke { from: [i64; 2], last: [i64; 2], before: Picture, taken: Option<Picture>, part: Part }
+
+/// Steps kept to take back.
+const MOST_STEPS: u64 = 100
+
+pub fn Painter.new(move picture: Picture) -> Painter { Painter { picture: move picture, past: [], future: [], stroke: .None } }
+
+fn Painter.keep(mut p: Painter, move before: Picture) {
+    p.past.push(move before)
+    if p.past.len() > MOST_STEPS { let _ = (try p.past.remove(0)).ok() }
+    p.future = []
+    p.version += 1
+}
+
+pub fn Painter.undo(mut p: Painter) -> bool {
+    let .Some(old) = p.past.try_pop() else { return false }
+    p.future.push(p.picture.clone())
+    p.picture = old
+    p.version += 1
+    true
+}
+
+pub fn Painter.redo(mut p: Painter) -> bool {
+    let .Some(new) = p.future.try_pop() else { return false }
+    p.past.push(p.picture.clone())
+    p.picture = new
+    p.version += 1
+    true
+}
+
+/// Changes the whole picture as one step.
+pub fn Painter.become(mut p: Painter, move picture: Picture) {
+    let before = p.picture.clone()
+    p.picture = move picture
+    p.keep(before)
+}
+
+fn Painter.ink(p: Painter) -> u32 { if p.brush == Brush.Rubber { 0 } else { p.colour } }
+
+/// One spot of the brush, and its mirror picture.
+fn Painter.spot(mut p: Painter, x: i64, y: i64) {
+    let c = p.ink()
+    let before: Option<Picture> = if p.chosen is .Some(_) { .Some(p.picture.clone()) } else { .None }
+    p.picture.spot(x, y, p.size, p.round, c, p.wraps)
+    if p.mirror { p.picture.spot(p.picture.width.to_i64() - 1 - x, y, p.size, p.round, c, p.wraps) }
+    if before is .Some(old) && p.chosen is .Some(r) { p.keep_outside(old, r) }
+}
+
+/// Points outside the chosen part stay as they were.
+fn Painter.keep_outside(mut p: Painter, old: Picture, r: Part) {
+    for y in 0..p.picture.height.to_i64() { for x in 0..p.picture.width.to_i64() {
+        if x < r.x || y < r.y || x >= r.x + r.width || y >= r.y + r.height { p.picture.dot(x, y, old.at(x, y), false) }
+    } }
+}
+
+fn part_between(a: [i64; 2], b: [i64; 2], picture: Picture) -> Part {
+    let x0 = larger(smaller(a[0], b[0]), 0)
+    let y0 = larger(smaller(a[1], b[1]), 0)
+    let x1 = smaller(larger(a[0], b[0]), picture.width.to_i64() - 1)
+    let y1 = smaller(larger(a[1], b[1]), picture.height.to_i64() - 1)
+    Part { x: x0, y: y0, width: larger(x1 - x0 + 1, 0), height: larger(y1 - y0 + 1, 0) }
+}
+
+/// The button went down over a point of the picture.
+pub fn Painter.press(mut p: Painter, x: i64, y: i64) {
+    let before = p.picture.clone()
+    p.picked = false
+    match p.brush {
+        .Pick => { if p.picture.at(x, y) & 255 != 0 { p.colour = p.picture.at(x, y); p.picked = true }; return }
+        .Fill => {
+            p.picture.fill(x, y, p.colour, p.like, p.full, p.wraps)
+            if p.chosen is .Some(r) { p.keep_outside(before, r) }
+            p.keep(before)
+            return
+        }
+        _ => { }
+    }
+    let part = p.chosen ?? p.picture.whole()
+    let taken: Option<Picture> = if p.brush == Brush.Move { .Some(p.picture.cut_out(part)) } else { .None }
+    p.stroke = .Some(Stroke { from: [x, y], last: [x, y], before, taken, part })
+    if p.brush == Brush.Pencil || p.brush == Brush.Rubber { p.spot(x, y) } else { p.go_on(x, y) }
+    p.version += 1
+}
+
+/// The mouse moves with the button held.
+pub fn Painter.go_on(mut p: Painter, x: i64, y: i64) {
+    let .Some(s) = p.stroke.take() else { return }
+    let brush = p.brush
+    match brush {
+        .Pencil | .Rubber => { for q in line_points(s.last[0], s.last[1], x, y) { p.spot(q[0], q[1]) } }
+        .Line => { p.picture = s.before.clone(); for q in line_points(s.from[0], s.from[1], x, y) { p.spot(q[0], q[1]) } }
+        .Rectangle | .Ellipse => {
+            p.picture = s.before.clone()
+            if brush == Brush.Rectangle { p.picture.rectangle(s.from[0], s.from[1], x, y, p.full, p.colour) } else { p.picture.ellipse(s.from[0], s.from[1], x, y, p.full, p.colour) }
+            if p.chosen is .Some(r) { p.keep_outside(s.before, r) }
+        }
+        .Choose => { p.chosen = .Some(part_between(s.from, [x, y], p.picture)) }
+        .Move => {
+            p.picture = s.before.clone()
+            let (dx, dy) = (x - s.from[0], y - s.from[1])
+            if p.chosen is .None { p.picture = s.before.shifted(dx, dy) } else if s.taken is .Some(t) {
+                p.picture.rectangle(s.part.x, s.part.y, s.part.x + s.part.width - 1, s.part.y + s.part.height - 1, true, 0)
+                p.picture.put(t, s.part.x + dx, s.part.y + dy, p.wraps)
+            }
+        }
+        .Fill | .Pick => { }
+    }
+    p.version += 1
+    s.last = [x, y]
+    p.stroke = .Some(move s)
+}
+
+/// The button went up; the stroke is one step.
+pub fn Painter.let_go(mut p: Painter) {
+    let .Some(s) = p.stroke.take() else { return }
+    if p.brush == Brush.Choose {
+        // A click without a drag chooses nothing.
+        if s.from == s.last { p.chosen = .None }
+        return
+    }
+    if p.brush == Brush.Move && p.chosen is .Some(_) { p.chosen = .Some(Part { x: s.part.x + s.last[0] - s.from[0], y: s.part.y + s.last[1] - s.from[1], width: s.part.width, height: s.part.height }) }
+    p.keep(s.before)
+}

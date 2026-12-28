@@ -1,0 +1,290 @@
+namespace krew.editor
+
+// Mistakes of building that used to come out only in the game: things that hang in the air, two surfaces in one place
+// (they flicker), people and entrances inside obstacles, people above the ground, lamps closed in a cover.
+// Everything is found from the built scene, so it doesn't matter how the file is written.
+
+pub struct Fault { pub kind: FaultKind, pub path: str, pub message: str, pub at: krew.space.Vec3 }
+
+@derive(Copy, Eq)
+pub enum FaultKind { Hanging, Flicker, Blocked, OffGround, LampInside }
+
+/// Things nearer than this touch each other (metres).
+const TOUCH: f64 = 0.03
+/// Surfaces nearer than this flicker.
+const FLICKER: f64 = 0.0012
+const FLICKER_AREA: f64 = 0.004
+/// A person's feet may be this far from the ground.
+const FEET: f64 = 0.06
+/// The list says no more than this of one kind.
+const MOST_OF_KIND: u64 = 200
+
+fn grown(b: krew.space.Bounds, by: f64) -> krew.space.Bounds {
+    let r = krew.space.Vec3.new(by, by, by)
+    krew.space.Bounds { low: b.low.minus(r), high: b.high.plus(r) }
+}
+
+fn meets(a: krew.space.Bounds, b: krew.space.Bounds) -> bool {
+    a.low.x <= b.high.x && b.low.x <= a.high.x && a.low.y <= b.high.y && b.low.y <= a.high.y && a.low.z <= b.high.z && b.low.z <= a.high.z
+}
+
+/// How far apart two boxes are.
+fn gap_between(a: krew.space.Bounds, b: krew.space.Bounds) -> f64 {
+    let x = (a.low.x - b.high.x).max(b.low.x - a.high.x).max(0.0)
+    let y = (a.low.y - b.high.y).max(b.low.y - a.high.y).max(0.0)
+    let z = (a.low.z - b.high.z).max(b.low.z - a.high.z).max(0.0)
+    krew.space.Vec3.new(x, y, z).length()
+}
+
+/// The first thing of the row that everything touching it leads to.
+fn root_of(mut row: Vec<u64>, i: u64) -> u64 {
+    let k = i
+    while row[k] != k { row[k] = row[row[k]]; k = row[k] }
+    k
+}
+
+/// Groups of boxes that hold on to each other: for every box the number of its group.
+fn touching(boxes: Vec<krew.space.Bounds>) -> Vec<u64> {
+    let row: Vec<u64> = [i for i in 0..boxes.len()]
+    let order = row.clone()
+    order.sort_by_key { i => (boxes[i].low.x * 1000.0).round().to_i64() }
+    // Those that may still touch the next ones, going from left to right.
+    let open: Vec<u64> = []
+    for i in order {
+        let me = grown(boxes[i], TOUCH)
+        let left: Vec<u64> = []
+        for j in open {
+            if boxes[j].high.x < me.low.x { continue }
+            left.push(j)
+            if meets(me, boxes[j]) {
+                let a = root_of(mut row, i)
+                let b = root_of(mut row, j)
+                if a != b { row[a] = b }
+            }
+        }
+        left.push(i)
+        open = move left
+    }
+    for i in 0..row.len() { row[i] = root_of(mut row, i) }
+    row
+}
+
+/// Pieces that have geometry of their own and nothing inside.
+fn leaves(built: krew.geo.Built) -> Vec<u64> {
+    let parents: Vec<bool> = Vec.filled(built.pieces.len(), false)
+    for p in built.pieces { if p.parent >= 0 { parents[p.parent.to_u64()] = true } }
+    [i for i in 0..built.pieces.len() if !parents[i] && !built.pieces[i].bounds.is_nothing()]
+}
+
+/// The common beginning of two paths, in whole steps.
+fn common_path(a: str, b: str) -> str {
+    let out = ""
+    let (x, y) = (krew.data.steps(a), krew.data.steps(b))
+    for i in 0..x.len() { if i >= y.len() || x[i] != y[i] { break }; out = krew.data.join(out, x[i]) }
+    // "actors/3/parts" is the list; the thing is one step above it.
+    if krew.data.last_step(out) == "parts" { krew.data.parent_path(out) } else { out }
+}
+
+/// Things that nothing holds: they don't touch the ground nor anything that stands on it.
+fn hanging(built: krew.geo.Built) -> Vec<Fault> {
+    let own = leaves(built)
+    let groups = touching([built.pieces[i].bounds for i in own])
+    // The ground is what floors lie in, and the biggest group when there are none.
+    let held: Map<u64, bool> = Map.new()
+    let sizes: Map<u64, u64> = Map.new()
+    for k in 0..own.len() {
+        let b = built.pieces[own[k]].bounds
+        for f in built.mesh.floors {
+            let low = if f.y < f.y2 { f.y } else { f.y2 }
+            let high = if f.y < f.y2 { f.y2 } else { f.y }
+            if b.low.x < f.x1 && b.high.x > f.x0 && b.low.z < f.z1 && b.high.z > f.z0 && b.low.y < high + TOUCH && b.high.y > low - TOUCH { let _ = held.insert(groups[k], true); break }
+        }
+        let _ = sizes.insert(groups[k], (sizes.get_cloned(groups[k]) ?? 0) + 1)
+    }
+    let most: u64 = 0
+    let biggest: u64 = 0
+    for (g, n) in sizes.entries() { if n > most { most = n; biggest = g } }
+    let _ = held.insert(biggest, true)
+    let paths: Map<u64, str> = Map.new()
+    let boxes: Map<u64, krew.space.Bounds> = Map.new()
+    let seen: Vec<u64> = []
+    for k in 0..own.len() {
+        if held.get_cloned(groups[k]) is .Some(_) { continue }
+        let path = built.pieces[own[k]].path.clone()
+        if paths.get_cloned(groups[k]) is .Some(old) { path = common_path(old, path) } else { seen.push(groups[k]) }
+        let _ = paths.insert(groups[k], path)
+        let b = boxes.get_cloned(groups[k]) ?? krew.space.Bounds.nothing()
+        b.add(built.pieces[own[k]].bounds.low)
+        b.add(built.pieces[own[k]].bounds.high)
+        let _ = boxes.insert(groups[k], b)
+    }
+    let out: Vec<Fault> = []
+    for g in seen {
+        let box = boxes.get_cloned(g) ?? krew.space.Bounds.nothing()
+        let near: f64 = 1.0e9
+        for k in 0..own.len() { if groups[k] != g { near = near.min(gap_between(box, built.pieces[own[k]].bounds)) } }
+        out.push(Fault { kind: FaultKind.Hanging, path: paths.get_cloned(g) ?? "", message: "Wisi w powietrzu, ${centimetres(near)} cm od najbliższej rzeczy.", at: box.middle() })
+    }
+    out
+}
+
+// ---- surfaces in one place ----
+
+struct Flat { piece: u64, a: krew.space.Vec3, b: krew.space.Vec3, c: krew.space.Vec3, normal: krew.space.Vec3, level: f64 }
+
+fn vertex_of(built: krew.geo.Built, i: u64) -> krew.space.Vec3 {
+    let k = i * krew.geo.VERTEX
+    krew.space.Vec3.new(built.mesh.vertices[k], built.mesh.vertices[k + 1], built.mesh.vertices[k + 2])
+}
+
+/// A drawer for surfaces of one plane: its way (to a hundredth) and its distance in steps of 2 mm.
+fn plane_name(n: krew.space.Vec3, level: i64) -> u64 {
+    let part: fn(f64) -> u64 = { x => ((x + 1.0) * 100.0).round().to_u64() }
+    (part(n.x) * 201 + part(n.y)) * 201 + part(n.z) + (level + 10_000_000).to_u64() * 10_000_000
+}
+
+/// How much of one triangle lies on the other, both in one plane (square metres).
+fn shared_area(p: Flat, q: Flat) -> f64 {
+    let n = p.normal
+    let u = (if n.y.abs() < 0.9 { krew.space.Vec3.new(0.0, 1.0, 0.0) } else { krew.space.Vec3.new(1.0, 0.0, 0.0) }).cross(n).unit()
+    let v = n.cross(u)
+    let area: Vec<[f64; 2]> = [on_plane(p.a, u, v), on_plane(p.b, u, v), on_plane(p.c, u, v)]
+    let cut = [on_plane(q.a, u, v), on_plane(q.b, u, v), on_plane(q.c, u, v)]
+    let round = (cut[1][0] - cut[0][0]) * (cut[2][1] - cut[0][1]) - (cut[1][1] - cut[0][1]) * (cut[2][0] - cut[0][0])
+    let way: f64 = if round > 0.0 { 1.0 } else { -1.0 }
+    for k in 0..3 { area = cut_by_line(area, cut[k], cut[(k + 1) % 3], way) }
+    let sum: f64 = 0.0
+    for i in 0..area.len() { let j = (i + 1) % area.len(); sum += area[i][0] * area[j][1] - area[j][0] * area[i][1] }
+    sum.abs() / 2.0
+}
+
+fn on_plane(x: krew.space.Vec3, u: krew.space.Vec3, v: krew.space.Vec3) -> [f64; 2] { [x.dot(u), x.dot(v)] }
+
+/// Above 0: the point is on the inner side of the line.
+fn beside(p: [f64; 2], a: [f64; 2], b: [f64; 2], way: f64) -> f64 { ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) * way }
+
+/// The part of an area on the inner side of a line.
+fn cut_by_line(area: Vec<[f64; 2]>, a: [f64; 2], b: [f64; 2], way: f64) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for i in 0..area.len() {
+        let p = area[i]
+        let q = area[(i + 1) % area.len()]
+        let (d, e) = (beside(p, a, b, way), beside(q, a, b, way))
+        if d >= 0.0 { out.push(p) }
+        if d > 0.0 && e < 0.0 || d < 0.0 && e > 0.0 { let t = d / (d - e); out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]) }
+    }
+    out
+}
+
+/// Two things that show a surface in the same place, facing the same way.
+fn flickering(built: krew.geo.Built) -> Vec<Fault> {
+    let drawers: Map<u64, Vec<u64>> = Map.new()
+    let all: Vec<Flat> = []
+    let out: Vec<Fault> = []
+    let pairs: Map<u64, bool> = Map.new()
+    for piece in leaves(built) {
+        let i = built.pieces[piece].from
+        while i + 3 <= built.pieces[piece].to {
+            let (a, b, c) = (vertex_of(built, i), vertex_of(built, i + 1), vertex_of(built, i + 2))
+            i += 3
+            let across = b.minus(a).cross(c.minus(a))
+            if across.length() < 2.0e-4 { continue }
+            let normal = across.unit()
+            // Upright and level surfaces were already moved apart when the scene was built.
+            if normal.x.abs() > 0.9995 || normal.y.abs() > 0.9995 || normal.z.abs() > 0.9995 { continue }
+            let one = Flat { piece, a, b, c, normal, level: normal.dot(a) }
+            let step = (one.level / 0.002).floor().to_i64()
+            for near in [step - 1, step, step + 1] {
+                if drawers.get_view(plane_name(normal, near)) is .Some(others) {
+                    for o in others {
+                        let other = all[o]
+                        if other.piece == piece || (other.level - one.level).abs() > FLICKER { continue }
+                        let pair = other.piece * 10_000_000 + piece
+                        if pairs.get_cloned(pair) is .Some(_) || out.len() >= MOST_OF_KIND { continue }
+                        if other.normal.dot(normal) < 0.9999 || shared_area(one, other) < FLICKER_AREA { continue }
+                        let _ = pairs.insert(pair, true)
+                        out.push(Fault { kind: FaultKind.Flicker, path: built.pieces[piece].path.clone(), message: "Migocze: leży w tym samym miejscu co „${built.pieces[other.piece].path}”.", at: a.plus(b).plus(c).times(1.0 / 3.0) })
+                    }
+                }
+            }
+            let key = plane_name(normal, step)
+            let list = drawers.get_cloned(key) ?? []
+            list.push(all.len())
+            let _ = drawers.insert(key, list)
+            all.push(move one)
+        }
+    }
+    out
+}
+
+// ---- people, entrances, lamps ----
+
+fn inside_solid(built: krew.geo.Built, at: krew.space.Vec3) -> bool {
+    for o in built.mesh.solids {
+        if !o.limit && at.x > o.x0 && at.x < o.x1 && at.z > o.z0 && at.z < o.z1 && at.y + 1.2 > o.y0 && at.y + 0.3 < o.y1 { return true }
+    }
+    false
+}
+
+/// The height of the nearest walkable ground to the feet.
+fn ground_height(built: krew.geo.Built, at: krew.space.Vec3) -> Option<f64> {
+    let best: Option<f64> = .None
+    for f in built.mesh.floors {
+        if at.x < f.x0 || at.x > f.x1 || at.z < f.z0 || at.z > f.z1 { continue }
+        let part = if f.axis == "z" { (at.z - f.z0) / (f.z1 - f.z0) } else { (at.x - f.x0) / (f.x1 - f.x0) }
+        let y = f.y + (f.y2 - f.y) * part
+        if best is .None || (y - at.y).abs() < ((best ?? 0.0) - at.y).abs() { best = .Some(y) }
+    }
+    best
+}
+
+fn of_marks(built: krew.geo.Built, scene: krew.data.Value, marks: Vec<Mark>) -> Vec<Fault> {
+    let out: Vec<Fault> = []
+    for m in marks {
+        let at = m.at
+        if m.is_lamp {
+            let c = built.mesh.covers
+            for i in 0..c.len() / 6 {
+                if at.x > c[i * 6] && at.x < c[i * 6 + 3] && at.y > c[i * 6 + 1] && at.y < c[i * 6 + 4] && at.z > c[i * 6 + 2] && at.z < c[i * 6 + 5] {
+                    out.push(Fault { kind: FaultKind.LampInside, path: m.path.clone(), message: "Lampa jest zamknięta w zasłonie światła, więc nic nie oświetla.", at })
+                    break
+                }
+            }
+            continue
+        }
+        let list = krew.data.steps(m.path)[0].clone()
+        if list != "persons" && list != "entrances" { continue }
+        let node = scene.find(m.path).unwrap_or(krew.data.record())
+        let sits = node.text_or("posture", "").len() > 0
+        if inside_solid(built, at) && !sits {
+            out.push(Fault { kind: FaultKind.Blocked, path: m.path.clone(), message: if list == "persons" { "Stoi w przeszkodzie." } else { "Wejście jest w przeszkodzie: Tomek by w niej utknął." }, at })
+        }
+        if sits { continue }
+        if ground_height(built, at) is .Some(y) {
+            let off = at.y - y
+            if off.abs() > FEET && off.abs() < 1.5 { out.push(Fault { kind: FaultKind.OffGround, path: m.path.clone(), message: if off > 0.0 { "Stoi ${centimetres(off)} cm nad ziemią." } else { "Zapada się ${centimetres(-off)} cm w ziemię." }, at }) }
+        }
+    }
+    out
+}
+
+fn centimetres(x: f64) -> str { "${(x * 100.0).round().to_i64()}" }
+
+/// All mistakes of the scene in the view.
+pub fn Studio.faults(s: Studio) -> Vec<Fault> {
+    let .Some(i) = s.number_of(s.scene) else { return [] }
+    let scene = s.documents[i].value.clone()
+    let out = hanging(s.built)
+    for f in flickering(s.built) { out.push(f.clone()) }
+    for f in of_marks(s.built, scene, s.marks) { out.push(f.clone()) }
+    out
+}
+
+fn Studio.faults_as_value(s: Studio) -> krew.data.Value {
+    let out: Vec<krew.data.Value> = []
+    for f in s.faults() {
+        let kind = match f.kind { .Hanging => "hanging", .Flicker => "flicker", .Blocked => "blocked", .OffGround => "ground", .LampInside => "lamp" }
+        out.push(krew.data.record().with("kind", krew.data.text(kind)).with("path", krew.data.text(f.path.clone())).with("message", krew.data.text(f.message.clone())).with("at", tidy_point(f.at)))
+    }
+    yes(true).with("faults", krew.data.list(move out))
+}

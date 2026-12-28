@@ -1,0 +1,168 @@
+namespace krew.vm
+
+// Watching scripts at work, for the editor: which statements ran, stops, and the values step by step.
+//
+// Scripts compiled while `on` have a mark before every statement. A stop doesn't freeze the machine in the middle: from
+// it on everything is written down till the call from the page ends, and then the page holds the game. So the person can
+// walk through what happened forwards and backwards. The game played without the editor has no marks and loses no time.
+
+/// A variable that can be seen where the mark stands.
+@derive(Copy)
+struct SeenVar { name: u32, reg: u32, cell: bool }
+
+struct Mark { file: u32, at: u32, vars: Vec<SeenVar> }
+
+struct Step { mark: u32, code: u32, depth: u32, values: Vec<(u32, str)> }
+
+pub struct Trace {
+    /// New scripts get marks.
+    pub on: bool,
+    marks: Vec<Mark>,
+    /// For each mark: 1 = somebody watches it, 2 = a stop.
+    flags: Vec<u8>,
+    /// Watched marks that ran since the last question.
+    hits: Vec<u32>,
+    writing: bool,
+    steps: Vec<Step>,
+    /// More happened after the last step than was written down.
+    cut: bool
+}
+
+const MOST_HITS: u64 = 20000
+const MOST_STEPS: u64 = 4000
+/// The longest text of a value.
+const VALUE_LONG: u64 = 80
+
+pub fn Trace.new() -> Trace { Trace { on: false, marks: [], flags: [], hits: [], writing: false, steps: [], cut: false } }
+
+/// The machine passes a mark.
+fn Vm.passed(mut vm: Vm, mark: u64, base: u64) {
+    let f = vm.trace.flags[mark]
+    if f == 0 && !vm.trace.writing { return }
+    if f & 1 != 0 && vm.trace.hits.len() < MOST_HITS { vm.trace.hits.push(mark.to_u32()) }
+    if f & 2 != 0 && vm.trace.steps.len() == 0 { vm.trace.writing = true }
+    if !vm.trace.writing { return }
+    if vm.trace.steps.len() >= MOST_STEPS { vm.trace.cut = true; return }
+    let values: Vec<(u32, str)> = []
+    for k in 0..vm.trace.marks[mark].vars.len() {
+        let v = vm.trace.marks[mark].vars[k]
+        let x = vm.regs[base + v.reg.to_u64()]
+        if v.cell { x = if x & TAG_MASK == TAG_CELL { vm.cells[x & 0xFFFF_FFFF] } else { HOLE } }
+        if x != HOLE { values.push((v.name, vm.brief(x, 0))) }
+    }
+    vm.trace.steps.push(Step { mark: mark.to_u32(), code: vm.frames[vm.frames.len() - 1].code, depth: vm.frames.len().to_u32(), values })
+}
+
+/// The call from the page is over, so there is nothing more to write down.
+fn Vm.trace_ends(mut vm: Vm) { if vm.native_depth == 0 { vm.trace.writing = false } }
+
+/// A value in a few words: `12`, `"text"`, `[3: 1, 2, 3]`, `{x: 1, y: 2}`.
+fn Vm.brief(vm: Vm, v: u64, depth: u32) -> str {
+    if is_num(v) { return krew.data.number_text(as_num(v)) }
+    if is_str(v) {
+        let s = vm.string_text(v)
+        return if s.len() > VALUE_LONG { "\"${front(s, VALUE_LONG)}…\"" } else { "\"$s\"" }
+    }
+    if v == TRUE { return "true" }
+    if v == FALSE { return "false" }
+    if v == UNDEF || v == HOLE { return "none" }
+    if !is_obj(v) { return "null" }
+    let o = id_of(v).to_u64()
+    if vm.objs[o].kind == Kind.Array {
+        let n = vm.objs[o].list.len()
+        if depth > 1 { return "[$n]" }
+        let out = "[$n:"
+        for i in 0..n { if i == 6 || out.len() > VALUE_LONG { out = "$out …"; break }; out = "$out${if i > 0 { ", " } else { " " }}${vm.brief(vm.objs[o].list[i], depth + 1)}" }
+        return "$out]"
+    }
+    if vm.objs[o].kind == Kind.Plain {
+        if depth > 1 { return "{…}" }
+        let out = "{"
+        let first = true
+        for (atom, slot) in vm.shapes.fields(vm.objs[o].shape) {
+            if out.len() > VALUE_LONG { out = "$out, …"; break }
+            if slot.to_u64() >= vm.objs[o].slots.len() { continue }
+            out = "$out${if first { "" } else { ", " }}${vm.atom_text(atom)}: ${vm.brief(vm.objs[o].slots[slot.to_u64()], depth + 1)}"
+            first = false
+        }
+        return "$out}"
+    }
+    if vm.objs[o].kind == Kind.Func { return "${vm.atom_text(vm.codes[vm.objs[o].x.to_u64()].name)}()" }
+    vm.type_word(v)
+}
+
+fn front(s: str, most: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let to = if b.len() < most { b.len() } else { most }
+    while to > 0 && to < b.len() && b[to] >= 128 && b[to] < 192 { to -= 1 }
+    s[0..to].clone()
+}
+
+/// Does what the editor asks for, and answers. Both are JSON:
+/// `{"on": true}` — scripts compiled from now on have marks;
+/// `{"watch": {"file": "…", "from": 10, "to": 90}, "stops": [{"file": "…", "at": 12}]}`;
+/// `{"hits": true}` → `{"hits": [12, 40], "caught": true}`;
+/// `{"steps": true}` → `{"steps": [{"file", "at", "line", "function", "depth", "values": {…}}], "cut": false}`;
+/// `{"go": true}` — the stop has been looked at;
+/// `{"profile": true, "most": 100}` — measures the time of functions from now on and answers with what was measured till
+/// now: `{"profile": {"all": 12.5, "functions": [{"function", "file", "line", "own", "whole", "calls", "made"}]}}`.
+pub fn Vm.trace_order(mut vm: Vm, order: krew.data.Value) -> krew.data.Value {
+    if order.find("on") is .Some(v) { vm.trace.on = v.x != 0.0 }
+    if order.has("watch") || order.has("stops") { vm.set_watch(order) }
+    if order.truth_or("go", false) { vm.trace.steps.clear(); vm.trace.writing = false; vm.trace.cut = false }
+    let answer = krew.data.record()
+    if order.find("profile") is .Some(v) {
+        answer = (move answer).with("profile", vm.profile_value(order.number_or("most", 100.0).to_u64()))
+        vm.profile.on = v.x != 0.0
+    }
+    if order.truth_or("hits", false) {
+        let hits: Vec<krew.data.Value> = []
+        for h in vm.trace.hits { hits.push(krew.data.number(vm.trace.marks[h.to_u64()].at.to_f64())) }
+        vm.trace.hits.clear()
+        answer = (move answer).with("hits", krew.data.list(move hits)).with("caught", krew.data.truth(vm.trace.steps.len() > 0))
+    }
+    if order.truth_or("steps", false) {
+        let steps: Vec<krew.data.Value> = []
+        for i in 0..vm.trace.steps.len() { steps.push(vm.step_value(i)) }
+        answer = (move answer).with("steps", krew.data.list(move steps)).with("cut", krew.data.truth(vm.trace.cut))
+    }
+    answer
+}
+
+fn Vm.step_value(vm: Vm, i: u64) -> krew.data.Value {
+    let mark = vm.trace.steps[i].mark.to_u64()
+    let values = krew.data.record()
+    for v in vm.trace.steps[i].values { if v.1 == "none" && vm.atom_text(v.0) == "self" { continue }; values = (move values).with(vm.atom_text(v.0), krew.data.text(v.1.clone())) }
+    let at = vm.trace.marks[mark].at
+    let source = vm.scripts[vm.trace.marks[mark].file.to_u64()].source.view_of()
+    let line: u64 = 1
+    for k in 0..at.to_u64() { if source[k] == '\n' { line += 1 } }
+    krew.data.record().with("file", krew.data.text(vm.scripts[vm.trace.marks[mark].file.to_u64()].name.clone()))
+        .with("at", krew.data.number(at.to_f64())).with("line", krew.data.number(line.to_f64()))
+        .with("function", krew.data.text(vm.atom_text(vm.codes[vm.trace.steps[i].code.to_u64()].name)))
+        .with("depth", krew.data.number(vm.trace.steps[i].depth.to_f64())).with("values", move values)
+}
+
+fn Vm.set_watch(mut vm: Vm, order: krew.data.Value) {
+    let watch = order.find("watch") ?? krew.data.nothing()
+    let file = watch.text_or("file", "")
+    let (from, to) = (watch.number_or("from", 0.0), watch.number_or("to", 0.0))
+    let stops = order.find("stops") ?? krew.data.nothing()
+    for k in 0..vm.trace.marks.len() {
+        let name = vm.scripts[vm.trace.marks[k].file.to_u64()].name.clone()
+        let at = vm.trace.marks[k].at.to_f64()
+        let f: u8 = 0
+        if name == file && at >= from && at < to { f = 1 }
+        for s in stops.items { if s.text_or("file", "") == name && s.number_or("at", -1.0) == at { f = f | 2 } }
+        vm.trace.flags[k] = f
+    }
+    vm.trace.hits.clear()
+}
+
+/// The order lies in the room as text; the answer is a text too.
+pub fn Vm.trace_in_room(mut vm: Vm, n: u64) -> i32 needs { Js } {
+    let order = (try krew.data.parse(vm.room_bytes(0, n))).ok() ?? krew.data.nothing()
+    let answer = vm.trace_order(order)
+    let t = vm.text(answer.write_short())
+    vm.answer(t)
+}

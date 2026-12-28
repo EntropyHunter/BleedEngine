@@ -78,6 +78,31 @@ export class Files {
     return files.size + 1;
   }
 
+  /** A text of the editor itself, kept in this browser and not among the game's files. */
+  async keep(text) {
+    const store = await this.store('readwrite');
+    store.put(text, 'history');
+  }
+
+  async recall() {
+    const store = await this.store('readonly');
+    return new Promise((done) => {
+      const get = store.get('history');
+      get.onsuccess = () => done(get.result ?? '');
+      get.onerror = () => done('');
+    });
+  }
+
+  async store(mode) {
+    this.base ??= await new Promise((done, fail) => {
+      const open = indexedDB.open('krew-editor', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('texts');
+      open.onsuccess = () => done(open.result);
+      open.onerror = () => fail(open.error);
+    });
+    return this.base.transaction('texts', mode).objectStore('texts');
+  }
+
   async reset() {
     await Packs.reset();
   }

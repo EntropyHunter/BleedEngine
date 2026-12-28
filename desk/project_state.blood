@@ -1,0 +1,326 @@
+namespace desk
+
+// The whole project: every file is told to the engine's index, which answers where names are, what is wrong, and what
+// a new name changes.
+
+/// What stands in the panel below the view or the board.
+@derive(Copy, Eq)
+pub enum Dock { Closed, Timeline, Problems, Uses, History, Rehearsal }
+
+/// What the files held before a change of many of them at once, so that it can be taken back as one.
+pub struct Sweep { pub title: str, pub old: str, pub new: str, pub files: Vec<str>, pub before: Vec<str>, pub after: Vec<str>, pub undone: bool }
+
+pub struct Whole {
+    pub index: krew.project.Project,
+    pub known: krew.project.Known,
+    /// The version of each file the index has heard of.
+    pub fed: Map<str, u64>,
+    /// Something is still to be read by the index.
+    pub busy: bool,
+    pub problems: Vec<krew.project.Problem>,
+    pub problems_old: bool,
+    pub hits: Vec<krew.project.Hit>,
+    pub words: str,
+    pub hit: u64,
+    pub name: str,
+    pub sort: krew.project.Sort,
+    pub uses: Vec<krew.project.Spot>,
+    pub sweeps: Vec<Sweep>,
+    /// The new names waiting for the person's yes.
+    pub renaming: Vec<krew.project.Change>,
+    pub asked: str,
+    pub first: u64
+}
+
+pub fn Whole.new() -> Whole {
+    Whole {
+        index: krew.project.Project.new(), known: krew.project.Known.new(), fed: Map.new(), busy: false, problems: [], problems_old: true, hits: [],
+        words: "", hit: 0, name: "", sort: krew.project.Sort.Flag, uses: [], sweeps: [], renaming: [], asked: "", first: 0
+    }
+}
+
+/// Bytes the index reads in one frame.
+const WORK_BYTES: u64 = 400000
+
+fn App.version_of_file(s: App, name: str) -> u64 {
+    if name.ends_with(".krew") {
+        for f in s.scripts { if f.name == name { return f.version + 1 } }
+        return 0
+    }
+    s.studio.version_of(name)
+}
+
+fn App.text_of_file(s: App, name: str) -> str {
+    for f in s.scripts { if f.name == name { return f.text.clone() } }
+    s.studio.text_of(name)
+}
+
+/// Tells the index about every file that changed since it last heard.
+pub fn App.feed_index(mut s: App) {
+    // While something is being dragged the files change with every move of the mouse.
+    if s.dragging != Dragging.Nothing || s.looking || s.canvas.grab != Grab.Nothing { return }
+    for i in 0..s.files.len() {
+        let name = s.files[i].name.clone()
+        if !name.ends_with(".krew") && !name.ends_with(".json") || name.starts_with("graphs/") { continue }
+        let version = s.version_of_file(name)
+        let heard = (try s.whole.fed.get(name)).ok() ?? 0
+        if version == 0 || heard == version { continue }
+        s.whole.fed.insert(name.clone(), version)
+        let text = s.text_of_file(name)
+        s.remember_start(name, text)
+        s.whole.index.set_file(name, move text)
+        s.whole.busy = true
+        s.whole.problems_old = true
+    }
+}
+
+/// One frame's worth of reading; true when the window has something new to show.
+pub fn App.index_work(mut s: App) -> bool {
+    if !s.whole.busy { return false }
+    s.whole.busy = s.whole.index.work(WORK_BYTES)
+    if s.whole.busy { return false }
+    s.recount()
+    if s.menu == Menu.Search { let words = s.whole.words.clone(); s.search_for(words) }
+    if s.dock == Dock.Uses { let name = s.whole.name.clone(); let sort = s.whole.sort; s.show_uses(name, sort) }
+    true
+}
+
+/// Counts the problems anew when they are looked at and something changed.
+pub fn App.recount(mut s: App) {
+    if s.whole.busy || !s.whole.problems_old { return }
+    s.whole.problems_old = false
+    s.whole.problems = s.whole.index.problems(s.whole.known)
+}
+
+pub fn App.search_for(mut s: App, move words: str) {
+    s.whole.hits = s.whole.index.search(words, 40)
+    s.whole.words = words
+    s.whole.hit = 0
+}
+
+pub fn App.open_search(mut s: App) {
+    s.menu = Menu.Search
+    s.answer = ""
+    s.search_for("")
+}
+
+pub fn App.move_hit(mut s: App, down: bool) {
+    let n = s.whole.hits.len()
+    if n == 0 { return }
+    s.whole.hit = (s.whole.hit + if down { 1 } else { n - 1 }) % n
+}
+
+pub fn App.show_uses(mut s: App, move name: str, sort: krew.project.Sort) {
+    s.whole.uses = s.whole.index.uses_of(name, sort)
+    s.whole.name = name
+    s.whole.sort = sort
+    s.dock = Dock.Uses
+    s.menu = Menu.Closed
+}
+
+/// The names of the chosen node that the project knows.
+pub fn App.node_names(s: App) -> Vec<(str, krew.project.Sort)> {
+    let out: Vec<(str, krew.project.Sort)> = []
+    let .Some(i) = s.chosen_node() else { return out }
+    let words: Vec<str> = [s.boards[0].looks[i].title.clone()]
+    for p in s.boards[0].looks[i].ins { if p.text.len() > 0 && p.text.len() < 60 { words.push(p.text.clone()) } }
+    for w in words {
+        for sort in s.whole.index.sorts_of(w) {
+            if sort == krew.project.Sort.Variable || sort == krew.project.Sort.Field { continue }
+            if out.len() < 6 { out.push((w.clone(), sort)) }
+        }
+    }
+    out
+}
+
+// ---- going to a place ----
+
+/// Goes to a place in a file: the board of a function or a talk, a thing of a scene, or the value in the properties.
+pub fn App.go_to(mut s: App, file: str, path: str, at: u64, word: str) needs { krew.gl.Gl } {
+    s.menu = Menu.Closed
+    if file.ends_with(".krew") { s.go_to_script(file, at, word); return }
+    if !s.studio.has(file) { s.say("Plik $file nie jest wczytany.", true); return }
+    if is_talk_file(file) && s.go_to_talk(file, path, word) { return }
+    let steps = krew.data.steps(path)
+    if file.starts_with("scenes/") {
+        if s.studio.scene != file { let _ = s.studio.enter(file) }
+        s.file = file.clone()
+        s.tab = Tab.Scene
+        if steps.len() == 0 { return }
+        // A thing of a scene stands two steps down: "people/Mum".
+        let thing = if steps.len() > 1 { krew.data.join(steps[0], steps[1]) } else { steps[0].clone() }
+        s.open = [steps[0].clone()]
+        s.studio.choose([thing.clone()])
+        s.picked = [thing.clone()]
+        s.studio.look_at_chosen()
+        return
+    }
+    s.show_file(file.clone())
+    if path.len() > 0 {
+        let open: Vec<str> = []
+        let walk = ""
+        for step in steps { walk = krew.data.join(walk, step); open.push(walk.clone()) }
+        s.open = open
+        s.studio.choose([path.clone()])
+        s.picked = [path.clone()]
+    }
+}
+
+fn App.go_to_talk(mut s: App, file: str, path: str, word: str) -> bool {
+    let talks = krew.graph.talks_in(s.studio.value_at(file, ""))
+    for k in 0..talks.len() {
+        if !path.starts_with(talks[k].path) { continue }
+        s.open_talks(file, k)
+        s.show_node(word, s.studio.value_at(file, path))
+        return true
+    }
+    false
+}
+
+fn App.go_to_script(mut s: App, file: str, at: u64, word: str) {
+    let number: Option<u64> = .None
+    for i in 0..s.scripts.len() { if s.scripts[i].name == file { number = .Some(i) } }
+    let .Some(i) = number else { s.say("Skrypt $file nie jest wczytany.", true); return }
+    let piece = function_at(s.scripts[i].text, at)
+    s.open_graph(file, piece)
+    if s.graph_shown() { s.show_node(word, krew.data.nothing()) }
+}
+
+/// The smallest function of the script that holds byte `at`.
+fn function_at(text: str, at: u64) -> u64 {
+    let .Ok(script) = (try krew.graph.Script.open(text)) else { return 0 }
+    let best: u64 = 0
+    let size = text.len() + 1
+    for k in 1..script.pieces.len() {
+        let whole = script.whole(k)
+        let parts = text.split(whole)
+        if parts.len() < 2 { continue }
+        let from = parts[0].len()
+        if at >= from && at < from + whole.len() && whole.len() < size { best = k; size = whole.len() }
+    }
+    best
+}
+
+/// Chooses the first node that shows the word, or the text of the value, and looks at it.
+fn App.show_node(mut s: App, word: str, value: krew.data.Value) {
+    if !s.graph_shown() { return }
+    let wanted = if value.kind == krew.data.Kind.Text && value.s.len() > 0 { value.s.clone() } else { word.clone() }
+    if wanted.len() == 0 { return }
+    for i in 0..s.boards[0].graph.nodes.len() {
+        let found = s.boards[0].looks[i].title.contains(wanted)
+        for p in s.boards[0].looks[i].ins { if p.text.contains(wanted) { found = true } }
+        for p in s.boards[0].looks[i].outs { if p.label.contains(wanted) { found = true } }
+        if !found { continue }
+        s.canvas.chosen = [s.boards[0].graph.nodes[i].id.clone()]
+        s.canvas.zoom = 1.0
+        s.canvas.x = s.boards[0].graph.nodes[i].x + s.boards[0].looks[i].wide / 2.0 - s.board_width().to_f64() / 2.0
+        s.canvas.y = s.boards[0].graph.nodes[i].y - s.board_height().to_f64() / 3.0
+        return
+    }
+}
+
+// ---- changes of many files at once ----
+
+/// Puts a new text in a file, whatever kind it is.
+fn App.put_text(mut s: App, file: str, text: str, title: str) {
+    if file.ends_with(".krew") {
+        for i in 0..s.scripts.len() {
+            if s.scripts[i].name != file { continue }
+            s.scripts[i].text = text.clone()
+            s.scripts[i].changed = true
+            s.scripts[i].version += 1
+            s.catalog.drop_script(file)
+            if (try krew.graph.Script.open(text)) is .Ok(script) { s.catalog.add_script(file, script) }
+        }
+    } else if (try krew.data.parse(std.bytes.of_str(text))) is .Ok(value) {
+        let _ = s.studio.put(file, "", value, title, false)
+    }
+    if s.boards.len() > 0 && s.boards[0].file == file && file.ends_with(".krew") {
+        let piece = s.boards[0].piece
+        s.boards = []
+        s.open_graph(file, piece)
+    }
+}
+
+/// Asks before a new name goes everywhere.
+pub fn App.ask_rename(mut s: App, new: str) {
+    match (try s.whole.index.rename(s.whole.sort, s.whole.name, new)) {
+        .Err(e) => s.say(e.message.clone(), true)
+        .Ok(changes) => {
+            if changes.len() == 0 { return }
+            for c in changes {
+                if c.was != c.path { s.say("Ta nazwa to też nazwa pliku ${c.was}; takiej zmiany edytor jeszcze nie robi.", true); return }
+            }
+            s.whole.asked = new.clone()
+            s.whole.renaming = changes
+            s.question = Question.Rename
+            s.menu = Menu.Sure
+        }
+    }
+}
+
+/// Gives the new name in all files, as one change.
+pub fn App.rename_now(mut s: App) {
+    let title = "zmiana nazwy na ${s.whole.asked}"
+    let sweep = Sweep { title: title.clone(), old: s.whole.name.clone(), new: s.whole.asked.clone(), files: [], before: [], after: [], undone: false }
+    let changes = s.whole.renaming.clone()
+    s.whole.renaming = []
+    for c in changes {
+        sweep.files.push(c.path.clone())
+        sweep.before.push(s.text_of_file(c.path))
+        s.put_text(c.path, c.text, title)
+        sweep.after.push(s.text_of_file(c.path))
+    }
+    s.whole.sweeps.push(move sweep)
+    let name = s.whole.asked.clone()
+    s.feed_index()
+    let sort = s.whole.sort
+    s.show_uses(name, sort)
+    s.say("Zmienione pliki: ${changes.len()}", false)
+}
+
+/// Takes back, or does again, the last change of many files. Refused when a file changed since.
+pub fn App.sweep_back(mut s: App, again: bool) {
+    let n = s.whole.sweeps.len()
+    if n == 0 { return }
+    let sweep = s.whole.sweeps[n - 1].clone()
+    if sweep.undone != again { return }
+    for i in 0..sweep.files.len() {
+        let now = s.text_of_file(sweep.files[i])
+        if now != (if again { sweep.before[i].clone() } else { sweep.after[i].clone() }) { s.say("Plik ${sweep.files[i]} zmienił się od tamtej pory.", true); return }
+    }
+    for i in 0..sweep.files.len() { s.put_text(sweep.files[i], if again { sweep.after[i].clone() } else { sweep.before[i].clone() }, sweep.title) }
+    s.whole.sweeps[n - 1].undone = !again
+    s.feed_index()
+    s.whole.name = if again { sweep.new.clone() } else { sweep.old.clone() }
+}
+
+/// Applies the repair a problem offers.
+pub fn App.repair(mut s: App, k: u64) {
+    if k >= s.whole.problems.len() { return }
+    let problem = s.whole.problems[k].clone()
+    if s.whole.index.repaired(problem) is .Some(change) {
+        s.put_text(change.path, change.text, "poprawka: ${problem.instead}")
+        s.feed_index()
+    }
+}
+
+// ---- deleting what is used ----
+
+/// Where the chosen things of the scene are read elsewhere; "name – file" of each place.
+pub fn App.uses_of_chosen(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in s.studio.chosen {
+        let name = krew.data.last_step(path)
+        if krew.data.index_of(name.clone()) is .Some(_) { continue }
+        for sort in s.whole.index.sorts_of(name) {
+            if sort == krew.project.Sort.Variable || sort == krew.project.Sort.Field { continue }
+            for spot in s.whole.index.uses_of(name, sort) {
+                // The place where it stands itself does not count.
+                if spot.file == s.file && spot.path.starts_with(path) { continue }
+                out.push(if spot.line > 0 { "$name – ${spot.file}:${spot.line}" } else { "$name – ${spot.file}" })
+            }
+        }
+    }
+    out
+}

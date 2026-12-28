@@ -12,6 +12,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Menu(m) => { s.menu = m; s.menu_x = 0.0 }
         .CloseMenu => s.menu = Menu.Closed
         .Escape => s.escape()
+        .EndTyping => { if s.canvas.pin_node.len() > 0 { s.finish_pin() } else { s.editing = "" } }
         .Scene(file) => s.show_file(file)
         .Tool(n) => s.studio.handles.tool = match n { 0u32 => krew.editor.Tool.Choose, 1u32 => krew.editor.Tool.Move, 2u32 => krew.editor.Tool.Turn, _ => krew.editor.Tool.Resize }
         .MoveStep(x) => s.studio.handles.step = x
@@ -63,6 +64,37 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .TextScroll(dy, lines) => { let most = lines.to_f32() * 17.0 - 100.0; s.scroll[1] = (s.scroll[1] + dy).min(most).max(0.0) }
         .Copy => s.graph_copy()
         .Paste => s.graph_paste()
+        .PickPin(name) => s.picked_pin = name
+        .AddOption(name) => s.add_option(name)
+        .Dock(which) => { s.dock = if s.dock == which { Dock.Closed } else { which }; s.whole.first = 0; s.menu = Menu.Closed; s.recount(); if s.dock == Dock.History { s.past.first = 0; let file = s.past.file.clone(); s.look_at_version(s.past.history.versions.len(), file) } }
+        .DockScroll(down) => s.whole.first = if down { s.whole.first + 3 } else if s.whole.first < 3 { 0 } else { s.whole.first - 3 }
+        .FindAll => s.open_search()
+        .SearchWords(words) => { s.answer = words.clone(); s.search_for(words) }
+        .SearchGo => { if s.menu == Menu.Search { s.go_hit(s.whole.hit) } }
+        .HitMove(down) => s.move_hit(down)
+        .GoHit(k) => s.go_hit(k)
+        .UsesOfHit(k) => { if k < s.whole.hits.len() { let h = s.whole.hits[k].clone(); s.whole.first = 0; s.show_uses(h.title.clone(), h.sort) } }
+        .Uses(name, sort) => { s.whole.first = 0; s.show_uses(name, sort) }
+        .GoUse(k) => { if k < s.whole.uses.len() { let u = s.whole.uses[k].clone(); s.go_to(u.file, u.path, u.at, s.whole.name.clone()) } }
+        .GoProblem(k) => { if k < s.whole.problems.len() { let p = s.whole.problems[k].clone(); s.go_to(p.file, p.path, p.at, "") } }
+        .Repair(k) => s.repair(k)
+        .Version(i) => { let file = s.past.file.clone(); s.look_at_version(i, file) }
+        .VersionFile(file) => { let i = s.past.chosen; s.look_at_version(i, file.clone()) }
+        .VersionScroll(down) => s.past.first = if down { if s.past.first + 4 < s.past.history.versions.len() { s.past.first + 3 } else { s.past.first } } else if s.past.first < 3 { 0 } else { s.past.first - 3 }
+        .DiffScroll(down) => s.past.line_first = if down { if s.past.line_first + 4 < s.past.lines.len() { s.past.line_first + 3 } else { s.past.line_first } } else if s.past.line_first < 3 { 0 } else { s.past.line_first - 3 }
+        .Rehearse => s.start_trial()
+        .TrialNext => s.trial_next()
+        .TrialAnswer(k) => s.trial_answer(k)
+        .TrialAgain(fresh) => s.trial_again(fresh)
+        .TrialSet(kind, name, by) => s.trial_set(kind, name, by)
+        .TrialScroll(down) => s.trial.first = if down { if s.trial.first + 4 < s.trial.asked.len() { s.trial.first + 3 } else { s.trial.first } } else if s.trial.first < 3 { 0 } else { s.trial.first - 3 }
+        .GoBack => s.order(deed("moment").with("why", krew.data.text("back")).with("version", krew.data.number(s.past.chosen.to_f64())))
+        .Rename => s.ask(Question.NewName)
+        .SweepBack(again) => s.sweep_back(again)
+        .TimelineEdge(y) => {
+            s.dragging = Dragging.TimelineEdge
+            s.timeline_high = (s.height - FOOT - y).max(80.0).min(s.height - BAR - TABS - FOOT - 120.0)
+        }
         .Add(i) => s.add_thing(i)
         .Press(code, x, y, shift, ctrl, alt) => {
             let button = code % 10u32
@@ -122,6 +154,13 @@ fn closes_menu(msg: Msg) -> bool {
         .Move(_, _, _, _, _) => false
         .Search(_) => false
         .BoardDown(_, _, _, _, _, _) => true
+        .FindAll => false
+        .SearchWords(_) => false
+        .SearchGo => false
+        .HitMove(_) => false
+        .Rename => false
+        .GoHit(_) => false
+        .UsesOfHit(_) => false
         .BoardMove(_, _) => false
         .BoardUp(_, _, _) => false
         .Palette => false
@@ -352,6 +391,14 @@ fn App.row_up(mut s: App, y: f32) {
 // ---- things ----
 
 fn App.take_chosen(mut s: App) {
+    // What others read is named before it goes; it can still be deleted.
+    let uses = if s.in_scene() { s.uses_of_chosen() } else { [] }
+    if uses.len() > 0 {
+        s.doomed = uses
+        s.question = Question.Delete
+        s.menu = Menu.Sure
+        return
+    }
     if s.in_scene() { let _ = s.studio.take_chosen(); return }
     if s.picked.len() == 0 { return }
     let paths = s.picked.clone()
@@ -497,11 +544,21 @@ fn App.ask(mut s: App, question: Question) {
     s.answer = ""
 }
 
-fn App.accept(mut s: App) {
+fn App.accept(mut s: App) needs { krew.gl.Gl } {
     let menu = s.menu
     s.menu = Menu.Closed
-    if menu == Menu.Sure && s.question == Question.DropChanges { s.order(deed("reset")); return }
+    if menu == Menu.Sure {
+        match s.question {
+            .DropChanges => s.order(deed("reset"))
+            .Rename => s.rename_now()
+            .Delete => { let _ = s.studio.take_chosen() }
+            _ => ()
+        }
+        return
+    }
     if menu != Menu.Ask || s.answer.len() == 0 { return }
+    if s.question == Question.NewName { s.ask_rename(s.answer.clone()) }
+    if s.question == Question.NewScript { s.new_script(s.answer.clone()) }
     if s.question == Question.MakeModel {
         if !s.studio.make_model(s.answer) { s.say("Model można zrobić z jednej wybranej rzeczy, a jego nazwa musi być wolna.", true) }
         else {
@@ -523,4 +580,20 @@ fn App.scroll_drag(mut s: App, side: u32, y: f32) {
     let total = s.scroll_count(side).to_f32() * s.row_height(side)
     if room <= 0.0 || total <= room { return }
     s.scroll[side] = (y - top) / room * total - room / 2.0
+}
+
+/// Goes to what was found.
+pub fn App.go_hit(mut s: App, k: u64) needs { krew.gl.Gl } {
+    if k >= s.whole.hits.len() { return }
+    let h = s.whole.hits[k].clone()
+    let word = if h.group == "plik" || h.sort == krew.project.Sort.Text { "" } else { h.title.clone() }
+    s.go_to(h.file, h.path, h.at, word)
+}
+
+fn App.new_script(mut s: App, name: str) needs { krew.gl.Gl } {
+    let file = "scripts/$name.krew"
+    for f in s.scripts { if f.name == file { s.say("Taki skrypt już jest.", true); return } }
+    s.scripts.push(Source { name: file.clone(), text: "// ${name}\n", changed: true, version: 1 })
+    s.files.push(File { name: file.clone(), size: 0, loaded: true })
+    s.open_graph(file, 0)
 }

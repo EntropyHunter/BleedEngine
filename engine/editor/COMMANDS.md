@@ -1,0 +1,36 @@
+# Requests to the editor (`Studio.command`)
+
+The page (or the window in `desk/`) sends JSON with the deed in `do`; the answer has `ok`, and `error` in Polish when it
+failed. `x` and `y` are parts of the view from its top left corner (0 to 1). Every change is one step to undo.
+
+## Placing and order
+
+| `do` | fields | what it does |
+| --- | --- | --- |
+| `place` | `value` (a node, e.g. `{"model": "chair"}`), `x`, `y` | puts it on the surface under the mouse, or with its back to the wall; answers with `path` |
+| `seat` | `x`, `y` | moves the one chosen thing to the surface under the mouse |
+| `line up` | `axis` x/y/z, `edge` low/middle/high | puts the chosen things in line with the last one |
+| `spread` | `axis` | equal gaps between the chosen things |
+| `scatter` | `models`, `count`, `apart`, `room`, `scale` [from, to], `seed`, `name` | copies on the ground of the chosen area |
+| `measure`, `end measure` | `x`, `y` | two calls give `distance` and `by` |
+| `portrait` | `value` (a node) | draws it alone; copy the canvas at once, the next frame shows the scene |
+
+## Sides of boxes
+
+`tool` with `"tool": "walls"` lights up the side under the mouse and pulls it. `wall` {x, y} answers with `path`, `side`
+(px, nx, py, ny, pz, nz), `texture` and `face` (its own settings). `paint wall` {path, side, texture}, `pull wall` {path, side,
+by}, `set wall` {path, side, name, value}: `tile` (metres), `shift` [u, v], `tint`; `null` takes the setting away.
+
+## A model used in the scene
+
+`instance` {path, inner} → `value` (the inside with own changes), `changes` [{path, was, now, lost}].
+`change instance` {path, inner, value}, `revert instance` {path, inner or "" for all}, `instance to model` {path, inner or ""}.
+`model` {name} makes a model of the chosen thing.
+
+## Views
+
+- `show`: `solids`, `covers`, `floors`, `points`, `lamps`, `grid`, `fog`, `light`, `sight` (what every person sees; the chosen
+  one always shows it), `cut` (height in metres above which nothing is drawn; 0 = everything).
+- `moment`: `on`, `night` 0–1, `power` 0–1, `blackSky` 0–1, `snow` 0–1; `cover`: `none`, `dark` (red where Tomek is most
+  afraid), `triangles` (red where triangles are smallest).
+- `faults` → `faults` [{kind: hanging/flicker/blocked/ground/lamp, path, message, at}] for the list of problems.

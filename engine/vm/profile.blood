@@ -1,0 +1,70 @@
+namespace krew.vm
+
+// How long scripts take: the time of every function, alone and with what it called, and the objects it made. Whenever
+// the stack of calls changes, the time since the last change goes to the function that was on top; what the page and
+// the engine did for a script counts as the script's own time.
+
+@derive(Copy)
+struct Cost { own: f64, whole: f64, calls: f64, made: f64 }
+
+/// A call that is being measured.
+@derive(Copy)
+struct Going { code: u32, since: f64, again: bool }
+
+pub struct Profile {
+    pub on: bool,
+    costs: Vec<Cost>,
+    stack: Vec<Going>,
+    last: f64,
+    last_made: u64
+}
+
+pub fn Profile.new() -> Profile { Profile { on: false, costs: [], stack: [], last: 0.0, last_made: 0 } }
+
+/// The stack of calls has changed.
+fn Vm.charge(mut vm: Vm) needs { Js } {
+    let now = Js.now()
+    let p = vm.profile.stack.len()
+    if p > 0 {
+        let c = vm.profile.stack[p - 1].code.to_u64()
+        vm.profile.costs[c].own += now - vm.profile.last
+        if vm.made > vm.profile.last_made { vm.profile.costs[c].made += (vm.made - vm.profile.last_made).to_f64() }
+    }
+    vm.profile.last = now
+    vm.profile.last_made = vm.made
+    let n = vm.frames.len()
+    // A finished call: shorter stack, or another function in the same place.
+    while p > 0 && (p > n || vm.profile.stack[p - 1].code != vm.frames[p - 1].code) {
+        if vm.profile.stack.try_pop() is .Some(g) && !g.again { vm.profile.costs[g.code.to_u64()].whole += now - g.since }
+        p -= 1
+    }
+    while p < n {
+        let code = vm.frames[p].code
+        while vm.profile.costs.len() <= code.to_u64() { vm.profile.costs.push(Cost { own: 0.0, whole: 0.0, calls: 0.0, made: 0.0 }) }
+        // The whole time of a function that calls itself counts once.
+        let again = false
+        for g in vm.profile.stack { if g.code == code { again = true } }
+        vm.profile.stack.push(Going { code, since: now, again })
+        vm.profile.costs[code.to_u64()].calls += 1.0
+        p += 1
+    }
+}
+
+/// The functions that ran since the last question, the longest first; times in milliseconds.
+fn Vm.profile_value(mut vm: Vm, most: u64) -> krew.data.Value {
+    let order: Vec<u64> = [c for c in 0..vm.profile.costs.len() if vm.profile.costs[c].calls > 0.0 || vm.profile.costs[c].own > 0.0]
+    order.sort_by_key { c => -(vm.profile.costs[c].own * 1000.0).to_i64() }
+    let rows: Vec<krew.data.Value> = []
+    let all = 0.0
+    for c in order {
+        let cost = vm.profile.costs[c]
+        all += cost.own
+        if rows.len() >= most { continue }
+        rows.push(krew.data.record().with("function", krew.data.text(vm.atom_text(vm.codes[c].name)))
+            .with("file", krew.data.text(vm.scripts[vm.codes[c].file.to_u64()].name.clone())).with("line", krew.data.number(vm.line_at(c.to_u32(), vm.codes[c].entry + 1).to_f64()))
+            .with("own", krew.data.number(cost.own)).with("whole", krew.data.number(cost.whole)).with("calls", krew.data.number(cost.calls)).with("made", krew.data.number(cost.made)))
+    }
+    vm.profile.costs.clear()
+    vm.profile.stack.clear()
+    krew.data.record().with("all", krew.data.number(all)).with("functions", krew.data.list(move rows))
+}

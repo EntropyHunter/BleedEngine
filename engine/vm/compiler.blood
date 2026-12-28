@@ -27,6 +27,8 @@ struct Work {
     /// Label that belongs to the next loop.
     label: u32 = 0
     at: u32 = 0
+    /// Variables with a register, for marks of the editor; those whose register was given back don't count.
+    live: Vec<u32>
 }
 
 pub struct Compiler { ast: Ast, works: Vec<Work>, file: u32 }
@@ -35,14 +37,14 @@ const NO_REG: u32 = 65535
 
 /// Reads a script, turns it into code and returns the number of the function that runs it.
 pub fn Vm.compile(mut vm: Vm, name: str, source: [u8]) -> u32 fails { SyntaxError } {
-    let ast = parse_file(source, mut vm.st, "delay")?
+    let ast = parse_file(source, mut vm.st, "pause")?
     vm.scripts.push(Script { name: name.clone(), source: source.to_vec() })
     let c = Compiler { ast: move ast, works: [], file: (vm.scripts.len() - 1).to_u32() }
     c.function(mut vm, 0)?
 }
 
 fn new_work(func: u32) -> Work {
-    Work { func, code: [], pos: [], consts: [], known: Map.new(), fields: [], captures: [], loops: [], tries: [], chains: [] }
+    Work { func, code: [], pos: [], consts: [], known: Map.new(), fields: [], captures: [], loops: [], tries: [], chains: [], live: [] }
 }
 
 fn Compiler.w(c: Compiler) -> u64 { c.works.len() - 1 }
@@ -142,10 +144,33 @@ fn Compiler.enter(mut c: Compiler, mut vm: Vm, scope: u32) -> u32 fails { Syntax
             c.ast.vars[v.to_u64()].reg = r
             if c.ast.vars[v.to_u64()].captured { c.op(I_CELL, r, 0, 0) }
         }
+        c.now_live(vars, m)
     }
     let funcs = c.ast.scopes[scope.to_u64()].funcs.clone()
     for f in funcs { c.declare_function(mut vm, f)? }
     m
+}
+
+/// These variables have got registers, the first of them is `from`; others that had them before are gone.
+fn Compiler.now_live(mut c: Compiler, vars: Vec<u32>, from: u32) {
+    let k = c.works.len() - 1
+    let live: Vec<u32> = []
+    for v in c.works[k].live { if c.ast.vars[v.to_u64()].reg < from { live.push(v) } }
+    for v in vars { live.push(v) }
+    c.works[k].live = move live
+}
+
+/// A mark before a statement, only for scripts played from the editor.
+fn Compiler.leave_mark(mut c: Compiler, mut vm: Vm, at: u32) {
+    let k = c.works.len() - 1
+    let vars: Vec<SeenVar> = []
+    for v in c.works[k].live {
+        let x = c.ast.vars[v.to_u64()]
+        if x.reg < c.works[k].next && x.atom != 0 { vars.push(SeenVar { name: x.atom, reg: x.reg, cell: x.captured }) }
+    }
+    c.emit(I_MARK | (vm.trace.marks.len() << 8))
+    vm.trace.marks.push(Mark { file: c.file, at, vars })
+    vm.trace.flags.push(0)
 }
 
 fn Compiler.declare_function(mut c: Compiler, mut vm: Vm, node: u32) fails { SyntaxError } {
@@ -269,6 +294,7 @@ fn Compiler.parameters(mut c: Compiler, mut vm: Vm, params: Vec<u32>, scope: u32
             c.op(I_CELL, r, 0, 0)
         }
     }
+    c.now_live(vars, 0)
     for i in 0..params.len() {
         let p = c.ast.at(params[i])
         let r = i.to_u32()
@@ -933,6 +959,7 @@ fn Compiler.statement(mut c: Compiler, mut vm: Vm, node: u32) fails { SyntaxErro
     let m = c.mark()
     let k = c.w()
     if n.pos != 0 { c.works[k].at = n.pos }
+    if vm.trace.on && n.k != Nk.Block && n.k != Nk.FuncDecl { c.leave_mark(mut vm, n.from) }
     match n.k {
         .Expr => c.effect(mut vm, n.a)?
         .Let => {

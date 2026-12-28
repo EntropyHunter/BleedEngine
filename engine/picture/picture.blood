@@ -1,0 +1,267 @@
+namespace krew.picture
+
+// A small picture (a texture) painted point by point. Colours are 0xRRGGBBAA. Textures repeat, so with `wraps` the brush
+// that leaves one side comes in at the other, and seams can be painted over.
+
+pub struct Picture { pub width: u64, pub height: u64, pub points: Vec<u32> }
+
+pub fn Picture.new(width: u64, height: u64, colour: u32) -> Picture { Picture { width, height, points: Vec.filled(width * height, colour) } }
+
+/// From bytes red, green, blue, alpha.
+pub fn Picture.of_bytes(width: u64, height: u64, bytes: [u8]) -> Picture {
+    let p = Picture.new(width, height, 0)
+    for i in 0..p.points.len() {
+        if i * 4 + 3 < bytes.len() { p.points[i] = colour(bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]) }
+    }
+    p
+}
+
+pub fn Picture.bytes(p: Picture) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in p.points { for k in 0..4 { out.push(((c >> (24 - k.to_u32() * 8)) & 255).to_u8()) } }
+    out
+}
+
+pub fn colour(r: u8, g: u8, b: u8, a: u8) -> u32 { r.to_u32() << 24 | g.to_u32() << 16 | b.to_u32() << 8 | a.to_u32() }
+
+/// Red, green, blue and alpha of a colour, 0–255.
+pub fn parts_of(c: u32) -> [i64; 4] { [(c >> 24).to_i64(), ((c >> 16) & 255).to_i64(), ((c >> 8) & 255).to_i64(), (c & 255).to_i64()] }
+
+pub fn Picture.at(p: Picture, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= p.width.to_i64() || y >= p.height.to_i64() { 0 } else { p.points[y.to_u64() * p.width + x.to_u64()] }
+}
+
+fn smaller(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+fn larger(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+fn around(x: i64, size: i64) -> i64 { ((x % size) + size) % size }
+
+/// Paints one point; outside the picture nothing, or the other side when it wraps.
+pub fn Picture.dot(mut p: Picture, x: i64, y: i64, c: u32, wraps: bool) {
+    let (w, h) = (p.width.to_i64(), p.height.to_i64())
+    if !wraps && (x < 0 || y < 0 || x >= w || y >= h) { return }
+    p.points[(around(y, h) * w + around(x, w)).to_u64()] = c
+}
+
+/// A square or round spot of the brush.
+pub fn Picture.spot(mut p: Picture, x: i64, y: i64, size: i64, round: bool, c: u32, wraps: bool) {
+    let from = -(size / 2)
+    let middle = (size - 1).to_f64() / 2.0
+    for i in 0..size { for j in 0..size {
+        let (a, b) = (i.to_f64() - middle, j.to_f64() - middle)
+        if round && size > 2 && a * a + b * b > (size * size).to_f64() / 4.0 { continue }
+        p.dot(x + from + i, y + from + j, c, wraps)
+    } }
+}
+
+/// Points of a straight line, both ends included, without gaps and without doubled corners.
+pub fn line_points(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<[i64; 2]> {
+    let out: Vec<[i64; 2]> = []
+    let (dx, dy) = ((x1 - x0).abs(), (y1 - y0).abs())
+    let (sx, sy): (i64, i64) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 })
+    let off = dx - dy
+    let (x, y) = (x0, y0)
+    loop {
+        out.push([x, y])
+        if x == x1 && y == y1 { break }
+        let double = off * 2
+        if double > -dy { off -= dy; x += sx }
+        if double < dx { off += dx; y += sy }
+    }
+    out
+}
+
+/// The outline or the inside of a rectangle, corners in any order.
+pub fn Picture.rectangle(mut p: Picture, x0: i64, y0: i64, x1: i64, y1: i64, full: bool, c: u32) {
+    let (left, right) = if x0 < x1 { (x0, x1) } else { (x1, x0) }
+    let (top, bottom) = if y0 < y1 { (y0, y1) } else { (y1, y0) }
+    for y in top..bottom + 1 { for x in left..right + 1 {
+        if full || x == left || x == right || y == top || y == bottom { p.dot(x, y, c, false) }
+    } }
+}
+
+/// An ellipse that fits in the rectangle.
+pub fn Picture.ellipse(mut p: Picture, x0: i64, y0: i64, x1: i64, y1: i64, full: bool, c: u32) {
+    let (left, right) = if x0 < x1 { (x0, x1) } else { (x1, x0) }
+    let (top, bottom) = if y0 < y1 { (y0, y1) } else { (y1, y0) }
+    let (rx, ry) = ((right - left + 1).to_f64() / 2.0, (bottom - top + 1).to_f64() / 2.0)
+    let (mx, my) = ((left + right).to_f64() / 2.0, (top + bottom).to_f64() / 2.0)
+    for y in top..bottom + 1 { for x in left..right + 1 {
+        if !in_ellipse(x, y, mx, my, rx, ry) { continue }
+        let edge = !in_ellipse(x - 1, y, mx, my, rx, ry) || !in_ellipse(x + 1, y, mx, my, rx, ry) || !in_ellipse(x, y - 1, mx, my, rx, ry) || !in_ellipse(x, y + 1, mx, my, rx, ry)
+        if full || edge { p.dot(x, y, c, false) }
+    } }
+}
+
+fn in_ellipse(x: i64, y: i64, mx: f64, my: f64, rx: f64, ry: f64) -> bool {
+    let (a, b) = ((x.to_f64() - mx) / rx, (y.to_f64() - my) / ry)
+    a * a + b * b <= 1.0
+}
+
+/// How different two colours are, 0–255: the biggest difference of a part.
+pub fn difference(a: u32, b: u32) -> i64 {
+    let (p, q) = (parts_of(a), parts_of(b))
+    let out: i64 = 0
+    for k in 0..4 { let d = (p[k] - q[k]).abs(); if d > out { out = d } }
+    out
+}
+
+/// Fills the area of one colour (or of colours no further from it than `like`) that holds the point; everywhere, not
+/// only side by side, when `all`.
+pub fn Picture.fill(mut p: Picture, x: i64, y: i64, c: u32, like: i64, all: bool, wraps: bool) {
+    let (w, h) = (p.width.to_i64(), p.height.to_i64())
+    if x < 0 || y < 0 || x >= w || y >= h { return }
+    let old = p.at(x, y)
+    if all { for i in 0..p.points.len() { if difference(p.points[i], old) <= like { p.points[i] = c } }; return }
+    let seen: Vec<bool> = Vec.filled(p.points.len(), false)
+    let next: Vec<[i64; 2]> = [[x, y]]
+    while next.try_pop() is .Some(q) {
+        let (a, b) = if wraps { (around(q[0], w), around(q[1], h)) } else { (q[0], q[1]) }
+        if a < 0 || b < 0 || a >= w || b >= h { continue }
+        let i = (b * w + a).to_u64()
+        if seen[i] || difference(p.points[i], old) > like { continue }
+        seen[i] = true
+        p.points[i] = c
+        next.push([a - 1, b])
+        next.push([a + 1, b])
+        next.push([a, b - 1])
+        next.push([a, b + 1])
+    }
+}
+
+// ---- the whole picture or its part ----
+
+/// A rectangle of the picture, right and bottom ones not included.
+@derive(Copy)
+pub struct Part { pub x: i64, pub y: i64, pub width: i64, pub height: i64 }
+
+pub fn Picture.whole(p: Picture) -> Part { Part { x: 0, y: 0, width: p.width.to_i64(), height: p.height.to_i64() } }
+
+pub fn Picture.cut_out(p: Picture, r: Part) -> Picture {
+    let out = Picture.new(larger(r.width, 1).to_u64(), larger(r.height, 1).to_u64(), 0)
+    for y in 0..r.height { for x in 0..r.width { out.dot(x, y, p.at(r.x + x, r.y + y), false) } }
+    out
+}
+
+/// Puts another picture on this one; see-through points leave what was there.
+pub fn Picture.put(mut p: Picture, other: Picture, x: i64, y: i64, wraps: bool) {
+    for j in 0..other.height.to_i64() { for i in 0..other.width.to_i64() {
+        let c = other.at(i, j)
+        if c & 255 != 0 { p.dot(x + i, y + j, c, wraps) }
+    } }
+}
+
+/// Moves everything, what leaves one side comes back at the other; so the seam can be seen in the middle.
+pub fn Picture.shifted(p: Picture, by_x: i64, by_y: i64) -> Picture {
+    let out = Picture.new(p.width, p.height, 0)
+    for y in 0..p.height.to_i64() { for x in 0..p.width.to_i64() { out.dot(x + by_x, y + by_y, p.at(x, y), true) } }
+    out
+}
+
+/// Left for right, or top for bottom.
+pub fn Picture.mirrored(p: Picture, across: bool) -> Picture {
+    let out = Picture.new(p.width, p.height, 0)
+    let (w, h) = (p.width.to_i64(), p.height.to_i64())
+    for y in 0..h { for x in 0..w { out.dot(if across { w - 1 - x } else { x }, if across { y } else { h - 1 - y }, p.at(x, y), false) } }
+    out
+}
+
+/// A quarter turn to the right.
+pub fn Picture.turned(p: Picture) -> Picture {
+    let out = Picture.new(p.height, p.width, 0)
+    let h = p.height.to_i64()
+    for y in 0..h { for x in 0..p.width.to_i64() { out.dot(h - 1 - y, x, p.at(x, y), false) } }
+    out
+}
+
+/// Another size without smoothing, as the picture of 1990 should be.
+pub fn Picture.sized(p: Picture, width: u64, height: u64) -> Picture {
+    let out = Picture.new(width, height, 0)
+    for y in 0..height { for x in 0..width { out.points[y * width + x] = p.points[(y * p.height / height) * p.width + x * p.width / width] } }
+    out
+}
+
+/// Lighter or darker, more or less contrast and colour; 0 changes nothing, from -1 to 1.
+pub fn Picture.tuned(p: Picture, light: f64, contrast: f64, saturation: f64) -> Picture {
+    let out = p.clone()
+    for i in 0..out.points.len() {
+        let c = parts_of(out.points[i])
+        let grey = c[0].to_f64() * 0.3 + c[1].to_f64() * 0.59 + c[2].to_f64() * 0.11
+        let made: [u8; 3] = [0, 0, 0]
+        for k in 0..3 {
+            let v = grey + (c[k].to_f64() - grey) * (1.0 + saturation)
+            v = (v - 128.0) * (1.0 + contrast) + 128.0 + light * 128.0
+            made[k] = v.round().max(0.0).min(255.0).to_u8()
+        }
+        out.points[i] = colour(made[0], made[1], made[2], c[3].to_u8())
+    }
+    out
+}
+
+/// Colours of the picture, the most used first.
+pub fn Picture.palette(p: Picture, most: u64) -> Vec<u32> {
+    let counts: Map<u32, u64> = Map.new()
+    for c in p.points { let _ = counts.insert(c, (counts.get_cloned(c) ?? 0) + 1) }
+    let all: Vec<(u32, u64)> = []
+    for (c, n) in counts.entries() { all.push((c, n)) }
+    all.sort_by_key { x => (1_000_000_000 - x.1.to_i64()) * 4_294_967_296 + x.0.to_i64() }
+    let out: Vec<u32> = []
+    for x in all { if out.len() < most { out.push(x.0) } }
+    out
+}
+
+/// The picture in few colours, like the ones of old consoles; `dither` mixes neighbouring points in a chequered way.
+pub fn Picture.in_few_colours(p: Picture, count: u64, dither: bool) -> Picture {
+    let colours = few_colours(p.palette(4096), count)
+    let out = p.clone()
+    if colours.len() == 0 { return out }
+    let grid: [i64; 4] = [-6, 2, 6, -2]
+    for i in 0..out.points.len() {
+        let c = parts_of(out.points[i])
+        let more = if dither { grid[(i / p.width % 2) * 2 + i % p.width % 2] } else { 0 }
+        let near = colours[0]
+        let least: i64 = 1_000_000_000
+        for k in colours {
+            let q = parts_of(k)
+            let d: i64 = 0
+            for j in 0..4 { let e = c[j] + (if j < 3 { more } else { 0 }) - q[j]; d += e * e }
+            if d < least { least = d; near = k }
+        }
+        out.points[i] = near
+    }
+    out
+}
+
+/// Cuts the set of colours in halves along its longest side until there are enough parts; each part gives its middle.
+fn few_colours(all: Vec<u32>, count: u64) -> Vec<u32> {
+    let groups: Vec<Vec<u32>> = [all.clone()]
+    while groups.len() < count {
+        let best: u64 = 0
+        let longest: i64 = 0
+        let part: u64 = 0
+        for g in 0..groups.len() {
+            for k in 0..4 { let (low, high) = reach_of(groups[g], k); if high - low > longest { longest = high - low; best = g; part = k } }
+        }
+        if longest == 0 { break }
+        let sorted = groups[best].clone()
+        sorted.sort_by_key { c => parts_of(c)[part] }
+        let half = sorted.len() / 2
+        groups[best] = [c for c in sorted[0..half]]
+        groups.push([c for c in sorted[half..sorted.len()]])
+    }
+    [middle_colour(g) for g in groups if g.len() > 0]
+}
+
+fn reach_of(group: Vec<u32>, part: u64) -> (i64, i64) {
+    let (low, high): (i64, i64) = (255, 0)
+    for c in group { let x = parts_of(c)[part]; if x < low { low = x }; if x > high { high = x } }
+    (low, high)
+}
+
+fn middle_colour(group: Vec<u32>) -> u32 {
+    let sum: [i64; 4] = [0, 0, 0, 0]
+    for c in group { let q = parts_of(c); for k in 0..4 { sum[k] += q[k] } }
+    let n = group.len().to_i64()
+    colour((sum[0] / n).to_u8(), (sum[1] / n).to_u8(), (sum[2] / n).to_u8(), (sum[3] / n).to_u8())
+}

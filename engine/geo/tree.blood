@@ -65,9 +65,9 @@ pub fn build(scene: krew.data.Value, models: Map<str, krew.data.Value>, textures
     let mesh = Mesh.new()
     let outdoors = is_outdoors(scene)
     mesh.detail = scene.number_or("detail", 1.4)
-    mesh.detail_factor = scene.number_or("detailFactor", if scene.text_or("id", "") == "podworko" { 1.0 } else { 0.55 })
+    mesh.detail_factor = scene.number_or("detailFactor", if scene.text_or("id", "") == "yard" { 1.0 } else { 0.55 })
     mesh.layer_gap = if outdoors { 0.004 } else { 0.002 }
-    if textures.get_cloned("sufit") is .Some(n) { mesh.ceiling_layer = n.to_f64() }
+    if textures.get_cloned("ceiling") is .Some(n) { mesh.ceiling_layer = n.to_f64() }
     let walk = Walk { out: Built { mesh: move mesh, pieces: [], lamps: [], problems: [], density: [] }, path: "actors", depth: 0, in_model: false, parent: -1, nodes: 0 }
     if scene.where_is("actors") is .Some(i) { walk.list(scene.items[i], models, textures) }
     if scene.where_is("lights") is .Some(i) { walk.lamps(scene.items[i]) }
@@ -213,11 +213,11 @@ fn Walk.children(mut w: Walk, node: krew.data.Value, models: Map<str, krew.data.
         }
     }
     w.path = path.clone()
-    if node.has("model") { w.model(node.text_or("model", ""), models, textures) }
+    if node.has("model") { w.model(node.text_or("model", ""), node.find("changes"), models, textures) }
     w.parent = parent
 }
 
-fn Walk.model(mut w: Walk, name: str, models: Map<str, krew.data.Value>, textures: Map<str, u64>) {
+fn Walk.model(mut w: Walk, name: str, changes: Option<krew.data.Value>, models: Map<str, krew.data.Value>, textures: Map<str, u64>) {
     if w.depth >= DEEPEST {
         w.problem("model „$name” zawiera sam siebie")
         return
@@ -226,7 +226,13 @@ fn Walk.model(mut w: Walk, name: str, models: Map<str, krew.data.Value>, texture
         let inside = w.in_model
         w.in_model = true
         w.depth += 1
-        w.file(file, models, textures)
+        if changes is .Some(c) {
+            let (own, lost) = with_changes(file, c)
+            for path in lost { w.problem("model „$name” nie ma miejsca „$path”, które ten egzemplarz zmienia") }
+            w.file(own, models, textures)
+        } else {
+            w.file(file, models, textures)
+        }
         w.depth -= 1
         w.in_model = inside
     } else {
@@ -328,8 +334,34 @@ fn Walk.box(mut w: Walk, shape: krew.data.Value, textures: Map<str, u64>) {
         if shape.where_is("whole") is .Some(i) {
             if shape.items[i].kind == krew.data.Kind.Text { extra.whole_on = shape.items[i].s.clone() } else { extra.whole = yes(shape, "whole") }
         }
-        w.out.mesh.box(e.0, e.1, layers, options(shape), extra)
+        if shape.where_is("faces") is .Some(i) { w.box_with_faces(e.0, e.1, layers, shape, shape.items[i], extra) } else { w.out.mesh.box(e.0, e.1, layers, options(shape), extra) }
     }
+}
+
+/// A box whose sides have settings of their own: `"faces": { "px": { "shift": [0.25, 0], "tile": 1 } }`. A side may have
+/// everything a wall may (`tile`, `tint`, `glow`, `uv`…) and `shift`, which moves its texture by parts of a repetition.
+fn Walk.box_with_faces(mut w: Walk, a: [f64; 3], b: [f64; 3], layers: [f64; 6], shape: krew.data.Value, faces: krew.data.Value, move extra: BoxOptions) {
+    for side in 0..6 {
+        let only: [f64; 6] = [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
+        only[side] = layers[side]
+        let each = shape.clone()
+        if faces.where_is(BOX_SIDES[side]) is .Some(i) {
+            for k in 0..faces.items[i].names.len() { let _ = each.put(faces.items[i].names[k], faces.items[i].items[k].clone()) }
+        }
+        let o = options(each)
+        if each.find("shift") is .Some(shift) && shift.items.len() >= 2 && o.uv is .None { o.uv = .Some(w.shifted_uv(box_side(a, b, side), o, shift)) }
+        w.out.mesh.box(a, b, only, o, BoxOptions { skip: extra.skip.clone(), whole: extra.whole, whole_on: extra.whole_on.clone() })
+    }
+    let nothing: [f64; 6] = [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
+    w.out.mesh.box(a, b, nothing, Options {}, extra)
+}
+
+/// The piece of a repeated texture that the side shows, moved by `shift`.
+fn Walk.shifted_uv(w: Walk, corners: [[f64; 3]; 4], o: Options, shift: krew.data.Value) -> [f64; 4] {
+    let metres = (if o.metres == 0.0 { 2.0 } else { o.metres }) / w.out.mesh.place.scale
+    let wide = distance(corners[1], corners[0]) / metres
+    let high = distance(corners[3], corners[0]) / metres
+    [shift.items[0].x, shift.items[1].x, shift.items[0].x + wide, shift.items[1].x + high]
 }
 
 fn Walk.quad(mut w: Walk, shape: krew.data.Value, textures: Map<str, u64>) {
@@ -368,7 +400,7 @@ fn Walk.cap_of(mut w: Walk, shape: krew.data.Value, layer: f64, textures: Map<st
 
 fn Walk.lathe(mut w: Walk, shape: krew.data.Value, textures: Map<str, u64>) {
     let name = shape.text_or("texture", "")
-    let snow = name.starts_with("snieg")
+    let snow = name.starts_with("snow")
     let layer = w.layer(name, textures)
     if layer < 0.0 { return }
     let rings: Vec<Ring> = []
@@ -417,7 +449,7 @@ fn Walk.floor(mut w: Walk, shape: krew.data.Value) {
     let y = shape.number_or("y", 0.0)
     w.out.mesh.add_floor(Floor {
         x0: shape.number_or("x0", 0.0), z0: shape.number_or("z0", 0.0), x1: shape.number_or("x1", 0.0), z1: shape.number_or("z1", 0.0),
-        y, y2: shape.number_or("y2", y), axis: shape.text_or("axis", "z"), ground: shape.text_or("ground", "beton"),
+        y, y2: shape.number_or("y2", y), axis: shape.text_or("axis", "z"), ground: shape.text_or("ground", "concrete"),
     })
 }
 
@@ -453,7 +485,7 @@ pub fn is_outdoors(scene: krew.data.Value) -> bool {
 
 /// What the scene says about its light. `light`: `above`, `below`, `sun` {`direction`, `color`}, `ambient`, `core`,
 /// `reach`, `cube` (side of a cube), `limits` (six numbers). Without `above` and `below` the game's
-/// `nastroj.swiatloOtoczenia` counts.
+/// `atmosphere.surroundingLight` counts.
 struct LightPlan {
     sky: Sky
     settings: BakeSettings
@@ -465,10 +497,10 @@ fn light_plan(scene: krew.data.Value) -> LightPlan {
     let outdoors = is_outdoors(scene)
     let above: [f64; 3] = [0.3, 0.3, 0.3]
     let below: [f64; 3] = [0.2, 0.2, 0.2]
-    if scene.where_is("nastroj") is .Some(i) {
-        if scene.items[i].where_is("swiatloOtoczenia") is .Some(j) {
-            above = triple(scene.items[i].items[j], "zGory") ?? above
-            below = triple(scene.items[i].items[j], "zDolu") ?? below
+    if scene.where_is("atmosphere") is .Some(i) {
+        if scene.items[i].where_is("surroundingLight") is .Some(j) {
+            above = triple(scene.items[i].items[j], "fromTop") ?? above
+            below = triple(scene.items[i].items[j], "fromBottom") ?? below
         }
     }
     let sky = Sky { above, below }
@@ -573,4 +605,9 @@ pub fn bake_glass(built: Built, scene: krew.data.Value) -> Baked {
     let plan = light_plan(scene)
     let settings = BakeSettings { ambient: plan.settings.ambient }
     bake(built.mesh.glass, built.lamps, plan.sky, built.mesh.covers, settings, .None, [], [])
+}
+
+/// The light in the air at given points: what is always there and what the lamps give.
+pub fn Relight.at_points(r: Relight, built: Built, points: Vec<krew.space.Vec3>) -> Vec<([f64; 3], [f64; 3])> {
+    [r.baker.light_at([p.x, p.y, p.z], built.mesh.covers, r.cells, r.near) for p in points]
 }

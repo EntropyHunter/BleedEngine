@@ -73,6 +73,7 @@ const Krew = (() => {
         js_release: (h) => this.release(h),
         js_address: (at) => at,
         js_address_of_text: (at) => at,
+        js_now: () => performance.now(),
         js_address_of_words: (at) => at,
         js_answer: (at, n) => {
           this.answer = n ? this.read({ at }) : undefined;
@@ -565,6 +566,16 @@ const Krew = (() => {
         throw Object.assign(error, { file: e.file, line: e.line, column: e.column, text: e.message });
       }
       return code;
+    }
+
+    /** Watching scripts for the editor; what can be asked for is written down in engine/vm/trace.blood. */
+    trace(order) {
+      const text = utf8.encode(JSON.stringify(order));
+      const at = this.wasm.krew_room(this.vm, text.length + 8);
+      this.refresh();
+      this.U8.set(text, at);
+      this.wasm.krew_trace(this.vm, text.length);
+      return JSON.parse(this.answer);
     }
 
     /** Functions that ran the most since the last question: [place, thousands of jumps and calls]. */

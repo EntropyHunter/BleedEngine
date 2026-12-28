@@ -1,0 +1,121 @@
+namespace desk
+
+// The panel below the view or the board, the lists in it, and the window of "search everywhere".
+
+const DOCK_HEAD: f32 = 26.0
+
+/// How high the panel is in a middle part this high; 0 when closed.
+pub fn App.dock_high(s: App, height: f32) -> f32 {
+    if s.dock == Dock.Closed || s.playing { return 0.0 }
+    s.timeline_high.min(height - TABS - 80.0)
+}
+
+pub fn dock(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    v.col("dock", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(rgb(BACK)), pad: ui.Insets.xy(4.0, 1.0), clip_children: true })
+        v.row("head", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: DOCK_HEAD }, gap: 3.0, align: ui.Align.Center }) { mut v =>
+            small(mut v, "timeline", "Oś czasu", s.dock == Dock.Timeline, Msg.Dock(Dock.Timeline))
+            small(mut v, "problems", "Problemy (${s.whole.problems.len()})", s.dock == Dock.Problems, Msg.Dock(Dock.Problems))
+            small(mut v, "uses", "Gdzie użyte", s.dock == Dock.Uses, Msg.Dock(Dock.Uses))
+            small(mut v, "history", "Historia", s.dock == Dock.History, Msg.Dock(Dock.History))
+            small(mut v, "trial", "Próba", s.dock == Dock.Rehearsal, Msg.Dock(Dock.Rehearsal))
+            v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+            small(mut v, "close", "×", false, Msg.Dock(Dock.Closed))
+        }
+        let room = height - DOCK_HEAD
+        match s.dock {
+            .Timeline => timeline_panel(s, mut v, width, room)
+            .Problems => problem_list(s, mut v, width, room)
+            .Uses => use_list(s, mut v, width, room)
+            .History => history_panel(s, mut v, width, room)
+            .Rehearsal => trial_panel(s, mut v, width, room)
+            .Closed => ()
+        }
+    }
+}
+
+/// A list that the wheel moves, of rows of one height.
+fn list_box(s: App, mut v: ui.View<Msg>, width: f32, height: f32, count: u64, line: |u64, mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    let most = if count > 3 { count - 3 } else { 0 }
+    let first = if s.whole.first < most { s.whole.first } else { most }
+    v.col("list", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let shown = (height / ROW).to_u64() + 1
+        for k in 0..shown {
+            if first + k >= count { break }
+            v.row_ix(k, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: ROW }, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), align: ui.Align.Center }) { mut v =>
+                line(first + k, mut v)
+            }
+        }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Wheel { dx, dy, precise } => .Send(Msg.DockScroll(dy > 0.0))
+            _ => .Pass
+        }
+    })
+}
+
+/// A part of a row that goes somewhere when clicked.
+fn link(mut v: ui.View<Msg>, key: str, label: str, width: f32, colour: u32, move msg: Msg) {
+    let style = v.style(ui.Style { color: .Some(rgb(colour)), font: face(12.5, false), hover_bg: .Some(rgb(HOVER)), clip_children: true })
+    v.text_box(key, label, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: ROW - 3.0 }, style)
+    v.on_click(move msg)
+}
+
+fn problem_list(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.whole.problems.len() == 0 { text(mut v, "none", if s.whole.busy { "  Czytam pliki…" } else { "  Nie widać problemów." }, DIM); return }
+    list_box(s, mut v, width, height, s.whole.problems.len()) { k, mut v =>
+        let p = s.whole.problems[k].clone()
+        let repair = p.instead.len() > 0 && p.path.len() > 0
+        text(mut v, "mark", "●", if p.weight == krew.project.Weight.Wrong { RED } else { AMBER })
+        link(mut v, "message", p.message, width - 440.0, INK, Msg.GoProblem(k))
+        link(mut v, "file", if p.line > 0 { "${p.file}:${p.line}" } else { p.file.clone() }, 240.0, DIM, Msg.GoProblem(k))
+        if repair { button(mut v, "repair", "Zmień na „${p.instead}”", 160.0, false, Msg.Repair(k)) }
+    }
+}
+
+fn deed_name(d: krew.project.Deed) -> str { match d { .Made => "tworzy", .Set => "ustawia", .Read => "czyta" } }
+
+fn use_list(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.whole.name.len() == 0 {
+        text(mut v, "none", "  Wybierz nazwę: Ctrl+P albo prawy przycisk na węźle.", DIM)
+        return
+    }
+    v.row("what", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 8.0, pad: ui.Insets.xy(8.0, 1.0), align: ui.Align.Center }) { mut v =>
+        text(mut v, "name", "${s.whole.name} – ${krew.project.sort_name(s.whole.sort)}, miejsc: ${s.whole.uses.len()}", AMBER)
+        small(mut v, "rename", "Zmień nazwę wszędzie…", false, Msg.Rename)
+        if s.whole.sweeps.len() > 0 {
+            let last = s.whole.sweeps[s.whole.sweeps.len() - 1].clone()
+            small(mut v, "sweep", if last.undone { "Ponów zmianę nazwy" } else { "Cofnij zmianę nazwy" }, false, Msg.SweepBack(last.undone))
+        }
+    }
+    list_box(s, mut v, width, height - 26.0, s.whole.uses.len()) { k, mut v =>
+        let u = s.whole.uses[k].clone()
+        link(mut v, "file", if u.line > 0 { "${u.file}:${u.line}" } else { u.file.clone() }, 260.0, INK, Msg.GoUse(k))
+        link(mut v, "deed", deed_name(u.deed), 56.0, DIM, Msg.GoUse(k))
+        link(mut v, "text", u.text.trim(), width - 360.0, DIM, Msg.GoUse(k))
+    }
+}
+
+pub const HITS_SHOWN: u64 = 20
+
+/// The inside of the window of "search everywhere".
+pub fn search_window(s: App, mut v: ui.View<Msg>, width: f32) {
+    v.field("search", "Szukaj wszędzie", s.answer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 28.0 }, font: .Some(face(13.0, false)) }, { move t => Msg.SearchWords(t.clone()) })
+    let n = s.whole.hits.len()
+    let first = if s.whole.hit >= HITS_SHOWN { s.whole.hit + 1 - HITS_SHOWN } else { 0 }
+    for k in 0..HITS_SHOWN {
+        if first + k >= n { break }
+        let h = s.whole.hits[first + k].clone()
+        let on = first + k == s.whole.hit
+        let style = v.style(ui.Style { bg: .Some(rgb(if on { CHOSEN } else { RAISED })), hover_bg: .Some(rgb(0x363C45)), radius: 3.0, clip_children: true })
+        v.row_ix(k, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: ROW }, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), align: ui.Align.Center }) { mut v =>
+            link(mut v, "title", h.title, width - 340.0, if on { CHOSEN_INK } else { INK }, Msg.GoHit(first + k))
+            link(mut v, "group", h.group, 70.0, DIM, Msg.GoHit(first + k))
+            link(mut v, "file", short_name(h.file), 150.0, DIM, Msg.GoHit(first + k))
+            if h.group != "plik" && h.sort != krew.project.Sort.Text { button(mut v, "uses", "użycia", 56.0, false, Msg.UsesOfHit(first + k)) }
+        }
+    }
+    if n == 0 { text(mut v, "none", if s.answer.len() == 0 { "Wpisz kilka liter nazwy, pliku albo kwestii." } else { "Nic nie pasuje." }, DIM) }
+}

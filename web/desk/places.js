@@ -1,7 +1,9 @@
 /* Puts the things that are not drawn by the window into the places it left for them. */
 
 export class Places {
-  constructor(files, view3d, game, thumbs) {
+  constructor(files, view3d, game, thumbs, long) {
+    /** The field for long texts. */
+    this.long = long;
     this.files = files;
     this.view3d = view3d;
     this.game = game;
@@ -17,6 +19,7 @@ export class Places {
     const seen = new Set();
     let view = false;
     let game = false;
+    let long = false;
     for (const s of surfaces) {
       if (!s.visible) continue;
       if (s.slotId === 1) {
@@ -31,6 +34,9 @@ export class Places {
           this.view3d.height = height;
           resize(width, height);
         }
+      } else if (s.slotId === 3) {
+        long = true;
+        this.box(this.long, s);
       } else if (s.slotId === 2) {
         game = true;
         this.box(this.game, s);
@@ -41,6 +47,7 @@ export class Places {
     }
     this.view3d.style.display = view ? 'block' : 'none';
     this.game.style.display = game ? 'block' : 'none';
+    this.long.style.display = long ? 'block' : 'none';
     for (const [id, canvas] of this.pictures) {
       if (seen.has(id)) continue;
       canvas.remove();

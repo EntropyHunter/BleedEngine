@@ -1,0 +1,226 @@
+namespace krew.project
+
+// The story as a map: which talk moves it on, what it remembers and who asks about it later.
+
+@derive(Copy, Eq)
+pub enum MapKind { Stage, Matter, Flag, Thing, Talk, Scene, Script }
+
+pub struct MapNode {
+    pub id: str,
+    pub kind: MapKind,
+    pub title: str,
+    pub note: str,
+    /// Where it can be opened.
+    pub file: str,
+    pub path: str,
+    pub line: u64,
+    pub x: f64,
+    pub y: f64
+}
+
+pub struct MapWire { pub from: str, pub to: str }
+
+pub struct StoryMap {
+    pub nodes: Vec<MapNode>,
+    pub wires: Vec<MapWire>,
+    /// Things left out because there were too many.
+    pub left_out: u64
+}
+
+const WIDE: f64 = 340.0
+const HIGH: f64 = 92.0
+/// The most nodes in one column.
+const COLUMN: u64 = 40
+
+/// A talk, a place of a scene or a function: whoever sets or reads something.
+struct Owner { file: str, path: str, title: str, line: u64, kind: MapKind }
+
+struct Fact { owner: u64, sort: Sort, name: u32, deed: Deed }
+
+struct Facts { owners: Vec<Owner>, facts: Vec<Fact> }
+
+fn is_of_story(s: Sort) -> bool { s == Sort.Flag || s == Sort.Thing || s == Sort.Stage }
+
+fn Project.facts(p: Project) -> Facts {
+    let out = Facts { owners: [], facts: [] }
+    for f in p.files {
+        let any = false
+        for u in f.uses { if is_of_story(u.sort) { any = true; break } }
+        // The table of stages speaks about all of them; it is not one of the places where things happen.
+        if !any || base_name(f.path) == "story" { continue }
+        if f.is_data() { data_facts(f, mut out) } else { p.script_facts(f, mut out) }
+    }
+    out
+}
+
+fn data_facts(f: File, mut out: Facts) {
+    let v = (try krew.data.parse(std.bytes.of_str(f.text))).ok() ?? krew.data.nothing()
+    let talks = in_folder(f.path, "talks")
+    for u in f.uses {
+        if !is_of_story(u.sort) { continue }
+        let steps = krew.data.steps(path_of(v, u.at))
+        let path = if steps.len() == 0 { "" } else if talks || steps.len() == 1 { steps[0].clone() } else { "${steps[0]}/${steps[1]}" }
+        let last = out.owners.len()
+        if last == 0 || out.owners[last - 1].file != f.path || out.owners[last - 1].path != path {
+            let title = owner_title(v, path, talks)
+            out.owners.push(Owner { file: f.path.clone(), path, title: "${base_name(f.path)}: $title", line: 0, kind: if talks { MapKind.Talk } else { MapKind.Scene } })
+        }
+        out.facts.push(Fact { owner: out.owners.len() - 1, sort: u.sort, name: u.name, deed: u.deed })
+    }
+}
+
+fn owner_title(v: krew.data.Value, path: str, talks: bool) -> str {
+    if talks { return path.clone() }
+    let x = v.find(path) ?? krew.data.nothing()
+    x.text_or("label", x.text_or("firstName", krew.data.last_step(path)))
+}
+
+/// In a script the owner is the last function that began before.
+fn Project.script_facts(p: Project, f: File, mut out: Facts) {
+    let title = base_name(f.path)
+    let at: u64 = 0
+    let known = false
+    let order = f.uses.clone()
+    order.sort_by_key { u => u.at }
+    for u in order {
+        if u.sort == Sort.Function && u.deed == Deed.Made { title = p.names[u.name.to_u64()].clone(); at = u.at.to_u64(); known = false }
+        if !is_of_story(u.sort) { continue }
+        if !known {
+            out.owners.push(Owner { file: f.path.clone(), path: "", title: "$title()", line: line_at(f.text, at).0, kind: MapKind.Script })
+            known = true
+        }
+        out.facts.push(Fact { owner: out.owners.len() - 1, sort: u.sort, name: u.name, deed: u.deed })
+    }
+}
+
+/// Stages of the main story in a row, what moves it from one to the next between them and side matters below.
+pub fn Project.story_overview(p: Project) -> StoryMap {
+    let m = StoryMap { nodes: [], wires: [], left_out: 0 }
+    for f in p.files {
+        if !f.is_data() || base_name(f.path) != "story" { continue }
+        let v = (try krew.data.parse(std.bytes.of_str(f.text))).ok() ?? krew.data.nothing()
+        let stages = v.find("stages") ?? krew.data.nothing()
+        for i in 0..stages.items.len() {
+            let s = stages.items[i].clone()
+            let number = krew.data.number_text(s.number_or("stage", 0.0))
+            m.nodes.push(MapNode { id: "stage $number", kind: MapKind.Stage, title: "$number. ${s.text_or("title", "")}", note: s.text_or("whatMustHappen", ""), file: f.path.clone(), path: "stages/$i", line: 0, x: i.to_f64() * 2.0 * WIDE, y: 0.0 })
+            // The same number may have a few parts one after another; the first of them has the plain name.
+            for n in 0..m.nodes.len() - 1 { if m.nodes[n].id == "stage $number" { m.nodes[i].id = "stage $number part $i" } }
+            if i > 0 && stages.items[i - 1].number_or("stage", 0.0) == s.number_or("stage", 0.0) { m.wires.push(MapWire { from: m.nodes[i - 1].id.clone(), to: m.nodes[i].id.clone() }) }
+            else if i > 0 { m.wires.push(MapWire { from: m.nodes[i - 1].id.clone(), to: "stage ${krew.data.number_text(stages.items[i - 1].number_or("following", s.number_or("stage", 0.0)))}" }) }
+        }
+        p.movers(mut m)
+        side_matters(v, f.path, stages, mut m)
+    }
+    m
+}
+
+/// Talks and functions that set a stage stand before it.
+fn Project.movers(p: Project, mut m: StoryMap) {
+    let facts = p.facts()
+    let count: Map<str, u64> = Map.new()
+    for f in facts.facts {
+        if f.sort != Sort.Stage || f.deed != Deed.Set { continue }
+        let stage = "stage ${p.names[f.name.to_u64()]}"
+        let x = 0.0
+        let there = false
+        for n in m.nodes { if n.id == stage { x = n.x; there = true } }
+        let id = "owner ${f.owner}"
+        for n in m.nodes { if n.id == id { there = false } }
+        if !there { continue }
+        let row = ((try count.get(stage)).ok() ?? 0) + 1
+        count.insert(stage.clone(), row)
+        m.nodes.push(owner_node(facts.owners[f.owner], id, x - WIDE, row.to_f64() * HIGH))
+        m.wires.push(MapWire { from: id, to: stage })
+    }
+}
+
+fn owner_node(o: Owner, id: str, x: f64, y: f64) -> MapNode {
+    MapNode { id: id.clone(), kind: o.kind, title: o.title.clone(), note: "", file: o.file.clone(), path: o.path.clone(), line: o.line, x, y }
+}
+
+fn side_matters(v: krew.data.Value, file: str, stages: krew.data.Value, mut m: StoryMap) {
+    let matters = v.find("sideMatters") ?? krew.data.nothing()
+    let low: Vec<f64> = []
+    for _ in 0..stages.items.len() + 1 { low.push(6.0) }
+    for i in 0..matters.items.len() {
+        let when = matters.items[i].find("when") ?? krew.data.nothing()
+        let from = first_stage(when)
+        let k: u64 = 0
+        for s in 0..stages.items.len() { if stages.items[s].number_or("stage", 0.0) <= from { k = s } }
+        let goals = ""
+        for g in (matters.items[i].find("goals") ?? krew.data.nothing()).items { goals = "$goals${if goals == "" { "" } else { "\n" }}${g.text_or("text", "")}" }
+        m.nodes.push(MapNode { id: "matter $i", kind: MapKind.Matter, title: matters.items[i].text_or("title", ""), note: goals, file: file.clone(), path: "sideMatters/$i", line: 0, x: k.to_f64() * 2.0 * WIDE, y: low[k] * HIGH })
+        low[k] = low[k] + 1.0
+    }
+}
+
+/// The lowest stage the condition asks for; 0 when it doesn't.
+fn first_stage(when: krew.data.Value) -> f64 {
+    let best = 0.0
+    for i in 0..when.names.len() {
+        let x = when.items[i].clone()
+        if when.names[i] == "stage" {
+            if x.kind == krew.data.Kind.Number { return x.x }
+            if x.s.starts_with(">") { let n = (try krew.data.parse(std.bytes.of_str(number_in(x.s)))).ok() ?? krew.data.number(0.0); if n.x > best { best = n.x } }
+        }
+        if when.names[i] == "all" { for y in x.items { let n = first_stage(y); if n > best { best = n } } }
+    }
+    best
+}
+
+/// One flag, thing or stage in the middle: on the left who sets it and what they ask about, on the right who reads it
+/// and what they set.
+pub fn Project.story_around(p: Project, sort: Sort, name: str) -> StoryMap {
+    let m = StoryMap { nodes: [], wires: [], left_out: 0 }
+    let .Some(n) = (try p.numbers.get(name)).ok() else { return m }
+    let facts = p.facts()
+    let middle = fact_id(sort, name)
+    m.nodes.push(fact_node(sort, name, 0.0, 0.0))
+    let (left, right): (Vec<u64>, Vec<u64>) = ([], [])
+    for f in facts.facts {
+        if f.sort != sort || f.name != n { continue }
+        if f.deed == Deed.Read { if !right.contains(f.owner) { right.push(f.owner) } } else if !left.contains(f.owner) { left.push(f.owner) }
+    }
+    p.side(facts, left, middle, -1.0, mut m)
+    p.side(facts, right, middle, 1.0, mut m)
+    m
+}
+
+fn fact_id(sort: Sort, name: str) -> str { if sort == Sort.Stage { "stage $name" } else if sort == Sort.Flag { "flag $name" } else { "thing $name" } }
+
+fn fact_node(sort: Sort, name: str, x: f64, y: f64) -> MapNode {
+    let kind = if sort == Sort.Stage { MapKind.Stage } else if sort == Sort.Flag { MapKind.Flag } else { MapKind.Thing }
+    MapNode { id: fact_id(sort, name), kind, title: if sort == Sort.Stage { "etap $name" } else { name.clone() }, note: "", file: "", path: "", line: 0, x, y }
+}
+
+fn Project.side(p: Project, facts: Facts, owners: Vec<u64>, middle: str, way: f64, mut m: StoryMap) {
+    let count = if owners.len() > COLUMN { COLUMN } else { owners.len() }
+    m.left_out += owners.len() - count
+    let far: u64 = 0
+    for i in 0..count {
+        let id = "owner ${owners[i]}"
+        let known = false
+        for x in m.nodes { if x.id == id { known = true } }
+        if !known { m.nodes.push(owner_node(facts.owners[owners[i]], id, way * WIDE, (i.to_f64() - (count - 1).to_f64() / 2.0) * HIGH)) }
+        m.wires.push(if way < 0.0 { MapWire { from: id.clone(), to: middle.clone() } } else { MapWire { from: middle.clone(), to: id.clone() } })
+        for f in facts.facts {
+            if f.owner != owners[i] || (way < 0.0) != (f.deed == Deed.Read) { continue }
+            let other = fact_id(f.sort, p.names[f.name.to_u64()])
+            if other == middle { continue }
+            let there = false
+            for x in m.nodes { if x.id == other { there = true } }
+            if !there {
+                if far >= COLUMN { m.left_out += 1; continue }
+                m.nodes.push(fact_node(f.sort, p.names[f.name.to_u64()], way * 2.0 * WIDE, far.to_f64() * HIGH))
+                far += 1
+            }
+            let wire = if way < 0.0 { MapWire { from: other.clone(), to: id.clone() } } else { MapWire { from: id.clone(), to: other.clone() } }
+            let twice = false
+            for w in m.wires { if w.from == wire.from && w.to == wire.to { twice = true } }
+            if !twice { m.wires.push(wire) }
+        }
+    }
+    // The far column stands around the middle too.
+    for x in 0..m.nodes.len() { if m.nodes[x].x == way * 2.0 * WIDE { m.nodes[x].y = m.nodes[x].y - far.to_f64() * HIGH / 2.0 } }
+}

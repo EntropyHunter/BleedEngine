@@ -5,7 +5,10 @@ namespace krew.graph
 
 struct Comment { from: u64, to: u64, own_line: bool }
 
-struct Builder { src: Vec<u8>, ast: krew.vm.Ast, st: krew.vm.Strings, graph: Graph, comments: Vec<Comment>, next_comment: u64, count: u64, sleep: u32 }
+struct Builder { src: Vec<u8>, ast: krew.vm.Ast, st: krew.vm.Strings, graph: Graph, comments: Vec<Comment>, next_comment: u64, count: u64, sleep: u32,
+    /// Where each statement starts in the source and the node it became.
+    places: Vec<(u64, str)>
+}
 
 /// Where a white wire begins.
 struct Tail { node: str, out: str }
@@ -14,7 +17,10 @@ struct Tail { node: str, out: str }
 enum Got { Text(str), Node(str) }
 
 /// The graph of a piece.
-pub fn graph_of(p: Piece) -> Graph fails { Wrong } {
+pub fn graph_of(p: Piece) -> Graph fails { Wrong } { build(p)?.0 }
+
+/// The graph and where its statements stand in the text of the piece.
+fn build(p: Piece) -> (Graph, Vec<(u64, str)>) fails { Wrong } {
     let (text, shift) = as_file(p)
     let b = open_builder(text)?
     let start = b.node("start", 0)
@@ -34,8 +40,10 @@ pub fn graph_of(p: Piece) -> Graph fails { Wrong } {
         let last = b.flow(b.children(body.a), move tail)
         b.leave_comments(body.to.to_u64(), last.node)
     }
+    let places: Vec<(u64, str)> = []
+    for x in b.places { if x.0 >= shift { places.push((x.0 - shift, x.1.clone())) } }
     let Builder { graph, .. } = move b
-    graph
+    (graph, places)
 }
 
 /// Nodes that count what the text says, joined to `pin` of the node `to` when it is given; the names of new nodes.
@@ -56,7 +64,7 @@ fn open_builder(text: str) -> Builder fails { Wrong } {
     let ast = read(src, mut st)?
     let sleep = st.word(SLEEP)
     let comments = comments_of(src)
-    Builder { src, ast, st, graph: Graph.new(), comments, next_comment: 0, count: 0, sleep }
+    Builder { src, ast, st, graph: Graph.new(), comments, next_comment: 0, count: 0, sleep, places: [] }
 }
 
 fn comments_of(src: [u8]) -> Vec<Comment> {
@@ -187,10 +195,15 @@ fn Builder.statement(mut b: Builder, n: u32, move tail: Tail) -> Tail {
     let x = b.ast.at(n)
     if x.k == krew.vm.Nk.Let && b.ast.count(x.a) > 1 {
         let at = tail
-        for d in b.children(x.a) { at = b.one_statement(d, move at) }
+        let first = true
+        for d in b.children(x.a) {
+            at = b.one_statement(d, move at)
+            if first { b.places.push((x.from.to_u64(), at.node.clone())); first = false }
+        }
         return at
     }
     let next = b.one_statement(n, move tail)
+    if x.k != krew.vm.Nk.FuncDecl { b.places.push((x.from.to_u64(), next.node.clone())) }
     // A comment at the end of the line is about this statement.
     if b.next_comment < b.comments.len() {
         let c = b.comments[b.next_comment].clone()

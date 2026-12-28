@@ -1,0 +1,154 @@
+namespace desk
+
+// Boards of data files (talks and little scenes), and the chosen node in the right panel.
+
+/// True for a data file that may hold talks.
+pub fn is_talk_file(name: str) -> bool { name.ends_with(".json") && (name.starts_with("talks/") || name.starts_with("scenes/")) }
+
+/// Shows talk `number` of a data file, after reading it when needed.
+pub fn App.open_talks(mut s: App, file: str, number: u64) {
+    if !s.studio.has(file) {
+        s.wanted_talk = file.clone()
+        s.order(file_deed("read", file))
+        s.say("Wczytuję $file…", false)
+        return
+    }
+    s.keep_places()
+    match (try krew.graph.Board.open_talk(file, s.studio.value_at(file, ""), number, s.kept, s.catalog)) {
+        .Err(e) => { s.say(e.message.clone(), true); return }
+        .Ok(b) => { s.boards = []; s.boards.push(move b) }
+    }
+    s.board_version = s.studio.version_of(file)
+    s.file = file.clone()
+    s.add_tab(file.clone())
+    s.canvas.chosen = []
+    s.canvas.pin_node = ""
+    s.see_start()
+}
+
+/// Puts the data of a talk into the file, which is the truth about it.
+pub fn App.put_talk(mut s: App) {
+    let file = s.boards[0].file.clone()
+    let title = s.boards[0].can_undo()
+    let data = s.boards[0].data.clone()
+    let _ = s.studio.put(file, "", data, if title.len() > 0 { title } else { "Zmiana grafu" }, false)
+    s.board_version = s.studio.version_of(file)
+}
+
+/// The file was changed elsewhere: the board is opened again.
+pub fn App.follow_file(mut s: App) {
+    if !s.graph_shown() || !s.boards[0].is_talk() { return }
+    let file = s.boards[0].file.clone()
+    if s.studio.version_of(file) == s.board_version { return }
+    let number = s.boards[0].piece
+    match (try krew.graph.Board.open_talk(file, s.studio.value_at(file, ""), number, s.kept, s.catalog)) {
+        .Err(_) => { s.boards = [] }
+        .Ok(b) => { s.boards = []; s.boards.push(move b) }
+    }
+    s.board_version = s.studio.version_of(file)
+}
+
+/// What a function or a talk is called in the lists.
+pub fn piece_label(s: App, piece: u64) -> str {
+    if s.boards[0].is_talk() {
+        let t = s.boards[0].talks[piece].clone()
+        return if t.title.len() > 0 { t.title } else { t.path }
+    }
+    if piece == 0 { return short_name(s.boards[0].file) }
+    let p = s.boards[0].script.pieces[piece].title.clone()
+    if p.len() > 0 { p } else { "funkcja $piece" }
+}
+
+/// How many functions or talks the open file has.
+pub fn App.piece_count(s: App) -> u64 { if s.boards[0].is_talk() { s.boards[0].talks.len() } else { s.boards[0].script.pieces.len() } }
+
+/// The way to what is shown: what is around it, the outermost first.
+pub fn App.crumbs(s: App) -> Vec<(u64, str)> {
+    let at = s.boards[0].piece
+    if s.boards[0].is_talk() { return [(at, piece_label(s, at))] }
+    let chain: Vec<u64> = [at]
+    let k = at
+    while k != 0 {
+        k = s.boards[0].script.pieces[k].parent
+        chain.push(k)
+    }
+    [(chain[chain.len() - 1 - i], piece_label(s, chain[chain.len() - 1 - i])) for i in 0..chain.len()]
+}
+
+// ---- the chosen node ----
+
+/// The pins of the only chosen node that hold typed text.
+pub fn App.typed_pins(s: App) -> Vec<krew.graph.Pin> {
+    let out: Vec<krew.graph.Pin> = []
+    let .Some(i) = s.chosen_node() else { return out }
+    for p in s.boards[0].looks[i].ins {
+        if p.use_as == krew.graph.Use.Field || p.use_as == krew.graph.Use.Value && !p.wired { if p.opens is .None { out.push(p.clone()) } }
+    }
+    out
+}
+
+/// The number of the node when exactly one is chosen.
+pub fn App.chosen_node(s: App) -> Option<u64> {
+    if !s.graph_shown() || s.canvas.chosen.len() != 1 { return .None }
+    s.boards[0].graph.number_of(s.canvas.chosen[0])
+}
+
+/// The pin whose whole text is in the large field: the picked one, else the one with the most to read.
+pub fn App.long_pin(s: App) -> str {
+    let pins = s.typed_pins()
+    let best = ""
+    let most: u64 = 0
+    for p in pins {
+        if p.name == s.picked_pin { return p.name.clone() }
+        if best.len() == 0 || p.text.len() > most { best = p.name.clone(); most = p.text.len() }
+    }
+    best
+}
+
+/// Keeps the large field of the page in step with the board.
+pub fn App.fill_long_text(mut s: App) {
+    let pin = s.long_pin()
+    let key = if pin.len() == 0 { "" } else { "${s.canvas.chosen[0]}\n$pin" }
+    let stamp = if key.len() == 0 { "" } else { "$key\n${s.boards[0].version}\n${s.file}" }
+    if stamp == s.long_stamp { return }
+    s.long_stamp = stamp
+    if key.len() == 0 { return }
+    for p in s.typed_pins() {
+        if p.name == pin { s.order(deed("longtext").with("key", krew.data.text(key.clone())).with("text", krew.data.text(p.text.clone()))) }
+    }
+}
+
+/// The large field was left with a new text.
+pub fn App.long_typed(mut s: App, key: str, text: str) {
+    if !s.graph_shown() { return }
+    let parts = key.split("\n")
+    if parts.len() != 2 || s.boards[0].graph.number_of(parts[0]) is .None { return }
+    s.boards[0].type_in(parts[0], parts[1], text, s.catalog)
+    s.graph_changed()
+    s.refresh()
+}
+
+/// The right panel for one chosen node: its texts, the large field and what can be added.
+pub fn node_panel(s: App, mut v: ui.View<Msg>, i: u64, width: f32, height: f32) {
+    let head = v.style(ui.Style { color: .Some(rgb(AMBER)), font: face(13.0, true), pad: ui.Insets.xy(8.0, 6.0) })
+    v.text_box("title", s.boards[0].looks[i].title, ui.Sizing.Fill, ui.Sizing.Fixed { pt: 30.0 }, head)
+    let pins = s.typed_pins()
+    let shown = s.long_pin()
+    for k in 0..pins.len() {
+        if k >= 16 { break }
+        let on = pins[k].name == shown
+        let style = v.style(ui.Style { bg: .Some(rgb(if on { CHOSEN } else { PANEL })), hover_bg: .Some(rgb(HOVER)), clip_children: true })
+        v.row_ix(k, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 22.0 }, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), align: ui.Align.Center }) { mut v =>
+            let dim = ink(mut v, DIM)
+            v.text_box("label", if pins[k].label.len() > 0 { pins[k].label.clone() } else { pins[k].name.clone() }, ui.Sizing.Fixed { pt: 90.0 }, ui.Sizing.Hug, dim)
+            long_text(mut v, "value", krew.graph.cut_text(pins[k].text), if on { CHOSEN_INK } else { INK })
+        }
+        v.on_click(Msg.PickPin(pins[k].name.clone()))
+    }
+    if shown.len() > 0 { v.surface("long", 3u32, ui.Sizing.Fixed { pt: width - 12.0 }, ui.Sizing.Fixed { pt: 150.0 }) }
+    let options = s.boards[0].options(s.canvas.chosen[0])
+    if options.len() > 0 {
+        text(mut v, "more", "  Można dodać:", DIM)
+        for k in 0..options.len() { small(mut v, "option$k", "+ ${options[k]}", false, Msg.AddOption(options[k].clone())) }
+    }
+}

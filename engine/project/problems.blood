@@ -1,0 +1,277 @@
+namespace krew.project
+
+// What is wrong in the project, found without playing: broken files, names leading nowhere, lines without a voice.
+
+@derive(Copy, Eq)
+pub enum Weight { Wrong, Doubt }
+
+pub struct Problem {
+    pub weight: Weight,
+    pub message: str,
+    pub file: str,
+    pub path: str,
+    pub at: u64,
+    pub line: u64,
+    /// What to write there instead; empty when there is no obvious repair.
+    pub instead: str
+}
+
+/// Names that don't come from scripts and data: sounds, textures and keys of recorded lines.
+pub struct Known {
+    pub sounds: Vec<str>,
+    pub textures: Vec<str>,
+    pub models: Vec<str>,
+    /// "voice|text" of every recording as `voice_key` counts it.
+    pub voices: Map<str, bool>,
+    /// People who only mumble.
+    pub silent: Vec<str>
+}
+
+pub fn Known.new() -> Known { Known { sounds: [], textures: [], models: [], voices: Map.new(), silent: ["Tomek"] } }
+
+/// The list of recordings: {"voices": {file: {person: {key: […]}}}, "sounds": {file: {name: …}}}.
+pub fn Known.add_recordings(mut k: Known, v: krew.data.Value) {
+    let voices = v.find("voices") ?? krew.data.nothing()
+    for file in voices.items { for person in file.items { for key in person.names { k.voices.insert(key.clone(), true) } } }
+    let sounds = v.find("sounds") ?? krew.data.nothing()
+    for file in sounds.items { for name in file.names { k.sounds.push(name.clone()) } }
+}
+
+pub fn Project.problems(p: Project, known: Known) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for f in p.files { if f.trouble != "" { out.push(broken(f)) } }
+    p.lost_names(known, mut out)
+    for f in p.files {
+        if !f.is_data() || f.trouble != "" { continue }
+        let v = (try krew.data.parse(std.bytes.of_str(f.text))).ok() ?? krew.data.nothing()
+        p.lost_entrances(f, v, "", mut out)
+        if in_folder(f.path, "talks") || in_folder(f.path, "scenes") { silent_lines(f, v, "", known, mut out) }
+        if v.has("stages") { lost_stages(f, v, mut out) }
+    }
+    out.sort_by_key { x => if x.weight == Weight.Wrong { 0u8 } else { 1u8 } }
+    out
+}
+
+fn broken(f: File) -> Problem {
+    let line = line_at(f.text, f.trouble_at).0
+    Problem { weight: Weight.Wrong, message: "Nie da się odczytać pliku: ${f.trouble}", file: f.path.clone(), path: "", at: f.trouble_at, line, instead: "" }
+}
+
+/// Which sorts of use make a name exist.
+fn Project.makers(p: Project) -> Vec<Vec<bool>> {
+    // One row for each: a flag set, a thing given, a name of the code, a scene, any text of a script.
+    let rows: Vec<Vec<bool>> = []
+    for _ in 0..5 { let row: Vec<bool> = []; for _ in 0..p.names.len() { row.push(false) }; rows.push(row) }
+    for f in p.files {
+        let script = f.is_script()
+        for u in f.uses {
+            let n = u.name.to_u64()
+            if u.sort == Sort.Flag && (script || u.deed == Deed.Set) { rows[0][n] = true }
+            if u.sort == Sort.Thing && (script || u.deed == Deed.Set) { rows[1][n] = true }
+            if script && (u.sort == Sort.Function || u.sort == Sort.Field || u.sort == Sort.Variable) { rows[2][n] = true }
+            if u.sort == Sort.Scene && u.deed == Deed.Made { rows[3][n] = true }
+            if script && u.sort == Sort.Text { rows[4][n] = true }
+        }
+    }
+    rows
+}
+
+fn Project.lost_names(p: Project, known: Known, mut out: Vec<Problem>) {
+    let made = p.makers()
+    let sounds = as_set(known.sounds)
+    let textures = as_set(known.textures)
+    for f in p.files {
+        if !f.is_data() { continue }
+        let data: Option<krew.data.Value> = .None
+        for u in f.uses {
+            let n = u.name.to_u64()
+            let name = p.names[n].clone()
+            let message = match u.sort {
+                .Flag => if u.deed == Deed.Read && !made[0][n] && !p.glued(made, n) { "Nikt nie ustawia „$name”, więc ten warunek nigdy się nie zmieni." } else { "" }
+                .Thing => if u.deed == Deed.Read && !made[1][n] && !p.glued(made, n) { "Nikt nie daje Tomkowi rzeczy „$name”." } else { "" }
+                .Function => if !made[2][n] { "Skrypty nie znają funkcji „$name”." } else { "" }
+                .Scene => if u.deed == Deed.Read && !made[3][n] { "Nie ma sceny „$name”." } else { "" }
+                .Sound => if known.sounds.len() > 0 && name != "" && !has(sounds, name) { "Nie ma dźwięku „$name”." } else { "" }
+                .Texture => if known.textures.len() > 0 && !has(textures, name) { "Nie ma tekstury „$name”." } else { "" }
+                _ => ""
+            }
+            if message == "" { continue }
+            if data is .None { data = (try krew.data.parse(std.bytes.of_str(f.text))).ok() }
+            let path = path_of(data ?? krew.data.nothing(), u.at)
+            out.push(Problem { weight: Weight.Wrong, message, file: f.path.clone(), path, at: 0, line: 0, instead: p.nearest(name, u.sort, known) })
+        }
+    }
+}
+
+fn as_set(names: Vec<str>) -> Map<str, bool> {
+    let m: Map<str, bool> = Map.new()
+    for n in names { m.insert(n.clone(), true) }
+    m
+}
+
+fn has(m: Map<str, bool>, name: str) -> bool { m.contains(name) }
+
+/// Scripts glue some names together: "guest" + number. Then the beginning stands in a script as a text.
+fn Project.glued(p: Project, made: Vec<Vec<bool>>, n: u64) -> bool {
+    if made[4][n] { return true }
+    let b = std.bytes.of_str(p.names[n])
+    let to = b.len()
+    while to > 0 && b[to - 1] >= '0' && b[to - 1] <= '9' { to -= 1 }
+    if to == b.len() || to == 0 { return false }
+    match (try p.numbers.get(p.names[n][0..to])) { .Ok(k) => made[4][k.to_u64()], .Err(_) => false }
+}
+
+/// A name of the same sort that differs by a letter or two.
+pub fn Project.nearest(p: Project, name: str, sort: Sort, known: Known) -> str {
+    let best = ""
+    let least: u64 = if name.len() < 5 { 2 } else { 3 }
+    if sort == Sort.Sound || sort == Sort.Texture {
+        for x in (if sort == Sort.Sound { known.sounds.clone() } else { known.textures.clone() }) {
+            let d = distance(name, x, least)
+            if d > 0 && d < least { least = d; best = x.clone() }
+        }
+        return best
+    }
+    let good: Vec<bool> = []
+    for _ in 0..p.names.len() { good.push(false) }
+    for f in p.files { for u in f.uses { if u.sort == sort && u.deed != Deed.Read { good[u.name.to_u64()] = true } } }
+    for i in 0..good.len() {
+        if !good[i] { continue }
+        let d = distance(name, p.names[i], least)
+        if d > 0 && d < least { least = d; best = p.names[i].clone() }
+    }
+    best
+}
+
+/// How many letters have to be added, taken away or changed; `most` when it is at least that many.
+fn distance(a: str, b: str, most: u64) -> u64 {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    if (if x.len() > y.len() { x.len() - y.len() } else { y.len() - x.len() }) >= most { return most }
+    let row: Vec<u64> = []
+    for j in 0..y.len() + 1 { row.push(j) }
+    for i in 0..x.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let same = corner + (if x[i] == y[j] { 0u64 } else { 1u64 })
+            corner = row[j + 1]
+            row[j + 1] = smaller(same, smaller(row[j + 1] + 1, row[j] + 1))
+        }
+    }
+    row[y.len()]
+}
+
+fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Doors that lead to an entrance the other scene doesn't have.
+fn Project.lost_entrances(p: Project, f: File, v: krew.data.Value, path: str, mut out: Vec<Problem>) {
+    let entrance = v.text_or("entrance", "")
+    let scene = v.text_or("scene", "")
+    if entrance != "" && scene != "" {
+        if p.scene_file(scene) is .Some(there) {
+            let known = there.find("entrances") ?? krew.data.nothing()
+            if known.items.len() > 0 && !known.has(entrance) && !p.is_used(entrance, Sort.Field, Deed.Set) && !p.is_used(entrance, Sort.Field, Deed.Read) {
+                let best = ""
+                for x in known.names { if best == "" || distance(entrance, x, 3) < 3 { best = x.clone() } }
+                out.push(Problem { weight: Weight.Wrong, message: "Scena „$scene” nie ma wejścia „$entrance”.", file: f.path.clone(), path: krew.data.join(path, "entrance"), at: 0, line: 0, instead: best })
+            }
+        }
+    }
+    for i in 0..v.items.len() {
+        if v.items[i].items.len() == 0 { continue }
+        p.lost_entrances(f, v.items[i], krew.data.join(path, if i < v.names.len() { v.names[i].clone() } else { "$i" }), mut out)
+    }
+}
+
+fn Project.scene_file(p: Project, name: str) -> Option<krew.data.Value> {
+    for f in p.files {
+        if in_folder(f.path, "scenes") && base_name(f.path) == name { return (try krew.data.parse(std.bytes.of_str(f.text))).ok() }
+    }
+    .None
+}
+
+fn lost_stages(f: File, v: krew.data.Value, mut out: Vec<Problem>) {
+    let stages = v.find("stages") ?? krew.data.nothing()
+    for i in 0..stages.items.len() {
+        let .Some(next) = stages.items[i].find("following") else { continue }
+        if next.kind != krew.data.Kind.Number { continue }
+        let there = false
+        for s in stages.items { if s.number_or("stage", -1.0) == next.x { there = true } }
+        if !there { out.push(Problem { weight: Weight.Wrong, message: "Nie ma etapu ${krew.data.number_text(next.x)}.", file: f.path.clone(), path: "stages/$i/following", at: 0, line: 0, instead: "" }) }
+    }
+}
+
+/// Lines of people who have a voice, but not for these words: the text was changed after the recording.
+fn silent_lines(f: File, v: krew.data.Value, path: str, known: Known, mut out: Vec<Problem>) {
+    if known.voices.len() == 0 { return }
+    let who = v.text_or("who", "")
+    if who != "" && !who.starts_with("{") && !known.silent.contains(who) {
+        for (text, at) in said(v) {
+            // `{…}` is filled in while playing; a line of dots alone is silence.
+            if text.contains("{") || text == "…" || known.voices.contains(voice_key(who, text)) { continue }
+            out.push(Problem { weight: Weight.Doubt, message: "Bez nagrania: $who: ${shortened(text, 60)}", file: f.path.clone(), path: krew.data.join(path, at), at: 0, line: 0, instead: "" })
+        }
+    }
+    for i in 0..v.items.len() {
+        if v.items[i].items.len() == 0 { continue }
+        silent_lines(f, v.items[i], krew.data.join(path, if i < v.names.len() { v.names[i].clone() } else { "$i" }), known, mut out)
+    }
+}
+
+/// Everything a step says and where it stands.
+fn said(v: krew.data.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let one: [str; 2] = ["text", "question"]
+    for name in one { if v.has(name) { out.push((v.text_or(name, ""), name.clone())) } }
+    let many: [str; 2] = ["inTurn", "texts"]
+    for name in many {
+        let .Some(list) = v.find(name) else { continue }
+        for i in 0..list.items.len() {
+            let x = list.items[i].clone()
+            if x.kind == krew.data.Kind.Text { out.push((x.s.clone(), "$name/$i")); continue }
+            for (t, at) in said(x) { out.push((t.clone(), "$name/$i/$at")) }
+        }
+    }
+    out
+}
+
+/// The key of a recording, counted from "who|text" exactly as the game counts it.
+pub fn voice_key(who: str, text: str) -> str {
+    let h = 2166136261u32
+    for code in "$who|$text".chars() {
+        if code > 0xFFFFu32 {
+            let rest = code - 0x10000u32
+            h = mixed_pair(h, 0xD800u32 + (rest >> 10))
+            h = mixed_pair(h, 0xDC00u32 + (rest & 0x3FFu32))
+        } else { h = mixed_pair(h, code) }
+    }
+    in_36(h)
+}
+
+fn mixed(h: u32, x: u32) -> u32 { (h ^ x).wrapping_mul(16777619u32) }
+
+fn mixed_pair(h: u32, code: u32) -> u32 { mixed(mixed(h, code & 255u32), code >> 8) }
+
+/// A number written with digits and small letters.
+fn in_36(x: u32) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let left = x
+    let out = ""
+    if left == 0u32 { return "0" }
+    while left > 0u32 {
+        let d = (left % 36u32).to_u64()
+        out = "${digits[d..d + 1]}$out"
+        left = left / 36u32
+    }
+    out
+}
+
+/// The file with the repair made; `None` when there is nothing to repair.
+pub fn Project.repaired(p: Project, x: Problem) -> Option<Change> {
+    if x.instead == "" || x.path == "" { return .None }
+    let .Some(k) = p.file(x.file) else { return .None }
+    let .Some(v) = (try krew.data.parse(std.bytes.of_str(p.files[k].text))).ok() else { return .None }
+    let .Some(old) = v.find(x.path) else { return .None }
+    if old.kind == krew.data.Kind.Text { let _ = v.put(x.path, krew.data.text(x.instead.clone())) } else { rename_field(mut v, x.path, x.instead) }
+    .Some(Change { was: x.file.clone(), path: x.file.clone(), text: v.write() })
+}

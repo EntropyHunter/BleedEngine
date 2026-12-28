@@ -1,0 +1,205 @@
+namespace krew.project
+
+// The whole game as the editor knows it: every script and data file, and every name used in them.
+
+/// What a name stands for.
+@derive(Copy, Eq)
+pub enum Sort { Flag, Thing, Function, Variable, Field, Talk, Scene, Entrance, Person, Place, Sound, Texture, Model, Stage, Text }
+
+/// What happens to it there.
+@derive(Copy, Eq)
+pub enum Deed { Made, Set, Read }
+
+/// One place where a name stands. In a script `at` is a byte of the text; in data it is the number of the value, counted
+/// from the top of the file (`path_of` turns it into a path).
+@derive(Copy)
+pub struct Use {
+    pub name: u32,
+    pub at: u32,
+    pub sort: Sort,
+    pub deed: Deed,
+    /// The name is the name of the field, not its value.
+    pub field: bool
+}
+
+pub struct File {
+    pub path: str,
+    pub text: str,
+    pub uses: Vec<Use>,
+    /// Why the file cannot be read; empty when it can.
+    pub trouble: str,
+    pub trouble_at: u64,
+    read: bool
+}
+
+pub struct Project {
+    pub files: Vec<File>,
+    where_file: Map<str, u64>,
+    names: Vec<str>,
+    numbers: Map<str, u32>,
+    /// Grows with every change.
+    pub version: u64
+}
+
+pub fn Project.new() -> Project { Project { files: [], where_file: Map.new(), names: [], numbers: Map.new(), version: 1 } }
+
+pub fn File.is_script(f: File) -> bool { f.path.ends_with(".krew") }
+
+pub fn File.is_data(f: File) -> bool { f.path.ends_with(".json") }
+
+/// The name of a file without folders and ending: "scenes/shop.json" → "shop".
+pub fn base_name(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let from: u64 = 0
+    let to = b.len()
+    for i in 0..b.len() {
+        if b[i] == '/' { from = i + 1; to = b.len() }
+        if b[i] == '.' { to = i }
+    }
+    path[from..to].clone()
+}
+
+/// Adds a file or gives it a new text. It is read by the next `work`.
+pub fn Project.set_file(mut p: Project, path: str, move text: str) {
+    p.version += 1
+    if (try p.where_file.get(path)).ok() is .Some(k) {
+        if p.files[k].text == text && p.files[k].read { return }
+        p.files[k].text = move text
+        p.files[k].read = false
+        return
+    }
+    p.where_file.insert(path.clone(), p.files.len())
+    p.files.push(File { path: path.clone(), text: move text, uses: [], trouble: "", trouble_at: 0, read: false })
+}
+
+pub fn Project.drop_file(mut p: Project, path: str) {
+    let .Some(k) = (try p.where_file.get(path)).ok() else { return }
+    let _ = (try p.files.remove(k)).ok()
+    p.where_file.clear()
+    for i in 0..p.files.len() { p.where_file.insert(p.files[i].path.clone(), i) }
+    p.version += 1
+}
+
+pub fn Project.file(p: Project, path: str) -> Option<u64> { (try p.where_file.get(path)).ok() }
+
+/// Reads at most so many bytes of changed files, so that the window doesn't stop. Says whether anything is left.
+pub fn Project.work(mut p: Project, bytes: u64) -> bool {
+    let done: u64 = 0
+    for k in 0..p.files.len() {
+        if p.files[k].read { continue }
+        if done > 0 && done >= bytes { return true }
+        done += p.files[k].text.len() + 1
+        p.read_file(k)
+    }
+    if done > 0 { p.version += 1 }
+    false
+}
+
+fn Project.read_file(mut p: Project, k: u64) {
+    let text = p.files[k].text.clone()
+    p.files[k].uses = []
+    p.files[k].trouble = ""
+    p.files[k].read = true
+    if p.files[k].is_script() {
+        match (try krew.vm.check_script(text)) {
+            .Ok(_) => {}
+            .Err(e) => { p.files[k].trouble = e.message.clone(); p.files[k].trouble_at = e.at }
+        }
+        p.files[k].uses = p.script_uses(text)
+    } else if p.files[k].is_data() {
+        match (try krew.data.parse(std.bytes.of_str(text))) {
+            .Ok(v) => p.files[k].uses = p.data_uses(p.files[k].path.clone(), v),
+            .Err(e) => { p.files[k].trouble = e.message.clone(); p.files[k].trouble_at = e.at }
+        }
+    }
+}
+
+/// The number of a name; a new one when nobody has used it yet.
+fn Project.number(mut p: Project, name: str) -> u32 {
+    if (try p.numbers.get(name)).ok() is .Some(n) { return n }
+    let n = p.names.len().to_u32()
+    p.names.push(name.clone())
+    p.numbers.insert(name.clone(), n)
+    n
+}
+
+pub fn Project.name_of(p: Project, u: Use) -> str { p.names[u.name.to_u64()].clone() }
+
+/// A place of a name as the editor shows it.
+pub struct Spot {
+    pub file: str,
+    /// In data: where the value stands, "envelope/steps/3/run".
+    pub path: str,
+    /// In a script: which byte and line.
+    pub at: u64,
+    pub line: u64,
+    pub sort: Sort,
+    pub deed: Deed,
+    /// The line of the script, or the value.
+    pub text: str
+}
+
+/// Every place where the name stands for this sort of thing. A name used under several sorts, for example a flag that
+/// is also a field of a script, is told apart.
+pub fn Project.uses_of(p: Project, name: str, sort: Sort) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let .Some(n) = (try p.numbers.get(name)).ok() else { return out }
+    for f in p.files {
+        let spots = false
+        for u in f.uses { if u.name == n && u.sort == sort { spots = true; break } }
+        if !spots { continue }
+        let data = if f.is_data() { (try krew.data.parse(std.bytes.of_str(f.text))).ok() ?? krew.data.nothing() } else { krew.data.nothing() }
+        for u in f.uses { if u.name == n && u.sort == sort { out.push(spot(f, data, u)) } }
+    }
+    out
+}
+
+fn spot(f: File, data: krew.data.Value, u: Use) -> Spot {
+    if f.is_data() {
+        let path = path_of(data, u.at)
+        let v = data.find(path) ?? krew.data.nothing()
+        return Spot { file: f.path.clone(), path, at: 0, line: 0, sort: u.sort, deed: u.deed, text: shortened(v.write_short(), 90) }
+    }
+    let at = u.at.to_u64()
+    let (line, text) = line_at(f.text, at)
+    Spot { file: f.path.clone(), path: "", at, line, sort: u.sort, deed: u.deed, text: shortened(text, 90) }
+}
+
+/// The number of the line that holds the byte, counted from 1, and its text.
+pub fn line_at(text: str, at: u64) -> (u64, str) {
+    let b = std.bytes.of_str(text)
+    let stop = if at < b.len() { at } else { b.len() }
+    let line: u64 = 1
+    let from: u64 = 0
+    for i in 0..stop { if b[i] == '\n' { line += 1; from = i + 1 } }
+    let to = from
+    while to < b.len() && b[to] != '\n' { to += 1 }
+    (line, text[from..to].trim().clone())
+}
+
+/// The beginning of a text, not cut in the middle of a letter.
+pub fn shortened(s: str, most: u64) -> str {
+    let b = std.bytes.of_str(s)
+    if b.len() <= most { return s.clone() }
+    let to = most
+    while to > 0 && b[to] >= 128 && b[to] < 192 { to -= 1 }
+    "${s[0..to]}…"
+}
+
+/// All names of this sort with the number of places; for lists to choose from ("sound": what is there).
+pub fn Project.names_of(p: Project, sort: Sort) -> Vec<(str, u64)> {
+    let count: Vec<u64> = []
+    for _ in 0..p.names.len() { count.push(0) }
+    for f in p.files { for u in f.uses { if u.sort == sort { count[u.name.to_u64()] += 1 } } }
+    let out: Vec<(str, u64)> = []
+    for i in 0..count.len() { if count[i] > 0 { out.push((p.names[i].clone(), count[i])) } }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+/// Whether anybody does this with the name.
+pub fn Project.is_used(p: Project, name: str, sort: Sort, deed: Deed) -> bool {
+    let .Some(n) = (try p.numbers.get(name)).ok() else { return false }
+    for f in p.files { for u in f.uses { if u.name == n && u.sort == sort && u.deed == deed { return true } } }
+    false
+}

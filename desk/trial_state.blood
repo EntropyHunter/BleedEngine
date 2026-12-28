@@ -1,0 +1,143 @@
+namespace desk
+
+// Trying a talk on its board: the engine plays it, here is what the person presses and what the page is asked to say.
+
+pub struct Trial {
+    /// The talk being tried; none or one.
+    pub play: Vec<krew.graph.Rehearsal>,
+    /// What the conditions of the talk ask about.
+    pub asked: Vec<krew.graph.Asked>,
+    pub file: str,
+    pub piece: u64,
+    /// The version of the board the talk was taken from.
+    pub version: u64,
+    pub first: u64,
+    /// The recording of the last line; empty when it has none.
+    pub voice: str,
+    /// The last line should have a recording and doesn't.
+    pub unrecorded: bool
+}
+
+pub fn Trial.new() -> Trial { Trial { play: [], asked: [], file: "", piece: 0, version: 0, first: 0, voice: "", unrecorded: false } }
+
+/// True when the board shown is the one being tried.
+pub fn App.trial_shown(s: App) -> bool {
+    s.dock == Dock.Rehearsal && s.trial.play.len() > 0 && s.boards.len() > 0 && s.boards[0].file == s.trial.file && s.boards[0].piece == s.trial.piece
+}
+
+/// Starts the talk of the board; what was set before stays.
+pub fn App.start_trial(mut s: App) {
+    if s.boards.len() == 0 || !s.boards[0].is_talk() { return }
+    let situation = if s.trial.play.len() > 0 { s.trial.play[0].situation.clone() } else { krew.graph.Situation.new() }
+    s.trial.play = [krew.graph.Rehearsal.new(s.boards[0].graph, situation)]
+    s.trial.asked = krew.graph.asked_in(s.boards[0].graph)
+    s.trial.file = s.boards[0].file.clone()
+    s.trial.piece = s.boards[0].piece
+    s.trial.version = s.boards[0].version
+    s.trial.first = 0
+    s.dock = Dock.Rehearsal
+    s.menu = Menu.Closed
+    s.trial_next()
+}
+
+pub fn App.trial_next(mut s: App) {
+    if s.trial.play.len() == 0 { return }
+    let before = s.trial.play[0].heard.len()
+    s.trial.play[0].go_on()
+    if s.trial.play[0].heard.len() > before { s.speak() }
+}
+
+pub fn App.trial_answer(mut s: App, k: u64) {
+    if s.trial.play.len() == 0 { return }
+    s.trial.play[0].answer(k)
+    s.speak()
+    s.trial_next()
+}
+
+/// Once more from the beginning: with what the talk has changed, or with nothing set at all.
+pub fn App.trial_again(mut s: App, fresh: bool) {
+    if s.trial.play.len() == 0 { return }
+    if fresh { s.trial.play = []; s.start_trial(); return }
+    // A board that was changed since is read anew.
+    let changed = s.boards.len() > 0 && s.boards[0].file == s.trial.file && s.boards[0].version != s.trial.version
+    if changed { s.start_trial(); return }
+    s.trial.play[0].again()
+    s.trial_next()
+}
+
+/// Plays the recording of the last line, when it has one, and lights its node.
+fn App.speak(mut s: App) {
+    s.trial.voice = ""
+    s.trial.unrecorded = false
+    let n = s.trial.play[0].heard.len()
+    if n == 0 { return }
+    let line = s.trial.play[0].heard[n - 1].clone()
+    s.look_at_node(line.node)
+    let said = line.kind == krew.graph.Spoken.Line || line.kind == krew.graph.Spoken.Question || line.kind == krew.graph.Spoken.Answer
+    if !said || line.who.len() == 0 || has_text(s.whole.known.silent, line.who) { return }
+    let end = "/${krew.project.voice_key(line.who, line.text)}.mp3"
+    for f in s.files {
+        if f.name.starts_with("sounds/voices/") && f.name.ends_with(end) { s.trial.voice = f.name.clone(); break }
+    }
+    if s.trial.voice.len() == 0 { s.trial.unrecorded = true; return }
+    s.order(file_deed("sound", s.trial.voice).with("quiet", krew.data.truth(true)))
+}
+
+/// Moves the board when the node that speaks is out of sight.
+fn App.look_at_node(mut s: App, id: str) {
+    if !s.trial_shown() { return }
+    for i in 0..s.boards[0].graph.nodes.len() {
+        if s.boards[0].graph.nodes[i].id != id { continue }
+        let (x, y) = s.to_view(s.boards[0].graph.nodes[i].x, s.boards[0].graph.nodes[i].y)
+        let z = s.canvas.zoom.to_f32()
+        let right = x + s.boards[0].looks[i].wide.to_f32() * z
+        let bottom = y + s.boards[0].looks[i].high.to_f32() * z
+        if x >= 0.0 && y >= 0.0 && right <= s.board_width() && bottom <= s.board_height() { return }
+        s.canvas.x = s.boards[0].graph.nodes[i].x + s.boards[0].looks[i].wide / 2.0 - s.board_width().to_f64() / 2.0 / s.canvas.zoom
+        s.canvas.y = s.boards[0].graph.nodes[i].y - s.board_height().to_f64() / 3.0 / s.canvas.zoom
+        return
+    }
+}
+
+fn number_of(v: Option<krew.data.Value>) -> f64 {
+    let .Some(x) = v else { return 0.0 }
+    match x.kind { .Number => x.x, .Truth => x.x, .Text => if x.s.len() > 0 { 1.0 } else { 0.0 }, _ => 0.0 }
+}
+
+/// What is set for one of the things the talk asks about.
+pub fn App.trial_value(s: App, kind: str, name: str) -> str {
+    let at = s.trial.play[0].situation.clone()
+    match kind {
+        "stage" => "${at.stage}"
+        "money" => "${at.money}"
+        "scene" => if at.scene.len() > 0 { at.scene.clone() } else { "–" }
+        "thing" => if number_of(at.things.find(name)) != 0.0 { "masz" } else { "nie masz" }
+        "answer" => if number_of(at.answers.find(name)) != 0.0 { "tak" } else { "nie" }
+        _ => {
+            let n = number_of(at.flags.find(name))
+            if n == 0.0 { "nie" } else if n == 1.0 { "tak" } else { "$n" }
+        }
+    }
+}
+
+/// Changes one of them by a step up or down.
+pub fn App.trial_set(mut s: App, kind: str, name: str, by: f64) {
+    if s.trial.play.len() == 0 { return }
+    let at = s.trial.play[0].situation.clone()
+    match kind {
+        "stage" => s.trial.play[0].situation.stage = (at.stage + by).max(0.0)
+        "money" => s.trial.play[0].situation.money = (at.money + by * 100.0).max(0.0)
+        "scene" => {
+            let scenes: Vec<str> = []
+            for f in s.files { if f.name.starts_with("scenes/") { scenes.push(short_name(f.name)) } }
+            if scenes.len() == 0 { return }
+            let k: u64 = 0
+            for i in 0..scenes.len() { if scenes[i] == at.scene { k = i } }
+            let n = scenes.len()
+            s.trial.play[0].situation.scene = scenes[(k + if by > 0.0 { 1 } else { n - 1 }) % n].clone()
+        }
+        "thing" => { let v = if number_of(at.things.find(name)) != 0.0 { 0.0 } else { 1.0 }; let _ = s.trial.play[0].situation.things.put(name, krew.data.number(v)) }
+        "answer" => { let v = if number_of(at.answers.find(name)) != 0.0 { 0.0 } else { 1.0 }; let _ = s.trial.play[0].situation.answers.put(name, krew.data.number(v)) }
+        _ => { let v = (number_of(at.flags.find(name)) + by).max(0.0); let _ = s.trial.play[0].situation.flags.put(name, krew.data.number(v)) }
+    }
+}

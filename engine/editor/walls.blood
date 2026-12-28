@@ -1,0 +1,146 @@
+namespace krew.editor
+
+// Sides of boxes: pulling one side while the others stay, and what is painted on it.
+
+/// One side of a box in the scene.
+pub struct Wall {
+    pub path: str,
+    /// Its number in `krew.geo.BOX_SIDES`.
+    pub side: u64,
+    /// Its corners in the world and the way it faces.
+    pub corners: [krew.space.Vec3; 4],
+    pub normal: krew.space.Vec3,
+    /// Where the mouse took hold of it.
+    pub at: krew.space.Vec3
+}
+
+fn point3(p: krew.space.Vec3) -> [f64; 3] { [p.x, p.y, p.z] }
+
+/// Which side of an upright box faces this way.
+fn side_facing(n: krew.space.Vec3) -> u64 {
+    if n.y.abs() > n.x.abs() && n.y.abs() > n.z.abs() { return if n.y > 0.0 { 4 } else { 5 } }
+    if n.x.abs() > n.z.abs() { return if n.x > 0.0 { 2 } else { 3 } }
+    if n.z > 0.0 { 0 } else { 1 }
+}
+
+fn side_number(name: str) -> Option<u64> {
+    for i in 0..6 { if krew.geo.BOX_SIDES[i] == name { return .Some(i) } }
+    .None
+}
+
+/// Finds the side of a box under the mouse and lights it up.
+fn Studio.find_wall(mut s: Studio, x: f64, y: f64) -> bool {
+    s.wall = .None
+    s.pulled = 0.0
+    let .Some(surface) = s.surface(x, y) else { return false }
+    let .Some(node) = s.node(surface.path) else { return false }
+    let .Some(shape) = node.find("box") else { return false }
+    // The box may be turned: its place says how.
+    let home = s.placement_of_list(krew.data.join(surface.path, "parts"))
+    let side = side_facing(way_inside(home, surface.normal))
+    let zero = krew.space.Vec3.new(0.0, 0.0, 0.0)
+    let corners = krew.geo.box_side(point3(shape.point_or("from", zero)), point3(shape.point_or("to", zero)), side)
+    let world: [krew.space.Vec3; 4] = [zero, zero, zero, zero]
+    for k in 0..4 { world[k] = to_world(home, krew.space.Vec3.new(corners[k][0], corners[k][1], corners[k][2])) }
+    s.wall = .Some(Wall { path: surface.path, side, corners: world, normal: surface.normal, at: surface.at })
+    true
+}
+
+/// The mouse goes on with the side in hand.
+fn Studio.pull_wall(mut s: Studio, x: f64, y: f64, smooth: bool) {
+    let .Some(w) = s.wall else { return }
+    let (at, normal) = (w.at, w.normal)
+    s.pulled = stepped(along_line(s.viewer.camera.at, s.ray(x, y), at, normal), if smooth { 0.0 } else { s.handles.step })
+    s.tell("pull", krew.data.record().with("wall", krew.data.number(s.pulled)))
+}
+
+fn Studio.leave_wall(mut s: Studio) {
+    let .Some(w) = s.wall.take() else { return }
+    let by = s.pulled
+    s.pulled = 0.0
+    let _ = s.pull_side(w.path, krew.geo.BOX_SIDES[w.side], by)
+}
+
+/// The box with one side pulled out (or pushed in when `by` is below 0); it never turns inside out.
+fn box_pulled(shape: krew.data.Value, side: u64, by: f64) -> krew.data.Value {
+    let out = shape.clone()
+    let zero = krew.space.Vec3.new(0.0, 0.0, 0.0)
+    let low = shape.point_or("from", zero)
+    let high = shape.point_or("to", zero)
+    let axis: u64 = if side < 2 { 2 } else if side < 4 { 0 } else { 1 }
+    let outer = side % 2 == 0
+    let size = along(high, axis) - along(low, axis)
+    let most = (0.01 - size).min(0.0)
+    let way = only_along(axis, if by < most { most } else { by })
+    if outer { let _ = out.put("to", tidy_point(high.plus(way))) } else { let _ = out.put("from", tidy_point(low.minus(way))) }
+    out
+}
+
+fn Studio.change_box(mut s: Studio, path: str, title: str, change: |krew.data.Value| -> krew.data.Value) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    let .Some(node) = s.node(path) else { return false }
+    let .Some(shape) = node.find("box") else { return false }
+    s.documents[i].start(title, false)
+    let done = s.documents[i].put(krew.data.join(path, "box"), change(shape))
+    s.documents[i].finish()
+    s.after_change(i)
+    done
+}
+
+/// Pulls a side by so many metres of the world.
+pub fn Studio.pull_side(mut s: Studio, path: str, side: str, by: f64) -> bool {
+    let .Some(k) = side_number(side) else { return false }
+    if by == 0.0 { return false }
+    let scale = s.placement_of_list(krew.data.join(path, "parts")).scale
+    s.change_box(path, "Przesunięcie ściany") { shape => box_pulled(shape, k, by / scale) }
+}
+
+/// The box with this texture on one side.
+fn box_painted(shape: krew.data.Value, side: str, texture: str) -> krew.data.Value {
+    let out = shape.clone()
+    let old = shape.find("texture").unwrap_or(krew.data.nothing())
+    let sides = if old.kind == krew.data.Kind.Record { old } else { krew.data.record().with("all", old) }
+    let _ = sides.put(side, krew.data.text(texture.clone()))
+    let _ = out.put("texture", sides)
+    out
+}
+
+pub fn Studio.paint_side(mut s: Studio, path: str, side: str, texture: str) -> bool {
+    if side_number(side) is .None || texture.len() == 0 { return false }
+    s.change_box(path, "Tekstura ściany") { shape => box_painted(shape, side, texture) }
+}
+
+/// Changes a setting of one side: `tile`, `shift`, `tint`… Nothing as the value takes the setting away.
+pub fn Studio.set_side(mut s: Studio, path: str, side: str, name: str, value: krew.data.Value) -> bool {
+    if side_number(side) is .None || name.len() == 0 { return false }
+    s.change_box(path, "Ustawienie ściany") { shape =>
+        let out = shape.clone()
+        if !out.has("faces") { let _ = out.put("faces", krew.data.record()) }
+        if out.find("faces/$side") is .None { let _ = out.put("faces/$side", krew.data.record()) }
+        if value.kind == krew.data.Kind.Nothing { let _ = out.take("faces/$side/$name") } else { let _ = out.put("faces/$side/$name", value.clone()) }
+        out
+    }
+}
+
+/// What is under the mouse, for the panel and for picking a texture from the scene.
+pub fn Studio.wall_at(mut s: Studio, x: f64, y: f64) -> krew.data.Value {
+    if !s.find_wall(x, y) { return yes(false) }
+    let .Some(w) = s.wall else { return yes(false) }
+    let side = krew.geo.BOX_SIDES[w.side].clone()
+    let path = w.path.clone()
+    let shape = s.node(path).unwrap_or(krew.data.record()).find("box").unwrap_or(krew.data.record())
+    let texture = shape.find("texture").unwrap_or(krew.data.nothing())
+    let name = if texture.kind == krew.data.Kind.Text { texture.s.clone() } else { texture.text_or(side, texture.text_or("all", "")) }
+    yes(true).with("path", krew.data.text(path)).with("side", krew.data.text(side.clone())).with("texture", krew.data.text(name))
+        .with("face", shape.find("faces/$side").unwrap_or(krew.data.record()))
+}
+
+fn Studio.add_wall(mut s: Studio) {
+    let .Some(w) = s.wall else { return }
+    let by = w.normal.times(s.pulled + 0.002)
+    let c = w.corners
+    for k in 0..4 {
+        s.lines.add(c[k].plus(by), c[(k + 1) % 4].plus(by), YELLOW)
+        if s.pulled != 0.0 { s.lines.add(c[k], c[k].plus(by), YELLOW) }
+    }
+}

@@ -12,7 +12,7 @@ const KEYS = {
 const BUTTONS = [0, 2, 1];
 
 const held = (e) => (e.ctrlKey || e.metaKey ? 1 : 0) | (e.shiftKey ? 2 : 0) | (e.altKey ? 4 : 0);
-const isInput = (node) => node instanceof HTMLInputElement;
+const isInput = (node) => node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement;
 
 function keyCode(e) {
   if (e.key in KEYS) return KEYS[e.key];
@@ -33,6 +33,8 @@ export function listen(surface, send) {
   surface.addEventListener('pointerdown', (e) => {
     if (button >= 0 || e.button > 2) return;
     if (!isInput(e.target)) {
+      // A field that is left gives its text first.
+      if (document.activeElement instanceof HTMLTextAreaElement) document.activeElement.blur();
       e.preventDefault();
       surface.setPointerCapture(e.pointerId);
     }
@@ -66,10 +68,13 @@ export function listen(surface, send) {
 
   addEventListener('keydown', (e) => {
     const command = e.ctrlKey || e.metaKey;
-    const always = e.key === 'F5' || (command && e.code === 'KeyS');
+    const always = e.key === 'F5' || (command && (e.code === 'KeyS' || e.code === 'KeyP'));
+    // Up and down move through what was found.
+    const through = e.target.getAttribute?.('aria-label') === 'Szukaj wszędzie' && (e.key === 'ArrowUp' || e.key === 'ArrowDown');
     // A field keeps its keys, but the end of typing is for the window.
-    const ends = e.key === 'Enter' || e.key === 'Escape';
-    if (isInput(e.target) && !always && !ends) return;
+    // In the large field Enter makes a new line.
+    const ends = e.key === 'Escape' || (e.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement));
+    if (isInput(e.target) && !always && !ends && !through) return;
     if (ends && isInput(e.target)) surface.focus({ preventScroll: true });
     const code = keyCode(e);
     if (!code) return;

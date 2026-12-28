@@ -34,6 +34,10 @@ fn menu_entries(s: App) -> Vec<Entry> {
             for i in 0..8u64 { out.push(entry(mark(states[i], names[i]), "", false, Msg.Show(i.to_u32()))) }
             out.push(line())
             out.push(entry("    Duże punkty jak w grze", "", false, Msg.Show(8u32)))
+            out.push(entry(mark(s.dock == Dock.Timeline, "Oś czasu"), "", false, Msg.Dock(Dock.Timeline)))
+            out.push(entry(mark(s.dock == Dock.Problems, "Problemy"), "", false, Msg.Dock(Dock.Problems)))
+            out.push(entry(mark(s.dock == Dock.History, "Historia"), "", false, Msg.Dock(Dock.History)))
+            out.push(entry("    Szukaj wszędzie", "Ctrl+P", false, Msg.FindAll))
         }
         .Export => {
             out.push(entry("Zapisz pliki w folderze…", "", false, Msg.Export(1u32)))
@@ -56,10 +60,23 @@ fn menu_entries(s: App) -> Vec<Entry> {
             out.push(entry("Zgrupuj", "Ctrl+G", false, Msg.Group))
             out.push(entry("Rozbij grupę", "Ctrl+Shift+G", false, Msg.Ungroup))
             out.push(entry("Zrób model…", "", false, Msg.MakeModel))
+            out.push(entry("Szukaj w projekcie…", "Ctrl+P", false, Msg.FindAll))
             out.push(line())
             out.push(entry("Usuń", "Delete", false, Msg.Take))
         }
         .Field => out.push(entry("Usuń to pole", "", false, Msg.DropEntry(s.pick_path.clone())))
+        .Node => {
+            for n in s.node_names() { out.push(entry("Gdzie użyte: ${n.0}", krew.project.sort_name(n.1), false, Msg.Uses(n.0.clone(), n.1))) }
+            if s.chosen_node() is .Some(_) {
+                for name in s.boards[0].options(s.canvas.chosen[0]) { out.push(entry("Dodaj: $name", "", false, Msg.AddOption(name.clone()))) }
+                if out.len() > 0 { out.push(line()) }
+            }
+            out.push(entry("Pokaż", "F", false, Msg.Focus))
+            out.push(entry("Kopiuj", "Ctrl+C", false, Msg.Copy))
+            out.push(entry("Powiel", "Ctrl+D", false, Msg.Duplicate))
+            out.push(line())
+            out.push(entry("Usuń", "Delete", false, Msg.Take))
+        }
         .PickModel => {
             for f in s.files {
                 if out.len() >= 24 { break }
@@ -74,7 +91,7 @@ fn menu_entries(s: App) -> Vec<Entry> {
 }
 
 fn menu_width(menu: Menu) -> f32 {
-    match menu { .Export => 320.0, .Context => 250.0, .PickTexture => 440.0, .Ask => 420.0, .Sure => 420.0, .Palette => 380.0, _ => 190.0 }
+    match menu { .Export => 320.0, .Context => 250.0, .PickTexture => 440.0, .Ask => 420.0, .Sure => 420.0, .Search => 720.0, .Palette => 380.0, _ => 190.0 }
 }
 
 fn height_of(entries: Vec<Entry>) -> f32 {
@@ -88,20 +105,26 @@ pub fn popup(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     let dialog = s.menu == Menu.Ask || s.menu == Menu.Sure
     let entries = menu_entries(s)
     let w = menu_width(s.menu)
-    let h = if dialog { 118.0 } else if s.menu == Menu.PickTexture { 460.0 } else if s.menu == Menu.Palette { 40.0 + PALETTE_ROWS.to_f32() * ROW } else { height_of(entries) }
-    let x = if dialog { (width - w) / 2.0 } else { s.menu_x.min(width - w - 4.0).max(0.0) }
-    let y = if dialog { (height - h) / 3.0 } else { s.menu_y.min(height - h - 4.0).max(0.0) }
+    let h = if s.menu == Menu.Search { 44.0 + HITS_SHOWN.to_f32() * ROW } else if dialog { 118.0 } else if s.menu == Menu.PickTexture { 460.0 } else if s.menu == Menu.Palette { 40.0 + PALETTE_ROWS.to_f32() * ROW } else { height_of(entries) }
+    let x = if dialog || s.menu == Menu.Search { (width - w) / 2.0 } else { s.menu_x.min(width - w - 4.0).max(0.0) }
+    let y = if s.menu == Menu.Search { 60.0 } else if dialog { (height - h) / 3.0 } else { s.menu_y.min(height - h - 4.0).max(0.0) }
     let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if dialog { 0.45 } else { 0.0 })) })
     v.col("popup", ui.Box { style: back, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
         // Keys of the window under a menu do not reach it, so the menu has its own.
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Escape)
         if dialog { v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Accept) }
+        if s.menu == Menu.Search {
+            v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SearchGo)
+            v.key(ui.KeyIn.Down, ui.Mods {}, Msg.HitMove(true))
+            v.key(ui.KeyIn.Up, ui.Mods {}, Msg.HitMove(false))
+        }
         v.spacer("above", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: y })
         v.row("across", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: h } }) { mut v =>
             v.spacer("before", ui.Sizing.Fixed { pt: x }, ui.Sizing.Fixed { pt: 1.0 })
             let style = v.style(ui.Style { bg: .Some(rgb(RAISED)), border_w: 1.0, border: .Some(rgb(0x3A4048)), radius: 6.0, pad: ui.Insets.xy(5.0, 5.0), clip_children: true })
             v.col("menu", ui.Box { style, w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h } }) { mut v =>
                 if dialog { dialog_body(s, mut v, w - 12.0) }
+                else if s.menu == Menu.Search { search_window(s, mut v, w - 12.0) }
                 else if s.menu == Menu.PickTexture { texture_picker(s, mut v, w - 12.0) }
                 else if s.menu == Menu.Palette { palette(s, mut v, w - 12.0) }
                 else { entry_lines(mut v, entries, w - 12.0) }
@@ -136,7 +159,7 @@ fn entry_lines(mut v: ui.View<Msg>, entries: Vec<Entry>, width: f32) {
 
 fn palette(s: App, mut v: ui.View<Msg>, width: f32) {
     v.field("search", "Szukaj węzła", s.answer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 26.0 }, font: .Some(face(12.5, false)) }, { move t => Msg.Answer(t.clone()) })
-    let found = s.catalog.search(s.answer, PALETTE_ROWS)
+    let found = s.boards[0].choices(s.answer, PALETTE_ROWS, s.catalog)
     for i in 0..found.len() {
         let style = v.style(ui.Style { hover_bg: .Some(rgb(0x363C45)), radius: 3.0, clip_children: true })
         v.row_ix(i, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: ROW }, align: ui.Align.Center, pad: ui.Insets.xy(8.0, 0.0), gap: 6.0 }) { mut v =>
@@ -180,6 +203,9 @@ fn dialog_body(s: App, mut v: ui.View<Msg>, width: f32) {
         .MakeModel => "Nazwa modelu:"
         .NewScript => "Nazwa grafu (może być z folderem, np. quests/bell):"
         .DropChanges => "Porzucić wszystkie zmiany zapisane w tej przeglądarce?"
+        .Rename => "Zmienić „${s.whole.name}” na „${s.whole.asked}”? Plików: ${s.whole.renaming.len()}."
+        .NewName => "Nowa nazwa zamiast „${s.whole.name}”:"
+        .Delete => "Tego jeszcze używają (${s.doomed.len()}). Usunąć mimo to?"
     }
     let head = v.style(ui.Style { color: .Some(rgb(INK)), font: face(13.0, true) })
     v.text_box("title", title, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 28.0 }, head)
@@ -187,10 +213,15 @@ fn dialog_body(s: App, mut v: ui.View<Msg>, width: f32) {
         v.field("answer", "nazwa", s.answer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 28.0 }, font: .Some(face(13.0, false)) }, { move t => Msg.Answer(t.clone()) })
     } else {
         let dim = ink(mut v, DIM)
-        v.text_box("note", "Wróci wersja z serwera.", ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 28.0 }, dim)
+        let note = match s.question {
+            .DropChanges => "Wróci wersja z serwera."
+            .Delete => s.doomed[0].clone()
+            _ => "Da się to cofnąć jednym przyciskiem."
+        }
+        v.text_box("note", note, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 28.0 }, dim)
     }
     v.row("choices", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 40.0 }, gap: 8.0, align: ui.Align.Center, justify: ui.Justify.End }) { mut v =>
         small(mut v, "no", "Anuluj", false, Msg.CloseMenu)
-        small(mut v, "yes", if s.menu == Menu.Sure { "Porzuć zmiany" } else { "Dobrze" }, true, Msg.Accept)
+        small(mut v, "yes", if s.menu != Menu.Sure { "Dobrze" } else if s.question == Question.DropChanges { "Porzuć zmiany" } else if s.question == Question.Delete { "Usuń" } else { "Zmień" }, true, Msg.Accept)
     }
 }

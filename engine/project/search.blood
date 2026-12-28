@@ -1,0 +1,148 @@
+namespace krew.project
+
+// Looking for anything by a few letters: names, files, talks and what people say.
+
+pub struct Hit {
+    pub title: str,
+    /// "sprawa", "rzecz", "funkcja", "plik"…
+    pub group: str,
+    pub file: str,
+    pub path: str,
+    pub at: u64,
+    pub line: u64,
+    pub sort: Sort,
+    score: i64
+}
+
+pub fn sort_name(s: Sort) -> str {
+    match s {
+        .Flag => "flaga", .Thing => "rzecz", .Function => "funkcja", .Variable => "zmienna", .Field => "pole",
+        .Talk => "rozmowa", .Scene => "scena", .Entrance => "wejście", .Person => "osoba", .Place => "miejsce",
+        .Sound => "dźwięk", .Texture => "tekstura", .Model => "model", .Stage => "etap", .Text => "tekst"
+    }
+}
+
+/// Small letters without tails: "Żółw" → "zolw". The number of letters stays, the number of bytes doesn't.
+pub fn plain(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push(c + 32); i += 1; continue }
+        if c < 128 || i + 1 >= b.len() { out.push(c); i += 1; continue }
+        let code = ((c & 31u8).to_u32() << 6) | (b[i + 1] & 63u8).to_u32()
+        let letter: u8 = if c >= 224 { 0 } else { match code {
+            0x104u32 | 0x105u32 => 'a', 0x106u32 | 0x107u32 => 'c', 0x118u32 | 0x119u32 => 'e', 0x141u32 | 0x142u32 => 'l',
+            0x143u32 | 0x144u32 => 'n', 0xD3u32 | 0xF3u32 => 'o', 0x15Au32 | 0x15Bu32 => 's',
+            0x179u32 | 0x17Au32 | 0x17Bu32 | 0x17Cu32 => 'z', _ => 0
+        } }
+        if letter == 0 { out.push(c); i += 1; continue }
+        out.push(letter)
+        i += 2
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// How well a name fits the words; `None` when one of them is missing. Short names and beginnings win.
+fn fit(name: str, words: Vec<str>) -> Option<i64> {
+    let s = plain(name)
+    let score: i64 = 100 - s.len().to_i64()
+    for w in words {
+        if !s.contains(w) { return .None }
+        if s == w { score += 200 } else if s.starts_with(w) { score += 60 }
+    }
+    .Some(score)
+}
+
+/// At most so many hits, the best first. The words may stand in any order.
+pub fn Project.search(p: Project, text: str, most: u64) -> Vec<Hit> {
+    let words: Vec<str> = []
+    for w in plain(text).split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+    let out: Vec<Hit> = []
+    if words.len() == 0 { return out }
+    for f in p.files {
+        if fit(base_name(f.path), words) is .Some(s) {
+            out.push(Hit { title: f.path.clone(), group: "plik", file: f.path.clone(), path: "", at: 0, line: 0, sort: Sort.Text, score: s + 30 })
+        }
+    }
+    p.find_names(words, mut out)
+    if out.len() < most { p.find_texts(words, most, mut out) }
+    out.sort_by { a, b => b.score.cmp(a.score) }
+    out.truncate(most)
+    out
+}
+
+/// Each name once for its sort: where it is made, or else where it stands first.
+fn Project.find_names(p: Project, words: Vec<str>, mut out: Vec<Hit>) {
+    let fits: Vec<i64> = []
+    let any = false
+    for name in p.names { match fit(name, words) { .Some(s) => { fits.push(s); any = true }, .None => fits.push(-1000000) } }
+    if !any { return }
+    let best: Map<u64, (u64, u64)> = Map.new()
+    let order: Vec<u64> = []
+    for k in 0..p.files.len() {
+        for i in 0..p.files[k].uses.len() {
+            let u = p.files[k].uses[i]
+            if fits[u.name.to_u64()] == -1000000 || u.sort == Sort.Text || u.sort == Sort.Stage || u.sort == Sort.Variable && u.deed != Deed.Made { continue }
+            let key = u.name.to_u64() * 32 + sort_number(u.sort)
+            let known = (try best.get(key)).ok()
+            if known is .None { order.push(key); best.insert(key, (k, i)) }
+            if known is .Some(b) && u.deed == Deed.Made && p.files[b.0].uses[b.1].deed != Deed.Made { best.insert(key, (k, i)) }
+        }
+    }
+    for key in order {
+        let .Some(b) = (try best.get(key)).ok() else { continue }
+        let u = p.files[b.0].uses[b.1]
+        let more: i64 = if u.sort == Sort.Variable || u.sort == Sort.Field { -40 } else if u.deed == Deed.Made { 20 } else { 0 }
+        out.push(p.hit(b.0, u, fits[u.name.to_u64()] + more))
+    }
+    out.sort_by { a, b => b.score.cmp(a.score) }
+    out.truncate(200)
+    for h in 0..out.len() { p.place(mut out[h]) }
+}
+
+fn sort_number(s: Sort) -> u64 {
+    match s {
+        .Flag => 0, .Thing => 1, .Function => 2, .Variable => 3, .Field => 4, .Talk => 5, .Scene => 6, .Entrance => 7,
+        .Person => 8, .Place => 9, .Sound => 10, .Texture => 11, .Model => 12, .Text => 13, .Stage => 14
+    }
+}
+
+fn Project.hit(p: Project, k: u64, u: Use, score: i64) -> Hit {
+    Hit { title: p.name_of(u), group: sort_name(u.sort), file: p.files[k].path.clone(), path: "", at: u.at.to_u64(), line: 0, sort: u.sort, score }
+}
+
+/// Fills in the line of a script or the path of a value.
+fn Project.place(p: Project, mut h: Hit) {
+    if h.group == "plik" || h.path != "" || h.line > 0 { return }
+    let .Some(k) = p.file(h.file) else { return }
+    if p.files[k].is_script() { h.line = line_at(p.files[k].text, h.at).0; return }
+    h.path = path_of((try krew.data.parse(std.bytes.of_str(p.files[k].text))).ok() ?? krew.data.nothing(), h.at.to_u32())
+    h.at = 0
+}
+
+/// What people say and everything else written in the files, line by line.
+fn Project.find_texts(p: Project, words: Vec<str>, most: u64, mut out: Vec<Hit>) {
+    for f in p.files {
+        if out.len() >= most { return }
+        let b = std.bytes.of_str(f.text)
+        let from: u64 = 0
+        let line: u64 = 1
+        while from < b.len() && out.len() < most {
+            let to = from
+            while to < b.len() && b[to] != '\n' { to += 1 }
+            let whole = f.text[from..to]
+            if has_all(plain(whole), words) {
+                out.push(Hit { title: shortened(whole.trim(), 120), group: "tekst", file: f.path.clone(), path: "", at: from, line, sort: Sort.Text, score: -200 })
+            }
+            from = to + 1
+            line += 1
+        }
+    }
+}
+
+fn has_all(s: str, words: Vec<str>) -> bool {
+    for w in words { if !s.contains(w) { return false } }
+    true
+}

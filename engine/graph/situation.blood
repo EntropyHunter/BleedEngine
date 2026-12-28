@@ -1,0 +1,135 @@
+namespace krew.graph
+
+// How far the story is: what conditions ask about. The rehearsal of a talk and the play mode share it.
+
+pub struct Situation {
+    pub stage: f64,
+    pub chapter: f64,
+    pub money: f64,
+    pub scene: str,
+    /// Values of flags and answers of scripts to `check`; things in Tomek's pockets have 1.
+    pub flags: krew.data.Value,
+    pub things: krew.data.Value,
+    pub answers: krew.data.Value
+}
+
+pub fn Situation.new() -> Situation {
+    Situation { stage: 0.0, chapter: 0.0, money: 0.0, scene: "", flags: krew.data.record(), things: krew.data.record(), answers: krew.data.record() }
+}
+
+pub fn Situation.as_value(s: Situation) -> krew.data.Value {
+    krew.data.record().with("stage", krew.data.number(s.stage)).with("chapter", krew.data.number(s.chapter)).with("money", krew.data.number(s.money))
+        .with("scene", krew.data.text(s.scene.clone())).with("flags", s.flags.clone()).with("things", s.things.clone()).with("answers", s.answers.clone())
+}
+
+pub fn Situation.of_value(v: krew.data.Value) -> Situation {
+    let part = v.clone()
+    Situation {
+        stage: v.number_or("stage", 0.0), chapter: v.number_or("chapter", 0.0), money: v.number_or("money", 0.0), scene: v.text_or("scene", ""),
+        flags: part.find("flags") ?? krew.data.record(), things: part.find("things") ?? krew.data.record(), answers: part.find("answers") ?? krew.data.record()
+    }
+}
+
+/// The value counts as "yes", as in scripts.
+fn is_yes(v: Option<krew.data.Value>) -> bool {
+    let .Some(x) = v else { return false }
+    match x.kind { .Nothing => false, .Text => x.s != "", .Truth | .Number => x.x != 0.0, _ => true }
+}
+
+/// Compares with a pattern of the data: 2, ">=3", "<1", "!=red".
+fn fits_pattern(value: krew.data.Value, pattern: krew.data.Value) -> bool {
+    if pattern.kind != krew.data.Kind.Text { return same_value(value, pattern) }
+    let p = pattern.s.clone()
+    for sign in ["<=", ">=", "!=", "<", ">"] {
+        if !p.starts_with(sign) { continue }
+        let rest = p[sign.len()..p.len()].clone()
+        let number = match (try krew.data.parse(std.bytes.of_str(rest))) { .Ok(n) => n, .Err(_) => krew.data.text(rest.clone()) }
+        if sign == "!=" { return !same_value(value, number) }
+        if value.kind != krew.data.Kind.Number || number.kind != krew.data.Kind.Number { return false }
+        return match sign { "<=" => value.x <= number.x, ">=" => value.x >= number.x, "<" => value.x < number.x, _ => value.x > number.x }
+    }
+    same_value(value, pattern)
+}
+
+/// Whether the condition of the data is met. No condition means always.
+pub fn Situation.meets(s: Situation, condition: krew.data.Value) -> bool {
+    for i in 0..condition.names.len() {
+        let x = condition.items[i].clone()
+        let met = match condition.names[i] {
+            "stage" => fits_pattern(krew.data.number(s.stage), x),
+            "money" => fits_pattern(krew.data.number(s.money), x),
+            "scene" => s.scene == x.s,
+            "has" => s.all_there(s.things, x, true),
+            "lacks" => s.all_there(s.things, x, false),
+            "was" => s.all_there(s.flags, x, true),
+            "wasNot" => s.all_there(s.flags, x, false),
+            "flags" => s.flags_fit(x),
+            "any" => s.any_met(x),
+            "all" => s.all_met(x),
+            "not" => !s.meets(x),
+            "check" => is_yes(s.answers.find(x.s)),
+            "checkNot" => !is_yes(s.answers.find(x.s)),
+            _ => true
+        }
+        if !met { return false }
+    }
+    true
+}
+
+fn Situation.all_there(s: Situation, where: krew.data.Value, names: krew.data.Value, yes: bool) -> bool {
+    for n in names.items { if is_yes(where.find(n.s)) != yes { return false } }
+    true
+}
+
+fn Situation.flags_fit(s: Situation, patterns: krew.data.Value) -> bool {
+    for i in 0..patterns.names.len() { if !fits_pattern(s.flags.find(patterns.names[i]) ?? krew.data.nothing(), patterns.items[i]) { return false } }
+    true
+}
+
+fn Situation.any_met(s: Situation, list: krew.data.Value) -> bool {
+    for x in list.items { if s.meets(x) { return true } }
+    false
+}
+
+fn Situation.all_met(s: Situation, list: krew.data.Value) -> bool {
+    for x in list.items { if !s.meets(x) { return false } }
+    true
+}
+
+/// Something a condition asks about: what the panel has to let the person set.
+pub struct Asked { pub kind: str, pub name: str }
+
+/// Everything the conditions of these nodes ask about, each once.
+pub fn asked_in(g: Graph) -> Vec<Asked> {
+    let out: Vec<Asked> = []
+    for n in g.nodes { if n.fields.find("step") is .Some(x) { ask_step(x, mut out) } }
+    out
+}
+
+fn ask_step(x: krew.data.Value, mut out: Vec<Asked>) {
+    if x.find("when") is .Some(c) { ask_condition(c, mut out) }
+    for list in ["variants", "texts"] { for v in (x.find(list) ?? krew.data.nothing()).items { ask_step(v, mut out) } }
+}
+
+fn ask(mut out: Vec<Asked>, kind: str, name: str) {
+    for a in out { if a.kind == kind && a.name == name { return } }
+    out.push(Asked { kind: kind.clone(), name: name.clone() })
+}
+
+fn ask_condition(c: krew.data.Value, mut out: Vec<Asked>) {
+    for i in 0..c.names.len() {
+        let x = c.items[i].clone()
+        match c.names[i] {
+            "stage" => ask(mut out, "stage", ""),
+            "money" => ask(mut out, "money", ""),
+            "scene" => ask(mut out, "scene", ""),
+            "has" | "lacks" => for n in x.items { ask(mut out, "thing", n.s) },
+            "was" | "wasNot" => for n in x.items { ask(mut out, "flag", n.s) },
+            "flags" => for n in x.names { ask(mut out, "flag", n) },
+            "any" | "all" => for y in x.items { ask_condition(y, mut out) },
+            "not" => ask_condition(x, mut out),
+            "check" | "checkNot" => ask(mut out, "answer", x.s),
+            _ => {}
+        }
+    }
+}

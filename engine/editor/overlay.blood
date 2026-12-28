@@ -1,0 +1,208 @@
+namespace krew.editor
+
+// Views that explain a scene: what people see, where Tomek is afraid, where there are too many triangles; and the time
+// of the day with the weather, so that the scene can be seen the way it looks at every moment of the story.
+
+/// What covers the view.
+@derive(Copy, Eq)
+pub enum Cover { None, Dark, Triangles }
+
+/// The moment of the evening. The same numbers as in the game: see `ambience` in gameLoop.krew.
+@derive(Copy)
+pub struct Moment {
+    /// 0 a bright afternoon, 1 a night without power.
+    pub night: f64 = 0.7,
+    /// How bright the lamps are.
+    pub power: f64 = 1.0,
+    /// Clouds gone and nothing but stars.
+    pub black_sky: f64 = 0.0,
+    /// Falling snow.
+    pub snow: f64 = 0.0
+}
+
+fn mix3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
+
+/// The light that comes from everywhere, as in the game at this moment.
+fn Moment.surround_tint(m: Moment, outdoors: bool) -> [f64; 3] {
+    if !outdoors { return [1.0, 1.0, 1.0] }
+    mix3(mix3([1.0, 0.97, 1.02], [0.4, 0.44, 0.64], m.night), [0.42, 0.48, 0.72], m.black_sky)
+}
+
+/// Fog, sky and stars at this moment, outdoors.
+fn Moment.change_sky(m: Moment, mut around: krew.draw.Surroundings) {
+    around.fog_tint = mix3([0.385, 0.39, 0.445], mix3([0.105, 0.112, 0.15], [0.05, 0.058, 0.095], m.black_sky), m.night)
+    around.sky_tint = mix3([0.26, 0.275, 0.355], mix3([0.045, 0.05, 0.085], [0.012, 0.016, 0.045], m.black_sky), m.night)
+    let glow = mix3([0.17, 0.08, 0.02], [0.1, 0.05, 0.015], m.night)
+    around.glow = [glow[0] * m.power, glow[1] * m.power, glow[2] * m.power]
+    around.fog = [4.0 - m.night, 44.0 - 6.0 * m.night + 24.0 * m.black_sky]
+    around.stars = 0.12 * m.night + (1.0 - 0.12 * m.night) * m.black_sky
+}
+
+fn is_outside(scene: krew.data.Value) -> bool { krew.geo.is_outdoors(scene) }
+
+// ---- a coloured layer over the scene ----
+
+/// Colour of a value from 0 (fine) to 1 (too much): green, yellow, red.
+fn heat(t: f64) -> [f64; 3] {
+    let x = t.max(0.0).min(1.0)
+    if x < 0.5 { mix3([0.15, 0.55, 0.25], [0.95, 0.8, 0.2], x * 2.0) } else { mix3([0.95, 0.8, 0.2], [0.85, 0.15, 0.12], x * 2.0 - 1.0) }
+}
+
+/// The scene with every triangle coloured by its size: red ones are smaller than a hand, green ones bigger than a door.
+fn by_triangles(lit: krew.geo.Baked, layer: f32) -> krew.geo.Baked {
+    let out = lit.clone()
+    let i: u64 = 0
+    let n = out.data.len() / krew.geo.LIT
+    while i + 3 <= n {
+        let p: [krew.space.Vec3; 3] = [lit_place(out, i), lit_place(out, i + 1), lit_place(out, i + 2)]
+        let area = p[1].minus(p[0]).cross(p[2].minus(p[0])).length() / 2.0
+        // 0.005 m² → 1, 1 m² → 0
+        let c = heat(-std.f64.log10(area.max(1.0e-6)) / 2.3)
+        for k in 0..3 { paint_vertex(mut out, i + k, c, layer) }
+        i += 3
+    }
+    out
+}
+
+fn lit_place(b: krew.geo.Baked, i: u64) -> krew.space.Vec3 {
+    let k = i * krew.geo.LIT
+    krew.space.Vec3.new(b.data[k].to_f64(), b.data[k + 1].to_f64(), b.data[k + 2].to_f64())
+}
+
+fn paint_vertex(mut b: krew.geo.Baked, i: u64, c: [f64; 3], layer: f32) {
+    let k = i * krew.geo.LIT
+    b.data[k + 5] = layer
+    for j in 0..3 { b.data[k + 6 + j] = c[j].to_f32(); b.data[k + 9 + j] = 0.0 }
+}
+
+/// Distance between the measured places, and how far from the middle of the view they go.
+const DARK_STEP: f64 = 0.5
+const DARK_FAR: f64 = 14.0
+/// Darkness is measured where the chest of Tomek is.
+const CHEST: f64 = 1.15
+
+/// How dark a place is for Tomek, 0 to 1; the same as `darknessAmount` in fearOfDark.krew.
+fn darkness(light: [f64; 3], moment: Moment, outdoors: bool) -> f64 {
+    let bright = light[0] * 0.3 + light[1] * 0.5 + light[2] * 0.2
+    if !outdoors { return ((0.47 - bright) / 0.3).max(0.0).min(1.0) }
+    ((0.44 - bright) / 0.22).max(0.0).min(1.0) * ((moment.night - 0.55) * 3.3).max(0.0).min(1.0) * 0.8
+}
+
+/// Places on floors around the point: where Tomek could stand.
+fn floor_places(floors: [krew.geo.Floor], solids: [krew.geo.Solid], middle: krew.space.Vec3) -> Vec<krew.space.Vec3> {
+    let out: Vec<krew.space.Vec3> = []
+    let n = (DARK_FAR / DARK_STEP).to_i64()
+    for i in -n..n + 1 { for j in -n..n + 1 {
+        let x = ((middle.x / DARK_STEP).round() + i.to_f64()) * DARK_STEP
+        let z = ((middle.z / DARK_STEP).round() + j.to_f64()) * DARK_STEP
+        for k in 0..floors.len() {
+            let f = floors[k]
+            if x <= f.x0 || x >= f.x1 || z <= f.z0 || z >= f.z1 { continue }
+            let part = if f.axis == "z" { (z - f.z0) / (f.z1 - f.z0) } else { (x - f.x0) / (f.x1 - f.x0) }
+            let y = f.y + (f.y2 - f.y) * part
+            if (y - middle.y).abs() > 6.0 { continue }
+            let free = true
+            for s in 0..solids.len() { if x > solids[s].x0 && x < solids[s].x1 && z > solids[s].z0 && z < solids[s].z1 && solids[s].y0 < y + 1.0 && solids[s].y1 > y + 0.3 { free = false; break } }
+            if free { out.push(krew.space.Vec3.new(x, y, z)) }
+        }
+    } }
+    out
+}
+
+/// Small squares on the floor, red where Tomek is most afraid.
+fn Studio.dark_layer(mut s: Studio, scene: krew.data.Value, layer: f32) -> krew.geo.Baked {
+    let places = floor_places(s.built.mesh.floors, s.built.mesh.solids, s.viewer.middle)
+    // Preparing the light takes long in the open, so it stays until the scene changes.
+    let ready = match s.dark_light.take() {
+        .Some(old) => if old.0 == s.scene_version { old } else { (s.scene_version, krew.geo.start_bake(s.built, scene, krew.geo.Quality.Draft)) }
+        .None => (s.scene_version, krew.geo.start_bake(s.built, scene, krew.geo.Quality.Draft))
+    }
+    let lights = ready.1.at_points(s.built, [krew.space.Vec3.new(p.x, p.y + CHEST, p.z) for p in places])
+    s.dark_light = .Some(move ready)
+    let outdoors = is_outside(scene)
+    let sky = s.moment.surround_tint(outdoors)
+    let out = krew.geo.Baked { data: Vec.filled(places.len() * 6 * krew.geo.LIT, 0.0f32), blink: Vec.filled(places.len() * 12, 0u8), shade: Vec.filled(places.len() * 6, 255u8) }
+    let corners: [[f64; 2]; 6] = [[-1.0, -1.0], [1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]]
+    for i in 0..places.len() {
+        let l = lights[i]
+        let seen: [f64; 3] = [l.0[0] * sky[0] + l.1[0] * s.moment.power, l.0[1] * sky[1] + l.1[1] * s.moment.power, l.0[2] * sky[2] + l.1[2] * s.moment.power]
+        let c = heat(darkness(seen, s.moment, outdoors))
+        for k in 0..6 {
+            let at = (i * 6 + k) * krew.geo.LIT
+            out.data[at] = (places[i].x + corners[k][0] * DARK_STEP * 0.42).to_f32()
+            out.data[at + 1] = (places[i].y + 0.05).to_f32()
+            out.data[at + 2] = (places[i].z + corners[k][1] * DARK_STEP * 0.42).to_f32()
+            paint_vertex(mut out, i * 6 + k, c, layer)
+        }
+    }
+    out
+}
+
+/// Makes the layer when the view, the scene or the moment changed.
+fn Studio.renew_cover(mut s: Studio) needs { krew.gl.Gl } {
+    if s.cover == Cover.None { return }
+    let place = "${s.scene_version} ${s.cover == Cover.Dark} ${(s.viewer.middle.x / 3.0).round()} ${(s.viewer.middle.y / 3.0).round()} ${(s.viewer.middle.z / 3.0).round()} ${s.moment.night} ${s.moment.power} ${s.moment.black_sky}"
+    if s.cover == Cover.Triangles { place = "t ${s.scene_version}" }
+    if place == s.cover_of { return }
+    let .Some(i) = s.number_of(s.scene) else { return }
+    s.cover_of = place
+    let white = s.textures.get_cloned("white") ?? 0
+    let made = if s.cover == Cover.Dark { s.dark_layer(s.documents[i].value, white.to_f32()) } else { by_triangles(cut_off(s.lit, s.shown.cut), white.to_f32()) }
+    krew.gl.Gl.drop_mesh(s.cover_mesh.gl)
+    s.cover_mesh = drawable(made)
+}
+
+// ---- what people see ----
+
+/// How far and how wide a person sees Tomek or his shadow when the file doesn't say otherwise (metres, radians to a side).
+const SIGHT: f64 = 5.5
+const SIGHT_ANGLE: f64 = 1.05
+const EYES: f64 = 1.3
+const SIGHT_COLOUR: u32 = 0xF2994A
+const HEARING_COLOUR: u32 = 0x56CCF2
+
+/// The outline of what is seen from a place, cut short by what stands in the way.
+fn sight_outline(eyes: krew.space.Vec3, turn: f64, reach: f64, half: f64, covers: [f64]) -> Vec<krew.space.Vec3> {
+    let out: Vec<krew.space.Vec3> = [eyes]
+    for i in 0..33 {
+        let angle = turn + half * (i.to_f64() / 16.0 - 1.0)
+        let way = krew.space.Vec3.new(std.f64.sin(angle), 0.0, std.f64.cos(angle))
+        let far = reach
+        while far > 0.2 {
+            let p = eyes.plus(way.times(far))
+            if !krew.geo.hidden([eyes.x, eyes.y, eyes.z], [p.x, p.y, p.z], covers) { break }
+            far -= 0.15
+        }
+        out.push(eyes.plus(way.times(far)))
+    }
+    out
+}
+
+fn Studio.add_sight(mut s: Studio) {
+    let .Some(i) = s.number_of(s.scene) else { return }
+    for k in 0..s.marks.len() {
+        if !s.marks[k].path.starts_with("persons/") { continue }
+        if !s.shown.sight && !s.chosen.contains(s.marks[k].path) { continue }
+        let at = s.marks[k].at
+        let node = s.documents[i].value.find(s.marks[k].path) ?? krew.data.record()
+        let sight = node.find("sight") ?? krew.data.record()
+        let eyes = at.plus(krew.space.Vec3.new(0.0, EYES, 0.0))
+        let half = if sight.has("angle") { sight.number_or("angle", 60.0) * 0.017453292519943295 } else { SIGHT_ANGLE }
+        let line = sight_outline(eyes, (s.marks[k].turn ?? 0.0) * 0.017453292519943295, sight.number_or("reach", SIGHT), half, s.built.mesh.covers)
+        for j in 0..line.len() { s.lines.add(line[j], line[(j + 1) % line.len()], SIGHT_COLOUR) }
+        if node.has("hearing") { s.lines.add_circle(at.plus(krew.space.Vec3.new(0.0, 0.1, 0.0)), krew.space.Vec3.new(0.0, 1.0, 0.0), node.number_or("hearing", 0.0), HEARING_COLOUR) }
+    }
+}
+
+/// The settings of the moment and of the layer: "night", "power", "blackSky", "snow", "cover" (none, dark, triangles).
+fn Studio.set_moment(mut s: Studio, ask: krew.data.Value) {
+    s.moment.night = ask.number_or("night", s.moment.night).max(0.0).min(1.0)
+    s.moment.power = ask.number_or("power", s.moment.power).max(0.0).min(1.5)
+    s.moment.black_sky = ask.number_or("blackSky", s.moment.black_sky).max(0.0).min(1.0)
+    s.moment.snow = ask.number_or("snow", s.moment.snow).max(0.0).min(1.0)
+    s.follow_moment = ask.truth_or("on", s.follow_moment)
+    if ask.has("cover") {
+        s.cover = match ask.text_or("cover", "") { "dark" => Cover.Dark, "triangles" => Cover.Triangles, _ => Cover.None }
+        s.cover_of = ""
+    }
+}

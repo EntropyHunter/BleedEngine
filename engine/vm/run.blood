@@ -107,6 +107,7 @@ fn Vm.push_frame(mut vm: Vm, base: u64, func: u32, nargs: u32, ret: u64, pc: u64
     }
     vm.frames.push(Frame { pc, base, consts: vm.codes[c].consts, fields: vm.codes[c].fields, code: ci, func, nargs, ret, flags })
     vm.top = base + regs
+    if vm.profile.on { vm.charge() }
 }
 
 // ---- errors ----
@@ -137,10 +138,12 @@ fn Vm.run_from(mut vm: Vm, depth: u64, tries: u64, start: u64) -> u64 needs { Js
                 vm.held.truncate(held)
                 if vm.handlers.len() <= tries {
                     vm.frames.truncate(depth)
+                    if vm.profile.on { vm.charge() }
                     fail e
                 }
                 let Some(h) = vm.handlers.try_pop() else { fail e }
                 vm.frames.truncate(h.frames)
+                if vm.profile.on { vm.charge() }
                 let f = vm.frames[h.frames - 1]
                 vm.top = f.base + vm.codes[f.code.to_u64()].regs.to_u64()
                 vm.regs[f.base + h.reg.to_u64()] = e.v
@@ -462,6 +465,7 @@ fn Vm.exec(mut vm: Vm, start: u64) -> u64 needs { Js } fails { Thrown } {
             I_RETURN | I_RETURN_NONE => {
                 let v = if (i & 255) == I_RETURN { vm.regs[a] } else { UNDEF }
                 let Some(f) = vm.frames.try_pop() else { return v }
+                if vm.profile.on { vm.charge() }
                 if (f.flags & FRAME_NEW) != 0 && !is_obj(v) { v = vm.regs[f.base - 1] }
                 if (f.flags & FRAME_LAST) != 0 {
                     vm.signal = Signal.Done
@@ -506,6 +510,7 @@ fn Vm.exec(mut vm: Vm, start: u64) -> u64 needs { Js } fails { Thrown } {
                     if x == HOLE { pc = far_jump(pc, i) } else { vm.regs[base + ((i >> 24) & 0xFFFF)] = x }
                 }
             }
+            I_MARK => { vm.pc = pc; vm.passed((i >> 8) & 0xFFFF_FFFF, base) }
             I_STEP => {
                 vm.pc = pc
                 let x = vm.number_of(vm.regs[a])?
@@ -514,6 +519,7 @@ fn Vm.exec(mut vm: Vm, start: u64) -> u64 needs { Js } fails { Thrown } {
             }
             I_YIELD | I_AWAIT => {
                 let Some(f) = vm.frames.try_pop() else { return UNDEF }
+                if vm.profile.on { vm.charge() }
                 let v = vm.regs[a]
                 vm.put_away(f, pc, ((i >> 24) & 0xFFFF).to_u32())
                 vm.signal = if (i & 255) == I_YIELD { Signal.Yielded } else { Signal.Awaiting }

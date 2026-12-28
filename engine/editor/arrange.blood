@@ -1,0 +1,96 @@
+namespace krew.editor
+
+// Putting things in order: in one line, at equal distances, and measuring. Works on bounds of things, so it doesn't
+// matter how each of them is written in the file.
+
+@derive(Copy, Eq)
+pub enum Edge { Low, Middle, High }
+
+fn edge_named(name: str) -> Edge { match name { "low" => Edge.Low, "high" => Edge.High, _ => Edge.Middle } }
+
+fn axis_named(name: str) -> u64 { match name { "x" => 0, "y" => 1, _ => 2 } }
+
+fn along(p: krew.space.Vec3, axis: u64) -> f64 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+
+/// A way of this length along the axis.
+fn only_along(axis: u64, by: f64) -> krew.space.Vec3 {
+    krew.space.Vec3.new(if axis == 0 { by } else { 0.0 }, if axis == 1 { by } else { 0.0 }, if axis == 2 { by } else { 0.0 })
+}
+
+fn edge_of(b: krew.space.Bounds, axis: u64, edge: Edge) -> f64 {
+    match edge { .Low => along(b.low, axis), .Middle => along(b.middle(), axis), .High => along(b.high, axis) }
+}
+
+/// How far each thing goes along the axis to stand in line with the last one.
+fn line_up(things: Vec<krew.space.Bounds>, axis: u64, edge: Edge) -> Vec<f64> {
+    if things.len() == 0 { return [] }
+    let to = edge_of(things[things.len() - 1], axis, edge)
+    [to - edge_of(b, axis, edge) for b in things]
+}
+
+/// How far each thing goes so that the gaps between them are the same. The outermost two stay.
+fn spread_evenly(things: Vec<krew.space.Bounds>, axis: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(things.len(), 0.0)
+    if things.len() < 3 { return out }
+    let order: Vec<u64> = [i for i in 0..things.len()]
+    order.sort_by_key { i => (along(things[i].middle(), axis) * 10000.0).round().to_i64() }
+    let last = things.len() - 1
+    let free = along(things[order[last]].low, axis) - along(things[order[0]].high, axis)
+    for k in 1..last { free -= along(things[order[k]].high, axis) - along(things[order[k]].low, axis) }
+    let gap = free / last.to_f64()
+    let at = along(things[order[0]].high, axis)
+    for k in 1..last {
+        let b = things[order[k]]
+        out[order[k]] = at + gap - along(b.low, axis)
+        at += gap + along(b.high, axis) - along(b.low, axis)
+    }
+    out
+}
+
+/// The bounds of a chosen thing in the world; a mark is a point.
+fn Studio.bounds_at(s: Studio, path: str) -> krew.space.Bounds {
+    for i in 0..s.built.pieces.len() { if s.built.pieces[i].path == path && !s.built.pieces[i].bounds.is_nothing() { return s.built.pieces[i].bounds } }
+    let b = krew.space.Bounds.nothing()
+    if s.world_place(path) is .Some(at) { b.add(at) }
+    b
+}
+
+/// Moves each chosen thing its own way, as one change.
+fn Studio.shift_each(mut s: Studio, paths: Vec<str>, ways: Vec<krew.space.Vec3>, title: str) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    let some = false
+    s.documents[i].start(title, false)
+    for k in 0..paths.len() {
+        if ways[k].length() < 1.0e-6 { continue }
+        let .Some(node) = s.node(paths[k]) else { continue }
+        let _ = s.documents[i].put(paths[k], shifted(node, way_inside(s.placement(paths[k]), ways[k])))
+        some = true
+    }
+    s.documents[i].finish()
+    s.after_change(i)
+    some
+}
+
+/// Chosen things that have a place, in the order of choosing.
+fn Studio.placed_chosen(s: Studio) -> (Vec<str>, Vec<krew.space.Bounds>) {
+    let roots = s.chosen_roots()
+    let paths = [p.clone() for p in s.chosen if roots.contains(p) && !s.bounds_at(p).is_nothing()]
+    let bounds = [s.bounds_at(p) for p in paths]
+    (paths, bounds)
+}
+
+/// Puts the chosen things in line with the one chosen last: `axis` x, y or z; `edge` low, middle or high.
+pub fn Studio.line_up_chosen(mut s: Studio, axis: str, edge: str) -> bool {
+    let (paths, bounds) = s.placed_chosen()
+    let k = axis_named(axis)
+    let ways = [only_along(k, d) for d in line_up(bounds, k, edge_named(edge))]
+    s.shift_each(paths, ways, "Wyrównanie")
+}
+
+/// The same gaps between the chosen things.
+pub fn Studio.spread_chosen(mut s: Studio, axis: str) -> bool {
+    let (paths, bounds) = s.placed_chosen()
+    let k = axis_named(axis)
+    let ways = [only_along(k, d) for d in spread_evenly(bounds, k)]
+    s.shift_each(paths, ways, "Równe odstępy")
+}

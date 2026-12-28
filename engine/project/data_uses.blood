@@ -1,0 +1,134 @@
+namespace krew.project
+
+// Names in the data files. What a value means follows from the name of the field it stands under.
+
+struct DataReader {
+    uses: Vec<(str, Use)>,
+    at: u32,
+    /// Inside of a condition.
+    asking: bool
+}
+
+/// Fields whose value is a name, or a list of names, and what kind of a name it is.
+fn meaning(field: str) -> Option<(Sort, Deed)> {
+    match field {
+        "was" | "wasNot" | "exceptFlag" => .Some((Sort.Flag, Deed.Read)),
+        "has" | "lacks" => .Some((Sort.Thing, Deed.Read)),
+        "give" => .Some((Sort.Thing, Deed.Set)),
+        "take" => .Some((Sort.Thing, Deed.Read)),
+        "run" | "check" | "checkNot" | "effect" | "gesture" | "pose" => .Some((Sort.Function, Deed.Read)),
+        "sound" | "backdrop" => .Some((Sort.Sound, Deed.Read)),
+        "scene" => .Some((Sort.Scene, Deed.Read)),
+        "entrance" => .Some((Sort.Entrance, Deed.Read)),
+        "texture" | "floorPanel" => .Some((Sort.Texture, Deed.Read)),
+        "model" => .Some((Sort.Model, Deed.Read)),
+        _ => .None
+    }
+}
+
+/// Fields that are records of names.
+fn meaning_of_keys(field: str) -> Option<(Sort, Deed)> {
+    match field {
+        "remember" => .Some((Sort.Flag, Deed.Set)),
+        "flags" => .Some((Sort.Flag, Deed.Read)),
+        "persons" => .Some((Sort.Person, Deed.Made)),
+        "places" => .Some((Sort.Place, Deed.Made)),
+        "entrances" => .Some((Sort.Entrance, Deed.Made)),
+        _ => .None
+    }
+}
+
+/// Reads one file of data.
+fn Project.data_uses(mut p: Project, path: str, v: krew.data.Value) -> Vec<Use> {
+    let r = DataReader { uses: [], at: 0, asking: false }
+    if in_folder(path, "scenes") { r.say(base_name(path), Sort.Scene, Deed.Made, false) }
+    if in_folder(path, "models") { r.say(base_name(path), Sort.Model, Deed.Made, false) }
+    // Other files hold only texts and tables; their fields are named as their authors liked.
+    if in_folder(path, "talks") { r.talks(v) } else if in_folder(path, "scenes") || in_folder(path, "models") || v.has("stages") { r.walk(v, "") }
+    let out: Vec<Use> = []
+    for (name, u) in r.uses {
+        let named = u
+        named.name = p.number(name)
+        out.push(named)
+    }
+    out
+}
+
+/// ">=2.5" → "2.5"
+fn number_in(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let from: u64 = 0
+    while from < b.len() && (b[from] == '<' || b[from] == '>' || b[from] == '=' || b[from] == '!') { from += 1 }
+    s[from..s.len()].clone()
+}
+
+fn in_folder(path: str, folder: str) -> bool { path.starts_with("$folder/") || path.contains("/$folder/") }
+
+fn DataReader.say(mut r: DataReader, name: str, sort: Sort, deed: Deed, field: bool) {
+    r.uses.push((name.clone(), Use { name: 0, at: r.at, sort, deed, field }))
+}
+
+/// The top of a file with talks: every field is one talk.
+fn DataReader.talks(mut r: DataReader, v: krew.data.Value) {
+    for i in 0..v.items.len() {
+        r.at += 1
+        if i < v.names.len() { r.say(v.names[i], Sort.Talk, Deed.Made, true) }
+        r.inside(v.items[i])
+    }
+}
+
+/// A value standing under the given field.
+fn DataReader.walk(mut r: DataReader, v: krew.data.Value, field: str) {
+    if v.kind == krew.data.Kind.Text { if field == "stage" { r.say(number_in(v.s), Sort.Stage, Deed.Read, false) }; if meaning(field) is .Some(m) { r.say(v.s, m.0, m.1, false) }; return }
+    // `"stage": 2` moves the story on, `"stage": ">=2"` in a condition asks about it; a number in a condition is read too.
+    if field == "stage" && v.kind == krew.data.Kind.Number { r.say(krew.data.number_text(v.x), Sort.Stage, if r.asking { Deed.Read } else { Deed.Set }, false); return }
+    if v.kind == krew.data.Kind.List {
+        for x in v.items { r.at += 1; r.walk(x, field) }
+        return
+    }
+    if v.kind != krew.data.Kind.Record { return }
+    let keys = meaning_of_keys(field)
+    for i in 0..v.items.len() {
+        r.at += 1
+        if keys is .Some(m) {
+            r.say(v.names[i], m.0, m.1, true)
+            r.inside(v.items[i])
+        } else {
+            let outside = r.asking
+            if v.names[i] == "when" || v.names[i] == "finished" { r.asking = true }
+            r.walk(v.items[i], v.names[i])
+            r.asking = outside
+        }
+    }
+}
+
+fn DataReader.inside(mut r: DataReader, v: krew.data.Value) { r.walk(v, "") }
+
+/// Which value has this number, counted as `walk` counts them.
+pub fn path_of(v: krew.data.Value, at: u32) -> str {
+    let left = at
+    let path = ""
+    let here = v.clone()
+    while left > 0 {
+        let found = false
+        for i in 0..here.items.len() {
+            let size = values_in(here.items[i])
+            if left <= size {
+                path = krew.data.join(path, if i < here.names.len() { here.names[i].clone() } else { "$i" })
+                left -= 1
+                here = here.items[i].clone()
+                found = true
+                break
+            }
+            left -= size
+        }
+        if !found { return path }
+    }
+    path
+}
+
+fn values_in(v: krew.data.Value) -> u32 {
+    let n = 1u32
+    for x in v.items { n += values_in(x) }
+    n
+}
