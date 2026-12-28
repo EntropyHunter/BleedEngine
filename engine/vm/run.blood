@@ -1,0 +1,998 @@
+namespace krew.vm
+
+// Running the code: calls, the loop over instructions, errors on their way to `catch`.
+
+// ---- calls ----
+
+/// Calls a function from a built-in one. Nothing is cleaned up in the meantime.
+pub fn Vm.call(mut vm: Vm, f: u64, me: u64, args: [u64]) -> u64 needs { Js } fails { Thrown } {
+    vm.native_depth += 1
+    let r = try vm.call_open(f, me, args)
+    vm.native_depth -= 1
+    r?
+}
+
+/// Like `call`, but unused objects may be cleaned up: the caller keeps its own in `held`.
+pub fn Vm.call_open(mut vm: Vm, f: u64, me: u64, args: [u64]) -> u64 needs { Js } fails { Thrown } {
+    let at = vm.top
+    if at + args.len() + 2 > STACK { fail vm.error("Funkcje wołają się w nieskończoność") }
+    vm.regs[at] = f
+    vm.regs[at + 1] = me
+    for i in 0..args.len() { vm.regs[at + 2 + i] = args[i] }
+    vm.top = at + 2 + args.len()
+    let r = try vm.call_at(at, args.len().to_u32())
+    vm.top = at
+    r?
+}
+
+/// Calls the function in register `at` (counted from the start of the stack); `self` and arguments follow it.
+fn Vm.call_at(mut vm: Vm, at: u64, nargs: u32) -> u64 needs { Js } fails { Thrown } {
+    let depth = vm.frames.len()
+    if vm.enter(at, nargs, at, 0)? {
+        vm.frames[depth].flags |= FRAME_LAST
+        return vm.run(depth)?
+    }
+    vm.regs[at]
+}
+
+/// Begins a call. Scripts get a frame (true); everything else is done at once and the result is in register `ret`.
+fn Vm.enter(mut vm: Vm, at: u64, nargs: u32, ret: u64, pc: u64) -> bool needs { Js } fails { Thrown } {
+    let f = vm.regs[at]
+    if !is_obj(f) { fail vm.not_a_function(f) }
+    let o = id_of(f).to_u64()
+    match vm.objs[o].kind {
+        .Func => {
+            let c = vm.objs[o].x.to_u64()
+            if vm.codes[c].is_task || vm.codes[c].is_generator {
+                vm.regs[ret] = vm.start_gen(at, nargs)?
+                return false
+            }
+            vm.push_frame(at + 2, id_of(f), nargs, ret, pc, 0)?
+            return true
+        }
+        .Native => vm.regs[ret] = vm.native(vm.natives[vm.objs[o].x.to_u64()], vm.regs[at + 1], at + 2, nargs.to_u64(), false)?
+        .Bound => {
+            let all: Vec<u64> = []
+            for k in 2..vm.objs[o].list.len() { all.push(vm.objs[o].list[k]) }
+            for k in 0..nargs.to_u64() { all.push(vm.regs[at + 2 + k]) }
+            vm.regs[ret] = vm.call_open(vm.objs[o].list[0], vm.objs[o].list[1], all)?
+        }
+        .HostMethod => vm.regs[ret] = vm.host_method(vm.regs[at + 1], vm.objs[o].x, at + 2, nargs.to_u64())?
+        .Host => vm.regs[ret] = vm.host_call(id_of(f), vm.regs[at + 1], at + 2, nargs.to_u64())?
+        _ => fail vm.not_a_function(f)
+    }
+    false
+}
+
+fn Vm.not_a_function(mut vm: Vm, f: u64) -> Thrown {
+    // The instruction that got the function usually stands just before the call.
+    let hint = vm.called_name()
+    let what = vm.type_word(f)
+    vm.error("${if hint == "" { "To" } else { "`$hint`" }} nie jest funkcją (${what})")
+}
+
+fn Vm.called_name(vm: Vm) -> str {
+    if vm.pc < 2 || vm.frames.len() == 0 { return "" }
+    let call = vm.code[vm.pc - 1]
+    let a = (call >> 8) & 0xFFFF
+    let i = vm.pc - 1
+    let fr = vm.frames[vm.frames.len() - 1]
+    while i > 0 && vm.pc - i < 40 {
+        i -= 1
+        let x = vm.code[i]
+        if ((x >> 8) & 0xFFFF) != a { continue }
+        let op = x & 255
+        if op == I_METHOD { return vm.atom_text(vm.fields[fr.fields + ((x >> 40) & 0xFFFF)].atom) }
+        if op == I_GLOBAL { return vm.atom_text(vm.global_names[(x >> 24) & 0xFFFF_FFFF]) }
+        return ""
+    }
+    ""
+}
+
+/// Puts a script function on the stack: `base` is the register of its first argument.
+fn Vm.push_frame(mut vm: Vm, base: u64, func: u32, nargs: u32, ret: u64, pc: u64, flags: u8) needs { Js } fails { Thrown } {
+    let ci = vm.objs[func.to_u64()].x
+    let c = ci.to_u64()
+    let regs = vm.codes[c].regs.to_u64()
+    if base + regs + 1000 > STACK || vm.frames.len() > 20000 { fail vm.error("Funkcje wołają się w nieskończoność") }
+    let params = vm.codes[c].params.to_u64()
+    let n = nargs.to_u64()
+    if vm.codes[c].has_rest {
+        let rest: Vec<u64> = []
+        for i in params..(if n > params { n } else { params }) { rest.push(vm.regs[base + i]) }
+        for i in n..params { vm.regs[base + i] = UNDEF }
+        vm.regs[base + params] = vm.array(move rest)
+    } else {
+        for i in n..params { vm.regs[base + i] = UNDEF }
+    }
+    vm.frames.push(Frame { pc, base, consts: vm.codes[c].consts, fields: vm.codes[c].fields, code: ci, func, nargs, ret, flags })
+    vm.top = base + regs
+}
+
+// ---- errors ----
+
+/// Runs until the frames above `depth` are done and returns the value of the lowest of them.
+fn Vm.run(mut vm: Vm, depth: u64) -> u64 needs { Js } fails { Thrown } {
+    let tries = vm.handlers.len()
+    let c = vm.frames[vm.frames.len() - 1].code.to_u64()
+    let at = vm.codes[c].entry
+    vm.run_from(depth, tries, at)?
+}
+
+/// The loop gives this back from time to time: browsers exchange a function for its faster version only between calls.
+const AGAIN: u64 = 0xFFF9_0000_0000_0009
+
+fn Vm.run_from(mut vm: Vm, depth: u64, tries: u64, start: u64) -> u64 needs { Js } fails { Thrown } {
+    let at = start
+    let native = vm.native_depth
+    let held = vm.held.len()
+    loop {
+        match try vm.exec(at) {
+            .Ok(v) => {
+                if v != AGAIN { return v }
+                at = vm.pc
+            }
+            .Err(e) => {
+                vm.native_depth = native
+                vm.held.truncate(held)
+                if vm.handlers.len() <= tries {
+                    vm.frames.truncate(depth)
+                    fail e
+                }
+                let Some(h) = vm.handlers.try_pop() else { fail e }
+                vm.frames.truncate(h.frames)
+                let f = vm.frames[h.frames - 1]
+                vm.top = f.base + vm.codes[f.code.to_u64()].regs.to_u64()
+                vm.regs[f.base + h.reg.to_u64()] = e.v
+                at = h.pc
+            }
+        }
+    }
+}
+
+// ---- the loop ----
+
+@overflow(wrap)
+fn far_jump(pc: u64, i: u64) -> u64 { pc + (((i >> 40).to_i64() << 40) >> 40).to_u64() }
+
+@overflow(wrap)
+fn wide_jump(pc: u64, i: u64) -> u64 { pc + (((i >> 24).to_i64() << 32) >> 32).to_u64() }
+
+/// Runs instructions from `start` in the top frame.
+@overflow(wrap)
+fn Vm.exec(mut vm: Vm, start: u64) -> u64 needs { Js } fails { Thrown } {
+    let pc = start
+    let fr = vm.frames[vm.frames.len() - 1]
+    let base = fr.base
+    let consts = fr.consts
+    let fields = fr.fields
+    loop {
+        let i = vm.code[pc]
+        pc += 1
+        let a = base + ((i >> 8) & 0xFFFF)
+        match i & 255 {
+            I_MOVE => vm.regs[a] = vm.regs[base + ((i >> 24) & 0xFFFF)]
+            I_CONST => vm.regs[a] = vm.consts[consts + ((i >> 24) & 0xFFFF_FFFF)]
+            I_VALUE => vm.regs[a] = SPECIAL | ((i >> 24) & 15)
+            I_GLOBAL => {
+                let v = vm.globals[(i >> 24) & 0xFFFF_FFFF]
+                if v == HOLE {
+                    vm.pc = pc
+                    v = vm.global_from_browser((i >> 24) & 0xFFFF_FFFF, true)?
+                }
+                vm.regs[a] = v
+            }
+            I_SET_GLOBAL => vm.globals[(i >> 24) & 0xFFFF_FFFF] = vm.regs[a]
+            I_TYPEOF_GLOBAL => {
+                let v = vm.globals[(i >> 24) & 0xFFFF_FFFF]
+                if v == HOLE { v = vm.global_from_browser((i >> 24) & 0xFFFF_FFFF, false)? }
+                vm.regs[a] = vm.word_value(vm.type_word(v))
+            }
+            I_CAPTURED => {
+                let f = vm.frames[vm.frames.len() - 1].func.to_u64()
+                let c = vm.objs[f].list[(i >> 24) & 0xFFFF]
+                vm.regs[a] = vm.cells[c & 0xFFFF_FFFF]
+            }
+            I_SET_CAPTURED => {
+                let f = vm.frames[vm.frames.len() - 1].func.to_u64()
+                let c = vm.objs[f].list[(i >> 24) & 0xFFFF]
+                vm.cells[c & 0xFFFF_FFFF] = vm.regs[a]
+            }
+            I_CELL => vm.regs[a] = TAG_CELL | vm.new_cell(UNDEF).to_u64()
+            I_WRAP => vm.regs[a] = TAG_CELL | vm.new_cell(vm.regs[a]).to_u64()
+            I_RENEW => vm.regs[a] = TAG_CELL | vm.new_cell(vm.cells[vm.regs[a] & 0xFFFF_FFFF]).to_u64()
+            I_OPEN => vm.regs[a] = vm.cells[vm.regs[base + ((i >> 24) & 0xFFFF)] & 0xFFFF_FFFF]
+            I_STORE => vm.cells[vm.regs[a] & 0xFFFF_FFFF] = vm.regs[base + ((i >> 24) & 0xFFFF)]
+            I_SELF => vm.regs[a] = vm.regs[base - 1]
+            I_ADD => {
+                let x = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                let y = vm.regs[base + ((i >> 40) & 0xFFFF)]
+                if is_num(x) && is_num(y) { vm.regs[a] = num(as_num(x) + as_num(y)) } else {
+                    vm.pc = pc
+                    vm.regs[a] = vm.add(x, y)?
+                }
+            }
+            I_SUB => {
+                let x = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                let y = vm.regs[base + ((i >> 40) & 0xFFFF)]
+                if is_num(x) && is_num(y) { vm.regs[a] = num(as_num(x) - as_num(y)) } else {
+                    vm.pc = pc
+                    vm.regs[a] = num(vm.to_num(x)? - vm.to_num(y)?)
+                }
+            }
+            I_MUL => {
+                let x = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                let y = vm.regs[base + ((i >> 40) & 0xFFFF)]
+                if is_num(x) && is_num(y) { vm.regs[a] = num(as_num(x) * as_num(y)) } else {
+                    vm.pc = pc
+                    vm.regs[a] = num(vm.to_num(x)? * vm.to_num(y)?)
+                }
+            }
+            I_DIV => {
+                let x = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                let y = vm.regs[base + ((i >> 40) & 0xFFFF)]
+                if is_num(x) && is_num(y) { vm.regs[a] = num(as_num(x) / as_num(y)) } else {
+                    vm.pc = pc
+                    vm.regs[a] = num(vm.to_num(x)? / vm.to_num(y)?)
+                }
+            }
+            I_ADD_K => {
+                let x = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                let y = vm.consts[consts + ((i >> 40) & 0xFFFF)]
+                if is_num(x) { vm.regs[a] = num(as_num(x) + as_num(y)) } else {
+                    vm.pc = pc
+                    vm.regs[a] = vm.add(x, y)?
+                }
+            }
+            I_SUB_K => {
+                let x = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                vm.pc = pc
+                vm.regs[a] = num((if is_num(x) { as_num(x) } else { vm.to_num(x)? }) - as_num(vm.consts[consts + ((i >> 40) & 0xFFFF)]))
+            }
+            I_MUL_K => {
+                let x = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                vm.pc = pc
+                vm.regs[a] = num((if is_num(x) { as_num(x) } else { vm.to_num(x)? }) * as_num(vm.consts[consts + ((i >> 40) & 0xFFFF)]))
+            }
+            I_DIV_K => {
+                let x = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                vm.pc = pc
+                vm.regs[a] = num((if is_num(x) { as_num(x) } else { vm.to_num(x)? }) / as_num(vm.consts[consts + ((i >> 40) & 0xFFFF)]))
+            }
+            I_K_SUB => {
+                let y = vm.regs[base + ((i >> 40) & 0xFFFF)]
+                vm.pc = pc
+                vm.regs[a] = num(as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)]) - (if is_num(y) { as_num(y) } else { vm.to_num(y)? }))
+            }
+            I_MOD | I_POW | I_AND | I_OR | I_XOR | I_SHL | I_SHR | I_USHR => {
+                vm.pc = pc
+                vm.regs[a] = vm.arithmetic(i & 255, vm.regs[base + ((i >> 24) & 0xFFFF)], vm.regs[base + ((i >> 40) & 0xFFFF)])?
+            }
+            I_EQ => vm.regs[a] = boolean(vm.same(vm.regs[base + ((i >> 24) & 0xFFFF)], vm.regs[base + ((i >> 40) & 0xFFFF)]))
+            I_NE => vm.regs[a] = boolean(!vm.same(vm.regs[base + ((i >> 24) & 0xFFFF)], vm.regs[base + ((i >> 40) & 0xFFFF)]))
+            I_LT => {
+                vm.pc = pc
+                vm.regs[a] = boolean(vm.less(vm.regs[base + ((i >> 24) & 0xFFFF)], vm.regs[base + ((i >> 40) & 0xFFFF)])?)
+            }
+            I_LE => {
+                vm.pc = pc
+                vm.regs[a] = boolean(vm.less_or_same(vm.regs[base + ((i >> 24) & 0xFFFF)], vm.regs[base + ((i >> 40) & 0xFFFF)])?)
+            }
+            I_IS => {
+                vm.pc = pc
+                vm.regs[a] = boolean(vm.is_kind(vm.regs[base + ((i >> 24) & 0xFFFF)], vm.regs[base + ((i >> 40) & 0xFFFF)])?)
+            }
+            I_NEG => {
+                let x = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                vm.pc = pc
+                vm.regs[a] = num(-(if is_num(x) { as_num(x) } else { vm.to_num(x)? }))
+            }
+            I_PLUS => {
+                vm.pc = pc
+                vm.regs[a] = num(vm.to_num(vm.regs[base + ((i >> 24) & 0xFFFF)])?)
+            }
+            I_BIT_NOT => {
+                vm.pc = pc
+                vm.regs[a] = num((-1 - vm.to_int(vm.regs[base + ((i >> 24) & 0xFFFF)])?).to_f64())
+            }
+            I_NOT => vm.regs[a] = boolean(!vm.truthy(vm.regs[base + ((i >> 24) & 0xFFFF)]))
+            I_TYPEOF => vm.regs[a] = vm.word_value(vm.type_word(vm.regs[base + ((i >> 24) & 0xFFFF)]))
+            I_JUMP => {
+                pc = wide_jump(pc, i)
+                vm.ticks += 1
+                if vm.made > vm.allowed && vm.native_depth == 0 { vm.collect() }
+                if vm.ticks >= 1000 {
+                    vm.sample()
+                    vm.pc = pc
+                    return AGAIN
+                }
+            }
+            I_IF_TRUE => if vm.truthy(vm.regs[a]) { pc = wide_jump(pc, i) }
+            I_IF_FALSE => if !vm.truthy(vm.regs[a]) { pc = wide_jump(pc, i) }
+            I_IF_NULLISH => if is_nullish(vm.regs[a]) { pc = wide_jump(pc, i) }
+            I_IF_VALUE => if vm.regs[a] != UNDEF { pc = wide_jump(pc, i) }
+            I_IF_SOME => if !is_nullish(vm.regs[a]) { pc = wide_jump(pc, i) }
+            I_IF_LT => {
+                vm.pc = pc
+                if vm.less(vm.regs[a], vm.regs[base + ((i >> 24) & 0xFFFF)])? { pc = far_jump(pc, i) }
+            }
+            I_IF_NOT_LT => {
+                vm.pc = pc
+                if !vm.less(vm.regs[a], vm.regs[base + ((i >> 24) & 0xFFFF)])? { pc = far_jump(pc, i) }
+            }
+            I_IF_LE => {
+                vm.pc = pc
+                if vm.less_or_same(vm.regs[a], vm.regs[base + ((i >> 24) & 0xFFFF)])? { pc = far_jump(pc, i) }
+            }
+            I_IF_NOT_LE => {
+                vm.pc = pc
+                if !vm.less_or_same(vm.regs[a], vm.regs[base + ((i >> 24) & 0xFFFF)])? { pc = far_jump(pc, i) }
+            }
+            I_IF_EQ => if vm.same(vm.regs[a], vm.regs[base + ((i >> 24) & 0xFFFF)]) { pc = far_jump(pc, i) }
+            I_IF_NE => if !vm.same(vm.regs[a], vm.regs[base + ((i >> 24) & 0xFFFF)]) { pc = far_jump(pc, i) }
+            I_IF_LT_K => {
+                vm.pc = pc
+                if vm.number_of(vm.regs[a])? < as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)]) { pc = far_jump(pc, i) }
+            }
+            I_IF_NOT_LT_K => {
+                vm.pc = pc
+                if !(vm.number_of(vm.regs[a])? < as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)])) { pc = far_jump(pc, i) }
+            }
+            I_IF_LE_K => {
+                vm.pc = pc
+                if vm.number_of(vm.regs[a])? <= as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)]) { pc = far_jump(pc, i) }
+            }
+            I_IF_NOT_LE_K => {
+                vm.pc = pc
+                if !(vm.number_of(vm.regs[a])? <= as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)])) { pc = far_jump(pc, i) }
+            }
+            I_IF_GT_K => {
+                vm.pc = pc
+                if vm.number_of(vm.regs[a])? > as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)]) { pc = far_jump(pc, i) }
+            }
+            I_IF_NOT_GT_K => {
+                vm.pc = pc
+                if !(vm.number_of(vm.regs[a])? > as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)])) { pc = far_jump(pc, i) }
+            }
+            I_IF_GE_K => {
+                vm.pc = pc
+                if vm.number_of(vm.regs[a])? >= as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)]) { pc = far_jump(pc, i) }
+            }
+            I_IF_NOT_GE_K => {
+                vm.pc = pc
+                if !(vm.number_of(vm.regs[a])? >= as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)])) { pc = far_jump(pc, i) }
+            }
+            I_IF_EQ_K => {
+                let x = vm.regs[a]
+                if is_num(x) && as_num(x) == as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)]) { pc = far_jump(pc, i) }
+            }
+            I_IF_NE_K => {
+                let x = vm.regs[a]
+                if !(is_num(x) && as_num(x) == as_num(vm.consts[consts + ((i >> 24) & 0xFFFF)])) { pc = far_jump(pc, i) }
+            }
+            I_GET => {
+                let v = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                let at = fields + ((i >> 40) & 0xFFFF)
+                if is_obj(v) {
+                    let shape = vm.objs[v & 0xFFFF_FFFF].shape
+                    if shape != 0 && vm.fields[at].shape == shape {
+                        vm.regs[a] = vm.objs[v & 0xFFFF_FFFF].slots[vm.fields[at].slot.to_u64()]
+                        continue
+                    }
+                }
+                vm.pc = pc
+                vm.regs[a] = vm.get_at_site(v, at)?
+            }
+            I_SET => {
+                let v = vm.regs[a]
+                let at = fields + ((i >> 24) & 0xFFFF)
+                let x = vm.regs[base + ((i >> 40) & 0xFFFF)]
+                if is_obj(v) {
+                    let shape = vm.objs[v & 0xFFFF_FFFF].shape
+                    if shape != 0 && vm.fields[at].shape == shape {
+                        vm.objs[v & 0xFFFF_FFFF].slots[vm.fields[at].slot.to_u64()] = x
+                        continue
+                    }
+                }
+                vm.pc = pc
+                vm.set_at_site(v, at, x)?
+            }
+            I_GET_AT => {
+                let v = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                let k = vm.regs[base + ((i >> 40) & 0xFFFF)]
+                if is_obj(v) && is_num(k) {
+                    let o = v & 0xFFFF_FFFF
+                    let n = as_num(k).to_u32()
+                    if n.to_f64() == as_num(k) && vm.objs[o].kind == Kind.Array {
+                        let x = if n.to_u64() < vm.objs[o].list.len() { vm.objs[o].list[n.to_u64()] } else { UNDEF }
+                        vm.regs[a] = if x == HOLE { UNDEF } else { x }
+                        continue
+                    }
+                }
+                vm.pc = pc
+                vm.regs[a] = vm.get_index(v, k)?
+            }
+            I_SET_AT => {
+                let v = vm.regs[a]
+                let k = vm.regs[base + ((i >> 24) & 0xFFFF)]
+                let x = vm.regs[base + ((i >> 40) & 0xFFFF)]
+                if is_obj(v) && is_num(k) {
+                    let o = v & 0xFFFF_FFFF
+                    let n = as_num(k).to_u32()
+                    if n.to_f64() == as_num(k) && vm.objs[o].kind == Kind.Array && n.to_u64() < vm.objs[o].list.len() {
+                        vm.objs[o].list[n.to_u64()] = x
+                        continue
+                    }
+                }
+                vm.pc = pc
+                vm.set_index(v, k, x)?
+            }
+            I_METHOD => {
+                vm.pc = pc
+                vm.regs[a] = vm.method_at_site(vm.regs[a + 1], fields + ((i >> 40) & 0xFFFF))?
+            }
+            I_CALL => {
+                vm.pc = pc
+                vm.ticks += 1
+                if vm.made > vm.allowed && vm.native_depth == 0 { vm.collect() }
+                if vm.enter(a, ((i >> 24) & 0xFFFF).to_u32(), base + ((i >> 40) & 0xFFFF), pc)? {
+                    let f = vm.frames[vm.frames.len() - 1]
+                    base = f.base
+                    consts = f.consts
+                    fields = f.fields
+                    pc = vm.codes[f.code.to_u64()].entry
+                }
+            }
+            I_CALL_LIST | I_NEW | I_NEW_LIST => {
+                vm.pc = pc
+                let op = i & 255
+                let n = if op == I_NEW { ((i >> 24) & 0xFFFF).to_u32() } else { vm.spread_out(a + 2)? }
+                let ret = base + ((i >> 40) & 0xFFFF)
+                let more = if op == I_CALL_LIST { vm.enter(a, n, ret, pc)? } else { vm.enter_new(a, n, ret, pc)? }
+                if more {
+                    let f = vm.frames[vm.frames.len() - 1]
+                    base = f.base
+                    consts = f.consts
+                    fields = f.fields
+                    pc = vm.codes[f.code.to_u64()].entry
+                } else {
+                    vm.top = base + vm.codes[vm.frames[vm.frames.len() - 1].code.to_u64()].regs.to_u64()
+                }
+            }
+            I_RETURN | I_RETURN_NONE => {
+                let v = if (i & 255) == I_RETURN { vm.regs[a] } else { UNDEF }
+                let Some(f) = vm.frames.try_pop() else { return v }
+                if (f.flags & FRAME_NEW) != 0 && !is_obj(v) { v = vm.regs[f.base - 1] }
+                if (f.flags & FRAME_LAST) != 0 {
+                    vm.signal = Signal.Done
+                    return v
+                }
+                vm.regs[f.ret] = v
+                pc = f.pc
+                let g = vm.frames[vm.frames.len() - 1]
+                base = g.base
+                consts = g.consts
+                fields = g.fields
+                vm.top = base + vm.codes[g.code.to_u64()].regs.to_u64()
+            }
+            I_THROW => {
+                vm.pc = pc
+                fail Thrown { v: vm.regs[a] }
+            }
+            I_TRY => vm.handlers.push(Handler { frames: vm.frames.len(), pc: wide_jump(pc, i), reg: ((i >> 8) & 0xFFFF).to_u32() })
+            I_END_TRY => { let _ = vm.handlers.try_pop() }
+            I_COUNT => {
+                let x = vm.regs[a]
+                let y = vm.regs[a + 1]
+                vm.pc = pc
+                if vm.number_of(x)? < vm.number_of(y)? {
+                    vm.regs[a + 2] = x
+                    vm.regs[a] = num(vm.number_of(x)? + 1.0)
+                } else { pc = far_jump(pc, i) }
+            }
+            I_NEXT => {
+                let v = vm.regs[a]
+                if is_obj(v) && vm.objs[v & 0xFFFF_FFFF].kind == Kind.Array {
+                    let n = vm.regs[a + 1]
+                    let o = v & 0xFFFF_FFFF
+                    if n < vm.objs[o].list.len() {
+                        let x = vm.objs[o].list[n]
+                        vm.regs[base + ((i >> 24) & 0xFFFF)] = if x == HOLE { UNDEF } else { x }
+                        vm.regs[a + 1] = n + 1
+                    } else { pc = far_jump(pc, i) }
+                } else {
+                    vm.pc = pc
+                    let x = vm.iter_next(a)?
+                    if x == HOLE { pc = far_jump(pc, i) } else { vm.regs[base + ((i >> 24) & 0xFFFF)] = x }
+                }
+            }
+            I_STEP => {
+                vm.pc = pc
+                let x = vm.number_of(vm.regs[a])?
+                vm.regs[base + ((i >> 40) & 0xFFFF)] = num(x)
+                vm.regs[a] = num(x + (((i >> 24) & 0xFFFF).to_f64() - 128.0))
+            }
+            I_YIELD | I_AWAIT => {
+                let Some(f) = vm.frames.try_pop() else { return UNDEF }
+                let v = vm.regs[a]
+                vm.put_away(f, pc, ((i >> 24) & 0xFFFF).to_u32())
+                vm.signal = if (i & 255) == I_YIELD { Signal.Yielded } else { Signal.Awaiting }
+                return v
+            }
+            _ => {
+                vm.pc = pc
+                vm.rare(i, a, base, consts, fields)?
+            }
+        }
+    }
+}
+
+// ---- parts of the loop ----
+
+@cold
+fn Vm.sample(mut vm: Vm) {
+    vm.ticks = 0
+    let c = vm.frames[vm.frames.len() - 1].code.to_u64()
+    while vm.heat.len() <= c { vm.heat.push(0) }
+    vm.heat[c] += 1
+}
+
+/// How many thousands of jumps and calls every function made since the last question: name, script, line, count.
+pub fn Vm.heat_list(mut vm: Vm) -> u64 {
+    let out: Vec<u64> = []
+    for c in 0..vm.heat.len() {
+        if vm.heat[c] == 0 { continue }
+        let row = vm.text("${vm.atom_text(vm.codes[c].name)} ${vm.scripts[vm.codes[c].file.to_u64()].name}:${vm.line_at(c.to_u32(), vm.codes[c].entry + 1)}")
+        let n = int(vm.heat[c].to_u64())
+        out.push(vm.array([row, n]))
+        vm.heat[c] = 0
+    }
+    vm.array(move out)
+}
+
+
+fn Vm.number_of(mut vm: Vm, v: u64) -> f64 needs { Js } fails { Thrown } { if is_num(v) { as_num(v) } else { vm.to_num(v)? } }
+
+fn Vm.less(mut vm: Vm, a: u64, b: u64) -> bool needs { Js } fails { Thrown } {
+    if is_num(a) && is_num(b) { return as_num(a) < as_num(b) }
+    vm.order(a, b)? == -1
+}
+
+fn Vm.less_or_same(mut vm: Vm, a: u64, b: u64) -> bool needs { Js } fails { Thrown } {
+    if is_num(a) && is_num(b) { return as_num(a) <= as_num(b) }
+    let r = vm.order(a, b)?
+    r == -1 || r == 0
+}
+
+pub fn Vm.word_value(mut vm: Vm, w: str) -> u64 {
+    let a = vm.st.word(w)
+    vm.atom_value(a)
+}
+
+@overflow(wrap)
+fn Vm.arithmetic(mut vm: Vm, op: u64, x: u64, y: u64) -> u64 needs { Js } fails { Thrown } {
+    let a = vm.number_of(x)?
+    let b = vm.number_of(y)?
+    match op {
+        I_MOD => return num(js_mod(a, b))
+        I_POW => return num(if b == 2.0 { a * a } else if b == 0.5 && a >= 0.0 { a.sqrt() } else { std.f64.pow(a, b) })
+        _ => {}
+    }
+    let p = wrap_int(a)
+    let q = wrap_int(b)
+    match op {
+        I_AND => num((p & q).to_f64())
+        I_OR => num((p | q).to_f64())
+        I_XOR => num((p ^ q).to_f64())
+        I_SHL => num((p << (q & 31)).to_f64())
+        I_SHR => num((p >> (q & 31)).to_f64())
+        _ => num((p.to_u32() >> (q & 31).to_u32()).to_f64())
+    }
+}
+
+/// Reads a field and remembers in the script where it was.
+fn Vm.get_at_site(mut vm: Vm, v: u64, at: u64) -> u64 needs { Js } fails { Thrown } {
+    let atom = vm.fields[at].atom
+    if is_obj(v) {
+        let o = id_of(v)
+        if vm.objs[o.to_u64()].kind == Kind.Array && atom == vm.names.length { return int(vm.objs[o.to_u64()].list.len()) }
+        let shape = vm.objs[o.to_u64()].shape
+        let slot = vm.shapes.find(shape, atom)
+        if slot != 0 && (slot & SLOT_ACCESSOR) == 0 {
+            let s = (slot & SLOT_MASK) - 1
+            if !vm.shapes.list[shape.to_u64()].single { vm.fields[at] = FieldSite { atom, shape, slot: s } }
+            return vm.objs[o.to_u64()].slots[s.to_u64()]
+        }
+    }
+    vm.get(v, atom)?
+}
+
+fn Vm.set_at_site(mut vm: Vm, v: u64, at: u64, x: u64) needs { Js } fails { Thrown } {
+    let atom = vm.fields[at].atom
+    if is_obj(v) {
+        let o = id_of(v)
+        let shape = vm.objs[o.to_u64()].shape
+        let slot = vm.shapes.find(shape, atom)
+        if slot != 0 && (slot & SLOT_ACCESSOR) == 0 {
+            let s = (slot & SLOT_MASK) - 1
+            if !vm.shapes.list[shape.to_u64()].single { vm.fields[at] = FieldSite { atom, shape, slot: s } }
+            vm.objs[o.to_u64()].slots[s.to_u64()] = x
+            return
+        }
+    }
+    vm.set(v, atom, x)?
+}
+
+/// The function `v.name` that is about to be called.
+fn Vm.method_at_site(mut vm: Vm, v: u64, at: u64) -> u64 needs { Js } fails { Thrown } {
+    let atom = vm.fields[at].atom
+    let o: u32 = 0
+    if is_obj(v) {
+        o = id_of(v)
+        let k = vm.objs[o.to_u64()].kind
+        if k == Kind.Host && vm.own(o, atom) == 0 && (vm.code[vm.pc] & 255) != I_IF_NULLISH { return vm.host_method_name(atom) }
+        if k == Kind.Host || k == Kind.Regex || k == Kind.Typed { return vm.get(v, atom)? }
+    } else if is_nullish(v) {
+        return vm.get(v, atom)?
+    } else { o = vm.proto_of_value(v) }
+    while o != 0 {
+        let slot = vm.shapes.find(vm.objs[o.to_u64()].shape, atom)
+        if slot != 0 && (slot & SLOT_ACCESSOR) == 0 { return vm.objs[o.to_u64()].slots[((slot & SLOT_MASK) - 1).to_u64()] }
+        if slot != 0 { break }
+        o = vm.objs[o.to_u64()].proto
+    }
+    vm.get(v, atom)?
+}
+
+/// `a is B`
+fn Vm.is_kind(mut vm: Vm, v: u64, class: u64) -> bool needs { Js } fails { Thrown } {
+    if vm.kind_of(class) == Kind.Host { return vm.host_is(v, id_of(class))? }
+    if !is_obj(v) { return false }
+    if !vm.callable(class) { fail vm.error("Po prawej stronie `is` musi stać klasa") }
+    let c = class
+    while vm.kind_of(c) == Kind.Bound { c = vm.objs[id_of(c).to_u64()].list[0] }
+    let p = vm.get(c, vm.names.prototype)?
+    let o = vm.objs[id_of(v).to_u64()].proto
+    while o != 0 {
+        if obj_value(o) == p { return true }
+        o = vm.objs[o.to_u64()].proto
+    }
+    false
+}
+
+/// Puts the elements of the list in register `at` into registers from `at` on; returns how many.
+fn Vm.spread_out(mut vm: Vm, at: u64) -> u32 fails { Thrown } {
+    let l = id_of(vm.regs[at]).to_u64()
+    let n = vm.objs[l].list.len()
+    if at + n + 1000 > STACK { fail vm.error("Za dużo argumentów: $n") }
+    for k in 0..n {
+        let x = vm.objs[l].list[k]
+        vm.regs[at + k] = if x == HOLE { UNDEF } else { x }
+    }
+    if at + n > vm.top { vm.top = at + n }
+    n.to_u32()
+}
+
+/// `new`: like `enter`, but `self` is a fresh object.
+fn Vm.enter_new(mut vm: Vm, at: u64, nargs: u32, ret: u64, pc: u64) -> bool needs { Js } fails { Thrown } {
+    let f = vm.regs[at]
+    if !is_obj(f) { fail vm.error("`new` potrzebuje klasy, a tu jest ${vm.type_word(f)}") }
+    let o = id_of(f)
+    match vm.objs[o.to_u64()].kind {
+        .Func => {
+            let me = vm.made_by(o)?
+            vm.regs[at + 1] = me
+            vm.push_frame(at + 2, o, nargs, ret, pc, FRAME_NEW)?
+            true
+        }
+        .Native => {
+            vm.regs[ret] = vm.native(vm.natives[vm.objs[o.to_u64()].x.to_u64()], UNDEF, at + 2, nargs.to_u64(), true)?
+            false
+        }
+        .Host => {
+            vm.regs[ret] = vm.host_new(o, at + 2, nargs.to_u64())?
+            false
+        }
+        .Bound => {
+            let all: Vec<u64> = []
+            for k in 2..vm.objs[o.to_u64()].list.len() { all.push(vm.objs[o.to_u64()].list[k]) }
+            for k in 0..nargs.to_u64() { all.push(vm.regs[at + 2 + k]) }
+            vm.regs[ret] = vm.construct(vm.objs[o.to_u64()].list[0], all)?
+            false
+        }
+        _ => fail vm.error("`new` potrzebuje klasy")
+    }
+}
+
+/// The empty object for a constructor. Classes above it decide what kind of object it is.
+fn Vm.made_by(mut vm: Vm, class: u32) -> u64 needs { Js } fails { Thrown } {
+    let p = vm.get(obj_value(class), vm.names.prototype)?
+    let proto = if is_obj(p) { id_of(p) } else { vm.protos.object }
+    let kind = Kind.Plain
+    let up = proto
+    while up != 0 {
+        if up == vm.protos.error { kind = Kind.Error }
+        if up == vm.protos.array { kind = Kind.Array }
+        if up == vm.protos.map || up == vm.protos.set {
+            let m = vm.new_map(if up == vm.protos.map { Kind.Map } else { Kind.Set })
+            vm.objs[m.to_u64()].proto = proto
+            return obj_value(m)
+        }
+        up = vm.objs[up.to_u64()].proto
+    }
+    obj_value(vm.new_obj(kind, proto))
+}
+
+/// `new f(args)` from a built-in function.
+pub fn Vm.construct(mut vm: Vm, f: u64, args: [u64]) -> u64 needs { Js } fails { Thrown } {
+    let at = vm.top
+    vm.regs[at] = f
+    vm.regs[at + 1] = UNDEF
+    for i in 0..args.len() { vm.regs[at + 2 + i] = args[i] }
+    vm.top = at + 2 + args.len()
+    vm.native_depth += 1
+    let r = try vm.construct_at(at, args.len().to_u32())
+    vm.native_depth -= 1
+    vm.top = at
+    r?
+}
+
+fn Vm.construct_at(mut vm: Vm, at: u64, nargs: u32) -> u64 needs { Js } fails { Thrown } {
+    let depth = vm.frames.len()
+    if vm.enter_new(at, nargs, at, 0)? {
+        vm.frames[depth].flags |= FRAME_LAST
+        return vm.run(depth)?
+    }
+    vm.regs[at]
+}
+
+// ---- less common instructions ----
+
+fn Vm.rare(mut vm: Vm, i: u64, a: u64, base: u64, consts: u64, fields: u64) needs { Js } fails { Thrown } {
+    let b = base + ((i >> 24) & 0xFFFF)
+    let c = base + ((i >> 40) & 0xFFFF)
+    match i & 255 {
+        I_NOP => {}
+        I_DELETE => vm.regs[a] = boolean(vm.delete(vm.regs[b], vm.fields[fields + ((i >> 40) & 0xFFFF)].atom)?)
+        I_DELETE_AT => {
+            let k = vm.key_atom(vm.regs[c])?
+            vm.regs[a] = boolean(vm.delete(vm.regs[b], k)?)
+        }
+        I_OBJECT => vm.regs[a] = obj_value(vm.plain())
+        I_INIT => vm.put_own(id_of(vm.regs[a]), vm.fields[fields + ((i >> 24) & 0xFFFF)].atom, vm.regs[c])
+        I_INIT_AT => {
+            let k = vm.key_atom(vm.regs[b])?
+            vm.put_own(id_of(vm.regs[a]), k, vm.regs[c])
+        }
+        I_INIT_HIDDEN => vm.put_flagged(id_of(vm.regs[a]), vm.fields[fields + ((i >> 24) & 0xFFFF)].atom, vm.regs[c], SLOT_HIDDEN)
+        I_PROP | I_PROP_SET => vm.put_accessor(id_of(vm.regs[a]), vm.fields[fields + ((i >> 24) & 0xFFFF)].atom, vm.regs[c], (i & 255) == I_PROP_SET, 0)
+        I_PROP_AT | I_PROP_SET_AT => {
+            let k = vm.key_atom(vm.regs[b])?
+            vm.put_accessor(id_of(vm.regs[a]), k, vm.regs[c], (i & 255) == I_PROP_SET_AT, 0)
+        }
+        I_COPY_FIELDS => vm.copy_fields(vm.regs[a], vm.regs[b])?
+        I_OMIT => {
+            let from = vm.regs[b]
+            let skip = vm.objs[id_of(vm.consts[consts + ((i >> 40) & 0xFFFF)]).to_u64()].list.clone()
+            let o = vm.plain()
+            for k in vm.keys(from)? { if !skip.contains(vm.atom_value(k)) { vm.put_own(o, k, vm.get(from, k)?) } }
+            vm.regs[a] = obj_value(o)
+        }
+        I_LIST => vm.regs[a] = vm.array(Vec.with_capacity((i >> 24) & 0xFFFF))
+        I_APPEND => {
+            let l = id_of(vm.regs[a]).to_u64()
+            vm.objs[l].list.push(vm.regs[b])
+        }
+        I_APPEND_ALL => {
+            let more = vm.list_of(vm.regs[b])?
+            let l = id_of(vm.regs[a]).to_u64()
+            for x in more { vm.objs[l].list.push(x) }
+        }
+        I_CLOSURE => vm.regs[a] = vm.closure((i >> 24) & 0xFFFF_FFFF, base)
+        I_HOME => vm.objs[id_of(vm.regs[a]).to_u64()].y = id_of(vm.regs[b])
+        I_CLASS => vm.make_class(a)?
+        I_SUPER_NEW => {
+            let f = vm.home()?
+            let up = vm.objs[f.to_u64()].proto
+            if up == 0 { fail vm.error("Ta klasa nie ma klasy nadrzędnej") }
+            vm.regs[a] = obj_value(up)
+        }
+        I_SUPER_GET => {
+            let up = vm.objs[vm.home()?.to_u64()].proto
+            let atom = vm.fields[fields + ((i >> 40) & 0xFFFF)].atom
+            vm.regs[a] = UNDEF
+            while up != 0 {
+                let at = vm.own(up, atom)
+                if at != 0 {
+                    let x = vm.objs[up.to_u64()].slots[((at & SLOT_MASK) - 1).to_u64()]
+                    vm.regs[a] = if (at & SLOT_ACCESSOR) != 0 { vm.call(vm.objs[id_of(x).to_u64()].list[0], vm.regs[b], [])? } else { x }
+                    break
+                }
+                up = vm.objs[up.to_u64()].proto
+            }
+        }
+        I_ITER => {
+            let v = vm.walkable(vm.regs[b])?
+            vm.regs[a] = v
+            vm.regs[a + 1] = 0
+        }
+        I_NEXT_OR_NONE => {
+            let x = if vm.regs[a] == UNDEF { HOLE } else { vm.iter_next(a)? }
+            if x == HOLE { vm.regs[a] = UNDEF }
+            vm.regs[b] = if x == HOLE { UNDEF } else { x }
+        }
+        I_REST => {
+            let l: Vec<u64> = []
+            vm.native_depth += 1
+            while vm.regs[a] != UNDEF {
+                let x = vm.iter_next(a)?
+                if x == HOLE { break }
+                l.push(x)
+            }
+            vm.native_depth -= 1
+            vm.regs[b] = vm.array(move l)
+        }
+        I_TEXT => {
+            let u: Vec<u16> = []
+            for k in 0..((i >> 40) & 0xFFFF) {
+                let s = vm.to_str(vm.regs[b + k])?
+                for x in vm.st.units(id_of(s)) { u.push(x) }
+            }
+            vm.regs[a] = vm.units_value(move u)
+        }
+        _ => fail vm.error("Nieznana instrukcja ${i & 255}")
+    }
+}
+
+/// The object whose method is running, or the running constructor.
+fn Vm.home(mut vm: Vm) -> u32 fails { Thrown } {
+    let f = vm.frames[vm.frames.len() - 1].func
+    let h = vm.objs[f.to_u64()].y
+    if h != 0 { h } else { f }
+}
+
+fn Vm.closure(mut vm: Vm, code: u64, base: u64) -> u64 {
+    let f = vm.new_obj(Kind.Func, vm.protos.function)
+    let running = vm.frames[vm.frames.len() - 1].func.to_u64()
+    vm.objs[f.to_u64()].x = code.to_u32()
+    if vm.codes[code].arrow { vm.objs[f.to_u64()].y = if vm.objs[running].y != 0 { vm.objs[running].y } else { running.to_u32() } }
+    for k in 0..vm.codes[code].captures.len() {
+        let c = vm.codes[code].captures[k]
+        let cell = if c.0 { vm.regs[base + c.1.to_u64()] } else { vm.objs[running].list[c.1.to_u64()] }
+        vm.objs[f.to_u64()].list.push(cell)
+    }
+    obj_value(f)
+}
+
+/// a = constructor, a+1 = the class above; a+2 gets the prototype.
+fn Vm.make_class(mut vm: Vm, a: u64) needs { Js } fails { Thrown } {
+    let f = id_of(vm.regs[a])
+    let up = vm.regs[a + 1]
+    let p = vm.plain()
+    if up != UNDEF {
+        if !vm.callable(up) { fail vm.error("Po `extends` musi stać klasa") }
+        vm.objs[f.to_u64()].proto = id_of(up)
+        let q = vm.get(up, vm.names.prototype)?
+        if is_obj(q) { vm.objs[p.to_u64()].proto = id_of(q) }
+    }
+    vm.put_flagged(p, vm.names.constructor, obj_value(f), SLOT_HIDDEN)
+    vm.put_flagged(f, vm.names.prototype, obj_value(p), SLOT_HIDDEN)
+    vm.regs[a + 2] = obj_value(p)
+}
+
+pub fn Vm.copy_fields(mut vm: Vm, to: u64, from: u64) needs { Js } fails { Thrown } {
+    if is_nullish(from) { return }
+    for k in vm.keys(from)? {
+        let x = vm.get(from, k)?
+        vm.set(to, k, x)?
+    }
+}
+
+// ---- walking over lists ----
+
+/// What `for … in` keeps in its first register: something `iter_next` can go through.
+fn Vm.walkable(mut vm: Vm, v: u64) -> u64 needs { Js } fails { Thrown } {
+    if is_str(v) { return v }
+    match vm.kind_of(v) {
+        .Array | .Typed | .Map | .Set | .Iter | .Gen => v
+        .Host => vm.host_list(id_of(v))?
+        _ => fail vm.error("Po tym nie można przejść pętlą: ${if v == NULL { "null" } else { vm.type_word(v) }}")
+    }
+}
+
+/// The next element of what lies in register `a`, with the place in `a + 1`; HOLE at the end.
+fn Vm.iter_next(mut vm: Vm, a: u64) -> u64 needs { Js } fails { Thrown } {
+    let v = vm.regs[a]
+    let n = vm.regs[a + 1]
+    if is_str(v) {
+        let u = vm.st.units(id_of(v))
+        if n >= u.len() { return HOLE }
+        let c = u[n]
+        if c >= 0xD800 && c < 0xDC00 && n + 1 < u.len() {
+            let d = u[n + 1]
+            vm.regs[a + 1] = n + 2
+            return vm.units_value([c, d])
+        }
+        vm.regs[a + 1] = n + 1
+        return vm.one_unit(c)
+    }
+    let o = id_of(v)
+    let i = o.to_u64()
+    match vm.objs[i].kind {
+        .Array => {
+            if n >= vm.objs[i].list.len() { return HOLE }
+            vm.regs[a + 1] = n + 1
+            vm.element(o, n)
+        }
+        .Typed => {
+            if n >= vm.objs[i].len.to_u64() { return HOLE }
+            vm.regs[a + 1] = n + 1
+            vm.typed_get(o, n)
+        }
+        .Map | .Set => {
+            let (x, next) = vm.map_step(o, n, if vm.objs[i].kind == Kind.Map { 2 } else { 1 })
+            vm.regs[a + 1] = next
+            x
+        }
+        .Iter => vm.iter_step(o)?
+        .Gen => {
+            let x = vm.resume(o, UNDEF, false)?
+            if vm.signal == Signal.Yielded { x } else { HOLE }
+        }
+        _ => HOLE
+    }
+}
+
+/// One step through a Map or a Set from place `n`; `what`: 0 values, 1 keys, 2 pairs.
+pub fn Vm.map_step(mut vm: Vm, o: u32, n: u64, what: u32) -> (u64, u64) {
+    let m = vm.objs[o.to_u64()].x.to_u64()
+    let k = n
+    while k < vm.maps[m].keys.len() && vm.maps[m].keys[k] == HOLE { k += 1 }
+    if k >= vm.maps[m].keys.len() { return (HOLE, k) }
+    let key = vm.maps[m].keys[k]
+    let x = if what == 1 { key } else if what == 0 { vm.maps[m].vals[k] } else { vm.array([key, vm.maps[m].vals[k]]) }
+    (x, k + 1)
+}
+
+/// The next element of an iterator object; HOLE at the end.
+pub fn Vm.iter_step(mut vm: Vm, o: u32) -> u64 needs { Js } fails { Thrown } {
+    let i = o.to_u64()
+    let v = vm.objs[i].list[0]
+    let n = vm.objs[i].x.to_u64()
+    let what = vm.objs[i].y
+    let kind = vm.kind_of(v)
+    if kind == Kind.Map || kind == Kind.Set {
+        let (x, next) = vm.map_step(id_of(v), n, what)
+        vm.objs[i].x = next.to_u32()
+        return x
+    }
+    let len = if kind == Kind.Typed { vm.objs[id_of(v).to_u64()].len.to_u64() } else { vm.objs[id_of(v).to_u64()].list.len() }
+    if n >= len { return HOLE }
+    vm.objs[i].x = (n + 1).to_u32()
+    if what == 1 { return int(n) }
+    let x = vm.get_index(v, int(n))?
+    if what == 0 { x } else { vm.array([int(n), x]) }
+}
+
+/// Everything a value consists of, as a list.
+pub fn Vm.list_of(mut vm: Vm, v: u64) -> Vec<u64> needs { Js } fails { Thrown } {
+    let w = vm.walkable(v)?
+    let out: Vec<u64> = []
+    if vm.kind_of(w) == Kind.Array {
+        for x in vm.objs[id_of(w).to_u64()].list { out.push(if x == HOLE { UNDEF } else { x }) }
+        return out
+    }
+    let at = vm.top
+    vm.regs[at] = w
+    vm.regs[at + 1] = 0
+    vm.top = at + 2
+    vm.native_depth += 1
+    loop {
+        let x = vm.iter_next(at)?
+        if x == HOLE { break }
+        out.push(x)
+    }
+    vm.native_depth -= 1
+    vm.top = at
+    out
+}

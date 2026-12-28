@@ -1,0 +1,634 @@
+namespace krew.vm
+
+// What the built-in functions do.
+
+fn Vm.arg(vm: Vm, at: u64, n: u64, i: u64) -> u64 { if i < n { vm.regs[at + i] } else { UNDEF } }
+
+fn Vm.num_arg(mut vm: Vm, at: u64, n: u64, i: u64) -> f64 needs { Js } fails { Thrown } { vm.number_of(vm.arg(at, n, i))? }
+
+/// A place in a list given by a script: negative ones count from the end, missing ones are `none_is`.
+fn Vm.place(mut vm: Vm, at: u64, n: u64, i: u64, len: u64, none_is: u64) -> u64 needs { Js } fails { Thrown } {
+    let v = vm.arg(at, n, i)
+    if v == UNDEF { return none_is }
+    let x = vm.number_of(v)?
+    if x != x { return 0 }
+    let l = len.to_f64()
+    let y = if x < 0.0 { l + x.trunc() } else { x.trunc() }
+    if y <= 0.0 { 0 } else if y >= l { len } else { y.to_u64() }
+}
+
+/// Runs a built-in function. Arguments are in registers from `at`, there are `n` of them; `made` = called with `new`.
+fn Vm.native(mut vm: Vm, f: Fun, me: u64, at: u64, n: u64, made: bool) -> u64 needs { Js } fails { Thrown } {
+    match f {
+        .MathAbs | .MathAcos | .MathAsin | .MathAtan | .MathCbrt | .MathCeil | .MathCos | .MathCosh | .MathExp | .MathFloor | .MathFround | .MathLog | .MathLog10 | .MathLog1p | .MathLog2 | .MathRound | .MathSign | .MathSin | .MathSinh | .MathSqrt | .MathTan | .MathTanh | .MathTrunc | .MathClz32 | .MathExpm1 => {
+            let x = vm.num_arg(at, n, 0)?
+            num(math_one(f, x))
+        }
+        .MathAtan2 | .MathPow | .MathImul | .MathMax | .MathMin | .MathHypot | .MathRandom => num(vm.math_more(f, at, n)?)
+        .Settle { p, ok } => {
+            vm.settle(p, ok, vm.arg(at, n, 0))
+            UNDEF
+        }
+        .NewObject | .NewFunction | .NewArray | .NewString | .NewNumber | .NewBoolean | .NewMap | .NewSet | .NewWeakMap | .NewWeakSet | .NewPromise | .NewError | .NewArrayBuffer | .NewTyped { .. } => vm.native_new(f, at, n, made)?
+        .FreeParseInt | .FreeParseFloat | .FreeIsNaN | .FreeIsFinite | .FreeRegex | .FreeHas | .NumIsFinite | .NumIsInteger | .NumIsNaN | .NumIsSafeInteger | .NumParseFloat | .NumParseInt | .NumToFixed | .NumToString | .NumToLocaleString | .NumToPrecision | .NumValueOf | .BoolToString | .BoolValueOf => vm.native_number(f, me, at, n)?
+        .ObjAssign | .ObjKeys | .ObjValues | .ObjEntries | .ObjFromEntries | .ObjCreate | .ObjDefineProperty | .ObjDefineProperties | .ObjFreeze | .ObjGetPrototypeOf | .ObjSetPrototypeOf | .ObjGetOwnPropertyNames | .ObjIs | .AnyHasOwnProperty | .AnyToString | .AnyValueOf | .ErrToString => vm.native_object(f, me, at, n)?
+        .FnCall => {
+            let args: Vec<u64> = []
+            for i in 1..n { args.push(vm.regs[at + i]) }
+            vm.call_open(me, vm.arg(at, n, 0), args)?
+        }
+        .FnApply => {
+            let args: Vec<u64> = if is_nullish(vm.arg(at, n, 1)) { [] } else { vm.list_of(vm.arg(at, n, 1))? }
+            vm.call_open(me, vm.arg(at, n, 0), args)?
+        }
+        .FnBind => {
+            let b = vm.new_obj(Kind.Bound, vm.protos.function)
+            vm.objs[b.to_u64()].list = [me, vm.arg(at, n, 0)]
+            for i in 1..n { vm.objs[b.to_u64()].list.push(vm.regs[at + i]) }
+            obj_value(b)
+        }
+        .MapGet | .MapSet | .MapHas | .MapDelete | .MapClear | .MapForEach | .MapKeys | .MapValues | .MapEntries | .SetAdd | .SetHas | .SetDelete | .SetClear | .SetForEach | .SetKeys | .SetValues | .SetEntries | .WeakGet | .WeakSet | .WeakHas | .WeakDelete | .WeakAdd => vm.native_map(f, me, at, n)?
+        .PromResolve | .PromReject | .PromAll | .PromAllSettled | .PromRace | .PromAny | .PromThen | .PromCatch | .PromFinally => vm.native_promise(f, me, at, n)?
+        .GenNext | .GenReturn | .GenThrow | .IterNext => vm.native_step(f, me, vm.arg(at, n, 0))?
+        .JsonParse => vm.json_parse(vm.arg(at, n, 0))?
+        .JsonStringify => vm.json_text(vm.arg(at, n, 0), vm.arg(at, n, 1), vm.arg(at, n, 2))?
+        .RegexTest => {
+            let s = vm.to_str(vm.arg(at, n, 0))?
+            vm.regex_op(me, "test", [s])?
+        }
+        .RegexExec => {
+            let s = vm.to_str(vm.arg(at, n, 0))?
+            vm.regex_op(me, "exec", [s])?
+        }
+        .BufSlice => {
+            let b = vm.objs[id_of(me).to_u64()].x.to_u64()
+            let len = vm.bufs[b].bytes.len()
+            let from = vm.place(at, n, 0, len, 0)?
+            let to = vm.place(at, n, 1, len, len)?
+            let bytes: Vec<u8> = if to > from { vm.bufs[b].bytes[from..to].to_vec() } else { [] }
+            let o = vm.new_obj(Kind.Buffer, vm.protos.buffer)
+            vm.objs[o.to_u64()].x = vm.new_buf(move bytes)
+            obj_value(o)
+        }
+        .TypedSet | .TypedSubarray | .TypedSlice | .TypedFill => vm.native_typed(f, me, at, n)?
+        .TextFromCharCode | .TextFromCodePoint => {
+            let u: Vec<u16> = []
+            for i in 0..n { push_code_point(mut u, wrap_int(vm.num_arg(at, n, i)?).to_u32()) }
+            vm.units_value(move u)
+        }
+        .ListIsArray => boolean(vm.kind_of(vm.arg(at, n, 0)) == Kind.Array)
+        .ListFrom | .ListOf => vm.list_from(f, me, at, n)?
+        .TextSlice | .TextSubstring | .TextAt | .TextCharAt | .TextCharCodeAt | .TextCodePointAt | .TextIndexOf | .TextLastIndexOf | .TextIncludes | .TextStartsWith | .TextEndsWith | .TextSplit | .TextReplace | .TextReplaceAll | .TextMatch | .TextMatchAll | .TextSearch | .TextTrim | .TextTrimStart | .TextTrimEnd | .TextPadStart | .TextPadEnd | .TextRepeat | .TextToUpperCase | .TextToLowerCase | .TextConcat | .TextLocaleCompare | .TextNormalize | .TextToLocaleUpperCase | .TextToLocaleLowerCase | .TextToString | .TextValueOf => vm.native_text(f, me, at, n)?
+        .Geo { f: g } => vm.native_geo(g, at, n)?
+        .People { f: g } => vm.native_people(g, at, n)?
+        .Shade { f: g } => vm.native_shade(g, at, n)?
+        .Sound { f: g } => vm.native_sound(g, at, n)?
+        .Pack { f: g } => vm.native_pack(g, at, n)?
+        _ => vm.native_list(f, me, at, n)?
+    }
+}
+
+fn math_one(f: Fun, x: f64) -> f64 {
+    match f {
+        .MathAbs => x.abs()
+        .MathFloor => x.floor()
+        .MathSin => std.f64.sin(x)
+        .MathCos => std.f64.cos(x)
+        .MathSqrt => x.sqrt()
+        .MathRound => {
+            let r = (x + 0.5).floor()
+            // The largest number below 0.5 and big odd numbers must not be pushed over.
+            if x.trunc() == x { x } else if r - x > 0.5 { r - 1.0 } else if r == 0.0 && x < 0.0 { -0.0 } else { r }
+        }
+        .MathCeil => x.ceil()
+        .MathTrunc => x.trunc()
+        .MathSign => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x }
+        .MathExp => std.f64.exp(x)
+        .MathAtan => std.f64.atan(x)
+        .MathTan => std.f64.tan(x)
+        .MathAsin => std.f64.asin(x)
+        .MathAcos => std.f64.acos(x)
+        .MathCbrt => std.f64.cbrt(x)
+        .MathCosh => std.f64.cosh(x)
+        .MathSinh => std.f64.sinh(x)
+        .MathTanh => std.f64.tanh(x)
+        .MathFround => x.to_f32().to_f64()
+        .MathLog => std.f64.ln(x)
+        .MathLog10 => std.f64.log10(x)
+        .MathLog1p => std.f64.log1p(x)
+        .MathLog2 => std.f64.log2(x)
+        .MathExpm1 => std.f64.expm1(x)
+        .MathClz32 => wrap_int(x).to_u32().leading_zeros().to_f64()
+        _ => std.f64.NAN
+    }
+}
+
+/// `Math.random()`: xorshift, good enough for games and always the same after the same seed.
+@overflow(wrap)
+pub fn Vm.random(mut vm: Vm) -> f64 {
+    let x = vm.seed
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    vm.seed = x
+    ((x * 2_685_821_657_736_338_717) >> 11).to_f64() / 9_007_199_254_740_992.0
+}
+
+@overflow(wrap)
+fn Vm.math_more(mut vm: Vm, f: Fun, at: u64, n: u64) -> f64 needs { Js } fails { Thrown } {
+    match f {
+        .MathRandom => vm.random()
+        .MathMax => {
+            let r = std.f64.NEG_INFINITY
+            for i in 0..n {
+                let x = vm.number_of(vm.regs[at + i])?
+                if x > r || x != x { r = x }
+                if x != x { return x }
+            }
+            r
+        }
+        .MathMin => {
+            let r = std.f64.INFINITY
+            for i in 0..n {
+                let x = vm.number_of(vm.regs[at + i])?
+                if x < r || x != x { r = x }
+                if x != x { return x }
+            }
+            r
+        }
+        .MathAtan2 => std.f64.atan2(vm.num_arg(at, n, 0)?, vm.num_arg(at, n, 1)?)
+        .MathPow => std.f64.pow(vm.num_arg(at, n, 0)?, vm.num_arg(at, n, 1)?)
+        .MathImul => (wrap_int(vm.num_arg(at, n, 0)?) * wrap_int(vm.num_arg(at, n, 1)?)).to_f64()
+        _ => {
+            if n == 2 { return std.f64.hypot(vm.num_arg(at, n, 0)?, vm.num_arg(at, n, 1)?) }
+            let s: f64 = 0.0
+            for i in 0..n {
+                let x = vm.num_arg(at, n, i)?
+                s += x * x
+            }
+            s.sqrt()
+        }
+    }
+}
+
+// ---- constructors ----
+
+fn Vm.native_new(mut vm: Vm, f: Fun, at: u64, n: u64, made: bool) -> u64 needs { Js } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    match f {
+        .NewObject => if is_nullish(a) { obj_value(vm.plain()) } else { a }
+        .NewArray => {
+            let l: Vec<u64> = []
+            if n == 1 && is_num(a) {
+                let len = as_num(a)
+                if len < 0.0 || len > 100_000_000.0 || len != len.trunc() { fail vm.error("Zła długość listy: ${number_text(len)}") }
+                l = Vec.filled(len.to_u64(), HOLE)
+            } else { for i in 0..n { l.push(vm.regs[at + i]) } }
+            vm.array(move l)
+        }
+        .NewString => if n == 0 { vm.word_value("") } else { vm.to_str(a)? }
+        .NewNumber => if n == 0 { num(0.0) } else { num(vm.to_num(a)?) }
+        .NewBoolean => boolean(vm.truthy(a))
+        .NewMap | .NewSet | .NewWeakMap | .NewWeakSet => {
+            if !made { fail vm.error("Trzeba napisać `new`") }
+            let pairs = f == Fun.NewMap || f == Fun.NewWeakMap
+            let o = vm.new_map(if f == Fun.NewMap { Kind.Map } else if f == Fun.NewSet { Kind.Set } else { Kind.WeakMap })
+            if is_nullish(a) { return obj_value(o) }
+            vm.held.push(obj_value(o))
+            for x in vm.list_of(a)? {
+                if pairs {
+                    let k = vm.get_index(x, num(0.0))?
+                    let v = vm.get_index(x, num(1.0))?
+                    vm.map_put(o, k, v)
+                } else { vm.map_put(o, x, x) }
+            }
+            let _ = vm.held.try_pop()
+            obj_value(o)
+        }
+        .NewPromise => {
+            let p = vm.new_promise()
+            vm.held.push(obj_value(p))
+            let ok = vm.native_value(Fun.Settle { p, ok: true })
+            let bad = vm.native_value(Fun.Settle { p, ok: false })
+            // The functions keep the promise alive.
+            vm.objs[id_of(ok).to_u64()].list = [obj_value(p)]
+            vm.objs[id_of(bad).to_u64()].list = [obj_value(p)]
+            match try vm.call_open(a, UNDEF, [ok, bad]) {
+                .Ok(_) => {}
+                .Err(e) => vm.settle(p, false, e.v)
+            }
+            let _ = vm.held.try_pop()
+            obj_value(p)
+        }
+        .NewError => {
+            let text = if a == UNDEF { "" } else { vm.string_text(vm.to_str(a)?) }
+            vm.make_error(text)
+        }
+        .NewArrayBuffer => {
+            let len = vm.num_arg(at, n, 0)?.to_u64()
+            let o = vm.new_obj(Kind.Buffer, vm.protos.buffer)
+            vm.objs[o.to_u64()].x = vm.new_buf(Vec.filled(len, 0u8))
+            obj_value(o)
+        }
+        .NewTyped { kind } => vm.new_typed(kind, at, n)?
+        _ => fail vm.error("Tego nie można utworzyć")
+    }
+}
+
+// ---- numbers ----
+
+fn Vm.native_number(mut vm: Vm, f: Fun, me: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    match f {
+        .FreeIsNaN => {
+            let x = vm.to_num(a)?
+            boolean(x != x)
+        }
+        .FreeIsFinite => {
+            let x = vm.to_num(a)?
+            boolean(x == x && !x.is_infinite())
+        }
+        .NumIsNaN => boolean(is_num(a) && as_num(a) != as_num(a))
+        .NumIsFinite => boolean(is_num(a) && as_num(a) == as_num(a) && !as_num(a).is_infinite())
+        .NumIsInteger => boolean(is_num(a) && as_num(a).trunc() == as_num(a) && !as_num(a).is_infinite())
+        .NumIsSafeInteger => boolean(is_num(a) && as_num(a).trunc() == as_num(a) && as_num(a).abs() <= 9_007_199_254_740_991.0)
+        .FreeParseFloat | .NumParseFloat => {
+            if is_num(a) { return a }
+            let s = vm.to_str(a)?
+            let u = vm.st.units(id_of(s))
+            let (from, to) = trim_units(u)
+            num(decimal_prefix(u, from, to).0)
+        }
+        .FreeParseInt | .NumParseInt => {
+            let radix = vm.to_int(vm.arg(at, n, 1))?.to_u32()
+            let s = vm.to_str(a)?
+            let u = vm.st.units(id_of(s))
+            let (from, to) = trim_units(u)
+            let minus = from < to && u[from] == '-'
+            if from < to && (u[from] == '-' || u[from] == '+') { from += 1 }
+            if (radix == 0 || radix == 16) && to - from > 1 && u[from] == '0' && (u[from + 1] == 'x' || u[from + 1] == 'X') {
+                from += 2
+                radix = 16
+            }
+            let x = radix_number(u, from, to, if radix == 0 { 10 } else { radix }, false)
+            num(if minus { -x } else { x })
+        }
+        .FreeRegex => vm.make_regex(a, vm.arg(at, n, 1))?
+        .FreeHas => {
+            let k = vm.key_atom(vm.arg(at, n, 1))?
+            boolean(vm.has(a, k)?)
+        }
+        .NumToFixed => {
+            let x = vm.to_num(me)?
+            let d = vm.num_arg(at, n, 0)?
+            if x != x || x.abs() >= 1e21 { return vm.text(number_text(x)) }
+            vm.text(fixed_text(x, if d == d { d.to_u32() } else { 0 }))
+        }
+        .NumToString => {
+            let x = vm.to_num(me)?
+            if a == UNDEF || (is_num(a) && as_num(a) == 10.0) { return vm.to_str(num(x))? }
+            vm.text(radix_text(x, vm.to_num(a)?.to_u32()))
+        }
+        .NumToLocaleString => vm.host_text(me, "toLocaleString", vm.args_of(at, n))?
+        .NumToPrecision => vm.host_text(me, "toPrecision", vm.args_of(at, n))?
+        .BoolToString => vm.to_str(me)?
+        _ => me
+    }
+}
+
+fn Vm.args_of(vm: Vm, at: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(vm.regs[at + i]) }
+    out
+}
+
+/// `x.toFixed(d)`
+pub fn fixed_text(x: f64, d: u32) -> str {
+    let y = if x == 0.0 { 0.0 } else { x }
+    std.text.fmt_f64_fixed(y, d.to_u64())
+}
+
+fn digit_letter(d: f64) -> u8 {
+    let k = d.to_u8()
+    if k < 10 { '0' + k } else { 'a' + (k - 10) }
+}
+
+/// The number written with another base; fractions get up to 20 digits.
+fn radix_text(x: f64, radix: u32) -> str {
+    if x != x || x.is_infinite() || radix < 2 || radix > 36 { return number_text(x) }
+    let r = radix.to_f64()
+    let whole = x.abs().trunc()
+    let part = x.abs() - whole
+    let back: Vec<u8> = []
+    if whole == 0.0 { back.push('0') }
+    while whole > 0.0 {
+        back.push(digit_letter(whole - (whole / r).trunc() * r))
+        whole = (whole / r).trunc()
+    }
+    if x < 0.0 { back.push('-') }
+    back.reverse()
+    if part > 0.0 {
+        back.push('.')
+        let left: u32 = 20
+        // Digits end where the number has no more bits.
+        let small = x.abs() * 1.1e-16
+        while part > small && left > 0 {
+            part *= r
+            small *= r
+            back.push(digit_letter(part.trunc()))
+            part -= part.trunc()
+            left -= 1
+        }
+    }
+    (try std.bytes.to_str(back)).ok() ?? "0"
+}
+
+// ---- objects ----
+
+fn Vm.native_object(mut vm: Vm, f: Fun, me: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    let b = vm.arg(at, n, 1)
+    match f {
+        .ObjAssign => {
+            for i in 1..n { vm.copy_fields(a, vm.regs[at + i])? }
+            a
+        }
+        .ObjKeys | .ObjGetOwnPropertyNames => {
+            if is_nullish(a) { fail vm.error("Object.keys potrzebuje obiektu") }
+            let l: Vec<u64> = []
+            for k in vm.keys(a)? { l.push(vm.atom_value(k)) }
+            vm.array(move l)
+        }
+        .ObjValues | .ObjEntries => {
+            if is_nullish(a) { fail vm.error("Object.values potrzebuje obiektu") }
+            let l: Vec<u64> = []
+            vm.native_depth += 1
+            for k in vm.keys(a)? {
+                let x = vm.get(a, k)?
+                l.push(if f == Fun.ObjValues { x } else { vm.array([vm.atom_value(k), x]) })
+            }
+            vm.native_depth -= 1
+            vm.array(move l)
+        }
+        .ObjFromEntries => {
+            let o = vm.plain()
+            for x in vm.list_of(a)? {
+                let k = vm.get_index(x, num(0.0))?
+                let atom = vm.key_atom(k)?
+                let v = vm.get_index(x, num(1.0))?
+                vm.put_own(o, atom, v)
+            }
+            obj_value(o)
+        }
+        .ObjCreate => {
+            let o = vm.new_obj(Kind.Plain, if is_obj(a) { id_of(a) } else { 0 })
+            if b != UNDEF { vm.define_all(o, b)? }
+            obj_value(o)
+        }
+        .ObjDefineProperty => {
+            let k = vm.key_atom(b)?
+            vm.define(id_of(a), k, vm.arg(at, n, 2))?
+            a
+        }
+        .ObjDefineProperties => {
+            vm.define_all(id_of(a), b)?
+            a
+        }
+        .ObjFreeze => a
+        .ObjGetPrototypeOf => {
+            if !is_obj(a) { return NULL }
+            let p = vm.objs[id_of(a).to_u64()].proto
+            if p == 0 { NULL } else { obj_value(p) }
+        }
+        .ObjSetPrototypeOf => {
+            vm.objs[id_of(a).to_u64()].proto = if is_obj(b) { id_of(b) } else { 0 }
+            a
+        }
+        .ObjIs => boolean(a == b || (is_str(a) && vm.same(a, b)))
+        .AnyHasOwnProperty => {
+            let k = vm.key_atom(a)?
+            boolean(is_obj(me) && vm.has_own(id_of(me), k))
+        }
+        .AnyToString => vm.word_value(if vm.callable(me) { "function" } else { "[object Object]" })
+        .ErrToString => {
+            let name = vm.get(me, vm.names.name)?
+            let text = vm.get(me, vm.names.message)?
+            let x = vm.string_text(vm.to_str(name)?)
+            let y = vm.string_text(vm.to_str(text)?)
+            vm.text(if y == "" { x } else { "$x: $y" })
+        }
+        _ => me
+    }
+}
+
+fn Vm.define_all(mut vm: Vm, o: u32, all: u64) needs { Js } fails { Thrown } {
+    for k in vm.keys(all)? {
+        let d = vm.get(all, k)?
+        vm.define(o, k, d)?
+    }
+}
+
+/// `Object.defineProperty`
+fn Vm.define(mut vm: Vm, o: u32, atom: u32, d: u64) needs { Js } fails { Thrown } {
+    let shown = vm.truthy(vm.get(d, vm.names.enumerable)?)
+    let flags = if shown || vm.own(o, atom) != 0 { 0u32 } else { SLOT_HIDDEN }
+    let get = vm.get(d, vm.names.get)?
+    let set = vm.get(d, vm.names.set)?
+    if get == UNDEF && set == UNDEF {
+        let v = vm.get(d, vm.names.value)?
+        if v == UNDEF && vm.own(o, atom) != 0 && !vm.has(d, vm.names.value)? { return }
+        vm.put_flagged(o, atom, v, flags)
+        return
+    }
+    if get != UNDEF { vm.put_accessor(o, atom, get, false, flags) }
+    if set != UNDEF { vm.put_accessor(o, atom, set, true, flags) }
+}
+
+// ---- Map and Set ----
+
+@overflow(wrap)
+fn Vm.hash_value(vm: Vm, v: u64) -> u64 {
+    if is_str(v) {
+        let h: u32 = 2_166_136_261
+        for x in vm.st.units(id_of(v)) { h = (h ^ x.to_u32()) * 16_777_619 }
+        return h.to_u64()
+    }
+    let x = if v == 0x8000_0000_0000_0000 { 0 } else { v }
+    let h = x * 0x9E37_79B9_7F4A_7C15
+    h ^ (h >> 29)
+}
+
+fn Vm.same_key(vm: Vm, a: u64, b: u64) -> bool { a == b || (is_str(a) && is_str(b) && vm.same(a, b)) || (is_num(a) && is_num(b) && as_num(a) == as_num(b)) }
+
+/// Position of the key + 1, or 0.
+pub fn Vm.map_find(vm: Vm, o: u32, k: u64) -> u64 {
+    let m = vm.objs[o.to_u64()].x.to_u64()
+    let size = vm.maps[m].index.len()
+    if size == 0 { return 0 }
+    let i = vm.hash_value(k) & (size - 1)
+    loop {
+        let e = vm.maps[m].index[i].to_u64()
+        if e == 0 { return 0 }
+        if vm.same_key(vm.maps[m].keys[e - 1], k) { return e }
+        i = (i + 1) & (size - 1)
+    }
+}
+
+fn Vm.map_index(mut vm: Vm, m: u64) {
+    let size: u64 = 16
+    while size < vm.maps[m].keys.len() * 2 + 2 { size *= 2 }
+    let index: Vec<u32> = Vec.filled(size, 0u32)
+    for p in 0..vm.maps[m].keys.len() {
+        if vm.maps[m].keys[p] == HOLE { continue }
+        let i = vm.hash_value(vm.maps[m].keys[p]) & (size - 1)
+        while index[i] != 0 { i = (i + 1) & (size - 1) }
+        index[i] = (p + 1).to_u32()
+    }
+    vm.maps[m].index = move index
+}
+
+pub fn Vm.map_put(mut vm: Vm, o: u32, k: u64, v: u64) {
+    let m = vm.objs[o.to_u64()].x.to_u64()
+    let e = vm.map_find(o, k)
+    if e != 0 {
+        if vm.objs[o.to_u64()].kind != Kind.Set { vm.maps[m].vals[e - 1] = v }
+        return
+    }
+    vm.maps[m].keys.push(k)
+    vm.maps[m].vals.push(v)
+    vm.maps[m].live += 1
+    if vm.maps[m].keys.len() * 2 + 2 > vm.maps[m].index.len() {
+        // Many removed entries: put the rest closer together.
+        if vm.maps[m].live * 2 < vm.maps[m].keys.len() && vm.maps[m].keys.len() > 32 {
+            let keys: Vec<u64> = []
+            let vals: Vec<u64> = []
+            for p in 0..vm.maps[m].keys.len() {
+                if vm.maps[m].keys[p] != HOLE { keys.push(vm.maps[m].keys[p]); vals.push(vm.maps[m].vals[p]) }
+            }
+            vm.maps[m].keys = move keys
+            vm.maps[m].vals = move vals
+        }
+        vm.map_index(m)
+        return
+    }
+    let size = vm.maps[m].index.len()
+    let i = vm.hash_value(k) & (size - 1)
+    while vm.maps[m].index[i] != 0 { i = (i + 1) & (size - 1) }
+    vm.maps[m].index[i] = vm.maps[m].keys.len().to_u32()
+}
+
+fn Vm.map_delete(mut vm: Vm, o: u32, k: u64) -> bool {
+    let m = vm.objs[o.to_u64()].x.to_u64()
+    let e = vm.map_find(o, k)
+    if e == 0 { return false }
+    vm.maps[m].keys[e - 1] = HOLE
+    vm.maps[m].vals[e - 1] = UNDEF
+    vm.maps[m].live -= 1
+    if vm.maps[m].live == 0 {
+        vm.maps[m].keys.clear()
+        vm.maps[m].vals.clear()
+        vm.maps[m].index.clear()
+    }
+    true
+}
+
+fn Vm.native_map(mut vm: Vm, f: Fun, me: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    let kind = vm.kind_of(me)
+    if kind != Kind.Map && kind != Kind.Set && kind != Kind.WeakMap { fail vm.error("To nie jest Map ani Set") }
+    let o = id_of(me)
+    let m = vm.objs[o.to_u64()].x.to_u64()
+    let a = vm.arg(at, n, 0)
+    match f {
+        .MapGet | .WeakGet => {
+            let e = vm.map_find(o, a)
+            if e == 0 { UNDEF } else { vm.maps[m].vals[e - 1] }
+        }
+        .MapSet | .WeakSet => {
+            vm.map_put(o, a, vm.arg(at, n, 1))
+            me
+        }
+        .SetAdd | .WeakAdd => {
+            vm.map_put(o, a, a)
+            me
+        }
+        .MapHas | .SetHas | .WeakHas => boolean(vm.map_find(o, a) != 0)
+        .MapDelete | .SetDelete | .WeakDelete => boolean(vm.map_delete(o, a))
+        .MapClear | .SetClear => {
+            vm.maps[m] = MapData { keys: [], vals: [], index: [], used: true }
+            UNDEF
+        }
+        .MapForEach | .SetForEach => {
+            let i: u64 = 0
+            while i < vm.maps[m].keys.len() {
+                if vm.maps[m].keys[i] != HOLE { let _ = vm.call_open(a, vm.arg(at, n, 1), [vm.maps[m].vals[i], vm.maps[m].keys[i], me])? }
+                i += 1
+            }
+            UNDEF
+        }
+        .MapKeys | .SetKeys | .SetValues => vm.iterator(me, 1)
+        .MapValues => vm.iterator(me, 0)
+        _ => vm.iterator(me, 2)
+    }
+}
+
+pub fn Vm.iterator(mut vm: Vm, over: u64, what: u32) -> u64 {
+    let i = vm.new_obj(Kind.Iter, vm.protos.iterator)
+    vm.objs[i.to_u64()].list = [over]
+    vm.objs[i.to_u64()].y = what
+    obj_value(i)
+}
+
+fn Vm.step_result(mut vm: Vm, v: u64, done: bool) -> u64 {
+    let o = vm.plain()
+    vm.put_own(o, vm.names.value, v)
+    vm.put_own(o, vm.names.done, boolean(done))
+    obj_value(o)
+}
+
+fn Vm.native_step(mut vm: Vm, f: Fun, me: u64, a: u64) -> u64 needs { Js } fails { Thrown } {
+    if f == Fun.IterNext {
+        let x = vm.iter_step(id_of(me))?
+        return vm.step_result(if x == HOLE { UNDEF } else { x }, x == HOLE)
+    }
+    if vm.kind_of(me) != Kind.Gen { fail vm.error("To nie jest generator") }
+    let g = vm.objs[id_of(me).to_u64()].x.to_u64()
+    if f == Fun.GenReturn {
+        vm.gens[g].state = GenState.Done
+        vm.gens[g].regs = []
+        return vm.step_result(a, true)
+    }
+    let v = vm.resume(id_of(me), a, f == Fun.GenThrow)?
+    vm.step_result(v, vm.signal != Signal.Yielded)
+}
+
+fn Vm.native_promise(mut vm: Vm, f: Fun, me: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    match f {
+        .PromThen => return vm.then(me, a, vm.arg(at, n, 1))
+        .PromCatch => return vm.then(me, UNDEF, a)
+        .PromFinally => {
+            let child = vm.new_promise()
+            vm.when_settled(me, Then.Always { f: a, child })
+            return obj_value(child)
+        }
+        .PromResolve => {
+            if vm.kind_of(a) == Kind.Promise { return a }
+            let p = vm.new_promise()
+            vm.settle(p, true, a)
+            return obj_value(p)
+        }
+        .PromReject => {
+            let p = vm.new_promise()
+            vm.settle(p, false, a)
+            return obj_value(p)
+        }
+        _ => {}
+    }
+    let items = vm.list_of(a)?
+    if f == Fun.PromRace {
+        let p = vm.new_promise()
+        for x in items { vm.when_settled(x, Then.Pass { child: p }) }
+        return obj_value(p)
+    }
+    vm.all_of(if f == Fun.PromAll { 0 } else if f == Fun.PromAllSettled { 1 } else { 2 }, items)
+}

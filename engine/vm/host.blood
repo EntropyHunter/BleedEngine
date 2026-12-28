@@ -1,0 +1,433 @@
+namespace krew.vm
+
+// The way to the browser. Values travel as lists of 64-bit words; `web/host.js` reads and writes the same ones:
+//   a number, null, none, true, false – as in the machine
+//   0xFFFA | atom                     – a text the browser already knows (sent once by `atom`)
+//   0xFFFD | length                   – a text; to the browser the next word is its address, from it the letters follow
+//   0xFFFB | number                   – a thing of the browser; +1 in the upper half: it can be called
+//   0xFFFC | object                   – a function of a script
+//   0xFFFE | kind                     – a typed array: address and length; from the browser: see `take_typed`
+//   0xFFF9 | 16 list, 17 object, 18 error, 19 promise of the browser – the next word is the length
+//   0xFFF9 | 20                       – what a regular expression found: the place, then the list
+
+/// What the browser is asked for.
+pub extern service Js {
+    /// Does operation `op` on things `a` and `b` with the values in `words`. Returns the number of words of the answer
+    /// written to `inbox`, -1 when it failed (the error is in `inbox`), or -2 - n when `inbox` needs n words.
+    fn op(op: u32, a: u32, b: u32, words: [u64], mut inbox: [u64]) -> i32 = "js_op"
+    fn atom(id: u32, units: [u16]) = "js_atom"
+    fn release(thing: u32) = "js_release"
+    fn address(bytes: [u8]) -> u32 = "js_address"
+    fn address_of_words(words: [u64]) -> u32 = "js_address_of_words"
+    /// The value a call from the page gives back.
+    fn answer(words: [u64]) = "js_answer"
+    fn address_of_text(units: [u16]) -> u32 = "js_address_of_text"
+}
+
+const OP_GLOBAL: u32 = 0
+const OP_GET: u32 = 1
+const OP_SET: u32 = 2
+const OP_CALL: u32 = 3
+const OP_CALL_VALUE: u32 = 4
+const OP_NEW: u32 = 5
+const OP_HAS: u32 = 6
+const OP_DELETE: u32 = 7
+const OP_KEYS: u32 = 8
+const OP_ITEM: u32 = 9
+const OP_PRIMITIVE: u32 = 10
+const OP_IS: u32 = 11
+const OP_LIST: u32 = 12
+const OP_TEXT: u32 = 14
+const OP_REGEX: u32 = 15
+const OP_MATCHES: u32 = 16
+const OP_TAKE: u32 = 17
+const OP_REPORT: u32 = 18
+const OP_BYTES: u32 = 19
+const OP_COPY_BACK: u32 = 20
+const OP_WATCH: u32 = 13
+
+const W_ATOM: u64 = 0xFFFA_0000_0000_0000
+const W_THING: u64 = 0xFFFB_0000_0000_0000
+const W_FUNC: u64 = 0xFFFC_0000_0000_0000
+const W_TEXT: u64 = 0xFFFD_0000_0000_0000
+const W_TYPED: u64 = 0xFFFE_0000_0000_0000
+const W_LIST: u64 = 0xFFF9_0000_0000_0010
+const W_OBJECT: u64 = 0xFFF9_0000_0000_0011
+const W_ERROR: u64 = 0xFFF9_0000_0000_0012
+const W_PROMISE: u64 = 0xFFF9_0000_0000_0013
+const W_MATCH: u64 = 0xFFF9_0000_0000_0014
+
+// ---- to the browser ----
+
+/// Makes sure the browser knows the text of the atom.
+fn Vm.send_atom(mut vm: Vm, a: u32) needs { Js } {
+    let i = a.to_u64()
+    while vm.sent.len() <= i { vm.sent.push(0) }
+    if vm.sent[i] == 1 { return }
+    vm.sent[i] = 1
+    Js.atom(a, vm.st.atom_units(a))
+}
+
+fn Vm.address_of(mut vm: Vm, buf: u32) -> u32 needs { Js } {
+    let i = buf.to_u64()
+    if vm.bufs[i].address == 0 && vm.bufs[i].bytes.len() != 0 { vm.bufs[i].address = Js.address(vm.bufs[i].bytes) }
+    vm.bufs[i].address
+}
+
+/// Adds a value to the words for the browser.
+pub fn Vm.put_word_out(mut vm: Vm, v: u64, depth: u32) needs { Js } {
+    if is_num(v) || (!is_str(v) && !is_obj(v)) {
+        vm.out.push(if v == HOLE { UNDEF } else { v })
+        return
+    }
+    if is_str(v) {
+        let s = id_of(v)
+        let a = vm.st.list[s.to_u64()].atom
+        if a != 0 {
+            vm.send_atom(a)
+            vm.out.push(W_ATOM | a.to_u64())
+            return
+        }
+        let units = vm.st.units(s)
+        vm.out.push(W_TEXT | units.len())
+        let raw = Js.address_of_text(units)
+        vm.out.push(raw.to_u64())
+        return
+    }
+    let o = id_of(v)
+    let i = o.to_u64()
+    match vm.objs[i].kind {
+        .Host | .Regex => vm.out.push(W_THING | vm.objs[i].x.to_u64())
+        .Func | .Native | .Bound | .HostMethod => {
+            vm.objs[i].pinned = 1
+            vm.out.push(W_FUNC | o.to_u64())
+        }
+        .Typed => {
+            let at = vm.address_of(vm.objs[i].x)
+            vm.out.push(W_TYPED | vm.objs[i].y.to_u64())
+            vm.out.push((at + vm.objs[i].off).to_u64() | (vm.objs[i].len.to_u64() << 32))
+        }
+        .Buffer => {
+            let at = vm.address_of(vm.objs[i].x)
+            vm.out.push(W_TYPED | 9)
+            vm.out.push(at.to_u64() | (vm.bufs[vm.objs[i].x.to_u64()].bytes.len() << 32))
+        }
+        .Array => {
+            let n = vm.objs[i].list.len()
+            vm.out.push(W_LIST)
+            vm.out.push(n)
+            for k in 0..n { if depth < 8 { vm.put_word_out(vm.objs[i].list[k], depth + 1) } else { vm.out.push(UNDEF) } }
+        }
+        .Plain | .Error => {
+            let fields = vm.shapes.fields(vm.objs[i].shape)
+            vm.out.push(W_OBJECT)
+            let count = vm.out.len()
+            vm.out.push(0)
+            let n: u64 = 0
+            let slot: u64 = 0
+            for f in fields {
+                let shown = f.0 != 0 && ((f.1 & SLOT_HIDDEN) == 0 || vm.objs[i].kind == Kind.Error)
+                if shown && depth < 8 {
+                    vm.send_atom(f.0)
+                    vm.out.push(W_ATOM | f.0.to_u64())
+                    let x = if (f.1 & SLOT_ACCESSOR) == 0 { vm.objs[i].slots[slot] } else { (try vm.get(v, f.0)).ok() ?? UNDEF }
+                    vm.put_word_out(x, depth + 1)
+                    n += 1
+                }
+                slot += 1
+            }
+            vm.out[count] = n
+        }
+        _ => vm.out.push(UNDEF)
+    }
+}
+
+/// Sends arrays that the browser gave and a script changed back to it, when they or their owner take part.
+fn Vm.send_changes(mut vm: Vm, a: u32) needs { Js } {
+    if vm.mirrors.len() == 0 { return }
+    for m in vm.mirrors.clone() {
+        let own = vm.bufs[m.to_u64()].owner
+        let it = vm.bufs[m.to_u64()].mirror
+        let hit = own == a || it == a
+        for w in vm.out { if (w & TAG_MASK) == W_THING && (id_of(w) == own || id_of(w) == it) { hit = true } }
+        if hit { vm.copy_back(m) }
+    }
+}
+
+fn Vm.copy_back(mut vm: Vm, buf: u32) needs { Js } {
+    let i = buf.to_u64()
+    let at = vm.address_of(buf)
+    let words: Vec<u64> = [W_TYPED | 9, at.to_u64() | (vm.bufs[i].bytes.len() << 32)]
+    let _ = Js.op(OP_COPY_BACK, vm.bufs[i].mirror, 0, words, mut vm.inbox)
+}
+
+/// Asks the browser and reads the answer.
+fn Vm.ask(mut vm: Vm, op: u32, a: u32, b: u32) -> u64 needs { Js } fails { Thrown } {
+    if op != OP_GET { vm.send_changes(a) }
+    let n = Js.op(op, a, b, vm.out, mut vm.inbox)
+    if n < -1 {
+        vm.inbox = Vec.filled((-2 - n).to_u64() + 1024, 0u64)
+        n = Js.op(OP_TAKE, 0, 0, vm.out, mut vm.inbox)
+    }
+    vm.out.clear()
+    if n == 0 { return UNDEF }
+    let at: u64 = 0
+    let v = vm.take_word(mut at)
+    if n == -1 { fail Thrown { v } }
+    v
+}
+
+// ---- from the browser ----
+
+/// A thing of the browser as an object of scripts; the same thing is always the same object.
+fn Vm.thing(mut vm: Vm, h: u32, callable: bool) -> u64 {
+    let i = h.to_u64()
+    while vm.hosts.len() <= i { vm.hosts.push(0) }
+    if vm.hosts[i] != 0 { return obj_value(vm.hosts[i]) }
+    let o = vm.new_obj(Kind.Host, vm.protos.host)
+    vm.objs[o.to_u64()].x = h
+    vm.objs[o.to_u64()].y = if callable { 1 } else { 0 }
+    vm.hosts[i] = o
+    obj_value(o)
+}
+
+fn Vm.take_units(vm: Vm, mut at: u64, n: u64) -> Vec<u16> {
+    let u: Vec<u16> = Vec.with_capacity(n)
+    for k in 0..n { u.push(((vm.inbox[at + k / 4] >> ((k & 3) * 16)) & 0xFFFF).to_u16()) }
+    at += (n + 3) / 4
+    u
+}
+
+/// Reads one value from `inbox`.
+pub fn Vm.take_word(mut vm: Vm, mut at: u64) -> u64 needs { Js } {
+    let w = vm.inbox[at]
+    at += 1
+    if w < W_LIST { return w }
+    let low = id_of(w)
+    if w == W_LIST {
+        let n = vm.inbox[at]
+        at += 1
+        let l: Vec<u64> = Vec.with_capacity(n)
+        for _ in 0..n { l.push(vm.take_word(mut at)) }
+        return vm.array(move l)
+    }
+    if w == W_OBJECT {
+        let n = vm.inbox[at]
+        at += 1
+        let o = vm.plain()
+        for _ in 0..n {
+            let k = vm.take_word(mut at)
+            let atom = vm.st.atom_of(id_of(k))
+            let v = vm.take_word(mut at)
+            vm.put_own(o, atom, v)
+        }
+        return obj_value(o)
+    }
+    if w == W_MATCH {
+        let place = int(vm.inbox[at])
+        at += 1
+        let l = vm.take_word(mut at)
+        vm.put_own(id_of(l), vm.names.index, place)
+        return l
+    }
+    if w == W_ERROR {
+        let name = vm.take_word(mut at)
+        let text = vm.take_word(mut at)
+        let e = vm.make_error(vm.string_text(text))
+        vm.put_flagged(id_of(e), vm.names.name, name, SLOT_HIDDEN)
+        return e
+    }
+    if w == W_PROMISE {
+        let p = vm.new_promise()
+        vm.objs[p.to_u64()].pinned = 1
+        // The browser gets the number of our promise in the answer to this very word.
+        let _ = Js.op(OP_WATCH, vm.inbox[at].to_u32(), p, [], mut vm.inbox)
+        at += 1
+        return obj_value(p)
+    }
+    if w < W_ATOM { return w }
+    match w & TAG_MASK {
+        W_ATOM => vm.atom_value(low)
+        W_THING => vm.thing(low, (w & 0x1_0000_0000) != 0)
+        W_FUNC => obj_value(low)
+        W_TEXT => {
+            let u = vm.take_units(mut at, low.to_u64())
+            if u.len() <= 24 {
+                let a = vm.st.intern(u)
+                return vm.atom_value(a)
+            }
+            vm.units_value(move u)
+        }
+        _ => vm.take_typed(mut at, low)
+    }
+}
+
+/// A typed array: its number in the browser, its owner there and the length in bytes, then the bytes. Kind 9 is an
+/// ArrayBuffer. A length of 2^32 - 1 means that we already have it.
+fn Vm.take_typed(mut vm: Vm, mut at: u64, kind: u32) -> u64 {
+    let h = vm.inbox[at].to_u32()
+    let owner = vm.inbox[at + 1].to_u32()
+    let len = vm.inbox[at + 2]
+    at += 3
+    if len == 0xFFFF_FFFF && vm.hosts.len() > h.to_u64() && vm.hosts[h.to_u64()] != 0 { return obj_value(vm.hosts[h.to_u64()]) }
+    let b: Vec<u8> = Vec.with_capacity(len)
+    for k in 0..len { b.push(((vm.inbox[at + k / 8] >> ((k & 7) * 8)) & 255).to_u8()) }
+    at += (len + 7) / 8
+    let buf = vm.new_buf(move b)
+    if kind == 9 {
+        let o = vm.new_obj(Kind.Buffer, vm.protos.buffer)
+        vm.objs[o.to_u64()].x = buf
+        return obj_value(o)
+    }
+    let v = vm.typed_over(kind, buf, 0, len / element_size(kind))
+    if h != 0 {
+        vm.bufs[buf.to_u64()].mirror = h
+        vm.bufs[buf.to_u64()].owner = owner
+        vm.mirrors.push(buf)
+        while vm.hosts.len() <= h.to_u64() { vm.hosts.push(0) }
+        vm.hosts[h.to_u64()] = id_of(v)
+    }
+    v
+}
+
+// ---- what scripts do with things of the browser ----
+
+fn Vm.global_from_browser(mut vm: Vm, g: u64, must: bool) -> u64 needs { Js } fails { Thrown } {
+    let atom = vm.global_names[g]
+    vm.send_atom(atom)
+    let v = vm.ask(OP_GLOBAL, atom, 0)?
+    if v == HOLE {
+        if must { fail vm.error("Nie ma czegoś takiego: `${vm.atom_text(atom)}`") }
+        return UNDEF
+    }
+    // Things stay the same; numbers like the width of the window change.
+    if vm.kind_of(v) == Kind.Host { vm.globals[g] = v }
+    v
+}
+
+fn Vm.host_get(mut vm: Vm, o: u32, atom: u32) -> u64 needs { Js } fails { Thrown } {
+    vm.send_atom(atom)
+    let v = vm.ask(OP_GET, vm.objs[o.to_u64()].x, atom)?
+    // Constants of WebGL never change, so they are remembered here.
+    if is_num(v) && vm.is_constant_name(atom) { vm.put_own(o, atom, v) }
+    v
+}
+
+fn Vm.is_constant_name(vm: Vm, atom: u32) -> bool {
+    let u = vm.st.atom_units(atom)
+    if u.len() < 3 { return false }
+    for c in u { if !((c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9')) { return false } }
+    true
+}
+
+fn Vm.host_set(mut vm: Vm, o: u32, atom: u32, v: u64) needs { Js } fails { Thrown } {
+    // Objects of scripts stay on this side, so they are still the same when read again.
+    let k = vm.kind_of(v)
+    if is_obj(v) && k != Kind.Host && k != Kind.Regex && k != Kind.Typed && !vm.callable(v) {
+        vm.objs[o.to_u64()].pinned = 1
+        return vm.put_own(o, atom, v)
+    }
+    vm.send_atom(atom)
+    vm.put_word_out(v, 0)
+    let _ = vm.ask(OP_SET, vm.objs[o.to_u64()].x, atom)?
+}
+
+fn Vm.host_item(mut vm: Vm, o: u32, n: u32) -> u64 needs { Js } fails { Thrown } { vm.ask(OP_ITEM, vm.objs[o.to_u64()].x, n)? }
+
+fn Vm.host_has(mut vm: Vm, o: u32, atom: u32) -> bool needs { Js } fails { Thrown } {
+    vm.send_atom(atom)
+    vm.ask(OP_HAS, vm.objs[o.to_u64()].x, atom)? == TRUE
+}
+
+fn Vm.host_delete(mut vm: Vm, o: u32, atom: u32) needs { Js } fails { Thrown } {
+    vm.send_atom(atom)
+    let _ = vm.ask(OP_DELETE, vm.objs[o.to_u64()].x, atom)?
+}
+
+fn Vm.host_keys(mut vm: Vm, o: u32) -> Vec<u32> needs { Js } fails { Thrown } {
+    let l = vm.ask(OP_KEYS, vm.objs[o.to_u64()].x, 0)?
+    let out: Vec<u32> = []
+    for k in vm.objs[id_of(l).to_u64()].list.clone() { out.push(vm.st.atom_of(id_of(k))) }
+    for f in vm.shapes.fields(vm.objs[o.to_u64()].shape) { if f.0 != 0 && !out.contains(f.0) && !vm.is_constant_name(f.0) { out.push(f.0) } }
+    out
+}
+
+fn Vm.host_primitive(mut vm: Vm, o: u32, number: bool) -> u64 needs { Js } fails { Thrown } { vm.ask(OP_PRIMITIVE, vm.objs[o.to_u64()].x, if number { 1 } else { 0 })? }
+
+fn Vm.host_is(mut vm: Vm, v: u64, class: u32) -> bool needs { Js } fails { Thrown } {
+    let k = vm.kind_of(v)
+    if k != Kind.Host && k != Kind.Regex { return false }
+    vm.put_word_out(v, 0)
+    vm.ask(OP_IS, vm.objs[class.to_u64()].x, 0)? == TRUE
+}
+
+fn Vm.host_list(mut vm: Vm, o: u32) -> u64 needs { Js } fails { Thrown } { vm.ask(OP_LIST, vm.objs[o.to_u64()].x, 0)? }
+
+/// The bytes of an ArrayBuffer kept by the browser.
+fn Vm.host_bytes(mut vm: Vm, o: u32) -> u64 needs { Js } fails { Thrown } { vm.ask(OP_BYTES, vm.objs[o.to_u64()].x, 0)? }
+
+/// Stands for the method with this name of any thing of the browser.
+fn Vm.host_method_name(mut vm: Vm, atom: u32) -> u64 {
+    if vm.host_methods.get_cloned(atom) is .Some(o) { return obj_value(o) }
+    let o = vm.new_obj(Kind.HostMethod, vm.protos.function)
+    vm.objs[o.to_u64()].x = atom
+    vm.objs[o.to_u64()].pinned = 1
+    vm.host_methods.insert(atom, o)
+    obj_value(o)
+}
+
+fn Vm.host_method(mut vm: Vm, me: u64, atom: u32, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    vm.send_atom(atom)
+    for i in 0..n { vm.put_word_out(vm.regs[at + i], 0) }
+    vm.ask(OP_CALL, vm.objs[id_of(me).to_u64()].x, atom)?
+}
+
+fn Vm.host_call(mut vm: Vm, f: u32, me: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    vm.put_word_out(me, 0)
+    for i in 0..n { vm.put_word_out(vm.regs[at + i], 0) }
+    vm.ask(OP_CALL_VALUE, vm.objs[f.to_u64()].x, 0)?
+}
+
+fn Vm.host_new(mut vm: Vm, f: u32, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    for i in 0..n { vm.put_word_out(vm.regs[at + i], 0) }
+    vm.ask(OP_NEW, vm.objs[f.to_u64()].x, 0)?
+}
+
+/// A method of a text or a number that the browser knows better.
+fn Vm.host_text(mut vm: Vm, v: u64, name: str, args: [u64]) -> u64 needs { Js } fails { Thrown } {
+    let a = vm.st.word(name)
+    vm.send_atom(a)
+    vm.put_word_out(v, 0)
+    for x in args { vm.put_word_out(x, 0) }
+    vm.ask(OP_TEXT, 0, a)?
+}
+
+fn Vm.make_regex(mut vm: Vm, source: u64, flags: u64) -> u64 needs { Js } fails { Thrown } {
+    vm.put_word_out(source, 0)
+    vm.put_word_out(flags, 0)
+    let r = vm.ask(OP_REGEX, 0, 0)?
+    vm.objs[id_of(r).to_u64()].kind = Kind.Regex
+    vm.objs[id_of(r).to_u64()].proto = vm.protos.regex
+    r
+}
+
+fn Vm.regex_op(mut vm: Vm, r: u64, name: str, args: [u64]) -> u64 needs { Js } fails { Thrown } {
+    let a = vm.st.word(name)
+    vm.send_atom(a)
+    for x in args { vm.put_word_out(x, 0) }
+    vm.ask(OP_CALL, vm.objs[id_of(r).to_u64()].x, a)?
+}
+
+/// Every match of a regular expression in a text (only the first without the `g` flag).
+fn Vm.regex_matches(mut vm: Vm, r: u64, s: u64) -> u64 needs { Js } fails { Thrown } {
+    vm.put_word_out(s, 0)
+    vm.ask(OP_MATCHES, vm.objs[id_of(r).to_u64()].x, 0)?
+}
+
+/// Tells the browser about an error nobody caught.
+pub fn Vm.report(mut vm: Vm, v: u64) needs { Js } {
+    let k = vm.names.stack
+    let text = if vm.kind_of(v) == Kind.Error { vm.peek(id_of(v), k) } else { v }
+    vm.put_word_out(text, 0)
+    let _ = try vm.ask(OP_REPORT, 0, 0)
+}

@@ -1,0 +1,1239 @@
+namespace krew.vm
+
+/// A loop or a labelled block that `break` and `continue` can mean.
+struct Loop { label: u32, is_loop: bool, breaks: Vec<u64>, continues: Vec<u64>, tries: u64 }
+
+/// A `try` around the code that is being made. `last` is the `finally` block or 0.
+@derive(Copy)
+struct TryBlock { last: u32, open: bool }
+
+/// Code of one function while it is being made.
+struct Work {
+    func: u32
+    code: Vec<u64>
+    pos: Vec<u32>
+    consts: Vec<u64>
+    known: Map<u64, u32>
+    fields: Vec<u32>
+    /// First register nobody uses, and the most that were ever used.
+    next: u32 = 0
+    most: u32 = 0
+    /// Variables of functions outside that are used here.
+    captures: Vec<u32>
+    loops: Vec<Loop>
+    tries: Vec<TryBlock>
+    /// Jumps out of `a?.b` when `a` is empty.
+    chains: Vec<Vec<u64>>
+    /// Label that belongs to the next loop.
+    label: u32 = 0
+    at: u32 = 0
+}
+
+pub struct Compiler { ast: Ast, works: Vec<Work>, file: u32 }
+
+const NO_REG: u32 = 65535
+
+/// Reads a script, turns it into code and returns the number of the function that runs it.
+pub fn Vm.compile(mut vm: Vm, name: str, source: [u8]) -> u32 fails { SyntaxError } {
+    let ast = parse_file(source, mut vm.st, "czekaj")?
+    vm.scripts.push(Script { name: name.clone(), source: source.to_vec() })
+    let c = Compiler { ast: move ast, works: [], file: (vm.scripts.len() - 1).to_u32() }
+    c.function(mut vm, 0)?
+}
+
+fn new_work(func: u32) -> Work {
+    Work { func, code: [], pos: [], consts: [], known: Map.new(), fields: [], captures: [], loops: [], tries: [], chains: [] }
+}
+
+fn Compiler.w(c: Compiler) -> u64 { c.works.len() - 1 }
+
+fn Compiler.emit(mut c: Compiler, i: u64) {
+    let k = c.works.len() - 1
+    c.works[k].code.push(i)
+    let at = c.works[k].at
+    c.works[k].pos.push(at)
+}
+
+fn Compiler.op(mut c: Compiler, op: u64, a: u32, b: u32, x: u32) { c.emit(pack(op, a, b, x)) }
+
+fn Compiler.here(c: Compiler) -> u64 { c.works[c.works.len() - 1].code.len() }
+
+/// A register for a while. All of them are given back together, by `give_back`.
+fn Compiler.reg(mut c: Compiler) -> u32 {
+    let k = c.works.len() - 1
+    let r = c.works[k].next
+    c.works[k].next = r + 1
+    if r + 1 > c.works[k].most { c.works[k].most = r + 1 }
+    r
+}
+
+fn Compiler.mark(c: Compiler) -> u32 { c.works[c.works.len() - 1].next }
+fn Compiler.give_back(mut c: Compiler, m: u32) {
+    let k = c.works.len() - 1
+    c.works[k].next = m
+}
+
+fn Compiler.constant(mut c: Compiler, v: u64) -> u32 {
+    let k = c.works.len() - 1
+    if c.works[k].known.get_cloned(v) is .Some(i) { return i }
+    let i = c.works[k].consts.len().to_u32()
+    c.works[k].consts.push(v)
+    c.works[k].known.insert(v, i)
+    i
+}
+
+fn Compiler.field(mut c: Compiler, atom: u32) -> u32 {
+    let k = c.works.len() - 1
+    c.works[k].fields.push(atom)
+    (c.works[k].fields.len() - 1).to_u32()
+}
+
+// ---- jumps ----
+
+/// A jump whose goal is not known yet.
+fn Compiler.jump(mut c: Compiler, op: u64, a: u32) -> u64 {
+    c.emit(pack_wide(op, a, 0))
+    c.here() - 1
+}
+
+fn is_far(op: u64) -> bool { (op >= I_IF_LT && op <= I_IF_NE_K) || op == I_NEXT || op == I_COUNT }
+
+@overflow(wrap)
+fn Compiler.aim(mut c: Compiler, at: u64, goal: u64) {
+    let k = c.works.len() - 1
+    let d = (goal - at - 1).to_u32()
+    let i = c.works[k].code[at]
+    c.works[k].code[at] = if is_far(i & 255) {
+        (i & 0xFF_FFFF_FFFF) | ((d & 0xFF_FFFF).to_u64() << 40)
+    } else {
+        (i & 0xFF_FFFF) | (d.to_u64() << 24)
+    }
+}
+
+fn Compiler.aim_here(mut c: Compiler, at: u64) {
+    let goal = c.here()
+    c.aim(at, goal)
+}
+
+fn Compiler.aim_all(mut c: Compiler, list: Vec<u64>, goal: u64) { for j in list { c.aim(j, goal) } }
+
+fn Compiler.jump_back(mut c: Compiler, goal: u64) {
+    let j = c.jump(I_JUMP, 0)
+    c.aim(j, goal)
+}
+
+// ---- variables ----
+
+/// Number of the captured variable `v` in the function on level `level`; asks the functions outside when needed.
+fn Compiler.capture(mut c: Compiler, level: u64, v: u32) -> u32 {
+    for i in 0..c.works[level].captures.len() { if c.works[level].captures[i] == v { return i.to_u32() } }
+    c.works[level].captures.push(v)
+    if level > 0 && c.works[level - 1].func != c.ast.vars[v.to_u64()].func { let _ = c.capture(level - 1, v) }
+    (c.works[level].captures.len() - 1).to_u32()
+}
+
+/// Opens a scope: gives its variables registers and makes its functions. Returns what `give_back` needs.
+fn Compiler.enter(mut c: Compiler, mut vm: Vm, scope: u32) -> u32 fails { SyntaxError } {
+    let m = c.mark()
+    if scope != 0 {
+        let vars = c.ast.scopes[scope.to_u64()].vars.clone()
+        for v in vars {
+            let r = c.reg()
+            c.ast.vars[v.to_u64()].reg = r
+            if c.ast.vars[v.to_u64()].captured { c.op(I_CELL, r, 0, 0) }
+        }
+    }
+    let funcs = c.ast.scopes[scope.to_u64()].funcs.clone()
+    for f in funcs { c.declare_function(mut vm, f)? }
+    m
+}
+
+fn Compiler.declare_function(mut c: Compiler, mut vm: Vm, node: u32) fails { SyntaxError } {
+    let f = c.ast.at(node)
+    let m = c.mark()
+    let t = c.reg()
+    c.closure(mut vm, f.a, t)?
+    c.write(mut vm, c.ast.at(f.b), t)
+    c.give_back(m)
+}
+
+fn Compiler.is_local(c: Compiler, n: Node) -> bool {
+    n.k == Nk.Ident && n.b != 0 && c.ast.vars[(n.b - 1).to_u64()].func == c.works[c.works.len() - 1].func
+}
+
+/// The register of a variable that needs no reading, or NO_REG.
+fn Compiler.plain_reg(c: Compiler, n: Node) -> u32 {
+    if !c.is_local(n) { return NO_REG }
+    let v = c.ast.vars[(n.b - 1).to_u64()]
+    if v.captured { NO_REG } else { v.reg }
+}
+
+fn Compiler.read(mut c: Compiler, mut vm: Vm, n: Node, dst: u32) {
+    if n.b == 0 {
+        c.emit(pack_wide(I_GLOBAL, dst, vm.global_of(n.a)))
+        return
+    }
+    let v = c.ast.vars[(n.b - 1).to_u64()]
+    if c.is_local(n) {
+        if v.captured { c.op(I_OPEN, dst, v.reg, 0) } else if v.reg != dst { c.op(I_MOVE, dst, v.reg, 0) }
+        return
+    }
+    let i = c.capture(c.w(), n.b - 1)
+    c.op(I_CAPTURED, dst, i, 0)
+}
+
+fn Compiler.write(mut c: Compiler, mut vm: Vm, n: Node, src: u32) {
+    if n.b == 0 {
+        c.emit(pack_wide(I_SET_GLOBAL, src, vm.global_of(n.a)))
+        return
+    }
+    let v = c.ast.vars[(n.b - 1).to_u64()]
+    if c.is_local(n) {
+        if v.captured { c.op(I_STORE, v.reg, src, 0) } else if v.reg != src { c.op(I_MOVE, v.reg, src, 0) }
+        return
+    }
+    let i = c.capture(c.w(), n.b - 1)
+    c.op(I_SET_CAPTURED, src, i, 0)
+}
+
+/// Number of the global variable with this name.
+pub fn Vm.global_of(mut vm: Vm, atom: u32) -> u32 {
+    let g = vm.st.atoms[atom.to_u64()].global
+    if g != 0 { return g - 1 }
+    vm.globals.push(HOLE)
+    vm.global_names.push(atom)
+    vm.st.atoms[atom.to_u64()].global = vm.globals.len().to_u32()
+    (vm.globals.len() - 1).to_u32()
+}
+
+// ---- functions ----
+
+/// Makes the code of a function and adds it to the machine.
+fn Compiler.function(mut c: Compiler, mut vm: Vm, f: u32) -> u32 fails { SyntaxError } {
+    c.works.push(new_work(f))
+    let i = f.to_u64()
+    let params = c.ast.funcs[i].params.clone()
+    let scope = c.ast.funcs[i].scope
+    let has_rest = params.len() != 0 && c.ast.at(params[params.len() - 1]).flag == 1
+    c.parameters(mut vm, params, scope, c.ast.funcs[i].self_var)?
+    let body = c.ast.funcs[i].body
+    if c.ast.funcs[i].expr_body {
+        let r = c.operand(mut vm, body)?
+        c.op(I_RETURN, r, 0, 0)
+    } else {
+        c.statement(mut vm, body)?
+        c.op(I_RETURN_NONE, 0, 0, 0)
+    }
+    let Some(w) = c.works.try_pop() else { fail SyntaxError { at: 0, message: "?" } }
+    let captures: Vec<(bool, u32)> = []
+    for v in w.captures {
+        let x = c.ast.vars[v.to_u64()]
+        if x.func == c.works[c.works.len() - 1].func { captures.push((true, x.reg)) } else { captures.push((false, c.capture(c.w(), v))) }
+    }
+    let fd: view Func = c.ast.funcs[i]
+    let plain = params.len() - (if has_rest { 1u64 } else { 0u64 })
+    vm.codes.push(Code {
+        name: fd.name, entry: vm.code.len(), consts: vm.consts.len(), fields: vm.fields.len(),
+        regs: w.most + 1, params: plain.to_u32(), has_rest, is_task: fd.is_task, is_generator: fd.is_generator,
+        arrow: fd.arrow, captures: move captures, file: c.file, from: fd.from, to: fd.to
+    })
+    for x in w.code { vm.code.push(x) }
+    for x in w.pos { vm.code_pos.push(x) }
+    for x in w.consts { vm.consts.push(x) }
+    for x in w.fields { vm.fields.push(FieldSite { atom: x }) }
+    (vm.codes.len() - 1).to_u32()
+}
+
+/// Arguments come in the first registers; here they get names, default values and cells.
+fn Compiler.parameters(mut c: Compiler, mut vm: Vm, params: Vec<u32>, scope: u32, self_var: u32) fails { SyntaxError } {
+    for _ in 0..params.len() { let _ = c.reg() }
+    if scope == 0 { return }
+    let in_place: Vec<u32> = []
+    for i in 0..params.len() {
+        let t = c.ast.at(c.ast.at(params[i]).a)
+        if t.k == Nk.Ident && t.b != 0 {
+            c.ast.vars[(t.b - 1).to_u64()].reg = i.to_u32()
+            in_place.push(t.b - 1)
+        }
+    }
+    let vars = c.ast.scopes[scope.to_u64()].vars.clone()
+    for v in vars {
+        if in_place.contains(v) { continue }
+        let r = c.reg()
+        c.ast.vars[v.to_u64()].reg = r
+        let x = c.ast.vars[v.to_u64()]
+        if v + 1 == self_var {
+            if x.used { c.op(I_SELF, r, 0, 0) }
+            if x.captured { c.op(I_WRAP, r, 0, 0) }
+        } else if x.captured {
+            c.op(I_CELL, r, 0, 0)
+        }
+    }
+    for i in 0..params.len() {
+        let p = c.ast.at(params[i])
+        let r = i.to_u32()
+        if p.b != 0 {
+            let j = c.jump(I_IF_VALUE, r)
+            c.expr(mut vm, p.b, r)?
+            c.aim_here(j)
+        }
+        let t = c.ast.at(p.a)
+        if t.k == Nk.Ident {
+            if t.b != 0 && c.ast.vars[(t.b - 1).to_u64()].captured { c.op(I_WRAP, r, 0, 0) }
+        } else {
+            c.bind(mut vm, p.a, r)?
+        }
+    }
+}
+
+fn Compiler.closure(mut c: Compiler, mut vm: Vm, f: u32, dst: u32) fails { SyntaxError } {
+    let was = c.works[c.w()].at
+    let id = c.function(mut vm, f)?
+    let k = c.w()
+    c.works[k].at = was
+    c.emit(pack_wide(I_CLOSURE, dst, id))
+}
+
+// ---- patterns ----
+
+/// Gives the names of a pattern the value from the register.
+fn Compiler.bind(mut c: Compiler, mut vm: Vm, target: u32, src: u32) fails { SyntaxError } {
+    let t = c.ast.at(target)
+    let m = c.mark()
+    match t.k {
+        .Ident => c.write(mut vm, t, src)
+        .Member => {
+            let o = c.operand(mut vm, t.a)?
+            let f = c.field(t.b)
+            c.op(I_SET, o, f, src)
+        }
+        .Index => {
+            let o = c.operand(mut vm, t.a)?
+            let k = c.operand(mut vm, t.b)?
+            c.op(I_SET_AT, o, k, src)
+        }
+        .PArray => {
+            let it = c.reg()
+            let _ = c.reg()
+            let v = c.reg()
+            c.op(I_ITER, it, src, 0)
+            for i in 0..c.ast.count(t.a) {
+                let e = c.ast.at(c.ast.item(t.a, i))
+                c.op(if e.flag == 1 { I_REST } else { I_NEXT_OR_NONE }, it, v, 0)
+                if e.a != 0 { c.bind_with_default(mut vm, e.a, e.b, v)? }
+            }
+        }
+        .PObject => {
+            let v = c.reg()
+            for i in 0..c.ast.count(t.a) {
+                let e = c.ast.at(c.ast.item(t.a, i))
+                if e.flag == 1 {
+                    let names: Vec<u64> = []
+                    for j in 0..i { names.push(vm.atom_value(c.ast.at(c.ast.item(t.a, j)).a)) }
+                    let k = c.constant(vm.array(move names))
+                    c.op(I_OMIT, v, src, k)
+                    c.bind(mut vm, e.b, v)?
+                } else {
+                    if e.flag == 4 {
+                        let k = c.operand(mut vm, e.a)?
+                        c.op(I_GET_AT, v, src, k)
+                    } else {
+                        let f = c.field(e.a)
+                        c.op(I_GET, v, src, f)
+                    }
+                    c.bind_with_default(mut vm, e.b, e.c, v)?
+                }
+            }
+        }
+        _ => fail SyntaxError { at: t.pos.to_u64(), message: "do tego nie można nic przypisać" }
+    }
+    c.give_back(m)
+}
+
+fn Compiler.bind_with_default(mut c: Compiler, mut vm: Vm, target: u32, def: u32, v: u32) fails { SyntaxError } {
+    if def != 0 {
+        let j = c.jump(I_IF_VALUE, v)
+        c.expr(mut vm, def, v)?
+        c.aim_here(j)
+    }
+    c.bind(mut vm, target, v)?
+}
+
+// ---- expressions ----
+
+/// The value of an expression in some register: a variable that has one gives its own.
+fn Compiler.operand(mut c: Compiler, mut vm: Vm, n: u32) -> u32 fails { SyntaxError } {
+    let r = c.plain_reg(c.ast.at(n))
+    if r != NO_REG { return r }
+    let t = c.reg()
+    c.expr(mut vm, n, t)?
+    t
+}
+
+/// Like `operand`, but the register is always a fresh one, so later changes of the variable do not matter.
+fn Compiler.fresh(mut c: Compiler, mut vm: Vm, n: u32) -> u32 fails { SyntaxError } {
+    let t = c.reg()
+    c.expr(mut vm, n, t)?
+    t
+}
+
+fn Compiler.value(mut c: Compiler, dst: u32, v: u64) { c.emit(pack_wide(I_VALUE, dst, (v & 15).to_u32())) }
+
+fn Compiler.load(mut c: Compiler, dst: u32, v: u64) {
+    let k = c.constant(v)
+    c.emit(pack_wide(I_CONST, dst, k))
+}
+
+/// While this is computed straight into the register of a variable, the old value of the variable may still be needed.
+fn keeps_target(k: Nk) -> bool {
+    match k {
+        .And | .Or | .Coalesce | .Cond | .Array | .Object | .Template | .Seq | .Class | .Chain | .Assign | .Update | .Yield => false
+        _ => true
+    }
+}
+
+/// Computes an expression into the register.
+pub fn Compiler.expr(mut c: Compiler, mut vm: Vm, node: u32, dst: u32) fails { SyntaxError } {
+    let n = c.ast.at(node)
+    let m = c.mark()
+    let k = c.w()
+    if n.pos != 0 { c.works[k].at = n.pos }
+    match n.k {
+        .Num => c.load(dst, num(n.num))
+        .Str => c.load(dst, str_value(n.a))
+        .Undef => c.value(dst, UNDEF)
+        .Null => c.value(dst, NULL)
+        .True => c.value(dst, TRUE)
+        .False => c.value(dst, FALSE)
+        .Ident => c.read(mut vm, n, dst)
+        .Template => {
+            let first = c.mark()
+            for i in 0..c.ast.count(n.a) { let _ = c.fresh(mut vm, c.ast.item(n.a, i))? }
+            c.op(I_TEXT, dst, first, c.ast.count(n.a).to_u32())
+        }
+        .Array => c.array(mut vm, n, dst)?
+        .Object => c.object(mut vm, n, dst)?
+        .Func => c.closure(mut vm, n.a, dst)?
+        .Class => c.class(mut vm, n.a, dst)?
+        .Member => {
+            let o = c.operand(mut vm, n.a)?
+            if n.flag == 1 { c.leave_chain(o) }
+            let f = c.field(n.b)
+            c.op(I_GET, dst, o, f)
+        }
+        .Index => {
+            let o = if (n.flag & 2) != 0 { c.fresh(mut vm, n.a)? } else { c.operand(mut vm, n.a)? }
+            if (n.flag & 1) != 0 { c.leave_chain(o) }
+            let i = c.operand(mut vm, n.b)?
+            c.op(I_GET_AT, dst, o, i)
+        }
+        .Call => c.call(mut vm, n, dst)?
+        .New => {
+            let f = c.fresh(mut vm, n.a)?
+            let me = c.reg()
+            c.value(me, UNDEF)
+            c.arguments(mut vm, n, f, dst, I_NEW, I_NEW_LIST)?
+        }
+        .SuperCall => {
+            let f = c.reg()
+            c.op(I_SUPER_NEW, f, 0, 0)
+            let _ = c.fresh(mut vm, n.a)?
+            c.arguments(mut vm, n, f, dst, I_CALL, I_CALL_LIST)?
+        }
+        .SuperMember => {
+            let s = c.operand(mut vm, n.a)?
+            let f = c.field(n.b)
+            c.op(I_SUPER_GET, dst, s, f)
+        }
+        .Chain => {
+            c.works[k].chains.push([])
+            c.expr(mut vm, n.a, dst)?
+            let end = c.jump(I_JUMP, 0)
+            let exits = c.works[k].chains.try_pop() ?? []
+            let here = c.here()
+            c.aim_all(exits, here)
+            c.value(dst, UNDEF)
+            c.aim_here(end)
+        }
+        .Unary => c.unary(mut vm, n, dst)?
+        .Typeof => {
+            let x = c.ast.at(n.a)
+            if x.k == Nk.Ident && x.b == 0 {
+                c.emit(pack_wide(I_TYPEOF_GLOBAL, dst, vm.global_of(x.a)))
+            } else {
+                let a = c.operand(mut vm, n.a)?
+                c.op(I_TYPEOF, dst, a, 0)
+            }
+        }
+        .Binary => c.binary(mut vm, n, dst)?
+        .And | .Or | .Coalesce => {
+            c.expr(mut vm, n.a, dst)?
+            let j = c.jump(if n.k == Nk.And { I_IF_FALSE } else if n.k == Nk.Or { I_IF_TRUE } else { I_IF_SOME }, dst)
+            c.expr(mut vm, n.b, dst)?
+            c.aim_here(j)
+        }
+        .Cond => {
+            let no = c.branch(mut vm, n.a, false)?
+            c.expr(mut vm, n.b, dst)?
+            let end = c.jump(I_JUMP, 0)
+            let here = c.here()
+            c.aim_all(no, here)
+            c.expr(mut vm, n.c, dst)?
+            c.aim_here(end)
+        }
+        .Assign => c.assign(mut vm, n, dst)?
+        .Update => c.update(mut vm, n, dst)?
+        .Seq => for i in 0..c.ast.count(n.a) { c.expr(mut vm, c.ast.item(n.a, i), dst)? }
+        .Await => {
+            let a = c.operand(mut vm, n.a)?
+            c.op(I_AWAIT, a, dst, 0)
+        }
+        .Yield => {
+            if n.a == 0 {
+                let a = c.reg()
+                c.value(a, UNDEF)
+                c.op(I_YIELD, a, dst, 0)
+            } else if n.flag == 1 {
+                let it = c.reg()
+                let _ = c.reg()
+                let v = c.reg()
+                let a = c.operand(mut vm, n.a)?
+                c.op(I_ITER, it, a, 0)
+                let top = c.here()
+                c.emit(pack_far(I_NEXT, it, v, 0))
+                let out = c.here() - 1
+                c.op(I_YIELD, v, v, 0)
+                c.jump_back(top)
+                c.aim_here(out)
+                c.value(dst, UNDEF)
+            } else {
+                let a = c.operand(mut vm, n.a)?
+                c.op(I_YIELD, a, dst, 0)
+            }
+        }
+        .Delete => {
+            let x = c.ast.at(n.a)
+            if x.k == Nk.Member {
+                let o = c.operand(mut vm, x.a)?
+                let f = c.field(x.b)
+                c.op(I_DELETE, dst, o, f)
+            } else if x.k == Nk.Index {
+                let o = c.operand(mut vm, x.a)?
+                let i = c.operand(mut vm, x.b)?
+                c.op(I_DELETE_AT, dst, o, i)
+            } else {
+                fail SyntaxError { at: n.pos.to_u64(), message: "`delete` usuwa pole obiektu" }
+            }
+        }
+        _ => fail SyntaxError { at: n.pos.to_u64(), message: "to nie jest wyrażenie" }
+    }
+    c.give_back(m)
+}
+
+fn Compiler.leave_chain(mut c: Compiler, r: u32) {
+    let j = c.jump(I_IF_NULLISH, r)
+    let k = c.w()
+    let n = c.works[k].chains.len()
+    if n > 0 { c.works[k].chains[n - 1].push(j) }
+}
+
+fn Compiler.array(mut c: Compiler, mut vm: Vm, n: Node, dst: u32) fails { SyntaxError } {
+    let count = c.ast.count(n.a)
+    c.op(I_LIST, dst, if count > 60000 { 60000 } else { count.to_u32() }, 0)
+    for i in 0..count {
+        let e = c.ast.item(n.a, i)
+        let x = c.ast.at(e)
+        let m = c.mark()
+        if x.k == Nk.Spread {
+            let r = c.operand(mut vm, x.a)?
+            c.op(I_APPEND_ALL, dst, r, 0)
+        } else {
+            let r = c.operand(mut vm, e)?
+            c.op(I_APPEND, dst, r, 0)
+        }
+        c.give_back(m)
+    }
+}
+
+fn Compiler.object(mut c: Compiler, mut vm: Vm, n: Node, dst: u32) fails { SyntaxError } {
+    c.op(I_OBJECT, dst, 0, 0)
+    for i in 0..c.ast.count(n.a) {
+        let p = c.ast.at(c.ast.item(n.a, i))
+        let m = c.mark()
+        if p.flag == PROP_SPREAD {
+            let r = c.operand(mut vm, p.b)?
+            c.op(I_COPY_FIELDS, dst, r, 0)
+        } else if (p.flag & PROP_COMPUTED) != 0 {
+            let k = c.fresh(mut vm, p.a)?
+            let r = c.operand(mut vm, p.b)?
+            c.op(if p.flag == PROP_COMPUTED { I_INIT_AT } else if (p.flag & PROP_SET) != 0 { I_PROP_SET_AT } else { I_PROP_AT }, dst, k, r)
+        } else {
+            let r = c.operand(mut vm, p.b)?
+            let f = c.field(p.a)
+            c.op(if p.flag == PROP_VALUE { I_INIT } else if p.flag == PROP_SET { I_PROP_SET } else { I_PROP }, dst, f, r)
+        }
+        c.give_back(m)
+    }
+}
+
+fn Compiler.class(mut c: Compiler, mut vm: Vm, id: u32, dst: u32) fails { SyntaxError } {
+    let i = id.to_u64()
+    let f = c.reg()
+    let above = c.reg()
+    let proto = c.reg()
+    let parent = c.ast.classes[i].parent
+    if parent != 0 { c.expr(mut vm, parent, above)? } else { c.value(above, UNDEF) }
+    c.closure(mut vm, c.ast.classes[i].ctor - 1, f)?
+    c.op(I_CLASS, f, 0, 0)
+    for k in 0..c.ast.classes[i].members.len() {
+        let m = c.mark()
+        let flag = c.ast.classes[i].members[k].flag
+        let key = c.ast.classes[i].members[k].key
+        let to = if c.ast.classes[i].members[k].is_static { f } else { proto }
+        let r = c.reg()
+        c.closure(mut vm, c.ast.classes[i].members[k].func, r)?
+        c.op(I_HOME, r, to, 0)
+        if (flag & PROP_COMPUTED) != 0 {
+            let x = c.operand(mut vm, key)?
+            c.op(if flag == PROP_COMPUTED { I_INIT_AT } else if (flag & PROP_SET) != 0 { I_PROP_SET_AT } else { I_PROP_AT }, to, x, r)
+        } else {
+            let x = c.field(key)
+            c.op(if flag == PROP_VALUE { I_INIT_HIDDEN } else if flag == PROP_SET { I_PROP_SET } else { I_PROP }, to, x, r)
+        }
+        c.give_back(m)
+    }
+    c.op(I_MOVE, dst, f, 0)
+}
+
+/// Function, `self` and arguments go to registers that follow one another.
+fn Compiler.call(mut c: Compiler, mut vm: Vm, n: Node, dst: u32) fails { SyntaxError } {
+    let x = c.ast.at(n.a)
+    let f = c.reg()
+    let me = c.reg()
+    if x.k == Nk.Member {
+        c.expr(mut vm, x.a, me)?
+        if x.flag == 1 { c.leave_chain(me) }
+        let i = c.field(x.b)
+        c.op(I_METHOD, f, 0, i)
+    } else if x.k == Nk.Index {
+        c.expr(mut vm, x.a, me)?
+        if (x.flag & 1) != 0 { c.leave_chain(me) }
+        let m = c.mark()
+        let i = c.operand(mut vm, x.b)?
+        c.op(I_GET_AT, f, me, i)
+        c.give_back(m)
+    } else if x.k == Nk.SuperMember {
+        c.expr(mut vm, x.a, me)?
+        let i = c.field(x.b)
+        c.op(I_SUPER_GET, f, me, i)
+    } else {
+        c.expr(mut vm, n.a, f)?
+        c.value(me, UNDEF)
+    }
+    if (n.flag & 1) != 0 { c.leave_chain(f) }
+    c.arguments(mut vm, n, f, dst, I_CALL, I_CALL_LIST)?
+}
+
+fn Compiler.arguments(mut c: Compiler, mut vm: Vm, n: Node, f: u32, dst: u32, plain: u64, with_list: u64) fails { SyntaxError } {
+    let count = c.ast.count(n.b)
+    if (n.flag & 2) != 0 {
+        let list = c.reg()
+        c.array(mut vm, Node { k: Nk.Array, a: n.b }, list)?
+        c.op(with_list, f, 0, dst)
+        return
+    }
+    for i in 0..count { let _ = c.fresh(mut vm, c.ast.item(n.b, i))? }
+    let k = c.w()
+    c.works[k].at = n.pos
+    c.op(plain, f, count.to_u32(), dst)
+}
+
+fn Compiler.unary(mut c: Compiler, mut vm: Vm, n: Node, dst: u32) fails { SyntaxError } {
+    let a = c.operand(mut vm, n.a)?
+    let op = if n.op == op1('!') { I_NOT } else if n.op == op1('-') { I_NEG } else if n.op == op1('~') { I_BIT_NOT } else { I_PLUS }
+    c.op(op, dst, a, 0)
+}
+
+fn binary_op(op: u32) -> u64 {
+    if op == op1('+') { return I_ADD }
+    if op == op1('-') { return I_SUB }
+    if op == op1('*') { return I_MUL }
+    if op == op1('/') { return I_DIV }
+    if op == op1('%') { return I_MOD }
+    if op == op2('*', '*') { return I_POW }
+    if op == op1('&') { return I_AND }
+    if op == op1('|') { return I_OR }
+    if op == op1('^') { return I_XOR }
+    if op == op2('<', '<') { return I_SHL }
+    if op == op2('>', '>') { return I_SHR }
+    if op == op3('>', '>', '>') { return I_USHR }
+    if op == op2('=', '=') { return I_EQ }
+    if op == op2('!', '=') { return I_NE }
+    if op == op1('<') { return I_LT }
+    if op == op2('<', '=') { return I_LE }
+    if op == op2('i', 's') { return I_IS }
+    0
+}
+
+/// The number written in the script, as a short constant, or NO_REG.
+fn Compiler.short_number(mut c: Compiler, n: u32) -> u32 {
+    let x = c.ast.at(n)
+    if x.k != Nk.Num { return NO_REG }
+    let k = c.constant(num(x.num))
+    if k < 65535 { k } else { NO_REG }
+}
+
+fn Compiler.binary(mut c: Compiler, mut vm: Vm, n: Node, dst: u32) fails { SyntaxError } {
+    let a = if (n.flag & 2) != 0 { c.fresh(mut vm, n.a)? } else {
+        let left = c.ast.at(n.a)
+        if n.op == op1('-') && left.k == Nk.Num {
+            let k = c.short_number(n.a)
+            if k != NO_REG {
+                let b = c.operand(mut vm, n.b)?
+                c.op(I_K_SUB, dst, k, b)
+                return
+            }
+        }
+        c.operand(mut vm, n.a)?
+    }
+    c.binary_with(mut vm, n.op, a, n.b, dst)?
+}
+
+/// `dst = a op node`
+fn Compiler.binary_with(mut c: Compiler, mut vm: Vm, op: u32, a: u32, right: u32, dst: u32) fails { SyntaxError } {
+    let k = c.short_number(right)
+    if k != NO_REG {
+        let fast = if op == op1('+') { I_ADD_K } else if op == op1('-') { I_SUB_K } else if op == op1('*') { I_MUL_K } else if op == op1('/') { I_DIV_K } else { 0 }
+        if fast != 0 {
+            c.op(fast, dst, a, k)
+            return
+        }
+    }
+    let b = c.operand(mut vm, right)?
+    if op == op1('>') {
+        c.op(I_LT, dst, b, a)
+    } else if op == op2('>', '=') {
+        c.op(I_LE, dst, b, a)
+    } else {
+        c.op(binary_op(op), dst, a, b)
+    }
+}
+
+fn Compiler.assign(mut c: Compiler, mut vm: Vm, n: Node, dst: u32) fails { SyntaxError } {
+    let t = c.ast.at(n.a)
+    let r = c.assigned(mut vm, n, t)?
+    if r != dst { c.op(I_MOVE, dst, r, 0) }
+}
+
+/// Does the assignment and returns the register that holds the value.
+fn Compiler.assigned(mut c: Compiler, mut vm: Vm, n: Node, t: Node) -> u32 fails { SyntaxError } {
+    if n.op == 0 {
+        match t.k {
+            .Ident => {
+                let own = c.plain_reg(t)
+                if own != NO_REG && keeps_target(c.ast.at(n.b).k) {
+                    c.expr(mut vm, n.b, own)?
+                    return own
+                }
+                let v = c.operand(mut vm, n.b)?
+                c.write(mut vm, t, v)
+                return v
+            }
+            .Member => {
+                let o = c.fresh(mut vm, t.a)?
+                let v = c.operand(mut vm, n.b)?
+                let f = c.field(t.b)
+                c.op(I_SET, o, f, v)
+                return v
+            }
+            .Index => {
+                let o = c.fresh(mut vm, t.a)?
+                let k = c.fresh(mut vm, t.b)?
+                let v = c.operand(mut vm, n.b)?
+                c.op(I_SET_AT, o, k, v)
+                return v
+            }
+            _ => {
+                let v = c.fresh(mut vm, n.b)?
+                c.bind(mut vm, n.a, v)?
+                return v
+            }
+        }
+    }
+    match t.k {
+        .Ident => {
+            let own = c.plain_reg(t)
+            if own != NO_REG {
+                c.binary_with(mut vm, n.op, own, n.b, own)?
+                return own
+            }
+            let v = c.reg()
+            c.read(mut vm, t, v)
+            c.binary_with(mut vm, n.op, v, n.b, v)?
+            c.write(mut vm, t, v)
+            v
+        }
+        .Member => {
+            let o = c.fresh(mut vm, t.a)?
+            let v = c.reg()
+            let f = c.field(t.b)
+            c.op(I_GET, v, o, f)
+            c.binary_with(mut vm, n.op, v, n.b, v)?
+            let g = c.field(t.b)
+            c.op(I_SET, o, g, v)
+            v
+        }
+        _ => {
+            let o = c.fresh(mut vm, t.a)?
+            let k = c.fresh(mut vm, t.b)?
+            let v = c.reg()
+            c.op(I_GET_AT, v, o, k)
+            c.binary_with(mut vm, n.op, v, n.b, v)?
+            c.op(I_SET_AT, o, k, v)
+            v
+        }
+    }
+}
+
+/// `x++` and the like. In `dst` stays the value before or after the change.
+fn Compiler.update(mut c: Compiler, mut vm: Vm, n: Node, dst: u32) fails { SyntaxError } {
+    let t = c.ast.at(n.a)
+    let before = (n.flag & 1) == 0
+    let by: u32 = if (n.flag & 2) != 0 { 127 } else { 129 }
+    let own = c.plain_reg(t)
+    if own != NO_REG {
+        let old = c.reg()
+        c.op(I_STEP, own, by, old)
+        let from = if before { old } else { own }
+        if dst != from { c.op(I_MOVE, dst, from, 0) }
+        return
+    }
+    let v = c.reg()
+    let old = c.reg()
+    match t.k {
+        .Ident => {
+            c.read(mut vm, t, v)
+            c.op(I_STEP, v, by, old)
+            c.write(mut vm, t, v)
+        }
+        .Member => {
+            let o = c.fresh(mut vm, t.a)?
+            let f = c.field(t.b)
+            c.op(I_GET, v, o, f)
+            c.op(I_STEP, v, by, old)
+            let g = c.field(t.b)
+            c.op(I_SET, o, g, v)
+        }
+        _ => {
+            let o = c.fresh(mut vm, t.a)?
+            let k = c.fresh(mut vm, t.b)?
+            c.op(I_GET_AT, v, o, k)
+            c.op(I_STEP, v, by, old)
+            c.op(I_SET_AT, o, k, v)
+        }
+    }
+    c.op(I_MOVE, dst, if before { old } else { v }, 0)
+}
+
+/// Computes a condition and jumps when it is `when`; returns the jumps to aim.
+fn Compiler.branch(mut c: Compiler, mut vm: Vm, node: u32, when: bool) -> Vec<u64> fails { SyntaxError } {
+    let n = c.ast.at(node)
+    let m = c.mark()
+    let out: Vec<u64> = []
+    if n.k == Nk.Unary && n.op == op1('!') { return c.branch(mut vm, n.a, !when)? }
+    if (n.k == Nk.And && !when) || (n.k == Nk.Or && when) {
+        out = c.branch(mut vm, n.a, when)?
+        let more = c.branch(mut vm, n.b, when)?
+        for j in more { out.push(j) }
+        return out
+    }
+    if n.k == Nk.And || n.k == Nk.Or {
+        let skip = c.branch(mut vm, n.a, !when)?
+        out = c.branch(mut vm, n.b, when)?
+        let here = c.here()
+        c.aim_all(skip, here)
+        return out
+    }
+    if n.k == Nk.Binary {
+        let j = c.compare_jump(mut vm, n, when)?
+        if j != 0 {
+            c.give_back(m)
+            return [j - 1]
+        }
+    }
+    let r = c.operand(mut vm, node)?
+    out.push(c.jump(if when { I_IF_TRUE } else { I_IF_FALSE }, r))
+    c.give_back(m)
+    out
+}
+
+/// A comparison and a jump in one instruction; its place + 1, or 0 when the operation is no comparison.
+fn Compiler.compare_jump(mut c: Compiler, mut vm: Vm, n: Node, when: bool) -> u64 fails { SyntaxError } {
+    let o = n.op
+    let kind: u64 = if o == op1('<') { 1 } else if o == op2('<', '=') { 2 } else if o == op1('>') { 3 } else if o == op2('>', '=') { 4 } else if o == op2('=', '=') { 5 } else if o == op2('!', '=') { 6 } else { 0 }
+    if kind == 0 { return 0 }
+    let k = c.w()
+    c.works[k].at = n.pos
+    let a = if (n.flag & 2) != 0 { c.fresh(mut vm, n.a)? } else { c.operand(mut vm, n.a)? }
+    let number = c.short_number(n.b)
+    if number != NO_REG {
+        let op = match kind {
+            1 => if when { I_IF_LT_K } else { I_IF_NOT_LT_K }
+            2 => if when { I_IF_LE_K } else { I_IF_NOT_LE_K }
+            3 => if when { I_IF_GT_K } else { I_IF_NOT_GT_K }
+            4 => if when { I_IF_GE_K } else { I_IF_NOT_GE_K }
+            5 => if when { I_IF_EQ_K } else { I_IF_NE_K }
+            _ => if when { I_IF_NE_K } else { I_IF_EQ_K }
+        }
+        c.emit(pack_far(op, a, number, 0))
+        return c.here()
+    }
+    let b = c.operand(mut vm, n.b)?
+    let i = match kind {
+        1 => pack_far(if when { I_IF_LT } else { I_IF_NOT_LT }, a, b, 0)
+        2 => pack_far(if when { I_IF_LE } else { I_IF_NOT_LE }, a, b, 0)
+        3 => pack_far(if when { I_IF_LT } else { I_IF_NOT_LT }, b, a, 0)
+        4 => pack_far(if when { I_IF_LE } else { I_IF_NOT_LE }, b, a, 0)
+        5 => pack_far(if when { I_IF_EQ } else { I_IF_NE }, a, b, 0)
+        _ => pack_far(if when { I_IF_NE } else { I_IF_EQ }, a, b, 0)
+    }
+    c.emit(i)
+    c.here()
+}
+
+// ---- statements ----
+
+fn Compiler.open_loop(mut c: Compiler, is_loop: bool, label: u32) {
+    let k = c.w()
+    let tries = c.works[k].tries.len()
+    c.works[k].loops.push(Loop { label, is_loop, breaks: [], continues: [], tries })
+}
+
+/// Takes the label that stands before the loop.
+fn Compiler.take_label(mut c: Compiler) -> u32 {
+    let k = c.w()
+    let l = c.works[k].label
+    c.works[k].label = 0
+    l
+}
+
+/// Ends a loop: `continue` goes to `again`, `break` here.
+fn Compiler.close_loop(mut c: Compiler, again: u64) {
+    let k = c.w()
+    if c.works[k].loops.try_pop() is .Some(l) {
+        let here = c.here()
+        c.aim_all(l.continues, again)
+        c.aim_all(l.breaks, here)
+    }
+}
+
+fn Compiler.statement(mut c: Compiler, mut vm: Vm, node: u32) fails { SyntaxError } {
+    if node == 0 { return }
+    let n = c.ast.at(node)
+    let m = c.mark()
+    let k = c.w()
+    if n.pos != 0 { c.works[k].at = n.pos }
+    match n.k {
+        .Expr => c.effect(mut vm, n.a)?
+        .Let => {
+            for i in 0..c.ast.count(n.a) {
+                c.let_one(mut vm, c.ast.at(c.ast.item(n.a, i)))?
+                c.give_back(m)
+            }
+        }
+        .Block => {
+            let s = c.enter(mut vm, n.d)?
+            for i in 0..c.ast.count(n.a) { c.statement(mut vm, c.ast.item(n.a, i))? }
+            c.give_back(s)
+        }
+        .If => {
+            let no = c.branch(mut vm, n.a, false)?
+            c.statement(mut vm, n.b)?
+            if n.c != 0 {
+                let end = c.jump(I_JUMP, 0)
+                let here = c.here()
+                c.aim_all(no, here)
+                c.statement(mut vm, n.c)?
+                c.aim_here(end)
+            } else {
+                let here = c.here()
+                c.aim_all(no, here)
+            }
+        }
+        .While => {
+            let label = c.take_label()
+            c.open_loop(true, label)
+            let top = c.here()
+            let out = c.branch(mut vm, n.a, false)?
+            c.statement(mut vm, n.b)?
+            c.jump_back(top)
+            let here = c.here()
+            c.aim_all(out, here)
+            c.close_loop(top)
+        }
+        .Repeat => {
+            let label = c.take_label()
+            c.open_loop(true, label)
+            let top = c.here()
+            c.statement(mut vm, n.b)?
+            let again = c.here()
+            let back = c.branch(mut vm, n.a, true)?
+            c.aim_all(back, top)
+            c.close_loop(again)
+        }
+        .For => c.full_loop(mut vm, n)?
+        .ForIn => c.walk(mut vm, n)?
+        .ForRange => c.count_up(mut vm, n)?
+        .Match => c.match_cases(mut vm, n)?
+        .Try => c.try_block(mut vm, n)?
+        .Throw => {
+            let r = c.operand(mut vm, n.a)?
+            c.op(I_THROW, r, 0, 0)
+        }
+        .Return => {
+            if n.a == 0 {
+                c.leave_tries(mut vm, 0)?
+                c.op(I_RETURN_NONE, 0, 0, 0)
+            } else if c.works[k].tries.len() == 0 {
+                let r = c.operand(mut vm, n.a)?
+                c.op(I_RETURN, r, 0, 0)
+            } else {
+                let r = c.fresh(mut vm, n.a)?
+                c.leave_tries(mut vm, 0)?
+                c.op(I_RETURN, r, 0, 0)
+            }
+        }
+        .Break | .Continue => c.leave_loop(mut vm, n)?
+        .FuncDecl => {}
+        .ClassDecl => {
+            let r = c.reg()
+            c.class(mut vm, n.a, r)?
+            c.write(mut vm, c.ast.at(n.b), r)
+        }
+        .Label => {
+            let body = c.ast.at(n.b).k
+            if body == Nk.While || body == Nk.Repeat || body == Nk.For || body == Nk.ForIn || body == Nk.ForRange {
+                c.works[k].label = n.a
+                c.statement(mut vm, n.b)?
+            } else {
+                c.open_loop(false, n.a)
+                c.statement(mut vm, n.b)?
+                c.close_loop(0)
+            }
+        }
+        _ => fail SyntaxError { at: n.pos.to_u64(), message: "to nie jest instrukcja" }
+    }
+    c.give_back(m)
+}
+
+/// An expression whose value nobody needs.
+fn Compiler.effect(mut c: Compiler, mut vm: Vm, node: u32) fails { SyntaxError } {
+    let n = c.ast.at(node)
+    if n.k == Nk.Assign {
+        let k = c.w()
+        c.works[k].at = n.pos
+        let _ = c.assigned(mut vm, n, c.ast.at(n.a))?
+        return
+    }
+    let r = c.reg()
+    c.expr(mut vm, node, r)?
+}
+
+fn Compiler.let_one(mut c: Compiler, mut vm: Vm, d: Node) fails { SyntaxError } {
+    let t = c.ast.at(d.a)
+    let own = c.plain_reg(t)
+    if own != NO_REG {
+        if d.b == 0 { c.value(own, UNDEF) } else { c.expr(mut vm, d.b, own)? }
+        return
+    }
+    let r = c.reg()
+    if d.b == 0 { c.value(r, UNDEF) } else { c.expr(mut vm, d.b, r)? }
+    c.bind(mut vm, d.a, r)?
+}
+
+fn Compiler.full_loop(mut c: Compiler, mut vm: Vm, n: Node) fails { SyntaxError } {
+    let label = c.take_label()
+    let step = c.ast.item(n.c, 0)
+    let body = c.ast.item(n.c, 1)
+    let s = c.enter(mut vm, n.d)?
+    c.statement(mut vm, n.a)?
+    c.open_loop(true, label)
+    let top = c.here()
+    let out: Vec<u64> = []
+    if n.b != 0 { out = c.branch(mut vm, n.b, false)? }
+    c.statement(mut vm, body)?
+    let again = c.here()
+    // Functions made in this turn keep its variables; the next turn gets new ones with the same values.
+    let vars = c.ast.scopes[n.d.to_u64()].vars.clone()
+    for v in vars {
+        let x = c.ast.vars[v.to_u64()]
+        if x.captured { c.op(I_RENEW, x.reg, 0, 0) }
+    }
+    if step != 0 {
+        let m = c.mark()
+        c.effect(mut vm, step)?
+        c.give_back(m)
+    }
+    c.jump_back(top)
+    let here = c.here()
+    c.aim_all(out, here)
+    c.close_loop(again)
+    c.give_back(s)
+}
+
+fn Compiler.walk(mut c: Compiler, mut vm: Vm, n: Node) fails { SyntaxError } {
+    let label = c.take_label()
+    let it = c.reg()
+    let _ = c.reg()
+    let v = c.reg()
+    let m = c.mark()
+    let from = c.operand(mut vm, n.b)?
+    c.op(I_ITER, it, from, 0)
+    c.give_back(m)
+    c.open_loop(true, label)
+    let top = c.here()
+    // Every turn has its own variables.
+    let s = c.enter(mut vm, n.d)?
+    c.emit(pack_far(I_NEXT, it, v, 0))
+    let out = c.here() - 1
+    c.bind(mut vm, n.a, v)?
+    c.statement(mut vm, n.c)?
+    c.give_back(s)
+    c.jump_back(top)
+    c.aim_here(out)
+    c.close_loop(top)
+}
+
+fn Compiler.count_up(mut c: Compiler, mut vm: Vm, n: Node) fails { SyntaxError } {
+    let label = c.take_label()
+    let i = c.reg()
+    let end = c.reg()
+    let v = c.reg()
+    c.expr(mut vm, n.b, i)?
+    c.expr(mut vm, c.ast.item(n.c, 0), end)?
+    c.open_loop(true, label)
+    let top = c.here()
+    c.emit(pack_far(I_COUNT, i, 0, 0))
+    let out = c.here() - 1
+    let s = c.enter(mut vm, n.d)?
+    c.bind(mut vm, n.a, v)?
+    c.statement(mut vm, c.ast.item(n.c, 1))?
+    c.give_back(s)
+    c.jump_back(top)
+    c.aim_here(out)
+    c.close_loop(top)
+}
+
+fn Compiler.match_cases(mut c: Compiler, mut vm: Vm, n: Node) fails { SyntaxError } {
+    let x = c.fresh(mut vm, n.a)?
+    let ends: Vec<u64> = []
+    let otherwise: u32 = 0
+    for i in 0..c.ast.count(n.b) {
+        let p = c.ast.at(c.ast.item(n.b, i))
+        if p.a == 0 {
+            otherwise = p.b
+            continue
+        }
+        let hits: Vec<u64> = []
+        for j in 0..c.ast.count(p.a) {
+            let m = c.mark()
+            let number = c.short_number(c.ast.item(p.a, j))
+            if number != NO_REG {
+                c.emit(pack_far(I_IF_EQ_K, x, number, 0))
+            } else {
+                let v = c.operand(mut vm, c.ast.item(p.a, j))?
+                c.emit(pack_far(I_IF_EQ, x, v, 0))
+            }
+            hits.push(c.here() - 1)
+            c.give_back(m)
+        }
+        let miss = c.jump(I_JUMP, 0)
+        let here = c.here()
+        c.aim_all(hits, here)
+        c.statement(mut vm, p.b)?
+        ends.push(c.jump(I_JUMP, 0))
+        c.aim_here(miss)
+    }
+    c.statement(mut vm, otherwise)?
+    let here = c.here()
+    c.aim_all(ends, here)
+}
+
+/// Code of `finally` for a way out of a `try`.
+fn Compiler.run_finally(mut c: Compiler, mut vm: Vm, last: u32, depth: u64) fails { SyntaxError } {
+    if last == 0 { return }
+    let k = c.w()
+    let kept: Vec<TryBlock> = []
+    while c.works[k].tries.len() > depth { if c.works[k].tries.try_pop() is .Some(t) { kept.push(t) } }
+    c.statement(mut vm, last)?
+    while kept.try_pop() is .Some(t) { c.works[k].tries.push(t) }
+}
+
+/// Leaves every `try` deeper than `depth`, doing what their `finally` says.
+fn Compiler.leave_tries(mut c: Compiler, mut vm: Vm, depth: u64) fails { SyntaxError } {
+    let k = c.w()
+    let i = c.works[k].tries.len()
+    while i > depth {
+        i -= 1
+        let t = c.works[k].tries[i]
+        if t.open { c.op(I_END_TRY, 0, 0, 0) }
+        c.run_finally(mut vm, t.last, i)?
+    }
+}
+
+fn Compiler.leave_loop(mut c: Compiler, mut vm: Vm, n: Node) fails { SyntaxError } {
+    let k = c.w()
+    let i = c.works[k].loops.len()
+    while i > 0 {
+        i -= 1
+        let label = c.works[k].loops[i].label
+        let is_loop = c.works[k].loops[i].is_loop
+        if (n.a != 0 && label != n.a) || (n.a == 0 && !is_loop) { continue }
+        c.leave_tries(mut vm, c.works[k].loops[i].tries)?
+        let j = c.jump(I_JUMP, 0)
+        if n.k == Nk.Break { c.works[k].loops[i].breaks.push(j) } else { c.works[k].loops[i].continues.push(j) }
+        return
+    }
+    fail SyntaxError { at: n.pos.to_u64(), message: "tu nie ma pętli, z której można wyjść" }
+}
+
+fn Compiler.try_block(mut c: Compiler, mut vm: Vm, n: Node) fails { SyntaxError } {
+    let k = c.w()
+    let error = c.reg()
+    let depth = c.works[k].tries.len()
+    let start = c.jump(I_TRY, error)
+    c.works[k].tries.push(TryBlock { last: n.d, open: true })
+    c.statement(mut vm, n.a)?
+    c.works[k].tries.truncate(depth)
+    c.op(I_END_TRY, 0, 0, 0)
+    c.run_finally(mut vm, n.d, depth)?
+    let ends: Vec<u64> = [c.jump(I_JUMP, 0)]
+    c.aim_here(start)
+    if n.c != 0 {
+        let again: u64 = 0
+        let second = c.reg()
+        if n.d != 0 {
+            again = c.jump(I_TRY, second)
+            c.works[k].tries.push(TryBlock { last: n.d, open: true })
+        }
+        let h = c.ast.at(n.c)
+        let s = c.enter(mut vm, h.d)?
+        if n.b != 0 { c.bind(mut vm, n.b, error)? }
+        c.statement(mut vm, c.ast.item(h.a, 0))?
+        c.give_back(s)
+        if n.d != 0 {
+            c.works[k].tries.truncate(depth)
+            c.op(I_END_TRY, 0, 0, 0)
+            c.run_finally(mut vm, n.d, depth)?
+            ends.push(c.jump(I_JUMP, 0))
+            c.aim_here(again)
+            c.run_finally(mut vm, n.d, depth)?
+            c.op(I_THROW, second, 0, 0)
+        }
+    } else {
+        c.run_finally(mut vm, n.d, depth)?
+        c.op(I_THROW, error, 0, 0)
+    }
+    let here = c.here()
+    c.aim_all(ends, here)
+}

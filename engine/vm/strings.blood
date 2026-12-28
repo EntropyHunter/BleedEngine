@@ -1,0 +1,291 @@
+namespace krew.vm
+
+/// One script string: UTF-16 units, like in the browser, so lengths and positions agree with it.
+pub struct Str {
+    u: Vec<u16>
+    /// The atom made of this very text, or 0 when nobody asked yet.
+    atom: u32 = 0
+    /// 1 = in use, 2 = given back.
+    mark: u8 = 0
+}
+
+/// An interned name. `index` is the array position the name spells ("12"), or `NOT_INDEX`.
+@derive(Copy)
+pub struct Atom {
+    text: u32
+    hash: u32
+    index: u32
+    /// Number of the global variable with this name plus one, or 0.
+    global: u32 = 0
+}
+
+pub const NOT_INDEX: u32 = 4_294_967_295
+
+/// Every string and every interned name. Atom 0 and string 0 are never used.
+pub struct Strings {
+    list: Vec<Str>
+    free: Vec<u32>
+    atoms: Vec<Atom>
+    /// Open addressing table: atom numbers, 0 = empty. Its size is a power of two.
+    table: Vec<u32>
+    /// Atoms of the numbers 0, 1, 2… that were already used as property names.
+    small: Vec<u32>
+    /// UTF-16 units allocated since the last clean-up.
+    grown: u64 = 0
+}
+
+pub fn Strings.new() -> Strings {
+    let s = Strings { list: [], free: [], atoms: [], table: Vec.filled(65536, 0), small: Vec.filled(4096, 0) }
+    s.list.push(Str { u: [], mark: 0 })
+    s.atoms.push(Atom { text: 0, hash: 0, index: NOT_INDEX })
+    s
+}
+
+pub fn Strings.add(mut s: Strings, move u: Vec<u16>) -> u32 {
+    s.grown += u.len() + 24
+    if s.free.try_pop() is .Some(i) {
+        s.list[i.to_u64()] = Str { u: move u }
+        return i
+    }
+    s.list.push(Str { u: move u })
+    (s.list.len() - 1).to_u32()
+}
+
+pub fn Strings.release(mut s: Strings, i: u32) {
+    s.list[i.to_u64()] = Str { u: [], mark: 2 }
+    s.free.push(i)
+}
+
+@overflow(wrap)
+fn hash_units(u: [u16]) -> u32 {
+    let h: u32 = 2_166_136_261
+    for x in u { h = (h ^ x.to_u32()) * 16_777_619 }
+    h ^ (h >> 15)
+}
+
+/// "0", "1", "42"… up to the largest array index; anything else is `NOT_INDEX`.
+fn index_of_units(u: [u16]) -> u32 {
+    if u.len() == 0 || u.len() > 9 { return NOT_INDEX }
+    if u[0] == '0' && u.len() > 1 { return NOT_INDEX }
+    let v: u32 = 0
+    for x in u {
+        if x < '0' || x > '9' { return NOT_INDEX }
+        v = v * 10 + (x - '0').to_u32()
+    }
+    v
+}
+
+/// The atom with this text; a new one is made when the text was never interned.
+pub fn Strings.intern(mut s: Strings, u: [u16]) -> u32 {
+    let h = hash_units(u)
+    let mask = s.table.len() - 1
+    let i = h.to_u64() & mask
+    loop {
+        let a = s.table[i]
+        if a == 0 { break }
+        let at = s.atoms[a.to_u64()]
+        if at.hash == h && s.list[at.text.to_u64()].u.view_of() == u { return a }
+        i = (i + 1) & mask
+    }
+    let text = s.add(u.to_vec())
+    let a = s.atoms.len().to_u32()
+    s.list[text.to_u64()].atom = a
+    s.atoms.push(Atom { text, hash: h, index: index_of_units(u) })
+    s.table[i] = a
+    if s.atoms.len() * 2 > s.table.len() { s.grow_table() }
+    a
+}
+
+fn Strings.grow_table(mut s: Strings) {
+    let size = s.table.len() * 4
+    let t: Vec<u32> = Vec.filled(size, 0)
+    for a in 1..s.atoms.len() {
+        let i = s.atoms[a].hash.to_u64() & (size - 1)
+        while t[i] != 0 { i = (i + 1) & (size - 1) }
+        t[i] = a.to_u32()
+    }
+    s.table = move t
+}
+
+/// The atom of a string that already exists.
+pub fn Strings.atom_of(mut s: Strings, i: u32) -> u32 {
+    let known = s.list[i.to_u64()].atom
+    if known != 0 { return known }
+    let copy = s.list[i.to_u64()].u.clone()
+    let a = s.intern(copy)
+    s.list[i.to_u64()].atom = a
+    a
+}
+
+/// The atom of an array index.
+pub fn Strings.atom_of_index(mut s: Strings, n: u32) -> u32 {
+    if n < 4096 && s.small[n.to_u64()] != 0 { return s.small[n.to_u64()] }
+    let a = s.intern(ascii_units("$n"))
+    if n < 4096 { s.small[n.to_u64()] = a }
+    a
+}
+
+/// The atom of a plain ASCII word.
+pub fn Strings.word(mut s: Strings, w: str) -> u32 { s.intern(ascii_units(w)) }
+
+pub fn Strings.units(s: Strings, i: u32) -> [u16] from { s } { s.list[i.to_u64()].u.view_of() }
+
+pub fn Strings.atom_units(s: Strings, a: u32) -> [u16] from { s } {
+    s.list[s.atoms[a.to_u64()].text.to_u64()].u.view_of()
+}
+
+pub fn ascii_units(w: str) -> Vec<u16> {
+    let u: Vec<u16> = Vec.with_capacity(w.len())
+    let b = std.bytes.of_str(w)
+    for x in b { u.push(x.to_u16()) }
+    u
+}
+
+/// UTF-8 to UTF-16.
+pub fn units_of_utf8(b: [u8]) -> Vec<u16> {
+    let u: Vec<u16> = Vec.with_capacity(b.len())
+    push_utf8(mut u, b)
+    u
+}
+
+pub fn push_utf8(mut u: Vec<u16>, b: [u8]) {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i].to_u32()
+        if c < 128 {
+            u.push(c.to_u16())
+            i += 1
+        } else if c < 224 && i + 1 < b.len() {
+            u.push((((c & 31) << 6) | (b[i + 1].to_u32() & 63)).to_u16())
+            i += 2
+        } else if c < 240 && i + 2 < b.len() {
+            u.push((((c & 15) << 12) | ((b[i + 1].to_u32() & 63) << 6) | (b[i + 2].to_u32() & 63)).to_u16())
+            i += 3
+        } else if i + 3 < b.len() {
+            let p = ((c & 7) << 18) | ((b[i + 1].to_u32() & 63) << 12) | ((b[i + 2].to_u32() & 63) << 6) | (b[i + 3].to_u32() & 63)
+            push_code_point(mut u, p)
+            i += 4
+        } else {
+            u.push(65533)
+            i += 1
+        }
+    }
+}
+
+pub fn push_code_point(mut u: Vec<u16>, p: u32) {
+    if p < 65536 {
+        u.push(p.to_u16())
+    } else if p <= 1_114_111 {
+        u.push((55296 + ((p - 65536) >> 10)).to_u16())
+        u.push((56320 + ((p - 65536) & 1023)).to_u16())
+    } else {
+        u.push(65533)
+    }
+}
+
+/// UTF-16 to UTF-8.
+pub fn utf8_of_units(u: [u16]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(u.len())
+    let i: u64 = 0
+    while i < u.len() {
+        let c = u[i].to_u32()
+        i += 1
+        if c >= 55296 && c < 56320 && i < u.len() && u[i] >= 56320 && u[i] < 57344 {
+            c = 65536 + ((c - 55296) << 10) + (u[i].to_u32() - 56320)
+            i += 1
+        }
+        if c < 128 {
+            b.push(c.to_u8())
+        } else if c < 2048 {
+            b.push((192 | (c >> 6)).to_u8())
+            b.push((128 | (c & 63)).to_u8())
+        } else if c < 65536 {
+            b.push((224 | (c >> 12)).to_u8())
+            b.push((128 | ((c >> 6) & 63)).to_u8())
+            b.push((128 | (c & 63)).to_u8())
+        } else {
+            b.push((240 | (c >> 18)).to_u8())
+            b.push((128 | ((c >> 12) & 63)).to_u8())
+            b.push((128 | ((c >> 6) & 63)).to_u8())
+            b.push((128 | (c & 63)).to_u8())
+        }
+    }
+    b
+}
+
+/// Reads a decimal number; the text has only digits, one dot and an exponent.
+pub fn parse_decimal(b: Vec<u8>) -> f64 {
+    let t = (try std.bytes.to_str(b)).ok() ?? "0"
+    (try std.num.parse_f64(t)).ok() ?? 0.0
+}
+
+/// A number written the way the browser writes it.
+pub fn number_text(x: f64) -> str {
+    if x.is_nan() { return "NaN" }
+    if x.is_infinite() { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    if x == 0.0 { return "0" }
+    if x == x.trunc() && x.abs() < 9_007_199_254_740_992.0 { return "${x.to_i64()}" }
+    let shown = "$x"
+    // Digits and exponent apart, then laid out again by the browser's rules.
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let seen_point = false
+    let exp: i64 = 0
+    let b = std.bytes.of_str(shown)
+    let i: u64 = 0
+    let minus = false
+    if b[0] == '-' { minus = true; i = 1 }
+    while i < b.len() && b[i] != 'e' && b[i] != 'E' {
+        if b[i] == '.' { seen_point = true } else {
+            digits.push(b[i])
+            if !seen_point { point += 1 }
+        }
+        i += 1
+    }
+    if i < b.len() {
+        i += 1
+        let neg = false
+        if b[i] == '-' { neg = true; i += 1 } else if b[i] == '+' { i += 1 }
+        while i < b.len() { exp = exp * 10 + (b[i] - '0').to_i64(); i += 1 }
+        if neg { exp = -exp }
+    }
+    let lead: u64 = 0
+    while lead + 1 < digits.len() && digits[lead] == '0' { lead += 1 }
+    let n = point + exp - lead.to_i64()
+    let end = digits.len()
+    while end > lead + 1 && digits[end - 1] == '0' { end -= 1 }
+    let k = (end - lead).to_i64()
+    let out: Vec<u8> = []
+    if minus { out.push('-') }
+    if n > 0 && n <= 21 {
+        for j in 0..(if k > n { k } else { n }) {
+            if j == n { out.push('.') }
+            out.push(if j < k { digits[lead + j.to_u64()] } else { '0' })
+        }
+    } else if n <= 0 && n > -6 {
+        out.push('0')
+        out.push('.')
+        for _ in 0..(-n) { out.push('0') }
+        for j in lead..end { out.push(digits[j]) }
+    } else {
+        out.push(digits[lead])
+        if k > 1 {
+            out.push('.')
+            for j in lead + 1..end { out.push(digits[j]) }
+        }
+        out.push('e')
+        let e = n - 1
+        out.push(if e < 0 { '-' } else { '+' })
+        let tail = "${if e < 0 { -e } else { e }}"
+        for c in std.bytes.of_str(tail) { out.push(c) }
+    }
+    (try std.bytes.to_str(out)).ok() ?? "?"
+}
+
+/// The units spell this ASCII word.
+pub fn same_word(u: [u16], w: str) -> bool {
+    let b = std.bytes.of_str(w)
+    if u.len() != b.len() { return false }
+    for i in 0..b.len() { if u[i] != b[i].to_u16() { return false } }
+    true
+}

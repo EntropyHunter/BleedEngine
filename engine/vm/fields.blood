@@ -1,0 +1,369 @@
+namespace krew.vm
+
+// Reading and writing fields of every kind of value.
+
+/// Slot of an own field: slot + 1 with flags, 0 = none.
+pub fn Vm.own(mut vm: Vm, o: u32, atom: u32) -> u32 { vm.shapes.find(vm.objs[o.to_u64()].shape, atom) }
+
+/// Sets an own field without looking at `prop`s.
+pub fn Vm.put_own(mut vm: Vm, o: u32, atom: u32, v: u64) { vm.put_flagged(o, atom, v, 0) }
+
+pub fn Vm.put_flagged(mut vm: Vm, o: u32, atom: u32, v: u64, flags: u32) {
+    let i = o.to_u64()
+    let shape = vm.objs[i].shape
+    let at = vm.shapes.find(shape, atom)
+    if at != 0 {
+        let slot = (at & SLOT_MASK) - 1
+        vm.objs[i].slots[slot.to_u64()] = v
+        if (at & (SLOT_ACCESSOR | SLOT_HIDDEN)) != flags {
+            let own = vm.shapes.alone(shape)
+            vm.objs[i].shape = own
+            vm.shapes.set_flags(own, atom, slot, flags)
+        }
+        return
+    }
+    vm.objs[i].shape = vm.shapes.with_field(shape, atom, flags)
+    vm.objs[i].slots.push(v)
+}
+
+pub fn Vm.put_word(mut vm: Vm, o: u32, name: str, v: u64) {
+    let a = vm.st.word(name)
+    vm.put_own(o, a, v)
+}
+
+/// The field of the object itself, without prototypes and browser objects; HOLE when there is none.
+pub fn Vm.peek(mut vm: Vm, o: u32, atom: u32) -> u64 {
+    let at = vm.own(o, atom)
+    if at == 0 { return HOLE }
+    vm.objs[o.to_u64()].slots[((at & SLOT_MASK) - 1).to_u64()]
+}
+
+/// Prototype with the methods of a value that is not an object.
+fn Vm.proto_of_value(vm: Vm, v: u64) -> u32 {
+    if is_str(v) { vm.protos.string } else if is_num(v) { vm.protos.number } else { vm.protos.boolean }
+}
+
+/// `v.name`
+pub fn Vm.get(mut vm: Vm, v: u64, atom: u32) -> u64 needs { Js } fails { Thrown } {
+    let o: u32 = 0
+    if is_obj(v) {
+        o = id_of(v)
+        let got = vm.special_field(o, atom)?
+        if got != HOLE { return got }
+    } else {
+        if is_nullish(v) { fail vm.nothing_there(v, atom, "czytać pola") }
+        if is_str(v) {
+            if atom == vm.names.length { return int(vm.st.units(id_of(v)).len()) }
+            let n = vm.st.atoms[atom.to_u64()].index
+            if n != NOT_INDEX { return vm.char_at(v, n.to_u64()) }
+        }
+        o = vm.proto_of_value(v)
+    }
+    while o != 0 {
+        let at = vm.own(o, atom)
+        if at != 0 {
+            let x = vm.objs[o.to_u64()].slots[((at & SLOT_MASK) - 1).to_u64()]
+            if (at & SLOT_ACCESSOR) == 0 { return x }
+            let f = vm.objs[id_of(x).to_u64()].list[0]
+            if f == UNDEF { return UNDEF }
+            return vm.call(f, v, [])?
+        }
+        o = vm.objs[o.to_u64()].proto
+    }
+    UNDEF
+}
+
+/// Fields that are not kept in slots; HOLE = look further.
+fn Vm.special_field(mut vm: Vm, o: u32, atom: u32) -> u64 needs { Js } fails { Thrown } {
+    let i = o.to_u64()
+    match vm.objs[i].kind {
+        .Plain => HOLE
+        .Array => {
+            if atom == vm.names.length { return int(vm.objs[i].list.len()) }
+            let n = vm.st.atoms[atom.to_u64()].index
+            if n != NOT_INDEX { return vm.element(o, n.to_u64()) }
+            HOLE
+        }
+        .Func => {
+            if atom == vm.names.prototype && vm.own(o, atom) == 0 && !vm.codes[vm.objs[i].x.to_u64()].arrow { return vm.give_prototype(o) }
+            if atom == vm.names.name && vm.own(o, atom) == 0 { return vm.atom_value(vm.codes[vm.objs[i].x.to_u64()].name) }
+            if atom == vm.names.length { return int(vm.codes[vm.objs[i].x.to_u64()].params.to_u64()) }
+            HOLE
+        }
+        .Map | .Set => {
+            if atom == vm.names.size { return int(vm.maps[vm.objs[i].x.to_u64()].live) }
+            HOLE
+        }
+        .Typed => vm.typed_field(o, atom)
+        .Buffer => {
+            if same_word(vm.st.atom_units(atom), "byteLength") { return int(vm.bufs[vm.objs[i].x.to_u64()].bytes.len()) }
+            HOLE
+        }
+        .Host => {
+            if vm.objs[i].shape != 0 && vm.own(o, atom) != 0 { return HOLE }
+            vm.host_get(o, atom)?
+        }
+        .Regex => {
+            let r = vm.host_get(o, atom)?
+            if r == UNDEF { HOLE } else { r }
+        }
+        _ => HOLE
+    }
+}
+
+fn Vm.nothing_there(mut vm: Vm, v: u64, atom: u32, what: str) -> Thrown {
+    let name = vm.atom_text(atom)
+    let empty = if v == NULL { "null" } else { "none" }
+    vm.error("Nie można $what `$name`: wartość to $empty")
+}
+
+/// `prototype` of a function is made when somebody asks for it.
+fn Vm.give_prototype(mut vm: Vm, f: u32) -> u64 {
+    let p = vm.plain()
+    vm.put_flagged(p, vm.names.constructor, obj_value(f), SLOT_HIDDEN)
+    vm.put_flagged(f, vm.names.prototype, obj_value(p), SLOT_HIDDEN)
+    obj_value(p)
+}
+
+/// Element of an Array; UNDEF past the end.
+pub fn Vm.element(vm: Vm, o: u32, n: u64) -> u64 {
+    let i = o.to_u64()
+    if n >= vm.objs[i].list.len() { return UNDEF }
+    let v = vm.objs[i].list[n]
+    if v == HOLE { UNDEF } else { v }
+}
+
+pub fn Vm.char_at(mut vm: Vm, s: u64, n: u64) -> u64 {
+    let u = vm.st.units(id_of(s))
+    if n >= u.len() { return UNDEF }
+    let c = u[n]
+    vm.one_unit(c)
+}
+
+pub fn Vm.one_unit(mut vm: Vm, c: u16) -> u64 {
+    let a = vm.st.intern([c])
+    vm.atom_value(a)
+}
+
+/// `v[k]`
+pub fn Vm.get_index(mut vm: Vm, v: u64, k: u64) -> u64 needs { Js } fails { Thrown } {
+    if is_num(k) {
+        let x = as_num(k)
+        let n = x.to_u32()
+        if n.to_f64() == x {
+            if is_obj(v) {
+                let o = id_of(v)
+                match vm.objs[o.to_u64()].kind {
+                    .Array => return vm.element(o, n.to_u64())
+                    .Typed => return vm.typed_get(o, n.to_u64())
+                    .Host => return vm.host_item(o, n)?
+                    _ => {}
+                }
+            } else if is_str(v) {
+                return vm.char_at(v, n.to_u64())
+            }
+            let a = vm.st.atom_of_index(n)
+            return vm.get(v, a)?
+        }
+    }
+    let a = vm.key_atom(k)?
+    vm.get(v, a)?
+}
+
+/// The name of a field given by a value.
+pub fn Vm.key_atom(mut vm: Vm, k: u64) -> u32 needs { Js } fails { Thrown } {
+    if is_str(k) { return vm.st.atom_of(id_of(k)) }
+    let s = vm.to_str(k)?
+    vm.st.atom_of(id_of(s))
+}
+
+/// `v.name = x`
+pub fn Vm.set(mut vm: Vm, v: u64, atom: u32, x: u64) needs { Js } fails { Thrown } {
+    if !is_obj(v) {
+        if is_nullish(v) { fail vm.nothing_there(v, atom, "zapisać pola") }
+        return
+    }
+    let o = id_of(v)
+    let i = o.to_u64()
+    match vm.objs[i].kind {
+        .Array => {
+            if atom == vm.names.length {
+                let n = vm.to_num(x)?.to_u64()
+                if n < vm.objs[i].list.len() { vm.objs[i].list.truncate(n) }
+                while vm.objs[i].list.len() < n { vm.objs[i].list.push(HOLE) }
+                return
+            }
+            let n = vm.st.atoms[atom.to_u64()].index
+            if n != NOT_INDEX { return vm.put_element(o, n.to_u64(), x)? }
+        }
+        .Typed => {
+            let n = vm.st.atoms[atom.to_u64()].index
+            if n != NOT_INDEX {
+                let y = vm.to_num(x)?
+                return vm.typed_set(o, n.to_u64(), y)
+            }
+        }
+        .Host | .Regex => {
+            if vm.objs[i].shape == 0 || vm.own(o, atom) == 0 { return vm.host_set(o, atom, x)? }
+        }
+        _ => {}
+    }
+    let at = vm.own(o, atom)
+    if at != 0 && (at & SLOT_ACCESSOR) == 0 {
+        vm.objs[i].slots[((at & SLOT_MASK) - 1).to_u64()] = x
+        return
+    }
+    let p = o
+    while p != 0 {
+        let found = vm.own(p, atom)
+        if found != 0 {
+            if (found & SLOT_ACCESSOR) != 0 {
+                let pair = vm.objs[p.to_u64()].slots[((found & SLOT_MASK) - 1).to_u64()]
+                let f = vm.objs[id_of(pair).to_u64()].list[1]
+                if f == UNDEF { fail vm.error("Pole `${vm.atom_text(atom)}` można tylko czytać") }
+                let _ = vm.call(f, v, [x])?
+                return
+            }
+            break
+        }
+        p = vm.objs[p.to_u64()].proto
+    }
+    vm.put_own(o, atom, x)
+}
+
+fn Vm.put_element(mut vm: Vm, o: u32, n: u64, x: u64) fails { Thrown } {
+    let i = o.to_u64()
+    let len = vm.objs[i].list.len()
+    if n < len {
+        vm.objs[i].list[n] = x
+        return
+    }
+    if n > len + 10_000_000 { fail vm.error("Za duży numer elementu listy: $n") }
+    while vm.objs[i].list.len() < n { vm.objs[i].list.push(HOLE) }
+    vm.objs[i].list.push(x)
+}
+
+/// `v[k] = x`
+pub fn Vm.set_index(mut vm: Vm, v: u64, k: u64, x: u64) needs { Js } fails { Thrown } {
+    if is_num(k) && is_obj(v) {
+        let y = as_num(k)
+        let n = y.to_u32()
+        let o = id_of(v)
+        if n.to_f64() == y {
+            let kind = vm.objs[o.to_u64()].kind
+            if kind == Kind.Array { return vm.put_element(o, n.to_u64(), x)? }
+            if kind == Kind.Typed {
+                let z = vm.to_num(x)?
+                return vm.typed_set(o, n.to_u64(), z)
+            }
+        } else if vm.objs[o.to_u64()].kind == Kind.Typed {
+            return
+        }
+    }
+    if is_nullish(v) { fail vm.error("Nie można zapisać elementu: wartość to ${if v == NULL { "null" } else { "none" }}") }
+    let a = vm.key_atom(k)?
+    vm.set(v, a, x)?
+}
+
+/// `delete v.name`
+pub fn Vm.delete(mut vm: Vm, v: u64, atom: u32) -> bool needs { Js } fails { Thrown } {
+    if !is_obj(v) { return true }
+    let o = id_of(v)
+    let i = o.to_u64()
+    let at = vm.own(o, atom)
+    if at == 0 {
+        if vm.objs[i].kind == Kind.Host { vm.host_delete(o, atom)? }
+        if vm.objs[i].kind == Kind.Array {
+            let n = vm.st.atoms[atom.to_u64()].index
+            if n != NOT_INDEX && n.to_u64() < vm.objs[i].list.len() { vm.objs[i].list[n.to_u64()] = HOLE }
+        }
+        return true
+    }
+    let own = vm.shapes.alone(vm.objs[i].shape)
+    vm.objs[i].shape = own
+    let slot = (at & SLOT_MASK) - 1
+    vm.shapes.remove(own, atom, slot)
+    vm.objs[i].slots[slot.to_u64()] = UNDEF
+    true
+}
+
+/// The object or its class has the field.
+pub fn Vm.has(mut vm: Vm, v: u64, atom: u32) -> bool needs { Js } fails { Thrown } {
+    if !is_obj(v) { return false }
+    let o = id_of(v)
+    let i = o.to_u64()
+    let n = vm.st.atoms[atom.to_u64()].index
+    match vm.objs[i].kind {
+        .Array => {
+            if atom == vm.names.length { return true }
+            if n != NOT_INDEX { return n.to_u64() < vm.objs[i].list.len() && vm.objs[i].list[n.to_u64()] != HOLE }
+        }
+        .Typed => if n != NOT_INDEX { return n < vm.objs[i].len }
+        .Host => if vm.own(o, atom) == 0 { return vm.host_has(o, atom)? }
+        _ => {}
+    }
+    let p = o
+    while p != 0 {
+        if vm.own(p, atom) != 0 { return true }
+        p = vm.objs[p.to_u64()].proto
+    }
+    false
+}
+
+/// The object itself has the field.
+pub fn Vm.has_own(mut vm: Vm, o: u32, atom: u32) -> bool {
+    let i = o.to_u64()
+    if vm.own(o, atom) != 0 { return true }
+    let n = vm.st.atoms[atom.to_u64()].index
+    if vm.objs[i].kind == Kind.Array {
+        return atom == vm.names.length || (n != NOT_INDEX && n.to_u64() < vm.objs[i].list.len() && vm.objs[i].list[n.to_u64()] != HOLE)
+    }
+    vm.objs[i].kind == Kind.Typed && n != NOT_INDEX && n < vm.objs[i].len
+}
+
+/// Atoms of the listed own fields: numbers first, growing, then the rest in the order of adding.
+pub fn Vm.keys(mut vm: Vm, v: u64) -> Vec<u32> needs { Js } fails { Thrown } {
+    let out: Vec<u32> = []
+    if is_str(v) {
+        for i in 0..vm.st.units(id_of(v)).len() { out.push(vm.st.atom_of_index(i.to_u32())) }
+        return out
+    }
+    if !is_obj(v) { return out }
+    let o = id_of(v)
+    let i = o.to_u64()
+    match vm.objs[i].kind {
+        .Array => for k in 0..vm.objs[i].list.len() { if vm.objs[i].list[k] != HOLE { out.push(vm.st.atom_of_index(k.to_u32())) } }
+        .Typed => for k in 0..vm.objs[i].len { out.push(vm.st.atom_of_index(k)) }
+        .Host => return vm.host_keys(o)?
+        _ => {}
+    }
+    let numbers: Vec<(u32, u32)> = []
+    let fields = vm.shapes.fields(vm.objs[i].shape)
+    for f in fields {
+        if f.0 == 0 || (f.1 & SLOT_HIDDEN) != 0 { continue }
+        let n = vm.st.atoms[f.0.to_u64()].index
+        if n != NOT_INDEX { numbers.push((n, f.0)) }
+    }
+    if numbers.len() != 0 {
+        numbers.sort_by { a, b => a.0.cmp(b.0) }
+        for n in numbers { out.push(n.1) }
+    }
+    for f in fields {
+        if f.0 == 0 || (f.1 & SLOT_HIDDEN) != 0 { continue }
+        if vm.st.atoms[f.0.to_u64()].index == NOT_INDEX { out.push(f.0) }
+    }
+    out
+}
+
+/// Adds a reader or a writer of a `prop`.
+pub fn Vm.put_accessor(mut vm: Vm, o: u32, atom: u32, f: u64, setter: bool, flags: u32) {
+    let at = vm.own(o, atom)
+    if at != 0 && (at & SLOT_ACCESSOR) != 0 {
+        let pair = vm.objs[o.to_u64()].slots[((at & SLOT_MASK) - 1).to_u64()]
+        vm.objs[id_of(pair).to_u64()].list[if setter { 1 } else { 0 }] = f
+        return
+    }
+    let pair = vm.new_obj(Kind.Accessor, 0)
+    vm.objs[pair.to_u64()].list = if setter { [UNDEF, f] } else { [f, UNDEF] }
+    vm.put_flagged(o, atom, obj_value(pair), SLOT_ACCESSOR | flags)
+}

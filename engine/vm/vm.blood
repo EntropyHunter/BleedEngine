@@ -1,0 +1,437 @@
+namespace krew.vm
+
+/// Code of one function, ready to run.
+pub struct Code {
+    name: u32
+    /// First instruction, first constant and first field site.
+    entry: u64
+    consts: u64
+    fields: u64
+    regs: u32
+    params: u32
+    has_rest: bool
+    is_task: bool
+    is_generator: bool
+    arrow: bool
+    /// Where captured variables come from: true = a register of the function outside, false = its own captured one.
+    captures: Vec<(bool, u32)>
+    /// Script and the part of it that is this function.
+    file: u32
+    from: u32
+    to: u32
+}
+
+/// A place in the code that reads or writes a field; remembers where it was found the last time.
+@derive(Copy)
+pub struct FieldSite { atom: u32, shape: u32 = 0, slot: u32 = 0 }
+
+@derive(Copy)
+pub struct Frame {
+    /// Where to go on when the called function returns.
+    pc: u64
+    base: u64
+    consts: u64
+    fields: u64
+    code: u32
+    func: u32
+    nargs: u32
+    /// Register, counted from the start of the stack, that gets the result.
+    ret: u64
+    /// 1 = made by `new`, 2 = a task or a generator, 4 = `run` ends here.
+    flags: u8
+    gen: u32 = 0
+}
+
+pub const FRAME_NEW: u8 = 1
+pub const FRAME_GEN: u8 = 2
+pub const FRAME_LAST: u8 = 4
+
+/// `catch` or `finally` waiting for an error.
+@derive(Copy)
+pub struct Handler { frames: u64, pc: u64, reg: u32 }
+
+@derive(Copy, Eq)
+pub enum GenState { Ready, Paused, Running, Done }
+
+/// A generator, or a task that waits.
+pub struct Gen {
+    state: GenState = GenState.Ready
+    code: u32 = 0
+    func: u32 = 0
+    /// Registers put away while it is paused; the first two are the function and `self`.
+    regs: Vec<u64>
+    handlers: Vec<Handler>
+    pc: u64 = 0
+    nargs: u32 = 0
+    /// Register for the value it is woken with.
+    wake: u32 = 0
+    /// The promise of a task, or 0.
+    promise: u32 = 0
+    used: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum PromState { Pending, Kept, Broken }
+
+/// What happens when a promise is settled.
+@derive(Copy)
+pub enum Then {
+    /// Functions for both cases (UNDEF = pass on) and the promise of the result.
+    Call { ok: u64, bad: u64, child: u32 }
+    Wake { gen: u32 }
+    /// The result is passed on to this promise.
+    Pass { child: u32 }
+    /// `finally`
+    Always { f: u64, child: u32 }
+    /// Gives `value` when the promise is kept.
+    Kept { value: u64, child: u32 }
+    /// One part of `Promise.all` and the like: kind 0 all, 1 allSettled, 2 any; `into` = [results, left, promise].
+    Part { kind: u32, into: u32, at: u32 }
+}
+
+pub struct Prom {
+    state: PromState = PromState.Pending
+    value: u64 = UNDEF
+    then: Vec<Then>
+    handled: bool = false
+    used: bool = false
+}
+
+@derive(Copy)
+pub struct Job { then: Then, ok: bool, value: u64 }
+
+/// Entries of a Map or a Set in the order they were added.
+pub struct MapData {
+    keys: Vec<u64>
+    vals: Vec<u64>
+    /// Open addressing: position in `keys` + 1.
+    index: Vec<u32>
+    /// Entries that were not removed.
+    live: u64 = 0
+    used: bool = false
+}
+
+/// Bytes of an ArrayBuffer. `mirror` is the array in the browser that has to get a copy, `owner` the thing it belongs to.
+pub struct Buf { bytes: Vec<u8>, mirror: u32 = 0, owner: u32 = 0, address: u32 = 0, used: bool = false, free: bool = false }
+
+/// Prototypes of the built-in kinds.
+@derive(Copy)
+pub struct Protos {
+    object: u32 = 0
+    function: u32 = 0
+    array: u32 = 0
+    string: u32 = 0
+    number: u32 = 0
+    boolean: u32 = 0
+    map: u32 = 0
+    set: u32 = 0
+    weak: u32 = 0
+    promise: u32 = 0
+    generator: u32 = 0
+    iterator: u32 = 0
+    error: u32 = 0
+    regex: u32 = 0
+    buffer: u32 = 0
+    host: u32 = 0
+}
+
+/// Names the machine itself needs.
+@derive(Copy)
+pub struct Names {
+    length: u32 = 0
+    prototype: u32 = 0
+    constructor: u32 = 0
+    name: u32 = 0
+    message: u32 = 0
+    stack: u32 = 0
+    value: u32 = 0
+    done: u32 = 0
+    next: u32 = 0
+    then: u32 = 0
+    get: u32 = 0
+    set: u32 = 0
+    to_string: u32 = 0
+    value_of: u32 = 0
+    size: u32 = 0
+    enumerable: u32 = 0
+    configurable: u32 = 0
+    writable: u32 = 0
+    status: u32 = 0
+    reason: u32 = 0
+    index: u32 = 0
+    raw: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Signal { Done, Yielded, Awaiting }
+
+pub struct Script { name: str, source: Vec<u8> }
+
+/// The whole machine.
+pub struct Vm {
+    st: Strings
+    shapes: Shapes
+    objs: Vec<Obj>
+    free_objs: Vec<u32>
+    cells: Vec<u64>
+    cell_marks: Vec<u8>
+    free_cells: Vec<u32>
+
+    code: Vec<u64>
+    /// Source position of every instruction.
+    code_pos: Vec<u32>
+    consts: Vec<u64>
+    fields: Vec<FieldSite>
+    codes: Vec<Code>
+    scripts: Vec<Script>
+
+    globals: Vec<u64>
+    global_names: Vec<u32>
+
+    regs: Vec<u64>
+    /// First register nobody uses.
+    top: u64
+    frames: Vec<Frame>
+    handlers: Vec<Handler>
+    /// Position of the instruction that runs, for error messages.
+    pc: u64
+
+    natives: Vec<Fun>
+    maps: Vec<MapData>
+    free_maps: Vec<u32>
+    bufs: Vec<Buf>
+    free_bufs: Vec<u32>
+    mirrors: Vec<u32>
+    gens: Vec<Gen>
+    free_gens: Vec<u32>
+    proms: Vec<Prom>
+    free_proms: Vec<u32>
+    jobs: Vec<Job>
+    job_at: u64
+
+    protos: Protos
+    typed_protos: Vec<u32>
+    names: Names
+    /// How the last call of a task or generator ended.
+    signal: Signal
+    /// Nested calls from built-in functions; objects they hold are not visible to the collector.
+    native_depth: u64
+    /// Objects made since the last clean-up and how many are allowed.
+    made: u64
+    allowed: u64
+    cleanups: u64
+    /// Values that built-in functions need while they call scripts.
+    held: Vec<u64>
+    /// Browser things known here: number there -> object here, 0 = none.
+    hosts: Vec<u32>
+    /// Objects that stand for a method of a browser thing, by atom.
+    host_methods: Map<u32, u32>
+    /// Atoms the browser already knows.
+    sent: Vec<u8>
+    /// Words for the browser and words from it.
+    out: Vec<u64>
+    inbox: Vec<u64>
+    seed: u64
+    /// Jumps and calls left to the next sample of where the time goes; samples by number of function.
+    ticks: u32
+    heat: Vec<u32>
+    /// Broken promises nobody has looked at.
+    lost: Vec<u32>
+}
+
+const STACK: u64 = 1_000_000
+
+pub fn Vm.new() -> Vm {
+    let vm = Vm {
+        st: Strings.new(), shapes: Shapes.new(), objs: [], free_objs: [], cells: [], cell_marks: [], free_cells: [],
+        code: [], code_pos: [], consts: [], fields: [], codes: [], scripts: [], globals: [], global_names: [],
+        regs: Vec.filled(STACK, UNDEF), top: 0, frames: [], handlers: [], pc: 0,
+        natives: [], maps: [], free_maps: [], bufs: [], free_bufs: [], mirrors: [], gens: [], free_gens: [],
+        proms: [], free_proms: [], jobs: [], job_at: 0,
+        protos: Protos {}, typed_protos: [], names: Names {}, signal: Signal.Done, native_depth: 0,
+        made: 0, allowed: 400_000, cleanups: 0, held: [], hosts: [], host_methods: Map.new(), sent: [], out: [], inbox: Vec.filled(8192, 0), seed: 88_172_645_463_325_252, lost: [], ticks: 0, heat: []
+    }
+    // Position 0 of every table means "none".
+    vm.objs.push(Obj { kind: Kind.Free, slots: [], list: [] })
+    vm.cells.push(UNDEF)
+    vm.cell_marks.push(0)
+    vm.maps.push(MapData { keys: [], vals: [], index: [] })
+    vm.bufs.push(Buf { bytes: [] })
+    vm.gens.push(Gen { regs: [], handlers: [] })
+    vm.proms.push(Prom { then: [] })
+    vm.name_words()
+    vm.make_builtins()
+    vm
+}
+
+fn Vm.name_words(mut vm: Vm) {
+    vm.names.length = vm.st.word("length")
+    vm.names.prototype = vm.st.word("prototype")
+    vm.names.constructor = vm.st.word("constructor")
+    vm.names.name = vm.st.word("name")
+    vm.names.message = vm.st.word("message")
+    vm.names.stack = vm.st.word("stack")
+    vm.names.value = vm.st.word("value")
+    vm.names.done = vm.st.word("done")
+    vm.names.next = vm.st.word("next")
+    vm.names.then = vm.st.word("then")
+    vm.names.get = vm.st.word("get")
+    vm.names.set = vm.st.word("set")
+    vm.names.to_string = vm.st.word("toString")
+    vm.names.value_of = vm.st.word("valueOf")
+    vm.names.size = vm.st.word("size")
+    vm.names.enumerable = vm.st.word("enumerable")
+    vm.names.configurable = vm.st.word("configurable")
+    vm.names.writable = vm.st.word("writable")
+    vm.names.status = vm.st.word("status")
+    vm.names.reason = vm.st.word("reason")
+    vm.names.index = vm.st.word("index")
+    vm.names.raw = vm.st.word("raw")
+}
+
+// ---- making things ----
+
+pub fn Vm.new_obj(mut vm: Vm, kind: Kind, proto: u32) -> u32 {
+    vm.made += 1
+    if vm.free_objs.try_pop() is .Some(i) {
+        vm.objs[i.to_u64()].kind = kind
+        vm.objs[i.to_u64()].proto = proto
+        return i
+    }
+    vm.objs.push(Obj { kind, proto, slots: [], list: [] })
+    (vm.objs.len() - 1).to_u32()
+}
+
+pub fn Vm.plain(mut vm: Vm) -> u32 { vm.new_obj(Kind.Plain, vm.protos.object) }
+
+pub fn Vm.array(mut vm: Vm, move items: Vec<u64>) -> u64 {
+    let i = vm.new_obj(Kind.Array, vm.protos.array)
+    vm.objs[i.to_u64()].list = move items
+    obj_value(i)
+}
+
+pub fn Vm.new_cell(mut vm: Vm, v: u64) -> u32 {
+    vm.made += 1
+    if vm.free_cells.try_pop() is .Some(i) {
+        vm.cells[i.to_u64()] = v
+        return i
+    }
+    vm.cells.push(v)
+    vm.cell_marks.push(0)
+    (vm.cells.len() - 1).to_u32()
+}
+
+pub fn Vm.text(mut vm: Vm, s: str) -> u64 { str_value(vm.st.add(units_of_utf8(std.bytes.of_str(s)))) }
+
+pub fn Vm.units_value(mut vm: Vm, move u: Vec<u16>) -> u64 { str_value(vm.st.add(move u)) }
+
+pub fn Vm.atom_value(vm: Vm, a: u32) -> u64 { str_value(vm.st.atoms[a.to_u64()].text) }
+
+pub fn Vm.new_buf(mut vm: Vm, move bytes: Vec<u8>) -> u32 {
+    vm.made += 1 + bytes.len() / 256
+    let b = Buf { bytes: move bytes, used: true }
+    if vm.free_bufs.try_pop() is .Some(i) {
+        vm.bufs[i.to_u64()] = move b
+        return i
+    }
+    vm.bufs.push(move b)
+    (vm.bufs.len() - 1).to_u32()
+}
+
+pub fn Vm.new_gen(mut vm: Vm, move g: Gen) -> u32 {
+    g.used = true
+    if vm.free_gens.try_pop() is .Some(i) {
+        vm.gens[i.to_u64()] = move g
+        return i
+    }
+    vm.gens.push(move g)
+    (vm.gens.len() - 1).to_u32()
+}
+
+pub fn Vm.new_promise(mut vm: Vm) -> u32 {
+    let p = Prom { then: [], used: true }
+    let i: u32 = 0
+    if vm.free_proms.try_pop() is .Some(f) {
+        vm.proms[f.to_u64()] = move p
+        i = f
+    } else {
+        vm.proms.push(move p)
+        i = (vm.proms.len() - 1).to_u32()
+    }
+    let o = vm.new_obj(Kind.Promise, vm.protos.promise)
+    vm.objs[o.to_u64()].x = i
+    o
+}
+
+pub fn Vm.new_map(mut vm: Vm, kind: Kind) -> u32 {
+    let m = MapData { keys: [], vals: [], index: [], used: true }
+    let i: u32 = 0
+    if vm.free_maps.try_pop() is .Some(f) {
+        vm.maps[f.to_u64()] = move m
+        i = f
+    } else {
+        vm.maps.push(move m)
+        i = (vm.maps.len() - 1).to_u32()
+    }
+    let proto = if kind == Kind.Map { vm.protos.map } else if kind == Kind.Set { vm.protos.set } else { vm.protos.weak }
+    let o = vm.new_obj(kind, proto)
+    vm.objs[o.to_u64()].x = i
+    o
+}
+
+pub fn Vm.kind_of(vm: Vm, v: u64) -> Kind {
+    if !is_obj(v) { return Kind.Free }
+    vm.objs[id_of(v).to_u64()].kind
+}
+
+/// A new Error object.
+pub fn Vm.make_error(mut vm: Vm, message: str) -> u64 {
+    let e = vm.new_obj(Kind.Error, vm.protos.error)
+    let m = vm.text(message)
+    vm.put_own(e, vm.names.message, m)
+    let s = vm.where_text(message)
+    vm.put_own(e, vm.names.stack, s)
+    obj_value(e)
+}
+
+pub fn Vm.error(mut vm: Vm, message: str) -> Thrown { Thrown { v: vm.make_error(message) } }
+
+/// The message and the lines of the scripts that were running, like a browser shows them.
+pub fn Vm.where_text(mut vm: Vm, message: str) -> u64 {
+    let out = message.clone()
+    let n = vm.frames.len()
+    let pc = vm.pc
+    let shown: u64 = 0
+    while n > 0 && shown < 12 {
+        n -= 1
+        let f = vm.frames[n]
+        let c = f.code.to_u64()
+        let line = vm.line_at(c.to_u32(), pc)
+        let name = vm.atom_text(vm.codes[c].name)
+        let file = vm.scripts[vm.codes[c].file.to_u64()].name.clone()
+        out.push("\n    at $name ($file:$line)")
+        pc = f.pc
+        shown += 1
+    }
+    vm.text(out)
+}
+
+pub fn Vm.atom_text(vm: Vm, a: u32) -> str {
+    let b = utf8_of_units(vm.st.atom_units(a))
+    (try std.bytes.to_str(b)).ok() ?? "?"
+}
+
+pub fn Vm.string_text(vm: Vm, v: u64) -> str {
+    let b = utf8_of_units(vm.st.units(id_of(v)))
+    (try std.bytes.to_str(b)).ok() ?? "?"
+}
+
+/// Line of the script with the instruction just before `pc`.
+pub fn Vm.line_at(vm: Vm, code: u32, pc: u64) -> u64 {
+    if pc == 0 || pc > vm.code_pos.len() { return 0 }
+    let at = vm.code_pos[pc - 1].to_u64()
+    let src = vm.scripts[vm.codes[code.to_u64()].file.to_u64()].source.view_of()
+    let line: u64 = 1
+    for i in 0..(if at < src.len() { at } else { src.len() }) { if src[i] == '\n' { line += 1 } }
+    line
+}

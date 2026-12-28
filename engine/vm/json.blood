@@ -1,0 +1,213 @@
+namespace krew.vm
+
+// JSON.parse and JSON.stringify.
+
+struct Reader { u: Vec<u16>, at: u64 }
+
+fn Reader.skip(mut r: Reader) { while r.at < r.u.len() && (r.u[r.at] == ' ' || r.u[r.at] == '\n' || r.u[r.at] == '\r' || r.u[r.at] == '\t') { r.at += 1 } }
+
+fn Reader.peek(r: Reader) -> u16 { if r.at < r.u.len() { r.u[r.at] } else { 0 } }
+
+pub fn Vm.json_parse(mut vm: Vm, v: u64) -> u64 needs { Js } fails { Thrown } {
+    let s = vm.to_str(v)?
+    let r = Reader { u: vm.st.units(id_of(s)).to_vec(), at: 0 }
+    vm.json_units(move r)?
+}
+
+/// Reads JSON given as UTF-8 bytes.
+pub fn Vm.json_bytes(mut vm: Vm, b: [u8]) -> u64 fails { Thrown } { vm.json_units(Reader { u: units_of_utf8(b), at: 0 })? }
+
+fn Vm.json_units(mut vm: Vm, move r: Reader) -> u64 fails { Thrown } {
+    let x = vm.json_value(mut r)?
+    r.skip()
+    if r.at < r.u.len() { fail vm.json_error(r) }
+    x
+}
+
+fn Vm.json_error(mut vm: Vm, r: Reader) -> Thrown {
+    let line: u64 = 1
+    for i in 0..(if r.at < r.u.len() { r.at } else { r.u.len() }) { if r.u[i] == '\n' { line += 1 } }
+    vm.error("Błąd w JSON: wiersz $line, znak ${r.at + 1}")
+}
+
+fn Vm.json_word(mut vm: Vm, mut r: Reader, w: str, v: u64) -> u64 fails { Thrown } {
+    let u = ascii_units(w)
+    if !starts_at(r.u, u, r.at) { fail vm.json_error(r) }
+    r.at += u.len()
+    v
+}
+
+fn Vm.json_value(mut vm: Vm, mut r: Reader) -> u64 fails { Thrown } {
+    r.skip()
+    let c = r.peek()
+    if c == '"' {
+        let u = vm.json_string(mut r)?
+        // Short texts repeat a lot and are often compared.
+        if u.len() <= 24 {
+            let a = vm.st.intern(u)
+            return vm.atom_value(a)
+        }
+        return vm.units_value(move u)
+    }
+    if c == '{' {
+        r.at += 1
+        let o = vm.plain()
+        r.skip()
+        if r.peek() == '}' { r.at += 1; return obj_value(o) }
+        loop {
+            r.skip()
+            if r.peek() != '"' { fail vm.json_error(r) }
+            let k = vm.st.intern(vm.json_string(mut r)?)
+            r.skip()
+            if r.peek() != ':' { fail vm.json_error(r) }
+            r.at += 1
+            let x = vm.json_value(mut r)?
+            vm.put_own(o, k, x)
+            r.skip()
+            let d = r.peek()
+            r.at += 1
+            if d == '}' { break }
+            if d != ',' { r.at -= 1; fail vm.json_error(r) }
+        }
+        return obj_value(o)
+    }
+    if c == '[' {
+        r.at += 1
+        let l: Vec<u64> = []
+        r.skip()
+        if r.peek() == ']' { r.at += 1; return vm.array(move l) }
+        loop {
+            l.push(vm.json_value(mut r)?)
+            r.skip()
+            let d = r.peek()
+            r.at += 1
+            if d == ']' { break }
+            if d != ',' { r.at -= 1; fail vm.json_error(r) }
+        }
+        return vm.array(move l)
+    }
+    if c == 't' { return vm.json_word(mut r, "true", TRUE)? }
+    if c == 'f' { return vm.json_word(mut r, "false", FALSE)? }
+    if c == 'n' { return vm.json_word(mut r, "null", NULL)? }
+    let (x, end) = decimal_prefix(r.u, r.at, r.u.len())
+    if end == r.at { fail vm.json_error(r) }
+    r.at = end
+    num(x)
+}
+
+fn Vm.json_string(mut vm: Vm, mut r: Reader) -> Vec<u16> fails { Thrown } {
+    let out: Vec<u16> = []
+    r.at += 1
+    loop {
+        if r.at >= r.u.len() { fail vm.json_error(r) }
+        let c = r.u[r.at]
+        r.at += 1
+        if c == '"' { return out }
+        if c != '\\' {
+            out.push(c)
+            continue
+        }
+        let e = r.peek()
+        r.at += 1
+        if e == 'u' {
+            if r.at + 4 > r.u.len() { fail vm.json_error(r) }
+            out.push(radix_number(r.u, r.at, r.at + 4, 16, true).to_u16())
+            r.at += 4
+        } else {
+            out.push(if e == 'n' { 10 } else if e == 't' { 9 } else if e == 'r' { 13 } else if e == 'b' { 8 } else if e == 'f' { 12 } else { e })
+        }
+    }
+}
+
+// ---- writing ----
+
+struct Writer { out: Vec<u16>, step: Vec<u16>, change: u64, only: Vec<u32>, depth: u64 }
+
+pub fn Vm.json_text(mut vm: Vm, v: u64, change: u64, space: u64) -> u64 needs { Js } fails { Thrown } {
+    let w = Writer { out: [], step: [], change: UNDEF, only: [], depth: 0 }
+    if vm.callable(change) { w.change = change }
+    if vm.kind_of(change) == Kind.Array { for k in vm.list_of(change)? { w.only.push(vm.key_atom(k)?) } }
+    if is_num(space) { for _ in 0..as_num(space).to_u64() { w.step.push(' ') } }
+    if is_str(space) { w.step = vm.st.units(id_of(space)).to_vec() }
+    if !vm.json_write(mut w, v)? { return UNDEF }
+    vm.units_value(move w.out)
+}
+
+fn push_word(mut u: Vec<u16>, w: str) { for b in std.bytes.of_str(w) { u.push(b.to_u16()) } }
+
+fn Writer.new_line(mut w: Writer, depth: u64) {
+    if w.step.len() == 0 { return }
+    w.out.push('\n')
+    for _ in 0..depth { for c in w.step { w.out.push(c) } }
+}
+
+fn quote(mut out: Vec<u16>, u: [u16]) {
+    out.push('"')
+    for c in u {
+        if c == '"' || c == '\\' { out.push('\\'); out.push(c) } else if c == '\n' { push_word(mut out, "\\n") } else if c == '\t' { push_word(mut out, "\\t") } else if c == '\r' { push_word(mut out, "\\r") } else if c < 32 {
+            push_word(mut out, "\\u00")
+            let hex = std.bytes.of_str("0123456789abcdef")
+            out.push(hex[(c >> 4).to_u64()].to_u16())
+            out.push(hex[(c & 15).to_u64()].to_u16())
+        } else { out.push(c) }
+    }
+    out.push('"')
+}
+
+/// Writes a value; false when JSON has no such thing and it has to be left out.
+fn Vm.json_write(mut vm: Vm, mut w: Writer, v: u64) -> bool needs { Js } fails { Thrown } {
+    if is_num(v) {
+        let x = as_num(v)
+        push_word(mut w.out, if x == x && !x.is_infinite() { number_text(x) } else { "null" })
+        return true
+    }
+    if is_str(v) {
+        quote(mut w.out, vm.st.units(id_of(v)))
+        return true
+    }
+    if v == NULL { push_word(mut w.out, "null"); return true }
+    if v == TRUE { push_word(mut w.out, "true"); return true }
+    if v == FALSE { push_word(mut w.out, "false"); return true }
+    if !is_obj(v) || vm.callable(v) { return false }
+    let o = id_of(v)
+    let own = vm.st.word("toJSON")
+    if vm.objs[o.to_u64()].kind != Kind.Host {
+        let f = vm.get(v, own)?
+        if vm.callable(f) { return vm.json_write(mut w, vm.call(f, v, [])?)? }
+    }
+    if w.depth > 200 { fail vm.error("Ten obiekt zawiera sam siebie, nie da się go zapisać w JSON") }
+    w.depth += 1
+    let any = false
+    if vm.objs[o.to_u64()].kind == Kind.Array {
+        w.out.push('[')
+        for k in 0..vm.objs[o.to_u64()].list.len() {
+            if any { w.out.push(',') }
+            any = true
+            w.new_line(w.depth)
+            let x = vm.element(o, k)
+            if w.change != UNDEF { x = vm.call(w.change, v, [vm.to_str(int(k))?, x])? }
+            if !vm.json_write(mut w, x)? { push_word(mut w.out, "null") }
+        }
+        w.depth -= 1
+        if any { w.new_line(w.depth) }
+        w.out.push(']')
+        return true
+    }
+    w.out.push('{')
+    for k in vm.keys(v)? {
+        if w.only.len() != 0 && !w.only.contains(k) { continue }
+        let x = vm.get(v, k)?
+        if w.change != UNDEF { x = vm.call(w.change, v, [vm.atom_value(k), x])? }
+        let back = w.out.len()
+        if any { w.out.push(',') }
+        w.new_line(w.depth)
+        quote(mut w.out, vm.st.atom_units(k))
+        w.out.push(':')
+        if w.step.len() != 0 { w.out.push(' ') }
+        if vm.json_write(mut w, x)? { any = true } else { w.out.truncate(back) }
+    }
+    w.depth -= 1
+    if any { w.new_line(w.depth) }
+    w.out.push('}')
+    true
+}

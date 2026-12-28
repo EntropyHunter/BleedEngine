@@ -1,0 +1,196 @@
+namespace krew.data
+
+// Data of the game – scenes, models, texts – kept as a tree that can be read, changed and written back
+// without losing anything. A path such as "actors/3/box/from/1" leads to a place in the tree.
+
+@derive(Copy, Eq)
+pub enum Kind { Nothing, Truth, Number, Text, List, Record }
+
+/// One value. `x` holds a number (and 1 or 0 for a truth), `s` a text, `items` elements of a list or fields of
+/// a record, whose names are in `names`.
+@derive(Eq)
+pub struct Value {
+    pub kind: Kind = Kind.Nothing,
+    pub x: f64 = 0.0,
+    pub s: str = "",
+    pub names: Vec<str> = [],
+    pub items: Vec<Value> = []
+}
+
+/// What was wrong and where: the number of the byte.
+pub struct BadData { pub message: str, pub at: u64 }
+
+pub fn nothing() -> Value { Value { kind: Kind.Nothing } }
+
+pub fn truth(yes: bool) -> Value { Value { kind: Kind.Truth, x: if yes { 1.0 } else { 0.0 } } }
+
+pub fn number(x: f64) -> Value { Value { kind: Kind.Number, x } }
+
+pub fn text(move s: str) -> Value { Value { kind: Kind.Text, s: move s } }
+
+pub fn list(move items: Vec<Value>) -> Value { Value { kind: Kind.List, items: move items } }
+
+/// A list of three numbers.
+pub fn point(p: krew.space.Vec3) -> Value { list([number(p.x), number(p.y), number(p.z)]) }
+
+/// An empty record, to be filled with `with`.
+pub fn record() -> Value { Value { kind: Kind.Record } }
+
+/// The record with one more field at its end.
+pub fn Value.with(move v: Value, name: str, move x: Value) -> Value {
+    v.names.push(name.clone())
+    v.items.push(move x)
+    v
+}
+
+// ---- looking ----
+
+/// The number of the field or element with this name.
+pub fn Value.where_is(v: Value, name: str) -> Option<u64> {
+    if v.kind == Kind.Record {
+        for i in 0..v.names.len() { if v.names[i] == name { return .Some(i) } }
+        return .None
+    }
+    if v.kind != Kind.List { return .None }
+    match index_of(name) {
+        .Some(i) => if i < v.items.len() { .Some(i) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn Value.has(v: Value, name: str) -> bool { v.where_is(name) is .Some(_) }
+
+pub fn Value.size(v: Value) -> u64 { v.items.len() }
+
+pub fn Value.number_or(v: Value, name: str, otherwise: f64) -> f64 {
+    let .Some(i) = v.where_is(name) else { return otherwise }
+    if v.items[i].kind == Kind.Number { v.items[i].x } else { otherwise }
+}
+
+pub fn Value.text_or(v: Value, name: str, otherwise: str) -> str {
+    let .Some(i) = v.where_is(name) else { return otherwise.clone() }
+    if v.items[i].kind == Kind.Text { v.items[i].s.clone() } else { otherwise.clone() }
+}
+
+pub fn Value.truth_or(v: Value, name: str, otherwise: bool) -> bool {
+    let .Some(i) = v.where_is(name) else { return otherwise }
+    if v.items[i].kind == Kind.Truth { v.items[i].x != 0.0 } else { otherwise }
+}
+
+/// Three numbers under the name, for example a place.
+pub fn Value.point_or(v: Value, name: str, otherwise: krew.space.Vec3) -> krew.space.Vec3 {
+    let .Some(i) = v.where_is(name) else { return otherwise }
+    if v.items[i].items.len() != 3 { return otherwise }
+    v.items[i].as_point()
+}
+
+/// The first three elements of a list as a point.
+pub fn Value.as_point(v: Value) -> krew.space.Vec3 {
+    if v.items.len() < 3 { return krew.space.Vec3.new(0.0, 0.0, 0.0) }
+    krew.space.Vec3.new(v.items[0].x, v.items[1].x, v.items[2].x)
+}
+
+/// The number written in a path, if it is one.
+pub fn index_of(name: str) -> Option<u64> {
+    if name.len() == 0 || name.len() > 9 { return .None }
+    let n: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// The steps of a path. An empty path is the whole tree.
+pub fn steps(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.len() == 0 { return out }
+    let from: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            out.push(path[from..i].clone())
+            from = i + 1
+        }
+    }
+    out.push(path[from..path.len()].clone())
+    out
+}
+
+/// The path without its last step.
+pub fn parent_path(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return path[0..i].clone() }
+    }
+    ""
+}
+
+pub fn last_step(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' { return path[i..path.len()].clone() }
+        i -= 1
+    }
+    path.clone()
+}
+
+pub fn join(path: str, name: str) -> str { if path.len() == 0 { name.clone() } else { "$path/$name" } }
+
+/// A copy of what lies under the path.
+pub fn Value.find(v: Value, path: str) -> Option<Value> { find_from(v, steps(path), 0) }
+
+fn find_from(v: Value, way: Vec<str>, at: u64) -> Option<Value> {
+    if at == way.len() { return .Some(v.clone()) }
+    let .Some(i) = v.where_is(way[at]) else { return .None }
+    find_from(v.items[i], way, at + 1)
+}
+
+// ---- changing ----
+
+/// Puts a value under the path. A missing field of a record is added at its end; `false` when the path leads nowhere.
+pub fn Value.put(mut v: Value, path: str, move x: Value) -> bool { put_from(mut v, steps(path), 0, move x) }
+
+fn put_from(mut v: Value, way: Vec<str>, at: u64, move x: Value) -> bool {
+    if at == way.len() { v = move x; return true }
+    if v.where_is(way[at]) is .Some(i) { return put_from(mut v.items[i], way, at + 1, move x) }
+    if v.kind != Kind.Record || at + 1 != way.len() { return false }
+    v.names.push(way[at].clone())
+    v.items.push(move x)
+    true
+}
+
+/// Inserts into a list before the element the path names (its number may be the length), or into a record as a new
+/// field: at its end, or as field number `field`.
+pub fn Value.insert(mut v: Value, path: str, move x: Value, field: Option<u64>) -> bool {
+    insert_from(mut v, steps(path), 0, move x, field)
+}
+
+fn insert_from(mut v: Value, way: Vec<str>, at: u64, move x: Value, field: Option<u64>) -> bool {
+    if at >= way.len() { return false }
+    if at + 1 < way.len() {
+        let .Some(i) = v.where_is(way[at]) else { return false }
+        return insert_from(mut v.items[i], way, at + 1, move x, field)
+    }
+    if v.kind == Kind.List {
+        let .Some(i) = index_of(way[at]) else { return false }
+        return (try v.items.insert(i, move x)) is .Ok(_)
+    }
+    if v.kind != Kind.Record || v.has(way[at]) { return false }
+    let place = field.unwrap_or(v.items.len())
+    if place > v.items.len() { return false }
+    let _ = (try v.names.insert(place, way[at].clone())) is .Ok(_)
+    (try v.items.insert(place, move x)) is .Ok(_)
+}
+
+/// Takes out what lies under the path.
+pub fn Value.take(mut v: Value, path: str) -> Option<Value> { take_from(mut v, steps(path), 0) }
+
+fn take_from(mut v: Value, way: Vec<str>, at: u64) -> Option<Value> {
+    if at >= way.len() { return .None }
+    let .Some(i) = v.where_is(way[at]) else { return .None }
+    if at + 1 < way.len() { return take_from(mut v.items[i], way, at + 1) }
+    if v.kind == Kind.Record { let _ = (try v.names.remove(i)).ok() }
+    (try v.items.remove(i)).ok()
+}

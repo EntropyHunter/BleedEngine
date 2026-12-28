@@ -1,0 +1,240 @@
+namespace krew.vm
+
+// Generators, tasks and promises.
+
+/// Calls a task or a generator: its registers are put aside; a task also runs until its first `wait`.
+fn Vm.start_gen(mut vm: Vm, at: u64, nargs: u32) -> u64 needs { Js } fails { Thrown } {
+    let func = id_of(vm.regs[at])
+    let c = vm.objs[func.to_u64()].x
+    let regs: Vec<u64> = Vec.with_capacity(vm.codes[c.to_u64()].regs.to_u64() + 2)
+    for k in 0..nargs.to_u64() + 2 { regs.push(vm.regs[at + k]) }
+    let g = vm.new_gen(Gen { regs: move regs, handlers: [], code: c, func, nargs })
+    let o = vm.new_obj(Kind.Gen, vm.protos.generator)
+    vm.objs[o.to_u64()].x = g
+    if vm.codes[c.to_u64()].is_generator { return obj_value(o) }
+    let p = vm.new_promise()
+    vm.gens[g.to_u64()].promise = p
+    vm.go_on(o, UNDEF, false)
+    obj_value(p)
+}
+
+/// Saves the registers of a generator that stops at `yield` or `wait`.
+fn Vm.put_away(mut vm: Vm, f: Frame, pc: u64, wake: u32) {
+    let g = vm.objs[f.gen.to_u64()].x.to_u64()
+    let n = vm.codes[f.code.to_u64()].regs.to_u64() + 2
+    let regs: Vec<u64> = Vec.with_capacity(n)
+    for k in 0..n { regs.push(vm.regs[f.base - 2 + k]) }
+    vm.gens[g].regs = move regs
+    vm.gens[g].pc = pc
+    vm.gens[g].wake = wake
+    let kept: Vec<Handler> = []
+    while vm.handlers.len() > 0 && vm.handlers[vm.handlers.len() - 1].frames > vm.frames.len() {
+        if vm.handlers.try_pop() is .Some(h) { kept.push(h) }
+    }
+    vm.gens[g].handlers = move kept
+}
+
+/// Runs a generator until it stops: `vm.signal` says how. `broken` throws the value inside it.
+pub fn Vm.resume(mut vm: Vm, o: u32, value: u64, broken: bool) -> u64 needs { Js } fails { Thrown } {
+    let g = vm.objs[o.to_u64()].x.to_u64()
+    let state = vm.gens[g].state
+    if state == GenState.Running { fail vm.error("Ten generator już pracuje") }
+    if state == GenState.Done || (state == GenState.Ready && broken) {
+        vm.gens[g].state = GenState.Done
+        vm.signal = Signal.Done
+        if broken { fail Thrown { v: value } }
+        return UNDEF
+    }
+    let at = vm.top
+    let func = vm.gens[g].func
+    let c = vm.gens[g].code.to_u64()
+    if at + vm.codes[c].regs.to_u64() + 1000 > STACK { fail vm.error("Funkcje wołają się w nieskończoność") }
+    let regs = std.mem.replace(mut vm.gens[g].regs, [])
+    for k in 0..regs.len() { vm.regs[at + k] = regs[k] }
+    vm.gens[g].state = GenState.Running
+    let depth = vm.frames.len()
+    let tries = vm.handlers.len()
+    let nargs = if state == GenState.Ready { vm.gens[g].nargs } else { vm.codes[c].params }
+    let start = vm.codes[c].entry
+    if state == GenState.Ready {
+        vm.push_frame(at + 2, func, nargs, at, 0, FRAME_GEN | FRAME_LAST)?
+    } else {
+        vm.frames.push(Frame {
+            pc: 0, base: at + 2, consts: vm.codes[c].consts, fields: vm.codes[c].fields, code: c.to_u32(), func, nargs, ret: at,
+            flags: FRAME_GEN | FRAME_LAST
+        })
+        vm.top = at + 2 + vm.codes[c].regs.to_u64()
+        start = vm.gens[g].pc
+        while vm.gens[g].handlers.try_pop() is .Some(h) { vm.handlers.push(Handler { frames: depth + 1, pc: h.pc, reg: h.reg }) }
+    }
+    vm.frames[depth].gen = o
+    if broken {
+        if vm.handlers.len() <= tries {
+            vm.frames.truncate(depth)
+            vm.top = at
+            vm.gens[g].state = GenState.Done
+            fail Thrown { v: value }
+        }
+        if vm.handlers.try_pop() is .Some(h) {
+            vm.regs[at + 2 + h.reg.to_u64()] = value
+            start = h.pc
+        }
+    } else if state == GenState.Paused {
+        vm.regs[at + 2 + vm.gens[g].wake.to_u64()] = value
+    }
+    let r = try vm.run_from(depth, tries, start)
+    vm.top = at
+    match r {
+        .Ok(v) => {
+            vm.gens[g].state = if vm.signal == Signal.Done { GenState.Done } else { GenState.Paused }
+            v
+        }
+        .Err(e) => {
+            vm.gens[g].state = GenState.Done
+            vm.signal = Signal.Done
+            fail e
+        }
+    }
+}
+
+/// Runs a task until it waits or ends, and settles its promise at the end.
+fn Vm.go_on(mut vm: Vm, o: u32, value: u64, broken: bool) needs { Js } {
+    let g = vm.objs[o.to_u64()].x.to_u64()
+    let p = vm.gens[g].promise
+    match try vm.resume(o, value, broken) {
+        .Ok(v) => if vm.signal == Signal.Awaiting { vm.when_settled(v, Then.Wake { gen: o }) } else { vm.settle(p, true, v) }
+        .Err(e) => vm.settle(p, false, e.v)
+    }
+    vm.signal = Signal.Done
+}
+
+/// Does `then` when the value is known: at once for an ordinary value, later for a promise.
+pub fn Vm.when_settled(mut vm: Vm, v: u64, then: Then) needs { Js } {
+    if vm.kind_of(v) != Kind.Promise {
+        vm.jobs.push(Job { then, ok: true, value: v })
+        return
+    }
+    let p = vm.objs[id_of(v).to_u64()].x.to_u64()
+    vm.proms[p].handled = true
+    match vm.proms[p].state {
+        .Pending => vm.proms[p].then.push(then)
+        .Kept => vm.jobs.push(Job { then, ok: true, value: vm.proms[p].value })
+        .Broken => vm.jobs.push(Job { then, ok: false, value: vm.proms[p].value })
+    }
+}
+
+/// Settles a promise. A promise as the value is waited for first.
+pub fn Vm.settle(mut vm: Vm, o: u32, ok: bool, v: u64) needs { Js } {
+    if o == 0 { return }
+    let p = vm.objs[o.to_u64()].x.to_u64()
+    if vm.proms[p].state != PromState.Pending { return }
+    if ok && vm.kind_of(v) == Kind.Promise && id_of(v) != o {
+        vm.when_settled(v, Then.Pass { child: o })
+        return
+    }
+    vm.proms[p].state = if ok { PromState.Kept } else { PromState.Broken }
+    vm.proms[p].value = v
+    if !ok && !vm.proms[p].handled { vm.lost.push(o) }
+    let waiting = std.mem.replace(mut vm.proms[p].then, [])
+    for t in waiting { vm.jobs.push(Job { then: t, ok, value: v }) }
+}
+
+/// Does everything that waits for its turn, like the browser after each event.
+pub fn Vm.run_jobs(mut vm: Vm) needs { Js } {
+    while vm.job_at < vm.jobs.len() {
+        let j = vm.jobs[vm.job_at]
+        vm.job_at += 1
+        vm.run_job(j)
+        if vm.made > vm.allowed && vm.native_depth == 0 { vm.collect() }
+    }
+    vm.jobs.clear()
+    vm.job_at = 0
+    let lost = std.mem.replace(mut vm.lost, [])
+    for o in lost {
+        let p = vm.objs[o.to_u64()].x.to_u64()
+        if vm.objs[o.to_u64()].kind == Kind.Promise && vm.proms[p].state == PromState.Broken && !vm.proms[p].handled {
+            vm.proms[p].handled = true
+            vm.report(vm.proms[p].value)
+        }
+    }
+}
+
+fn Vm.run_job(mut vm: Vm, j: Job) needs { Js } {
+    let keep = vm.held.len()
+    vm.held.push(j.value)
+    match j.then {
+        .Wake { gen } => vm.go_on(gen, j.value, !j.ok)
+        .Pass { child } => vm.settle(child, j.ok, j.value)
+        .Call { ok, bad, child } => {
+            let f = if j.ok { ok } else { bad }
+            vm.held.push(obj_value(child))
+            if !vm.callable(f) { vm.settle(child, j.ok, j.value) } else {
+                match try vm.call_open(f, UNDEF, [j.value]) {
+                    .Ok(v) => vm.settle(child, true, v)
+                    .Err(e) => vm.settle(child, false, e.v)
+                }
+            }
+        }
+        .Always { f, child } => {
+            vm.held.push(obj_value(child))
+            match try vm.call_open(f, UNDEF, []) {
+                .Ok(v) => {
+                    if vm.kind_of(v) == Kind.Promise && j.ok {
+                        // Waits for the promise, then gives the value from before.
+                        let mid = vm.new_promise()
+                        vm.settle(mid, true, v)
+                        vm.when_settled(obj_value(mid), Then.Kept { value: j.value, child })
+                    } else { vm.settle(child, j.ok, j.value) }
+                }
+                .Err(e) => vm.settle(child, false, e.v)
+            }
+        }
+        .Kept { value, child } => vm.settle(child, j.ok, if j.ok { value } else { j.value })
+        .Part { kind, into, at } => vm.part_done(kind, into, at, j.ok, j.value)
+    }
+    vm.held.truncate(keep)
+}
+
+/// One of the promises given to `Promise.all` and the like is settled.
+fn Vm.part_done(mut vm: Vm, kind: u32, into: u32, at: u32, ok: bool, v: u64) needs { Js } {
+    let i = into.to_u64()
+    let child = id_of(vm.objs[i].list[2])
+    if kind == 0 && !ok { return vm.settle(child, false, v) }
+    if kind == 2 && ok { return vm.settle(child, true, v) }
+    let x = v
+    if kind == 1 {
+        let r = vm.plain()
+        let w = vm.word_value(if ok { "fulfilled" } else { "rejected" })
+        vm.put_own(r, vm.names.status, w)
+        vm.put_own(r, if ok { vm.names.value } else { vm.names.reason }, v)
+        x = obj_value(r)
+    }
+    let results = id_of(vm.objs[i].list[0]).to_u64()
+    vm.objs[results].list[at.to_u64()] = x
+    let left = as_num(vm.objs[i].list[1]) - 1.0
+    vm.objs[i].list[1] = num(left)
+    if left == 0.0 {
+        if kind == 2 {
+            let e = vm.make_error("Żadna z obietnic się nie spełniła")
+            vm.settle(child, false, e)
+        } else { vm.settle(child, true, vm.objs[i].list[0]) }
+    }
+}
+
+/// `Promise.all`, `allSettled` and `any`.
+pub fn Vm.all_of(mut vm: Vm, kind: u32, items: Vec<u64>) -> u64 needs { Js } {
+    let p = vm.new_promise()
+    let results = vm.array(Vec.filled(items.len(), UNDEF))
+    let into = vm.new_obj(Kind.Iter, 0)
+    vm.objs[into.to_u64()].list = [results, int(items.len()), obj_value(p)]
+    if items.len() == 0 { vm.settle(p, true, results) }
+    for i in 0..items.len() { vm.when_settled(items[i], Then.Part { kind, into, at: i.to_u32() }) }
+    obj_value(p)
+}
+
+/// `p.then(ok, bad)`
+pub fn Vm.then(mut vm: Vm, p: u64, ok: u64, bad: u64) -> u64 needs { Js } {
+    let child = vm.new_promise()
+    vm.when_settled(p, Then.Call { ok, bad, child })
+    obj_value(child)
+}

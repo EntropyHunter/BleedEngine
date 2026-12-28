@@ -1,0 +1,309 @@
+namespace krew.vm
+
+// Methods of lists, also for typed arrays.
+
+fn Vm.length_of(vm: Vm, o: u32) -> u64 {
+    let i = o.to_u64()
+    if vm.objs[i].kind == Kind.Typed { vm.objs[i].len.to_u64() } else { vm.objs[i].list.len() }
+}
+
+fn Vm.item(vm: Vm, o: u32, n: u64) -> u64 { if vm.objs[o.to_u64()].kind == Kind.Typed { vm.typed_get(o, n) } else { vm.element(o, n) } }
+
+fn Vm.is_empty_place(vm: Vm, o: u32, n: u64) -> bool {
+    vm.objs[o.to_u64()].kind == Kind.Array && n < vm.objs[o.to_u64()].list.len() && vm.objs[o.to_u64()].list[n] == HOLE
+}
+
+/// `Array.from` and `Array.of`, also of typed arrays.
+fn Vm.list_from(mut vm: Vm, f: Fun, me: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    let l: Vec<u64> = []
+    if f == Fun.ListOf { l = vm.args_of(at, n) } else {
+        let a = vm.arg(at, n, 0)
+        let each = vm.arg(at, n, 1)
+        let kind = vm.kind_of(a)
+        if kind == Kind.Plain {
+            let len = vm.to_num(vm.get(a, vm.names.length)?)?
+            for i in 0..(if len > 0.0 { len.to_u64() } else { 0 }) { l.push(vm.get_index(a, int(i))?) }
+        } else if is_obj(a) || is_str(a) { l = vm.list_of(a)? }
+        if each != UNDEF {
+            let out = vm.array(move l)
+            vm.held.push(out)
+            let o = id_of(out).to_u64()
+            for i in 0..vm.objs[o].list.len() {
+                let x = vm.call_open(each, UNDEF, [vm.element(id_of(out), i), int(i)])?
+                vm.objs[o].list[i] = x
+            }
+            let _ = vm.held.try_pop()
+            l = vm.objs[o].list.clone()
+        }
+    }
+    if vm.kind_of(me) == Kind.Native && vm.natives[vm.objs[id_of(me).to_u64()].x.to_u64()] is .NewTyped { kind } { return vm.typed_from(kind, l)? }
+    vm.array(move l)
+}
+
+/// The result of a method that makes a list: typed arrays give typed arrays.
+fn Vm.like(mut vm: Vm, me: u64, move l: Vec<u64>) -> u64 needs { Js } fails { Thrown } {
+    if vm.kind_of(me) == Kind.Typed { vm.typed_from(vm.objs[id_of(me).to_u64()].y, l)? } else { vm.array(move l) }
+}
+
+fn Vm.native_list(mut vm: Vm, f: Fun, me: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    let kind = vm.kind_of(me)
+    if kind != Kind.Array && kind != Kind.Typed { fail vm.error("To nie jest lista") }
+    let o = id_of(me)
+    let i = o.to_u64()
+    let a = vm.arg(at, n, 0)
+    match f {
+        .ListPush => {
+            for k in 0..n { vm.objs[i].list.push(vm.regs[at + k]) }
+            int(vm.objs[i].list.len())
+        }
+        .ListPop => {
+            let x = vm.objs[i].list.try_pop() ?? UNDEF
+            if x == HOLE { UNDEF } else { x }
+        }
+        .ListShift => {
+            if vm.objs[i].list.len() == 0 { return UNDEF }
+            let x = (try vm.objs[i].list.remove(0)).ok() ?? UNDEF
+            if x == HOLE { UNDEF } else { x }
+        }
+        .ListUnshift => {
+            let l = vm.args_of(at, n)
+            for x in vm.objs[i].list { l.push(x) }
+            vm.objs[i].list = move l
+            int(vm.objs[i].list.len())
+        }
+        .ListSlice => {
+            let len = vm.objs[i].list.len()
+            let from = vm.place(at, n, 0, len, 0)?
+            let to = vm.place(at, n, 1, len, len)?
+            vm.array(if to > from { vm.objs[i].list[from..to].to_vec() } else { [] })
+        }
+        .ListSplice => vm.list_splice(i, at, n)?
+        .ListConcat => {
+            let l = vm.objs[i].list.clone()
+            for k in 0..n {
+                let x = vm.regs[at + k]
+                if vm.kind_of(x) == Kind.Array { for y in vm.objs[id_of(x).to_u64()].list { l.push(y) } } else { l.push(x) }
+            }
+            vm.array(move l)
+        }
+        .ListJoin | .ListToString => {
+            let sep: Vec<u16> = [',']
+            if a != UNDEF && f == Fun.ListJoin {
+                let s = vm.to_str(a)?
+                sep = vm.st.units(id_of(s)).to_vec()
+            }
+            let u: Vec<u16> = []
+            for k in 0..vm.length_of(o) {
+                if k > 0 { for c in sep { u.push(c) } }
+                let x = vm.item(o, k)
+                if is_nullish(x) { continue }
+                let s = vm.to_str(x)?
+                for c in vm.st.units(id_of(s)) { u.push(c) }
+            }
+            vm.units_value(move u)
+        }
+        .ListReverse => {
+            if kind == Kind.Array { vm.objs[i].list.reverse() } else {
+                let len = vm.length_of(o)
+                for k in 0..len / 2 {
+                    let x = as_num(vm.typed_get(o, k))
+                    vm.typed_set(o, k, as_num(vm.typed_get(o, len - 1 - k)))
+                    vm.typed_set(o, len - 1 - k, x)
+                }
+            }
+            me
+        }
+        .ListIndexOf | .ListIncludes => {
+            let len = vm.length_of(o)
+            for k in vm.place(at, n, 1, len, 0)?..len {
+                let x = vm.item(o, k)
+                if vm.same(x, a) || (f == Fun.ListIncludes && x == a) { return if f == Fun.ListIncludes { TRUE } else { int(k) } }
+            }
+            if f == Fun.ListIncludes { FALSE } else { num(-1.0) }
+        }
+        .ListLastIndexOf => {
+            let k = vm.length_of(o)
+            while k > 0 {
+                k -= 1
+                if vm.same(vm.item(o, k), a) { return int(k) }
+            }
+            num(-1.0)
+        }
+        .ListAt => {
+            let x = vm.num_arg(at, n, 0)?.trunc()
+            let len = vm.length_of(o).to_f64()
+            let k = if x < 0.0 { len + x } else { x }
+            if k < 0.0 || k >= len { UNDEF } else { vm.item(o, k.to_u64()) }
+        }
+        .ListFill => {
+            let len = vm.objs[i].list.len()
+            for k in vm.place(at, n, 1, len, 0)?..vm.place(at, n, 2, len, len)? { vm.objs[i].list[k] = a }
+            me
+        }
+        .ListFlat => {
+            let l: Vec<u64> = []
+            let depth = if a == UNDEF { 1.0 } else { vm.to_num(a)? }
+            vm.flatten(mut l, me, depth)
+            vm.array(move l)
+        }
+        .ListKeys => vm.iterator(me, 1)
+        .ListValues => vm.iterator(me, 0)
+        .ListEntries => vm.iterator(me, 2)
+        .ListSort => vm.list_sort(me, a)?
+        .ListReduce | .ListReduceRight => vm.list_reduce(me, at, n, f == Fun.ListReduceRight)?
+        _ => vm.list_each(f, me, a, vm.arg(at, n, 1))?
+    }
+}
+
+fn Vm.flatten(mut vm: Vm, mut l: Vec<u64>, v: u64, depth: f64) {
+    for x in vm.objs[id_of(v).to_u64()].list.clone() {
+        if x == HOLE { continue }
+        if vm.kind_of(x) == Kind.Array && depth >= 1.0 { vm.flatten(mut l, x, depth - 1.0) } else { l.push(x) }
+    }
+}
+
+fn Vm.list_splice(mut vm: Vm, i: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    let len = vm.objs[i].list.len()
+    let from = vm.place(at, n, 0, len, 0)?
+    let count = len - from
+    if n > 1 {
+        let c = vm.num_arg(at, n, 1)?
+        count = if c > 0.0 { if c < count.to_f64() { c.to_u64() } else { count } } else { 0 }
+    } else if n == 0 { count = 0 }
+    let out = vm.objs[i].list[from..from + count].to_vec()
+    if n <= 2 && count == 1 {
+        let _ = try vm.objs[i].list.remove(from)
+        return vm.array(move out)
+    }
+    let tail = vm.objs[i].list[from + count..len].to_vec()
+    vm.objs[i].list.truncate(from)
+    for k in 2..(if n > 2 { n } else { 2 }) { vm.objs[i].list.push(vm.regs[at + k]) }
+    for x in tail { vm.objs[i].list.push(x) }
+    vm.array(move out)
+}
+
+/// Methods that call a function for every element.
+fn Vm.list_each(mut vm: Vm, f: Fun, me: u64, each: u64, self_value: u64) -> u64 needs { Js } fails { Thrown } {
+    let o = id_of(me)
+    if !vm.callable(each) { fail vm.error("Tu potrzebna jest funkcja, a jest ${vm.type_word(each)}") }
+    let len = vm.length_of(o)
+    if f == Fun.ListFindLast || f == Fun.ListFindLastIndex {
+        while len > 0 {
+            len -= 1
+            let x = vm.item(o, len)
+            if vm.truthy(vm.call_open(each, self_value, [x, int(len), me])?) { return if f == Fun.ListFindLast { x } else { int(len) } }
+        }
+        return if f == Fun.ListFindLast { UNDEF } else { num(-1.0) }
+    }
+    let makes = f == Fun.ListMap || f == Fun.ListFilter || f == Fun.ListFlatMap
+    let out = if makes { vm.array([]) } else { UNDEF }
+    let r = id_of(out).to_u64()
+    if makes { vm.held.push(out) }
+    let searching = f == Fun.ListFind || f == Fun.ListFindIndex
+    for k in 0..len {
+        if k >= vm.length_of(o) && !searching { break }
+        if !searching && vm.is_empty_place(o, k) {
+            if f == Fun.ListMap { vm.objs[r].list.push(HOLE) }
+            continue
+        }
+        let x = vm.item(o, k)
+        let y = vm.call_open(each, self_value, [x, int(k), me])?
+        match f {
+            .ListForEach => {}
+            .ListMap => vm.objs[r].list.push(y)
+            .ListFilter => if vm.truthy(y) { vm.objs[r].list.push(x) }
+            .ListFlatMap => {
+                if vm.kind_of(y) == Kind.Array { for z in vm.objs[id_of(y).to_u64()].list.clone() { vm.objs[r].list.push(z) } } else { vm.objs[r].list.push(y) }
+            }
+            .ListFind => if vm.truthy(y) { return x }
+            .ListFindIndex => if vm.truthy(y) { return int(k) }
+            .ListSome => if vm.truthy(y) { return TRUE }
+            .ListEvery => if !vm.truthy(y) { return FALSE }
+            _ => {}
+        }
+    }
+    if makes {
+        let _ = vm.held.try_pop()
+        if vm.kind_of(me) == Kind.Typed { return vm.like(me, vm.objs[r].list.clone())? }
+        return out
+    }
+    match f {
+        .ListFindIndex => num(-1.0)
+        .ListSome => FALSE
+        .ListEvery => TRUE
+        _ => UNDEF
+    }
+}
+
+fn Vm.list_reduce(mut vm: Vm, me: u64, at: u64, n: u64, from_end: bool) -> u64 needs { Js } fails { Thrown } {
+    let o = id_of(me)
+    let len = vm.length_of(o)
+    let sum = vm.arg(at, n, 1)
+    let have = n > 1
+    for j in 0..len {
+        let k = if from_end { len - 1 - j } else { j }
+        if k >= vm.length_of(o) || vm.is_empty_place(o, k) { continue }
+        let x = vm.item(o, k)
+        if !have {
+            sum = x
+            have = true
+            continue
+        }
+        sum = vm.call_open(vm.regs[at], UNDEF, [sum, x, int(k), me])?
+    }
+    if !have { fail vm.error("`reduce` na pustej liście potrzebuje wartości początkowej") }
+    sum
+}
+
+/// Sorts in place; equal elements keep their order.
+fn Vm.list_sort(mut vm: Vm, me: u64, by: u64) -> u64 needs { Js } fails { Thrown } {
+    let o = id_of(me)
+    let l: Vec<u64> = []
+    let empty: u64 = 0
+    for k in 0..vm.length_of(o) {
+        let x = vm.item(o, k)
+        if x == UNDEF { empty += 1 } else { l.push(x) }
+    }
+    let texts: Vec<u64> = []
+    if by == UNDEF && vm.kind_of(me) != Kind.Typed { for x in l { texts.push(vm.to_str(x)?) } }
+    let order: Vec<u64> = []
+    for k in 0..l.len() { order.push(k) }
+    let spare: Vec<u64> = Vec.filled(l.len(), 0)
+    let width: u64 = 1
+    while width < l.len() {
+        let from: u64 = 0
+        while from < l.len() {
+            let mid = if from + width < l.len() { from + width } else { l.len() }
+            let end = if from + 2 * width < l.len() { from + 2 * width } else { l.len() }
+            let p = from
+            let q = mid
+            for t in from..end {
+                let left = q >= end
+                if !left && p < mid {
+                    let x = order[p]
+                    let y = order[q]
+                    let c = if by != UNDEF {
+                        let r = vm.call(by, UNDEF, [l[x], l[y]])?
+                        vm.number_of(r)?
+                    } else if texts.len() != 0 {
+                        compare_units(vm.st.units(id_of(texts[x])), vm.st.units(id_of(texts[y]))).to_f64()
+                    } else { as_num(l[x]) - as_num(l[y]) }
+                    left = !(c > 0.0)
+                }
+                if left { spare[t] = order[p]; p += 1 } else { spare[t] = order[q]; q += 1 }
+            }
+            from = end
+        }
+        std.mem.swap(mut order, mut spare)
+        width *= 2
+    }
+    if vm.kind_of(me) == Kind.Typed {
+        for k in 0..order.len() { vm.typed_set(o, k, as_num(l[order[k]])) }
+        return me
+    }
+    let out: Vec<u64> = Vec.with_capacity(l.len())
+    for k in order { out.push(l[k]) }
+    for _ in 0..empty { out.push(UNDEF) }
+    vm.objs[o.to_u64()].list = move out
+    me
+}

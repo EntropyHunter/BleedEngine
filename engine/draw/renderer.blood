@@ -1,0 +1,317 @@
+namespace krew.draw
+
+// Draws a frame: sky, the scene, things seen through, snow and the finished picture.
+// Order: begin, draw…, snow, end. A mesh is a number from `krew.gl.Gl` and a count of vertices.
+
+/// Bytes of one vertex on the graphics card; made by `krew.geo`.
+pub const VERTEX_BYTES: u64 = 32
+/// Layers in one texture stack. Every browser can do 256.
+const LAYERS_IN_STACK: u32 = 256
+const STACKS: u64 = 4
+const FLAKES: u32 = 1100
+
+/// A mesh ready to be drawn. `gl` 0 is an empty one.
+@derive(Copy)
+pub struct Drawable { pub gl: u32 = 0, pub count: u32 = 0, pub bounds: krew.space.Bounds }
+
+/// Mixing with what is already drawn.
+@derive(Copy, Eq)
+pub enum Mix { Solid, SeeThrough, AddLight }
+
+@derive(Copy)
+struct SceneProgram {
+    id: u32, uVP: u32, uM: u32, uKA: u32, uKB: u32, uEye: u32, uKM: u32, uAff: u32, uRoz: u32, uGas: u32, uGl: u32,
+    uWi: u32, uFa: u32, uPk: u32, uKt: u32, uT: u32, uT2: u32, uT3: u32, uT4: u32, uFogC: u32, uFd: u32, uZ: u32, uG: u32,
+    uFog: u32, uFp: u32, uFl: u32, uAl: u32, uAdd: u32, uMip: u32, uOst: u32, uMn: u32, uNa: u32, uMb: u32, uDr: u32,
+    uOp: u32, uFw: u32, uDa: u32, uOs: u32
+}
+
+@derive(Copy)
+struct SkyProgram { id: u32, uR: u32, uU: u32, uF: u32, uH: u32, uZ: u32, uG: u32, uTan: u32, uSt: u32, uTm: u32, uNb: u32, uKs: u32, uKo: u32 }
+
+@derive(Copy)
+struct SnowProgram { id: u32, uVP: u32, uEye: u32, uTm: u32, uC: u32 }
+
+@derive(Copy)
+struct PictureProgram { id: u32, uS: u32, uFade: u32, uTm: u32, uNz: u32, uGr: u32, uCia: u32, uSz: u32 }
+
+pub struct Renderer {
+    scene: SceneProgram,
+    sky: SkyProgram,
+    flakes_program: SnowProgram,
+    picture: PictureProgram,
+    stacks: Vec<u32>,
+    flakes: u32,
+    target: u32,
+    pub width: u32,
+    pub height: u32,
+    pub view: View,
+    time: f64,
+    snow_time: f64
+}
+
+fn place_of(program: u32, name: str) -> u32 needs { krew.gl.Gl } { krew.gl.Gl.uniform(program, std.bytes.of_str(name)) }
+
+fn program_of(vertex: str, fragment: str, attributes: str) -> u32 needs { krew.gl.Gl } {
+    krew.gl.Gl.program(std.bytes.of_str(vertex), std.bytes.of_str(fragment), std.bytes.of_str(attributes))
+}
+
+fn SceneProgram.make() -> SceneProgram needs { krew.gl.Gl } {
+    let id = program_of(SCENE_VERTEX, SCENE_FRAGMENT, "aP aU aL aA aB aM")
+    SceneProgram {
+        id, uVP: place_of(id, "uVP"), uM: place_of(id, "uM"), uKA: place_of(id, "uKA"), uKB: place_of(id, "uKB"), uEye: place_of(id, "uEye"),
+        uKM: place_of(id, "uKM"), uAff: place_of(id, "uAff"), uRoz: place_of(id, "uRoz"), uGas: place_of(id, "uGas"), uGl: place_of(id, "uGl"),
+        uWi: place_of(id, "uWi"), uFa: place_of(id, "uFa"), uPk: place_of(id, "uPk"), uKt: place_of(id, "uKt"), uT: place_of(id, "uT"),
+        uT2: place_of(id, "uT2"), uT3: place_of(id, "uT3"), uT4: place_of(id, "uT4"), uFogC: place_of(id, "uFogC"), uFd: place_of(id, "uFd"),
+        uZ: place_of(id, "uZ"), uG: place_of(id, "uG"), uFog: place_of(id, "uFog"), uFp: place_of(id, "uFp"), uFl: place_of(id, "uFl"),
+        uAl: place_of(id, "uAl"), uAdd: place_of(id, "uAdd"), uMip: place_of(id, "uMip"), uOst: place_of(id, "uOst"), uMn: place_of(id, "uMn"),
+        uNa: place_of(id, "uNa"), uMb: place_of(id, "uMb"), uDr: place_of(id, "uDr"), uOp: place_of(id, "uOp"), uFw: place_of(id, "uFw"),
+        uDa: place_of(id, "uDa"), uOs: place_of(id, "uOs")
+    }
+}
+
+fn SkyProgram.make() -> SkyProgram needs { krew.gl.Gl } {
+    let id = program_of(SKY_VERTEX, SKY_FRAGMENT, "")
+    SkyProgram {
+        id, uR: place_of(id, "uR"), uU: place_of(id, "uU"), uF: place_of(id, "uF"), uH: place_of(id, "uH"), uZ: place_of(id, "uZ"), uG: place_of(id, "uG"),
+        uTan: place_of(id, "uTan"), uSt: place_of(id, "uSt"), uTm: place_of(id, "uTm"), uNb: place_of(id, "uNb"), uKs: place_of(id, "uKs"), uKo: place_of(id, "uKo")
+    }
+}
+
+fn SnowProgram.make() -> SnowProgram needs { krew.gl.Gl } {
+    let id = program_of(SNOW_VERTEX, SNOW_FRAGMENT, "aP")
+    SnowProgram { id, uVP: place_of(id, "uVP"), uEye: place_of(id, "uEye"), uTm: place_of(id, "uTm"), uC: place_of(id, "uC") }
+}
+
+fn PictureProgram.make() -> PictureProgram needs { krew.gl.Gl } {
+    let id = program_of(PICTURE_VERTEX, PICTURE_FRAGMENT, "")
+    PictureProgram {
+        id, uS: place_of(id, "uS"), uFade: place_of(id, "uFade"), uTm: place_of(id, "uTm"), uNz: place_of(id, "uNz"), uGr: place_of(id, "uGr"),
+        uCia: place_of(id, "uCia"), uSz: place_of(id, "uSz")
+    }
+}
+
+/// Places of snowflakes in their box: always the same, from a simple seeded generator.
+fn flake_places() -> Vec<f32> {
+    let state: u32 = 7
+    let places: Vec<f32> = []
+    for _ in 0..FLAKES * 3 {
+        let x = next_random(mut state)
+        places.push(x.to_f32())
+    }
+    places
+}
+
+/// A number from 0 to 1 and the next state; the same generator as in the scripts.
+@overflow(wrap)
+pub fn next_random(mut state: u32) -> f64 {
+    state += 0x6D2B79F5
+    let t = (state ^ (state >> 15)) * (1 | state)
+    t = (t + (t ^ (t >> 7)) * (61 | t)) ^ t
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+
+/// Compiles the programs. Call once for a page.
+pub fn Renderer.new() -> Renderer needs { krew.gl.Gl } {
+    let flakes = krew.gl.Gl.simple_mesh(3)
+    krew.gl.Gl.fill_simple_mesh(flakes, flake_places())
+    let camera = Camera { at: krew.space.Vec3.new(0.0, 1.0, 0.0) }
+    Renderer {
+        scene: SceneProgram.make(), sky: SkyProgram.make(), flakes_program: SnowProgram.make(), picture: PictureProgram.make(),
+        stacks: [], flakes, target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, snow_time: 0.0
+    }
+}
+
+/// The size of the picture in its big, visible points.
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { krew.gl.Gl } {
+    if r.width == width && r.height == height { return }
+    krew.gl.Gl.drop_target(r.target)
+    r.target = krew.gl.Gl.target(width, height)
+    r.width = width
+    r.height = height
+}
+
+/// Makes room for `count` square textures, `side` points wide.
+pub fn Renderer.make_textures(mut r: Renderer, count: u32, side: u32) needs { krew.gl.Gl } {
+    r.stacks = []
+    for i in 0..STACKS.to_u32() {
+        let left = count.saturating_sub(i * LAYERS_IN_STACK)
+        r.stacks.push(krew.gl.Gl.texture_stack(side, if left == 0 { 1 } else if left > LAYERS_IN_STACK { LAYERS_IN_STACK } else { left }))
+    }
+}
+
+/// Puts a picture kept by the page on the layer; call `textures_ready` after the last one.
+pub fn Renderer.set_texture(r: Renderer, layer: u32, picture: u32) needs { krew.gl.Gl } {
+    krew.gl.Gl.put_picture(r.stacks[(layer / LAYERS_IN_STACK).to_u64()], layer % LAYERS_IN_STACK, picture)
+}
+
+pub fn Renderer.textures_ready(r: Renderer) needs { krew.gl.Gl } { for s in r.stacks { krew.gl.Gl.make_smaller(s) } }
+
+// ---- a frame ----
+
+fn set_1(place: u32, x: f64) needs { krew.gl.Gl } { krew.gl.Gl.uniform_1(place, x.to_f32()) }
+
+fn set_2(place: u32, v: [f64; 2]) needs { krew.gl.Gl } { krew.gl.Gl.uniform_2(place, v[0].to_f32(), v[1].to_f32()) }
+
+fn set_3(place: u32, v: [f64; 3]) needs { krew.gl.Gl } { krew.gl.Gl.uniform_3(place, v[0].to_f32(), v[1].to_f32(), v[2].to_f32()) }
+
+fn set_point(place: u32, p: krew.space.Vec3) needs { krew.gl.Gl } { krew.gl.Gl.uniform_3(place, p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+
+fn set_4(place: u32, v: [f64; 4]) needs { krew.gl.Gl } {
+    krew.gl.Gl.uniform_4(place, v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32())
+}
+
+fn set_matrix(place: u32, m: krew.space.Matrix) needs { krew.gl.Gl } { krew.gl.Gl.uniform_matrix(place, m.numbers()) }
+
+/// Starts a frame: sets the camera, paints the sky and gets the program of the scene ready.
+pub fn Renderer.begin(mut r: Renderer, camera: Camera, around: Surroundings, time: f64) needs { krew.gl.Gl } {
+    r.view = camera.view(r.width, r.height)
+    r.time = time
+    krew.gl.Gl.use_target(r.target)
+    krew.gl.Gl.viewport(r.width, r.height)
+    krew.gl.Gl.blend(0)
+    krew.gl.Gl.depth(true, true)
+    krew.gl.Gl.clear()
+    r.paint_sky(around)
+    r.prepare_scene(around)
+}
+
+fn Renderer.paint_sky(r: Renderer, around: Surroundings) needs { krew.gl.Gl } {
+    let p = r.sky
+    krew.gl.Gl.depth(false, false)
+    krew.gl.Gl.use_program(p.id)
+    krew.gl.Gl.bind_mesh(0)
+    set_point(p.uR, r.view.right)
+    set_point(p.uU, r.view.up)
+    set_point(p.uF, r.view.ahead)
+    set_3(p.uH, around.fog_tint)
+    set_3(p.uZ, around.sky_tint)
+    set_3(p.uG, around.glow)
+    set_2(p.uTan, [r.view.half_width, r.view.half_height])
+    set_1(p.uSt, around.stars)
+    set_1(p.uTm, r.time)
+    set_4(p.uNb, around.clouds)
+    set_4(p.uKs, around.moon)
+    set_3(p.uKo, around.sun_side)
+    krew.gl.Gl.draw(4, 0, 3)
+}
+
+fn Renderer.prepare_scene(r: Renderer, around: Surroundings) needs { krew.gl.Gl } {
+    let p = r.scene
+    krew.gl.Gl.depth(true, true)
+    krew.gl.Gl.use_program(p.id)
+    r.bind_textures()
+    set_matrix(p.uVP, r.view.whole)
+    set_point(p.uEye, r.view.eye)
+    set_1(p.uAff, 0.3)
+    set_3(p.uFogC, around.fog_tint)
+    set_3(p.uZ, around.sky_tint)
+    set_3(p.uG, around.glow)
+    set_1(p.uFp, around.fog_power)
+    set_point(p.uFd, r.view.ahead)
+    set_1(p.uFw, around.torch_yellow)
+    set_1(p.uOst, around.outlines)
+    set_4(p.uRoz, around.stretch)
+    set_4(p.uGas, around.blackout)
+    set_4(p.uDr, [0.0; 4])
+    set_1(p.uOp, -1.0)
+    set_4(p.uMb, around.fog_patches)
+    set_1(p.uOs, 0.0)
+    set_4(p.uWi, around.sway)
+    set_4(p.uFa, around.wave)
+    set_4(p.uPk, around.squeeze)
+    set_4(p.uKt, [0.0; 4])
+    set_4(p.uGl, around.tree_layers)
+    set_1(p.uAl, 1.0)
+    set_1(p.uAdd, 0.0)
+    set_1(p.uMip, 1.0)
+    let lamps: [f32; 48] = [0.0; 48]
+    for i in 0..48 { lamps[i] = around.blinking[i].to_f32() }
+    krew.gl.Gl.uniform_list(p.uKM, 3, lamps)
+    r.fog(around, true)
+}
+
+fn Renderer.bind_textures(r: Renderer) needs { krew.gl.Gl } {
+    if r.stacks.len() < STACKS { return }
+    let p = r.scene
+    // Slot 1 is for the finished picture and 5 for the map of roofs.
+    krew.gl.Gl.bind_texture(2, r.stacks[1])
+    krew.gl.Gl.bind_texture(3, r.stacks[2])
+    krew.gl.Gl.bind_texture(4, r.stacks[3])
+    krew.gl.Gl.bind_texture(0, r.stacks[0])
+    krew.gl.Gl.uniform_int(p.uT, 0)
+    krew.gl.Gl.uniform_int(p.uT2, 2)
+    krew.gl.Gl.uniform_int(p.uT3, 3)
+    krew.gl.Gl.uniform_int(p.uT4, 4)
+    krew.gl.Gl.uniform_int(p.uDa, 5)
+}
+
+/// Fog, blown snow and full torch, or none of them for things that have to be seen anyway.
+pub fn Renderer.fog(r: Renderer, around: Surroundings, on: bool) needs { krew.gl.Gl } {
+    let p = r.scene
+    set_2(p.uFog, if on { around.fog } else { [900.0, 1000.0] })
+    let low = around.ground_fog
+    low[3] = r.view.eye.y
+    set_4(p.uMn, if on { low } else { [0.0; 4] })
+    set_4(p.uNa, if on { around.blown_snow } else { [0.0; 4] })
+    set_1(p.uFl, if on { around.torch } else { around.torch * 0.16 })
+}
+
+/// Draws a mesh. `lit` multiplies the light that is always on, `electric` the light of lamps.
+pub fn Renderer.draw(r: Renderer, mesh: Drawable, matrix: krew.space.Matrix, lit: [f64; 3], electric: [f64; 3]) needs { krew.gl.Gl } {
+    if mesh.count == 0 { return }
+    let p = r.scene
+    set_matrix(p.uM, matrix)
+    set_3(p.uKA, lit)
+    set_3(p.uKB, electric)
+    krew.gl.Gl.bind_mesh(mesh.gl)
+    krew.gl.Gl.draw(4, 0, mesh.count)
+}
+
+/// How the next meshes mix with the picture; `cover` 1 hides everything behind, 0 is invisible.
+pub fn Renderer.mix(r: Renderer, mix: Mix, cover: f64) needs { krew.gl.Gl } {
+    let p = r.scene
+    let solid = mix == Mix.Solid
+    krew.gl.Gl.blend(match mix { .Solid => 0, .SeeThrough => 1, .AddLight => 2 })
+    krew.gl.Gl.depth(true, solid)
+    set_1(p.uAdd, if mix == Mix.AddLight { 1.0 } else { 0.0 })
+    set_1(p.uAl, if solid { 1.0 } else { cover })
+    set_1(p.uMip, if solid { 1.0 } else { 0.0 })
+}
+
+/// Snowflakes; `thickness` from 0 to 1, `speed` 1 is usual and 0 stops them in the air.
+pub fn Renderer.snow(mut r: Renderer, tint: [f64; 3], thickness: f64, speed: f64, passed: f64) needs { krew.gl.Gl } {
+    let p = r.flakes_program
+    r.snow_time += passed * speed
+    krew.gl.Gl.use_program(p.id)
+    krew.gl.Gl.blend(1)
+    krew.gl.Gl.depth(true, false)
+    set_matrix(p.uVP, r.view.whole)
+    set_point(p.uEye, r.view.eye)
+    set_1(p.uTm, r.snow_time)
+    set_3(p.uC, tint)
+    krew.gl.Gl.bind_mesh(r.flakes)
+    krew.gl.Gl.draw(0, 0, (FLAKES.to_f64() * thickness.clamp(0.0, 1.0)).to_u32())
+    krew.gl.Gl.depth(true, true)
+    krew.gl.Gl.blend(0)
+}
+
+/// Ends a frame: the finished picture goes to the screen.
+pub fn Renderer.end(r: Renderer, finish: Finish) needs { krew.gl.Gl } {
+    let p = r.picture
+    krew.gl.Gl.use_target(0)
+    krew.gl.Gl.viewport(r.width, r.height)
+    krew.gl.Gl.depth(false, false)
+    krew.gl.Gl.blend(0)
+    krew.gl.Gl.use_program(p.id)
+    krew.gl.Gl.bind_mesh(0)
+    krew.gl.Gl.bind_texture(1, r.target)
+    krew.gl.Gl.uniform_int(p.uS, 1)
+    set_1(p.uFade, finish.brightness)
+    set_1(p.uTm, r.time)
+    set_1(p.uNz, finish.grain)
+    set_3(p.uGr, finish.tint)
+    set_4(p.uCia, finish.body)
+    set_2(p.uSz, finish.rime)
+    krew.gl.Gl.draw(4, 0, 3)
+}

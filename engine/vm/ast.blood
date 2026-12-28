@@ -1,0 +1,174 @@
+namespace krew.vm
+
+/// Node kinds. What `a`, `b`, `c`, `d` hold is written next to each kind; "list" is a position in `Ast.lists`.
+@derive(Copy, Eq)
+pub enum Nk {
+    Empty
+    // Expressions.
+    Num // num
+    Str // a string
+    Template // a list
+    Undef
+    Null
+    True
+    False
+    Ident // a atom, b variable + 1 (0 = global)
+    Array // a list
+    Object // a list of Prop
+    Prop // a atom or key node, b value; flag = PROP_*
+    Func // a function
+    Member // a object, b atom; flag 1 = optional
+    Index // a object, b key; flag 1 = optional, 2 = the key assigns something
+    Call // a callee, b list; flag 1 = optional, 2 = has spread
+    New // a callee, b list; flag 2 = has spread
+    SuperCall // b list; flag 2 = has spread
+    SuperMember // b atom
+    Chain // a node with optional parts inside
+    Spread // a
+    Unary // a; op
+    Binary // a, b; op; flag 2 = the right side assigns something
+    And // a, b
+    Or // a, b
+    Coalesce // a, b
+    Cond // a, b, c
+    Assign // a target, b value; op 0 = plain
+    Update // a target; flag 1 = prefix, 2 = minus
+    Seq // a list
+    Await // a
+    Yield // a or 0; flag 1 = from another generator
+    Delete // a
+    Typeof // a
+    Class // a class
+    // Patterns.
+    PArray // a list of PElem
+    PObject // a list of PProp
+    PElem // a target (0 = skipped), b default; flag 1 = the rest
+    PProp // a atom or key node, b target, c default; flag 1 = the rest, 4 = computed key
+    // Statements.
+    Let // a list of Decl
+    Decl // a pattern, b value or 0
+    Expr // a
+    If // a, b, c
+    While // a, b; d label
+    Repeat // a condition, b body; d label
+    ForIn // a pattern, b iterable, c body, d scope
+    ForRange // a pattern, b from, c list [to, body], d scope
+    For // a init, b condition, c list [step, body], d scope
+    Match // a value, b list of Case
+    Case // a list of values (0 = else), b body
+    Try // a block, b pattern, c catch block, d finally block
+    Throw // a
+    Return // a or 0
+    Break // a label atom
+    Continue // a label atom
+    Block // a list, d scope
+    FuncDecl // a function, b Ident
+    ClassDecl // a class, b Ident
+    Label // a atom, b statement
+}
+
+pub const PROP_VALUE: u8 = 0
+pub const PROP_GET: u8 = 1
+pub const PROP_SET: u8 = 2
+pub const PROP_SPREAD: u8 = 3
+/// Added to the others when the key is an expression.
+pub const PROP_COMPUTED: u8 = 4
+
+@derive(Copy)
+pub struct Node {
+    k: Nk
+    flag: u8 = 0
+    op: u32 = 0
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    d: u32 = 0
+    /// Byte position in the source.
+    pos: u32 = 0
+    num: f64 = 0.0
+}
+
+/// A local variable. A captured one lives in a cell, because a function made inside outlives the block.
+@derive(Copy)
+pub struct Var {
+    atom: u32
+    func: u32
+    captured: bool = false
+    used: bool = false
+    reg: u32 = 0
+    /// Numbered from 0 inside `Scope.vars`.
+    scope: u32 = 0
+}
+
+pub struct Scope {
+    parent: u32
+    func: u32
+    vars: Vec<u32>
+    /// FuncDecl nodes: these functions exist from the first line of the block.
+    funcs: Vec<u32>
+    /// Names used here or deeper that no inner scope declares: (Ident node, function).
+    loose: Vec<(u32, u32)>
+}
+
+pub struct Func {
+    name: u32 = 0
+    parent: u32 = 0
+    params: Vec<u32>
+    body: u32 = 0
+    /// The body is one expression and its value is the result.
+    expr_body: bool = false
+    arrow: bool = false
+    is_task: bool = false
+    is_generator: bool = false
+    /// Scope of the parameters.
+    scope: u32 = 0
+    /// Variable that holds `self` (ordinary functions only), plus one.
+    self_var: u32 = 0
+    from: u32 = 0
+    to: u32 = 0
+}
+
+pub struct ClassMember { flag: u8, is_static: bool, key: u32, func: u32 }
+
+pub struct ClassInfo {
+    name: u32
+    parent: u32 = 0
+    /// Constructor function plus one, or 0.
+    ctor: u32 = 0
+    members: Vec<ClassMember>
+    pos: u32 = 0
+}
+
+pub struct Ast {
+    nodes: Vec<Node>
+    /// Lists of nodes: the length, then the items. Position 0 is the empty list.
+    lists: Vec<u32>
+    vars: Vec<Var>
+    scopes: Vec<Scope>
+    funcs: Vec<Func>
+    classes: Vec<ClassInfo>
+}
+
+pub fn Ast.new() -> Ast {
+    let a = Ast { nodes: [], lists: [], vars: [], scopes: [], funcs: [], classes: [] }
+    a.nodes.push(Node { k: Nk.Empty })
+    a.lists.push(0)
+    a
+}
+
+pub fn Ast.add(mut t: Ast, n: Node) -> u32 {
+    t.nodes.push(n)
+    (t.nodes.len() - 1).to_u32()
+}
+
+pub fn Ast.list(mut t: Ast, items: Vec<u32>) -> u32 {
+    if items.len() == 0 { return 0 }
+    let at = t.lists.len().to_u32()
+    t.lists.push(items.len().to_u32())
+    for x in items { t.lists.push(x) }
+    at
+}
+
+pub fn Ast.count(t: Ast, list: u32) -> u64 { t.lists[list.to_u64()].to_u64() }
+pub fn Ast.item(t: Ast, list: u32, i: u64) -> u32 { t.lists[list.to_u64() + 1 + i] }
+pub fn Ast.at(t: Ast, n: u32) -> Node { t.nodes[n.to_u64()] }

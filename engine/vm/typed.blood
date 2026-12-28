@@ -1,0 +1,165 @@
+namespace krew.vm
+
+// Typed arrays: numbers kept as bytes, the way WebGL and sound want them.
+// Element types: 0 i8, 1 u8, 2 u8 clamped, 3 i16, 4 u16, 5 i32, 6 u32, 7 f32, 8 f64.
+
+pub fn element_size(kind: u32) -> u64 {
+    match kind {
+        0 | 1 | 2 => 1
+        3 | 4 => 2
+        8 => 8
+        _ => 4
+    }
+}
+
+pub fn Vm.typed_get(vm: Vm, o: u32, n: u64) -> u64 {
+    let i = o.to_u64()
+    if n >= vm.objs[i].len.to_u64() { return UNDEF }
+    let kind = vm.objs[i].y
+    let p = vm.objs[i].off.to_u64() + n * element_size(kind)
+    let b: [u8] = vm.bufs[vm.objs[i].x.to_u64()].bytes
+    match kind {
+        0 => num(b[p].to_i8().to_f64())
+        1 | 2 => num(b[p].to_f64())
+        3 => num(std.bytes.load_u16_le(b, p).to_i16().to_f64())
+        4 => num(std.bytes.load_u16_le(b, p).to_f64())
+        5 => num(std.bytes.load_u32_le(b, p).to_i32().to_f64())
+        6 => num(std.bytes.load_u32_le(b, p).to_f64())
+        7 => num(std.f32.from_bits(std.bytes.load_u32_le(b, p)).to_f64())
+        _ => num(std.f64.from_bits(std.bytes.load_u64_le(b, p)))
+    }
+}
+
+pub fn Vm.typed_set(mut vm: Vm, o: u32, n: u64, x: f64) {
+    let i = o.to_u64()
+    if n >= vm.objs[i].len.to_u64() { return }
+    let kind = vm.objs[i].y
+    let p = vm.objs[i].off.to_u64() + n * element_size(kind)
+    store_number(mut vm.bufs[vm.objs[i].x.to_u64()].bytes, kind, p, x)
+}
+
+pub fn store_number(mut b: Vec<u8>, kind: u32, p: u64, x: f64) {
+    match kind {
+        0 | 1 => b[p] = (wrap_int(x).to_u32() & 255).to_u8()
+        2 => b[p] = if x > 0.0 { if x >= 255.0 { 255 } else { std.f64.round_ties_even(x).to_u8() } } else { 0 }
+        3 | 4 => std.bytes.store_u16_le_slice(mut b, p, (wrap_int(x).to_u32() & 0xFFFF).to_u16())
+        5 | 6 => std.bytes.store_u32_le_slice(mut b, p, wrap_int(x).to_u32())
+        7 => std.bytes.store_u32_le_slice(mut b, p, std.f32.to_bits(x.to_f32()))
+        _ => std.bytes.store_u64_le_slice(mut b, p, std.f64.to_bits(x))
+    }
+}
+
+/// A typed array over given bytes.
+pub fn Vm.typed_over(mut vm: Vm, kind: u32, buf: u32, off: u64, len: u64) -> u64 {
+    let o = vm.new_obj(Kind.Typed, vm.typed_protos[kind.to_u64()])
+    let i = o.to_u64()
+    vm.objs[i].x = buf
+    vm.objs[i].y = kind
+    vm.objs[i].off = off.to_u32()
+    vm.objs[i].len = len.to_u32()
+    obj_value(o)
+}
+
+pub fn Vm.typed_from(mut vm: Vm, kind: u32, l: Vec<u64>) -> u64 needs { Js } fails { Thrown } {
+    let size = element_size(kind)
+    let b: Vec<u8> = Vec.filled(l.len() * size, 0u8)
+    for k in 0..l.len() { store_number(mut b, kind, k * size, vm.number_of(l[k])?) }
+    let n = l.len()
+    let buf = vm.new_buf(move b)
+    vm.typed_over(kind, buf, 0, n)
+}
+
+/// `new Float32Array(…)` and the like.
+fn Vm.new_typed(mut vm: Vm, kind: u32, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    let size = element_size(kind)
+    if !is_obj(a) {
+        let len = if a == UNDEF { 0.0 } else { vm.to_num(a)? }
+        if !(len >= 0.0 && len < 500_000_000.0) { fail vm.error("Zła długość tablicy: ${number_text(len)}") }
+        let buf = vm.new_buf(Vec.filled(len.to_u64() * size, 0u8))
+        return vm.typed_over(kind, buf, 0, len.to_u64())
+    }
+    let v = if vm.kind_of(a) == Kind.Host { vm.host_bytes(id_of(a))? } else { a }
+    if vm.kind_of(v) == Kind.Buffer {
+        let buf = vm.objs[id_of(v).to_u64()].x
+        let all = vm.bufs[buf.to_u64()].bytes.len()
+        let off = if n > 1 && vm.arg(at, n, 1) != UNDEF { vm.num_arg(at, n, 1)?.to_u64() } else { 0 }
+        if off > all { fail vm.error("Tablica zaczyna się za końcem bufora") }
+        let len = if n > 2 && vm.arg(at, n, 2) != UNDEF { vm.num_arg(at, n, 2)?.to_u64() } else { (all - off) / size }
+        if off + len * size > all { fail vm.error("Tablica nie mieści się w buforze") }
+        return vm.typed_over(kind, buf, off, len)
+    }
+    vm.typed_from(kind, vm.list_of(v)?)?
+}
+
+/// `length`, `buffer` and other fields; HOLE when it is something else.
+fn Vm.typed_field(mut vm: Vm, o: u32, atom: u32) -> u64 {
+    let i = o.to_u64()
+    if atom == vm.names.length { return int(vm.objs[i].len.to_u64()) }
+    let n = vm.st.atoms[atom.to_u64()].index
+    if n != NOT_INDEX { return vm.typed_get(o, n.to_u64()) }
+    let u = vm.st.atom_units(atom)
+    if same_word(u, "buffer") {
+        let b = vm.new_obj(Kind.Buffer, vm.protos.buffer)
+        vm.objs[b.to_u64()].x = vm.objs[i].x
+        return obj_value(b)
+    }
+    if same_word(u, "byteLength") { return int(vm.objs[i].len.to_u64() * element_size(vm.objs[i].y)) }
+    if same_word(u, "byteOffset") { return int(vm.objs[i].off.to_u64()) }
+    if same_word(u, "BYTES_PER_ELEMENT") { return int(element_size(vm.objs[i].y)) }
+    HOLE
+}
+
+fn Vm.native_typed(mut vm: Vm, f: Fun, me: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    if vm.kind_of(me) != Kind.Typed { fail vm.error("To nie jest tablica liczb") }
+    let o = id_of(me)
+    let i = o.to_u64()
+    let kind = vm.objs[i].y
+    let size = element_size(kind)
+    let len = vm.objs[i].len.to_u64()
+    let off = vm.objs[i].off.to_u64()
+    let buf = vm.objs[i].x
+    match f {
+        .TypedFill => {
+            let x = vm.num_arg(at, n, 0)?
+            let from = vm.place(at, n, 1, len, 0)?
+            let to = vm.place(at, n, 2, len, len)?
+            for k in from..to { store_number(mut vm.bufs[buf.to_u64()].bytes, kind, off + k * size, x) }
+            me
+        }
+        .TypedSubarray => {
+            let from = vm.place(at, n, 0, len, 0)?
+            let to = vm.place(at, n, 1, len, len)?
+            vm.typed_over(kind, buf, off + from * size, if to > from { to - from } else { 0 })
+        }
+        .TypedSlice => {
+            let from = vm.place(at, n, 0, len, 0)?
+            let to = vm.place(at, n, 1, len, len)?
+            if to < from { to = from }
+            let b = vm.bufs[buf.to_u64()].bytes[off + from * size..off + to * size].to_vec()
+            let made = vm.new_buf(move b)
+            vm.typed_over(kind, made, 0, to - from)
+        }
+        _ => {
+            let from = vm.arg(at, n, 0)
+            let start = if n > 1 { vm.num_arg(at, n, 1)?.to_u64() } else { 0 }
+            if vm.kind_of(from) == Kind.Typed {
+                let s = id_of(from).to_u64()
+                let count = vm.objs[s].len.to_u64()
+                if start + count > len { fail vm.error("Dane nie mieszczą się w tablicy") }
+                if vm.objs[s].y == kind {
+                    let p = vm.objs[s].off.to_u64()
+                    let bytes = vm.bufs[vm.objs[s].x.to_u64()].bytes[p..p + count * size].to_vec()
+                    vm.bufs[buf.to_u64()].bytes.copy_from_slice(off + start * size, bytes, 0, count * size)
+                } else {
+                    for k in 0..count { vm.typed_set(o, start + k, as_num(vm.typed_get(id_of(from), k))) }
+                }
+                return UNDEF
+            }
+            let l = vm.list_of(from)?
+            if start + l.len() > len { fail vm.error("Dane nie mieszczą się w tablicy") }
+            for k in 0..l.len() { vm.typed_set(o, start + k, vm.number_of(l[k])?) }
+            UNDEF
+        }
+    }
+}

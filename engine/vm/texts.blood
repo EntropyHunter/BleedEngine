@@ -1,0 +1,232 @@
+namespace krew.vm
+
+// Methods of texts.
+
+/// First place of `what` in `u` from `from` on, or the length of `u` + 1 when there is none.
+pub fn find_units(u: [u16], what: [u16], from: u64) -> u64 {
+    let none = u.len() + 1
+    if what.len() == 0 { return if from <= u.len() { from } else { u.len() } }
+    if what.len() > u.len() { return none }
+    let i = from
+    let last = u.len() - what.len()
+    let first = what[0]
+    while i <= last {
+        if u[i] == first {
+            let k: u64 = 1
+            while k < what.len() && u[i + k] == what[k] { k += 1 }
+            if k == what.len() { return i }
+        }
+        i += 1
+    }
+    none
+}
+
+fn starts_at(u: [u16], what: [u16], at: u64) -> bool {
+    if at + what.len() > u.len() { return false }
+    for k in 0..what.len() { if u[at + k] != what[k] { return false } }
+    true
+}
+
+fn Vm.part(mut vm: Vm, s: u64, from: u64, to: u64) -> u64 {
+    if to <= from { return vm.word_value("") }
+    if to == from + 1 {
+        let c = vm.st.units(id_of(s))[from]
+        return vm.one_unit(c)
+    }
+    let u = vm.st.units(id_of(s))[from..to].to_vec()
+    vm.units_value(move u)
+}
+
+fn Vm.native_text(mut vm: Vm, f: Fun, me: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    let s = vm.to_str(me)?
+    let a = vm.arg(at, n, 0)
+    let len = vm.st.units(id_of(s)).len()
+    match f {
+        .TextToString | .TextValueOf => s
+        .TextSlice => vm.part(s, vm.place(at, n, 0, len, 0)?, vm.place(at, n, 1, len, len)?)
+        .TextSubstring => {
+            let x = if a == UNDEF { 0.0 } else { vm.to_num(a)? }
+            let y = if vm.arg(at, n, 1) == UNDEF { len.to_f64() } else { vm.num_arg(at, n, 1)? }
+            let l = len.to_f64()
+            let p = if x > 0.0 { if x > l { len } else { x.to_u64() } } else { 0 }
+            let q = if y > 0.0 { if y > l { len } else { y.to_u64() } } else { 0 }
+            if p < q { vm.part(s, p, q) } else { vm.part(s, q, p) }
+        }
+        .TextAt => {
+            let x = vm.num_arg(at, n, 0)?.trunc()
+            let k = if x < 0.0 { len.to_f64() + x } else { x }
+            if k >= 0.0 && k < len.to_f64() { vm.char_at(s, k.to_u64()) } else { UNDEF }
+        }
+        .TextCharAt | .TextCharCodeAt | .TextCodePointAt => {
+            let x = if a == UNDEF { 0.0 } else { vm.to_num(a)?.trunc() }
+            let inside = x >= 0.0 && x < len.to_f64()
+            if f == Fun.TextCharAt { return if inside { vm.char_at(s, x.to_u64()) } else { vm.word_value("") } }
+            if !inside { return if f == Fun.TextCharCodeAt { NAN_BITS } else { UNDEF } }
+            let u = vm.st.units(id_of(s))
+            let k = x.to_u64()
+            let c = u[k].to_u32()
+            if f == Fun.TextCodePointAt && c >= 0xD800 && c < 0xDC00 && k + 1 < len {
+                return num((((c - 0xD800) << 10) + (u[k + 1].to_u32() - 0xDC00) + 0x10000).to_f64())
+            }
+            num(c.to_f64())
+        }
+        .TextIndexOf | .TextIncludes => {
+            let w = vm.to_str(a)?
+            let from = vm.place(at, n, 1, len, 0)?
+            let k = find_units(vm.st.units(id_of(s)), vm.st.units(id_of(w)), from)
+            if f == Fun.TextIncludes { boolean(k <= len) } else if k <= len { int(k) } else { num(-1.0) }
+        }
+        .TextLastIndexOf => {
+            let w = vm.to_str(a)?
+            let u = vm.st.units(id_of(s))
+            let what = vm.st.units(id_of(w))
+            if what.len() > len { return num(-1.0) }
+            let k = len - what.len() + 1
+            while k > 0 {
+                k -= 1
+                if starts_at(u, what, k) { return int(k) }
+            }
+            num(-1.0)
+        }
+        .TextStartsWith => {
+            let w = vm.to_str(a)?
+            let from = vm.place(at, n, 1, len, 0)?
+            boolean(starts_at(vm.st.units(id_of(s)), vm.st.units(id_of(w)), from))
+        }
+        .TextEndsWith => {
+            let w = vm.to_str(a)?
+            let m = vm.st.units(id_of(w)).len()
+            boolean(m <= len && starts_at(vm.st.units(id_of(s)), vm.st.units(id_of(w)), len - m))
+        }
+        .TextTrim | .TextTrimStart | .TextTrimEnd => {
+            let (p, q) = trim_units(vm.st.units(id_of(s)))
+            if p == q { return vm.word_value("") }
+            vm.part(s, if f == Fun.TextTrimEnd { 0 } else { p }, if f == Fun.TextTrimStart { len } else { q })
+        }
+        .TextPadStart | .TextPadEnd => {
+            let want = vm.num_arg(at, n, 0)?.to_u64()
+            let fill: Vec<u16> = [' ']
+            if vm.arg(at, n, 1) != UNDEF {
+                let w = vm.to_str(vm.arg(at, n, 1))?
+                fill = vm.st.units(id_of(w)).to_vec()
+            }
+            if want <= len || fill.len() == 0 { return s }
+            let u: Vec<u16> = []
+            if f == Fun.TextPadEnd { for c in vm.st.units(id_of(s)) { u.push(c) } }
+            for k in 0..want - len { u.push(fill[k % fill.len()]) }
+            if f == Fun.TextPadStart { for c in vm.st.units(id_of(s)) { u.push(c) } }
+            vm.units_value(move u)
+        }
+        .TextRepeat => {
+            let u: Vec<u16> = []
+            let times = vm.num_arg(at, n, 0)?
+            if times < 0.0 { fail vm.error("Tekstu nie można powtórzyć $times razy") }
+            for _ in 0..times.to_u64() { for c in vm.st.units(id_of(s)) { u.push(c) } }
+            vm.units_value(move u)
+        }
+        .TextToUpperCase | .TextToLowerCase | .TextToLocaleUpperCase | .TextToLocaleLowerCase => vm.change_case(s, f == Fun.TextToUpperCase || f == Fun.TextToLocaleUpperCase)?
+        .TextConcat => {
+            let u = vm.st.units(id_of(s)).to_vec()
+            for k in 0..n {
+                let w = vm.to_str(vm.regs[at + k])?
+                for c in vm.st.units(id_of(w)) { u.push(c) }
+            }
+            vm.units_value(move u)
+        }
+        .TextSplit => {
+            if a == UNDEF { return vm.array([s]) }
+            if vm.kind_of(a) == Kind.Regex { return vm.host_text(s, "split", vm.args_of(at, n))? }
+            let w = vm.to_str(a)?
+            let most = if vm.arg(at, n, 1) == UNDEF { 4e9 } else { vm.num_arg(at, n, 1)? }
+            let l: Vec<u64> = []
+            let step = vm.st.units(id_of(w)).len()
+            if step == 0 {
+                for k in 0..len { if l.len().to_f64() < most { l.push(vm.char_at(s, k)) } }
+                return vm.array(move l)
+            }
+            let from: u64 = 0
+            loop {
+                let k = find_units(vm.st.units(id_of(s)), vm.st.units(id_of(w)), from)
+                if l.len().to_f64() >= most { break }
+                l.push(vm.part(s, from, if k <= len { k } else { len }))
+                if k > len { break }
+                from = k + step
+            }
+            vm.array(move l)
+        }
+        .TextReplace | .TextReplaceAll => vm.replace(f == Fun.TextReplaceAll, s, a, vm.arg(at, n, 1))?
+        .TextMatch | .TextMatchAll | .TextSearch => {
+            let r = if vm.kind_of(a) == Kind.Regex { a } else {
+                let w = vm.to_str(a)?
+                vm.make_regex(w, vm.word_value(if f == Fun.TextMatchAll { "g" } else { "" }))?
+            }
+            if f == Fun.TextMatchAll { return vm.regex_matches(r, s)? }
+            vm.host_text(s, if f == Fun.TextMatch { "match" } else { "search" }, [r])?
+        }
+        .TextLocaleCompare => vm.host_text(s, "localeCompare", vm.args_of(at, n))?
+        _ => vm.host_text(s, "normalize", vm.args_of(at, n))?
+    }
+}
+
+fn Vm.change_case(mut vm: Vm, s: u64, up: bool) -> u64 needs { Js } fails { Thrown } {
+    let u: Vec<u16> = []
+    for c in vm.st.units(id_of(s)) {
+        if c > 127 && !is_polish(c) { return vm.host_text(s, if up { "toUpperCase" } else { "toLowerCase" }, [])? }
+        u.push(if up { if (c >= 'a' && c <= 'z') || c == 0xF3 { c - 32 } else if c > 127 && c != 0xD3 && !is_upper_polish(c) { c - 1 } else { c } } else {
+            if (c >= 'A' && c <= 'Z') || c == 0xD3 { c + 32 } else if is_upper_polish(c) { c + 1 } else { c }
+        })
+    }
+    vm.units_value(move u)
+}
+
+/// Ą Ć Ę Ł Ń Ś Ź Ż; the small ones have the next number.
+fn is_upper_polish(c: u16) -> bool { c == 0x104 || c == 0x106 || c == 0x118 || c == 0x141 || c == 0x143 || c == 0x15A || c == 0x179 || c == 0x17B }
+
+fn is_polish(c: u16) -> bool { c == 0xD3 || c == 0xF3 || is_upper_polish(c) || (c > 256 && is_upper_polish(c - 1)) }
+
+fn Vm.replace(mut vm: Vm, all: bool, s: u64, what: u64, with: u64) -> u64 needs { Js } fails { Thrown } {
+    let call = vm.callable(with)
+    if vm.kind_of(what) == Kind.Regex {
+        if !call { return vm.host_text(s, if all { "replaceAll" } else { "replace" }, [what, with])? }
+        // Each match is a list: the place, the whole text and its groups.
+        let matches = vm.regex_matches(what, s)?
+        let u: Vec<u16> = []
+        let from: u64 = 0
+        for m in vm.objs[id_of(matches).to_u64()].list.clone() {
+            let parts = vm.objs[id_of(m).to_u64()].list.clone()
+            let place = as_num(vm.get(m, vm.names.index)?).to_u64()
+            parts.push(int(place))
+            parts.push(s)
+            let r = vm.call(with, UNDEF, parts)?
+            let t = vm.to_str(r)?
+            for c in vm.st.units(id_of(s))[from..place] { u.push(c) }
+            for c in vm.st.units(id_of(t)) { u.push(c) }
+            from = place + vm.st.units(id_of(parts[0])).len()
+        }
+        for c in vm.st.units(id_of(s))[from..vm.st.units(id_of(s)).len()] { u.push(c) }
+        return vm.units_value(move u)
+    }
+    let w = vm.to_str(what)?
+    let u: Vec<u16> = []
+    let from: u64 = 0
+    let len = vm.st.units(id_of(s)).len()
+    let step = vm.st.units(id_of(w)).len()
+    loop {
+        let k = find_units(vm.st.units(id_of(s)), vm.st.units(id_of(w)), from)
+        if k > len { break }
+        let r = if call { vm.call(with, UNDEF, [w, int(k), s])? } else { with }
+        let t = vm.to_str(r)?
+        for c in vm.st.units(id_of(s))[from..k] { u.push(c) }
+        for c in vm.st.units(id_of(t)) { u.push(c) }
+        from = k + step
+        if !all { break }
+        if step == 0 {
+            if from >= len { break }
+            u.push(vm.st.units(id_of(s))[from])
+            from += 1
+        }
+    }
+    if from == 0 && u.len() == 0 && step != 0 { return s }
+    for c in vm.st.units(id_of(s))[(if from < len { from } else { len })..len] { u.push(c) }
+    vm.units_value(move u)
+}

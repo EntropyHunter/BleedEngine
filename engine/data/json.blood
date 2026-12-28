@@ -1,0 +1,241 @@
+namespace krew.data
+
+// Reading and writing JSON.
+
+/// Reads a whole JSON text.
+pub fn parse(source: [u8]) -> Value fails { BadData } {
+    let at: u64 = 0
+    let v = read_value(source, mut at, 0)?
+    skip_blank(source, mut at)
+    if at < source.len() { fail bad("Po końcu danych stoi jeszcze coś", at) }
+    v
+}
+
+fn bad(message: str, at: u64) -> BadData { BadData { message: message.clone(), at } }
+
+fn skip_blank(s: [u8], mut at: u64) { while at < s.len() && (s[at] == ' ' || s[at] == '\n' || s[at] == '\r' || s[at] == '\t') { at += 1 } }
+
+fn starts(s: [u8], at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    for i in 0..word.len() { if s[at + i] != word.byte(i) { return false } }
+    true
+}
+
+fn read_value(s: [u8], mut at: u64, depth: u64) -> Value fails { BadData } {
+    skip_blank(s, mut at)
+    if at >= s.len() { fail bad("Dane urywają się w połowie", at) }
+    if depth > 200 { fail bad("Dane są zagnieżdżone za głęboko", at) }
+    let c = s[at]
+    if c == '"' { return text(read_text(s, mut at)?) }
+    if c == '[' { return read_list(s, mut at, depth)? }
+    if c == '{' { return read_record(s, mut at, depth)? }
+    if starts(s, at, "true") { at += 4; return truth(true) }
+    if starts(s, at, "false") { at += 5; return truth(false) }
+    if starts(s, at, "null") { at += 4; return nothing() }
+    read_number(s, mut at)?
+}
+
+fn read_list(s: [u8], mut at: u64, depth: u64) -> Value fails { BadData } {
+    let items: Vec<Value> = []
+    at += 1
+    skip_blank(s, mut at)
+    if at < s.len() && s[at] == ']' { at += 1; return list(move items) }
+    loop {
+        items.push(read_value(s, mut at, depth + 1)?)
+        skip_blank(s, mut at)
+        if at < s.len() && s[at] == ',' { at += 1 }
+        else if at < s.len() && s[at] == ']' { at += 1; return list(move items) }
+        else { fail bad("Na liście brakuje przecinka albo „]”", at) }
+    }
+}
+
+fn read_record(s: [u8], mut at: u64, depth: u64) -> Value fails { BadData } {
+    let out = record()
+    at += 1
+    skip_blank(s, mut at)
+    if at < s.len() && s[at] == '}' { at += 1; return out }
+    loop {
+        skip_blank(s, mut at)
+        if at >= s.len() || s[at] != '"' { fail bad("Tu powinna być nazwa pola w cudzysłowie", at) }
+        let name = read_text(s, mut at)?
+        skip_blank(s, mut at)
+        if at >= s.len() || s[at] != ':' { fail bad("Po nazwie „$name” brakuje dwukropka", at) }
+        at += 1
+        let value = read_value(s, mut at, depth + 1)?
+        out.names.push(move name)
+        out.items.push(move value)
+        skip_blank(s, mut at)
+        if at < s.len() && s[at] == ',' { at += 1 }
+        else if at < s.len() && s[at] == '}' { at += 1; return out }
+        else { fail bad("Między polami brakuje przecinka albo na końcu „}”", at) }
+    }
+}
+
+fn read_number(s: [u8], mut at: u64) -> Value fails { BadData } {
+    let from = at
+    while at < s.len() && (s[at] >= '0' && s[at] <= '9' || s[at] == '-' || s[at] == '+' || s[at] == '.' || s[at] == 'e' || s[at] == 'E') { at += 1 }
+    match (try std.num.parse_f64(std.text.from_utf8_lossy(s[from..at]))) {
+        .Ok(x) => number(x)
+        .Err(_) => fail bad("Niezrozumiała wartość", from)
+    }
+}
+
+fn hex(s: [u8], at: u64) -> u32 fails { BadData } {
+    let n: u32 = 0
+    for i in at..at + 4 {
+        if i >= s.len() { fail bad("Urwany znak \\u", at) }
+        let c = s[i]
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail bad("Zły znak \\u", i) }
+        n = n * 16 + digit.to_u32()
+    }
+    n
+}
+
+fn read_text(s: [u8], mut at: u64) -> str fails { BadData } {
+    let out: Vec<u8> = []
+    let from = at
+    at += 1
+    loop {
+        if at >= s.len() || s[at] == '\n' { fail bad("Napis nie ma końca", from) }
+        let c = s[at]
+        at += 1
+        if c == '"' { return std.text.from_utf8_lossy(out) }
+        if c != '\\' { out.push(c); continue }
+        if at >= s.len() { fail bad("Napis nie ma końca", from) }
+        let e = s[at]
+        at += 1
+        if e == 'n' { out.push('\n') }
+        else if e == 't' { out.push('\t') }
+        else if e == 'r' { out.push('\r') }
+        else if e == 'b' { out.push(8) }
+        else if e == 'f' { out.push(12) }
+        else if e == 'u' {
+            let code = hex(s, at)?
+            at += 4
+            if code >= 0xD800 && code < 0xDC00 && starts(s, at, "\\u") {
+                code = 0x10000 + (code - 0xD800) * 1024 + (hex(s, at + 2)?.saturating_sub(0xDC00) & 1023)
+                at += 6
+            }
+            push_utf8(mut out, code)
+        }
+        else { out.push(e) }
+    }
+}
+
+fn push_utf8(mut out: Vec<u8>, code: u32) {
+    if code < 0x80 { out.push(code.to_u8()) }
+    else if code < 0x800 { out.push((0xC0 | (code >> 6)).to_u8()); out.push((0x80 | (code & 63)).to_u8()) }
+    else if code < 0x10000 {
+        out.push((0xE0 | (code >> 12)).to_u8())
+        out.push((0x80 | ((code >> 6) & 63)).to_u8())
+        out.push((0x80 | (code & 63)).to_u8())
+    }
+    else {
+        out.push((0xF0 | (code >> 18)).to_u8())
+        out.push((0x80 | ((code >> 12) & 63)).to_u8())
+        out.push((0x80 | ((code >> 6) & 63)).to_u8())
+        out.push((0x80 | (code & 63)).to_u8())
+    }
+}
+
+// ---- writing ----
+
+/// The text of a JSON file, made for people and for comparing versions: short things stay in one line.
+pub fn Value.write(v: Value) -> str {
+    let out: Vec<u8> = []
+    write_value(mut out, v, 0)
+    out.push('\n')
+    std.text.from_utf8_lossy(out)
+}
+
+/// The same in one line, without spaces.
+pub fn Value.write_short(v: Value) -> str {
+    let out: Vec<u8> = []
+    write_flat(mut out, v, false)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Lines get broken when they would be longer.
+const LINE: u64 = 110
+
+fn add(mut out: Vec<u8>, s: str) { for i in 0..s.len() { out.push(s.byte(i)) } }
+
+/// How many bytes the value takes in one line; stops counting above the limit.
+fn flat_size(v: Value, limit: u64) -> u64 {
+    match v.kind {
+        .Nothing | .Truth => 5
+        .Number => number_text(v.x).len()
+        .Text => v.s.len() + 2
+        .List | .Record => {
+            let n: u64 = 4
+            for i in 0..v.items.len() {
+                if v.kind == Kind.Record { n += v.names[i].len() + 4 }
+                n += flat_size(v.items[i], limit) + 2
+                if n > limit { return n }
+            }
+            n
+        }
+    }
+}
+
+fn write_value(mut out: Vec<u8>, v: Value, depth: u64) {
+    if v.items.len() == 0 || depth * 2 + flat_size(v, LINE) <= LINE { write_flat(mut out, v, true); return }
+    let is_record = v.kind == Kind.Record
+    out.push(if is_record { '{' } else { '[' })
+    for i in 0..v.items.len() {
+        if i > 0 { out.push(',') }
+        new_line(mut out, depth + 1)
+        if is_record { write_text(mut out, v.names[i]); add(mut out, ": ") }
+        write_value(mut out, v.items[i], depth + 1)
+    }
+    new_line(mut out, depth)
+    out.push(if is_record { '}' } else { ']' })
+}
+
+fn new_line(mut out: Vec<u8>, depth: u64) {
+    out.push('\n')
+    for _ in 0..depth { add(mut out, "  ") }
+}
+
+fn write_flat(mut out: Vec<u8>, v: Value, spaces: bool) {
+    match v.kind {
+        .Nothing => add(mut out, "null")
+        .Truth => add(mut out, if v.x != 0.0 { "true" } else { "false" })
+        .Number => add(mut out, number_text(v.x))
+        .Text => write_text(mut out, v.s)
+        .List | .Record => {
+            let is_record = v.kind == Kind.Record
+            let padded = spaces && is_record && v.items.len() > 0
+            out.push(if is_record { '{' } else { '[' })
+            if padded { out.push(' ') }
+            for i in 0..v.items.len() {
+                if i > 0 { add(mut out, if spaces { ", " } else { "," }) }
+                if is_record { write_text(mut out, v.names[i]); add(mut out, if spaces { ": " } else { ":" }) }
+                write_flat(mut out, v.items[i], spaces)
+            }
+            if padded { out.push(' ') }
+            out.push(if is_record { '}' } else { ']' })
+        }
+    }
+}
+
+/// A number without a needless ".0" at the end.
+pub fn number_text(x: f64) -> str {
+    if x.trunc() == x && x.abs() < 1.0e15 { return "${x.to_i64()}" }
+    "$x"
+}
+
+fn write_text(mut out: Vec<u8>, s: str) {
+    let digits = "0123456789abcdef"
+    out.push('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { add(mut out, "\\\"") }
+        else if c == '\\' { add(mut out, "\\\\") }
+        else if c == '\n' { add(mut out, "\\n") }
+        else if c == '\t' { add(mut out, "\\t") }
+        else if c < 32 { add(mut out, "\\u00"); out.push(digits.byte((c / 16).to_u64())); out.push(digits.byte((c % 16).to_u64())) }
+        else { out.push(c) }
+    }
+    out.push('"')
+}

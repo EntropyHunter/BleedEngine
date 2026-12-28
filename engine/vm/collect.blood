@@ -1,0 +1,192 @@
+namespace krew.vm
+
+// Cleaning up: everything that can be reached from the variables and registers is marked, the rest is given back.
+// It runs only when no built-in function is half way through its work, because those hold values nobody else sees.
+
+/// Cleans up when enough was made since the last time.
+pub fn Vm.collect_if_needed(mut vm: Vm) needs { Js } {
+    if vm.native_depth == 0 && (vm.made > vm.allowed || vm.st.grown > 60_000_000) { vm.collect() }
+}
+
+struct Todo { objs: Vec<u32> }
+
+fn Vm.mark(mut vm: Vm, mut todo: Todo, v: u64) {
+    if v < TAG_STR { return }
+    let i = (v & 0xFFFF_FFFF)
+    let tag = v & TAG_MASK
+    if tag == TAG_OBJ {
+        if i < vm.objs.len() && vm.objs[i].mark == 0 && vm.objs[i].kind != Kind.Free {
+            vm.objs[i].mark = 1
+            todo.objs.push(i.to_u32())
+        }
+    } else if tag == TAG_STR {
+        if i < vm.st.list.len() && vm.st.list[i].mark == 0 { vm.st.list[i].mark = 1 }
+    } else if tag == TAG_CELL && i < vm.cells.len() && vm.cell_marks[i] == 0 {
+        vm.cell_marks[i] = 1
+        vm.mark(mut todo, vm.cells[i])
+    }
+}
+
+fn Vm.mark_obj(mut vm: Vm, mut todo: Todo, i: u32) { if i != 0 { vm.mark(mut todo, obj_value(i)) } }
+
+fn Vm.mark_then(mut vm: Vm, mut todo: Todo, t: Then) {
+    match t {
+        .Call { ok, bad, child } => {
+            vm.mark(mut todo, ok)
+            vm.mark(mut todo, bad)
+            vm.mark_obj(mut todo, child)
+        }
+        .Wake { gen } => vm.mark_obj(mut todo, gen)
+        .Pass { child } => vm.mark_obj(mut todo, child)
+        .Kept { value, child } => {
+            vm.mark(mut todo, value)
+            vm.mark_obj(mut todo, child)
+        }
+        .Always { f, child } => {
+            vm.mark(mut todo, f)
+            vm.mark_obj(mut todo, child)
+        }
+        .Part { into, .. } => vm.mark_obj(mut todo, into)
+    }
+}
+
+fn Vm.mark_inside(mut vm: Vm, mut todo: Todo, o: u32) {
+    let i = o.to_u64()
+    vm.mark_obj(mut todo, vm.objs[i].proto)
+    for k in 0..vm.objs[i].slots.len() { vm.mark(mut todo, vm.objs[i].slots[k]) }
+    for k in 0..vm.objs[i].list.len() { vm.mark(mut todo, vm.objs[i].list[k]) }
+    let x = vm.objs[i].x.to_u64()
+    match vm.objs[i].kind {
+        .Func => vm.mark_obj(mut todo, vm.objs[i].y)
+        .Map | .Set | .WeakMap => {
+            for k in 0..vm.maps[x].keys.len() {
+                vm.mark(mut todo, vm.maps[x].keys[k])
+                if k < vm.maps[x].vals.len() { vm.mark(mut todo, vm.maps[x].vals[k]) }
+            }
+        }
+        .Typed | .Buffer => {
+            vm.bufs[x].used = true
+            // The array that stands for one of the browser stays as long as anything uses its bytes.
+            if vm.bufs[x].mirror != 0 { vm.mark_obj(mut todo, vm.hosts[vm.bufs[x].mirror.to_u64()]) }
+        }
+        .Gen => {
+            for k in 0..vm.gens[x].regs.len() { vm.mark(mut todo, vm.gens[x].regs[k]) }
+            vm.mark_obj(mut todo, vm.gens[x].func)
+            vm.mark_obj(mut todo, vm.gens[x].promise)
+        }
+        .Promise => {
+            vm.mark(mut todo, vm.proms[x].value)
+            for k in 0..vm.proms[x].then.len() { vm.mark_then(mut todo, vm.proms[x].then[k]) }
+        }
+        _ => {}
+    }
+}
+
+fn Vm.mark_roots(mut vm: Vm, mut todo: Todo) {
+    for k in 0..vm.globals.len() { vm.mark(mut todo, vm.globals[k]) }
+    for k in 0..vm.consts.len() { vm.mark(mut todo, vm.consts[k]) }
+    for k in 0..vm.top { vm.mark(mut todo, vm.regs[k]) }
+    for k in 0..vm.held.len() { vm.mark(mut todo, vm.held[k]) }
+    for f in vm.frames.clone() {
+        vm.mark_obj(mut todo, f.func)
+        vm.mark_obj(mut todo, f.gen)
+    }
+    for k in vm.job_at..vm.jobs.len() {
+        let j = vm.jobs[k]
+        vm.mark(mut todo, j.value)
+        vm.mark_then(mut todo, j.then)
+    }
+    for a in vm.st.atoms { vm.st.list[a.text.to_u64()].mark = 1 }
+    let p = vm.protos
+    for o in [p.object, p.function, p.array, p.string, p.number, p.boolean, p.map, p.set, p.weak, p.promise, p.generator, p.iterator, p.error, p.regex, p.buffer, p.host] {
+        vm.mark_obj(mut todo, o)
+    }
+    for o in vm.typed_protos.clone() { vm.mark_obj(mut todo, o) }
+    for i in 1..vm.objs.len() { if vm.objs[i].pinned != 0 { vm.mark_obj(mut todo, i.to_u32()) } }
+}
+
+pub fn Vm.collect(mut vm: Vm) needs { Js } {
+    for i in 0..vm.bufs.len() { vm.bufs[i].used = false }
+    let todo = Todo { objs: [] }
+    vm.mark_roots(mut todo)
+    while todo.objs.try_pop() is .Some(o) { vm.mark_inside(mut todo, o) }
+    let live = vm.sweep_objs()
+    for i in 1..vm.cells.len() {
+        if vm.cell_marks[i] == 0 {
+            if vm.cells[i] != TAG_CELL { vm.free_cells.push(i.to_u32()) }
+            vm.cells[i] = TAG_CELL
+        }
+        vm.cell_marks[i] = 0
+    }
+    for i in 1..vm.st.list.len() {
+        let m = vm.st.list[i].mark
+        if m == 0 { vm.st.release(i.to_u32()) } else if m == 1 { vm.st.list[i].mark = 0 }
+    }
+    vm.shapes.forget_all()
+    vm.cleanups += 1
+    vm.made = 0
+    vm.st.grown = 0
+    vm.allowed = 1_000_000 + live
+}
+
+/// Gives back objects without a mark; returns how many stay.
+fn Vm.sweep_objs(mut vm: Vm) -> u64 needs { Js } {
+    let live: u64 = 0
+    for i in 1..vm.objs.len() {
+        if vm.objs[i].mark != 0 {
+            vm.objs[i].mark = 0
+            live += 1
+            continue
+        }
+        let kind = vm.objs[i].kind
+        if kind == Kind.Free { continue }
+        let x = vm.objs[i].x
+        match kind {
+            .Map | .Set | .WeakMap => {
+                vm.maps[x.to_u64()] = MapData { keys: [], vals: [], index: [] }
+                vm.free_maps.push(x)
+            }
+            .Gen => {
+                vm.gens[x.to_u64()] = Gen { regs: [], handlers: [] }
+                vm.free_gens.push(x)
+            }
+            .Promise => {
+                vm.proms[x.to_u64()] = Prom { then: [] }
+                vm.free_proms.push(x)
+            }
+            .Host | .Regex => {
+                vm.hosts[x.to_u64()] = 0
+                Js.release(x)
+            }
+            _ => {}
+        }
+        if vm.objs[i].shape != 0 { vm.shapes.drop_single(vm.objs[i].shape) }
+        vm.objs[i] = Obj { kind: Kind.Free, slots: [], list: [] }
+        vm.free_objs.push(i.to_u32())
+    }
+    vm.sweep_bufs()
+    live
+}
+
+/// Arrays that share bytes keep them together, so bytes are given back only when no array uses them.
+fn Vm.sweep_bufs(mut vm: Vm) needs { Js } {
+    for i in 1..vm.objs.len() { if vm.objs[i].kind == Kind.Buffer || vm.objs[i].kind == Kind.Typed { vm.bufs[vm.objs[i].x.to_u64()].used = true } }
+    let kept: Vec<u32> = []
+    for m in vm.mirrors.clone() {
+        if vm.bufs[m.to_u64()].used {
+            kept.push(m)
+        } else {
+            let h = vm.bufs[m.to_u64()].mirror
+            vm.copy_back(m)
+            vm.hosts[h.to_u64()] = 0
+            Js.release(h)
+        }
+    }
+    vm.mirrors = move kept
+    for i in 1..vm.bufs.len() {
+        if !vm.bufs[i].used && !vm.bufs[i].free {
+            vm.bufs[i] = Buf { bytes: [], free: true }
+            vm.free_bufs.push(i.to_u32())
+        }
+    }
+}

@@ -1,0 +1,193 @@
+namespace krew.vm
+
+/// Set in a found slot when the field is a `prop`.
+pub const SLOT_ACCESSOR: u32 = 0x4000_0000
+/// Set when the field is not listed by `Object.keys`.
+pub const SLOT_HIDDEN: u32 = 0x2000_0000
+pub const SLOT_MASK: u32 = 0x00FF_FFFF
+
+/// Objects built in the same way share a shape, so a script can remember where a field lies.
+pub struct Shape {
+    parent: u32 = 0
+    atom: u32 = 0
+    /// SLOT_ACCESSOR and SLOT_HIDDEN of the last field.
+    flags: u32 = 0
+    count: u32 = 0
+    /// (atom | flags << 32, next shape)
+    next: Vec<(u64, u32)>
+    /// Open addressing: atom, slot + flags + 1. Empty until somebody looks for a field in a bigger shape.
+    index: Vec<(u32, u32)>
+    /// Belongs to one object only: fields can be removed, and the list of names is kept here.
+    single: bool = false
+    names: Vec<u32>
+    name_flags: Vec<u32>
+}
+
+pub struct Shapes {
+    list: Vec<Shape>
+    free: Vec<u32>
+    /// Remembered answers of `find`: shape << 32 | atom, and the answer.
+    seen: Vec<u64>
+    answer: Vec<u32>
+}
+
+const SEEN: u64 = 16384
+/// Objects with more fields than this get a shape of their own.
+const SHARED_FIELDS: u32 = 48
+
+pub fn Shapes.new() -> Shapes {
+    let s = Shapes { list: [], free: [], seen: Vec.filled(SEEN, 0), answer: Vec.filled(SEEN, 0) }
+    // Shape 0 is "no fields".
+    s.list.push(Shape { next: [], index: [], names: [], name_flags: [] })
+    s
+}
+
+@overflow(wrap)
+fn seen_at(shape: u32, atom: u32) -> u64 { ((shape * 2_654_435_761) ^ (atom * 40_503)).to_u64() & (SEEN - 1) }
+
+/// Where the field lies: slot + 1 with flags, or 0 when the shape has no such field.
+pub fn Shapes.find(mut s: Shapes, shape: u32, atom: u32) -> u32 {
+    if shape == 0 { return 0 }
+    let key = (shape.to_u64() << 32) | atom.to_u64()
+    let at = seen_at(shape, atom)
+    if s.seen[at] == key { return s.answer[at] }
+    let r = s.search(shape, atom)
+    s.seen[at] = key
+    s.answer[at] = r
+    r
+}
+
+@overflow(wrap)
+fn spread(atom: u32) -> u64 { (atom * 2_654_435_761).to_u64() >> 8 }
+
+fn Shapes.search(mut s: Shapes, shape: u32, atom: u32) -> u32 {
+    let i = shape.to_u64()
+    if s.list[i].count <= 8 && !s.list[i].single {
+        let j = i
+        while j != 0 {
+            if s.list[j].atom == atom { return s.list[j].count | s.list[j].flags }
+            j = s.list[j].parent.to_u64()
+        }
+        return 0
+    }
+    if s.list[i].index.len() == 0 { s.build_index(shape) }
+    let mask = s.list[i].index.len() - 1
+    let k = spread(atom) & mask
+    loop {
+        let e = s.list[i].index[k]
+        if e.0 == 0 { break 0 }
+        if e.0 == atom { break e.1 }
+        k = (k + 1) & mask
+    }
+}
+
+/// Names of the fields in the order they were added, with flags. Removed ones have atom 0.
+pub fn Shapes.fields(s: Shapes, shape: u32) -> Vec<(u32, u32)> {
+    let i = shape.to_u64()
+    let out: Vec<(u32, u32)> = []
+    if s.list[i].single {
+        for k in 0..s.list[i].names.len() { out.push((s.list[i].names[k], s.list[i].name_flags[k])) }
+        return out
+    }
+    while i != 0 {
+        out.push((s.list[i].atom, s.list[i].flags))
+        i = s.list[i].parent.to_u64()
+    }
+    out.reverse()
+    out
+}
+
+fn index_put(mut index: Vec<(u32, u32)>, atom: u32, v: u32) {
+    let mask = index.len() - 1
+    let k = spread(atom) & mask
+    while index[k].0 != 0 && index[k].0 != atom { k = (k + 1) & mask }
+    index[k] = (atom, v)
+}
+
+fn Shapes.build_index(mut s: Shapes, shape: u32) {
+    let fields = s.fields(shape)
+    let size: u64 = 16
+    while size < fields.len() * 2 + 2 { size *= 2 }
+    let index: Vec<(u32, u32)> = Vec.filled(size, (0u32, 0u32))
+    let n: u32 = 1
+    for f in fields {
+        if f.0 != 0 { index_put(mut index, f.0, n | f.1) }
+        n += 1
+    }
+    s.list[shape.to_u64()].index = move index
+}
+
+/// The shape after adding a field. For a shape of one object the same shape is changed.
+pub fn Shapes.with_field(mut s: Shapes, shape: u32, atom: u32, flags: u32) -> u32 {
+    let i = shape.to_u64()
+    if s.list[i].single {
+        s.list[i].names.push(atom)
+        s.list[i].name_flags.push(flags)
+        s.list[i].count += 1
+        let n = s.list[i].count
+        if s.list[i].index.len() != 0 {
+            if n.to_u64() * 2 + 2 > s.list[i].index.len() { s.build_index(shape) } else { index_put(mut s.list[i].index, atom, n | flags) }
+        }
+        s.forget(shape, atom)
+        return shape
+    }
+    let key = atom.to_u64() | (flags.to_u64() << 32)
+    for t in s.list[i].next { if t.0 == key { return t.1 } }
+    if s.list[i].count >= SHARED_FIELDS || (shape != 0 && s.list[i].next.len() > 64) {
+        let own = s.alone(shape)
+        return s.with_field(own, atom, flags)
+    }
+    let made = Shape { parent: shape, atom, flags, count: s.list[i].count + 1, next: [], index: [], names: [], name_flags: [] }
+    let n = s.put(move made)
+    s.list[i].next.push((key, n))
+    n
+}
+
+fn Shapes.put(mut s: Shapes, move x: Shape) -> u32 {
+    if s.free.try_pop() is .Some(i) {
+        s.list[i.to_u64()] = move x
+        return i
+    }
+    s.list.push(move x)
+    (s.list.len() - 1).to_u32()
+}
+
+/// A copy of the shape for one object.
+pub fn Shapes.alone(mut s: Shapes, shape: u32) -> u32 {
+    if s.list[shape.to_u64()].single { return shape }
+    let names: Vec<u32> = []
+    let flags: Vec<u32> = []
+    for f in s.fields(shape) { names.push(f.0); flags.push(f.1) }
+    let count = names.len().to_u32()
+    s.put(Shape { count, next: [], index: [], single: true, names: move names, name_flags: move flags })
+}
+
+fn Shapes.forget(mut s: Shapes, shape: u32, atom: u32) {
+    let at = seen_at(shape, atom)
+    if s.seen[at] == ((shape.to_u64() << 32) | atom.to_u64()) { s.seen[at] = 0 }
+}
+
+/// Removes the field from the shape of one object. Its slot stays, empty.
+pub fn Shapes.remove(mut s: Shapes, shape: u32, atom: u32, slot: u32) {
+    s.list[shape.to_u64()].names[slot.to_u64()] = 0
+    s.build_index(shape)
+    s.forget(shape, atom)
+}
+
+/// Changes the flags of a field in the shape of one object.
+pub fn Shapes.set_flags(mut s: Shapes, shape: u32, atom: u32, slot: u32, flags: u32) {
+    s.list[shape.to_u64()].name_flags[slot.to_u64()] = flags
+    s.build_index(shape)
+    s.forget(shape, atom)
+}
+
+/// The only object with this shape is gone. Call `forget_all` before any new shape is made.
+pub fn Shapes.drop_single(mut s: Shapes, shape: u32) {
+    let i = shape.to_u64()
+    if !s.list[i].single { return }
+    s.list[i] = Shape { next: [], index: [], names: [], name_flags: [] }
+    s.free.push(shape)
+}
+
+/// Forgets the remembered answers; called after numbers of shapes were given back.
+pub fn Shapes.forget_all(mut s: Shapes) { for k in 0..SEEN { s.seen[k] = 0 } }
