@@ -1,0 +1,187 @@
+namespace krew.geo
+
+// Boxes, pipes, crossed planes and turned bodies (made by turning a profile round the y axis).
+
+/// The sides of a box in the order they are built.
+pub const BOX_SIDES: [str; 6] = ["pz", "nz", "px", "nx", "py", "ny"]
+
+/// Corners of one side of the box from `a` to `b`, `side` counted like `BOX_SIDES`.
+pub fn box_side(a: [f64; 3], b: [f64; 3], side: u64) -> [[f64; 3]; 4] {
+    let x0 = a[0]
+    let y0 = a[1]
+    let z0 = a[2]
+    let x1 = b[0]
+    let y1 = b[1]
+    let z1 = b[2]
+    match side {
+        0 => [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]
+        1 => [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]]
+        2 => [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]]
+        3 => [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]
+        4 => [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]]
+        _ => [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]
+    }
+}
+
+/// A pipe between two points: its cross directions and length.
+@derive(Copy)
+pub struct Pipe { pub from: [f64; 3], pub to: [f64; 3], pub side_a: [f64; 3], pub side_b: [f64; 3], pub length: f64, pub sides: f64 }
+
+pub fn pipe(from: [f64; 3], to: [f64; 3], radius: f64, sides: f64) -> Pipe {
+    let way = [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
+    let long = length3(way[0], way[1], way[2])
+    if long == 0.0 || long != long { long = 1.0 }
+    let d = [way[0] / long, way[1] / long, way[2] / long]
+    let helper: [f64; 3] = if d[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let a = cross(d, helper)
+    let a_long = length3(a[0], a[1], a[2])
+    let side_a = [(a[0] / a_long) * radius, (a[1] / a_long) * radius, (a[2] / a_long) * radius]
+    Pipe { from, to, side_a, side_b: cross(d, side_a), length: long, sides }
+}
+
+fn Pipe.around(p: Pipe, i: f64) -> [f64; 3] {
+    let angle = (i / p.sides) * FULL_TURN + PI / 4.0
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    [p.side_a[0] * c + p.side_b[0] * s, p.side_a[1] * c + p.side_b[1] * s, p.side_a[2] * c + p.side_b[2] * s]
+}
+
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+/// Corners of the wall number `i` of the pipe.
+pub fn Pipe.wall(p: Pipe, i: f64) -> [[f64; 3]; 4] {
+    let here = p.around(i)
+    let next = p.around(i + 1.0)
+    [add3(p.from, next), add3(p.from, here), add3(p.to, here), add3(p.to, next)]
+}
+
+/// Corners of the plane number `i` of `count` crossed planes (trees, bushes, flowers).
+pub fn cross_plane(at: [f64; 3], width: f64, height: f64, i: f64, count: f64, turn: f64) -> [[f64; 3]; 4] {
+    let angle = (i / count) * PI + turn
+    let dx = (std.f64.cos(angle) * width) / 2.0
+    let dz = (std.f64.sin(angle) * width) / 2.0
+    let x = at[0]
+    let y = at[1]
+    let z = at[2]
+    [[x - dx, y, z - dz], [x + dx, y, z + dz], [x + dx, y + height, z + dz], [x - dx, y + height, z - dz]]
+}
+
+/// One cross section of a turned body.
+@derive(Copy)
+pub struct Ring {
+    pub y: f64 = 0.0
+    pub rx: f64 = 0.0
+    pub rz: f64 = 0.0
+    /// Texture row; from the height when missing.
+    pub v: Option<f64> = .None
+    pub dx: f64 = 0.0
+    pub dz: f64 = 0.0
+}
+
+fn Ring.mean_radius(r: Ring) -> f64 { (r.rx + r.rz) / 2.0 }
+
+/// Settings of a turned body.
+@derive(Copy)
+pub struct Turned {
+    pub sides: u64 = 8
+    pub surface: Surface = Surface {}
+    /// Texture of the lid on the last ring, if it has one.
+    pub cap: Option<f64> = .None
+    pub bulge: f64 = 0.0
+    pub repeat_u: f64 = 1.0
+    pub repeat_v: f64 = 1.0
+    pub turn: f64 = 0.0
+    /// Snow has its normals from the real slope, otherwise a heap shines like an upright wall.
+    pub snow: bool = false
+}
+
+/// How much the normal of ring `k` points sideways and up.
+fn slope(rings: [Ring], k: u64, snow: bool) -> (f64, f64) {
+    if !snow { return (1.0, 0.12) }
+    let below = rings[if k == 0 { 0 } else { k - 1 }]
+    let above = rings[if k + 1 >= rings.len() { rings.len() - 1 } else { k + 1 }]
+    let grow = above.mean_radius() - below.mean_radius()
+    let dy = above.y - below.y
+    let long = length2(grow, dy)
+    if long == 0.0 || long != long { long = 1.0 }
+    let sign = if dy == 0.0 || dy != dy { 1.0 } else if dy > 0.0 { 1.0 } else { -1.0 }
+    (dy.abs() / long, (- grow / long) * sign)
+}
+
+/// The vertices of every ring, `sides + 1` of them each.
+fn ring_vertices(at: Placement, rings: [Ring], t: Turned) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(rings.len() * (t.sides + 1) * VERTEX)
+    let y0 = rings[0].y
+    let y1 = rings[rings.len() - 1].y
+    let height = y1 - y0
+    if height == 0.0 || height != height { height = 1.0 }
+    let centre = at.apply([0.0, 0.0, 0.0])
+    let sides = t.sides.to_f64()
+    for k in 0..rings.len() {
+        let r = rings[k]
+        let normal = slope(rings, k, t.snow)
+        let row = if r.v is .Some(v) { v } else { 1.0 - (r.y - y0) / height }
+        for i in 0..t.sides + 1 {
+            let angle = (i.to_f64() / sides) * FULL_TURN + t.turn
+            let s = std.f64.sin(angle)
+            let c = std.f64.cos(angle)
+            let p = at.apply([r.dx - s * r.rx, r.y, r.dz - c * r.rz])
+            let way = at.apply([- s, 0.0, - c])
+            out.push(p[0])
+            out.push(p[1])
+            out.push(p[2])
+            out.push((i.to_f64() / sides) * t.repeat_u)
+            out.push(row * t.repeat_v)
+            out.push(t.surface.layer)
+            out.push(t.surface.tint[0])
+            out.push(t.surface.tint[1])
+            out.push(t.surface.tint[2])
+            out.push((way[0] - centre[0]) * normal.0)
+            out.push(normal.1)
+            out.push((way[2] - centre[2]) * normal.0)
+            out.push(t.surface.glow)
+        }
+    }
+    out
+}
+
+fn push_vertex(mut out: Vec<f64>, rings: [f64], k: u64) {
+    for x in rings[k * VERTEX..(k + 1) * VERTEX] { out.push(x) }
+}
+
+/// Appends a turned body; the front (+z) falls on the middle of the texture.
+pub fn emit_turned(mut out: Vec<f64>, at: Placement, rings: [Ring], t: Turned) {
+    if rings.len() == 0 { return }
+    let points = ring_vertices(at, rings, t)
+    let row = t.sides + 1
+    for j in 0..rings.len() - 1 {
+        for i in 0..t.sides {
+            let lower_left = j * row + i
+            let upper_left = lower_left + row
+            push_vertex(mut out, points, lower_left)
+            push_vertex(mut out, points, lower_left + 1)
+            push_vertex(mut out, points, upper_left + 1)
+            push_vertex(mut out, points, lower_left)
+            push_vertex(mut out, points, upper_left + 1)
+            push_vertex(mut out, points, upper_left)
+        }
+    }
+    if t.cap is .Some(layer) {
+        let top = (rings.len() - 1) * row
+        let last = rings[rings.len() - 1]
+        let apex = at.apply([last.dx, last.y + t.bulge, last.dz])
+        let v = points[top * VERTEX + 4]
+        for i in 0..t.sides {
+            for k in [top + i, top + i + 1] {
+                let start = out.len()
+                push_vertex(mut out, points, k)
+                out[start + 9] = 0.0
+                out[start + 10] = 1.0
+                out[start + 11] = 0.0
+            }
+            for x in [apex[0], apex[1], apex[2], 0.5, v, layer, t.surface.tint[0], t.surface.tint[1], t.surface.tint[2], 0.0, 1.0, 0.0, t.surface.glow] {
+                out.push(x)
+            }
+        }
+    }
+}

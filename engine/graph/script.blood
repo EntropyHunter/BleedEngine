@@ -1,0 +1,213 @@
+namespace krew.graph
+
+// A script as the node editor sees it. Every function is a piece of its own, and in the text around it stands a name like
+// `ƒ12` in its place. So a changed graph rewrites only its own piece; the rest of the file stays as it was, to the letter.
+
+pub struct Piece {
+    /// The text with `ƒ12` in place of the functions inside.
+    pub text: str,
+    pub written: krew.vm.Written,
+    /// The function around it; piece 0 is the file and stands in itself.
+    pub parent: u64,
+    /// `Door.open` – names of the objects and classes around, then its own.
+    pub title: str,
+    /// The comment above it.
+    pub note: str,
+    /// Blanks before the first word of its line, so that a new text can stand in the same place.
+    pub indent: u64,
+    /// `task`, `function`, `generator`, `prop`, or "" for `x => …`.
+    pub word: str
+}
+
+pub struct Script { pub pieces: Vec<Piece> }
+
+pub struct Wrong { pub message: str, pub at: u64 }
+
+fn read(src: [u8], mut st: krew.vm.Strings) -> krew.vm.Ast fails { Wrong } {
+    match (try krew.vm.parse_file(src, mut st, SLEEP)) {
+        .Ok(ast) => ast
+        .Err(e) => fail Wrong { message: e.message, at: e.at }
+    }
+}
+
+/// `wait 0.5` calls a function of this name.
+const SLEEP: str = "czekaj"
+
+pub fn hole(k: u64) -> str { "ƒ$k" }
+
+/// The number of a hole that is all of the text.
+pub fn hole_number(s: str) -> Option<u64> {
+    if !s.starts_with("ƒ") { return .None }
+    krew.data.index_of(s[2..s.len()].clone())
+}
+
+/// Functions with a body in braces get a piece; `x => x + 1` stays in the text.
+fn has_piece(f: krew.vm.Func) -> bool { f.written != krew.vm.Written.Nowhere && !f.expr_body }
+
+/// Names of the objects around the functions: (from, to, name).
+struct Around { from: u64, to: u64, name: str }
+
+pub fn Script.open(text: str) -> Script fails { Wrong } {
+    let src = std.bytes.of_str(text)
+    let st = krew.vm.Strings.new()
+    let ast = read(src, mut st)?
+    let objects = objects_of(ast, st)
+    let s = Script { pieces: [Piece { text: "", written: krew.vm.Written.Nowhere, parent: 0, title: "", note: "", indent: 0, word: "" }] }
+    // Functions are numbered as they start, so one that holds others comes before them.
+    let order: Vec<(u64, u64)> = []
+    for i in 1..ast.funcs.len() { if has_piece(ast.funcs[i]) { order.push((ast.funcs[i].start.to_u64(), i)) } }
+    order.sort_by_key { o => o.0 }
+    let open: Vec<(u64, u64)> = [(0, src.len())]
+    let spans: Vec<(u64, u64)> = [(0, src.len())]
+    for o in order {
+        let f = ast.funcs[o.1]
+        let from = o.0
+        while open.len() > 1 && open[open.len() - 1].1 <= from { let _ = (try open.pop()).ok() }
+        let parent = open[open.len() - 1].0
+        s.pieces.push(Piece {
+            text: "", written: f.written, parent, title: title_of(objects, spans[parent], from, f, st), note: note_above(src, from),
+            indent: indent_at(src, from), word: first_word(src, from)
+        })
+        spans.push((from, f.to.to_u64()))
+        open.push((s.pieces.len() - 1, f.to.to_u64()))
+    }
+    for k in 0..s.pieces.len() { s.pieces[k].text = text_with_holes(src, s.pieces, spans, k) }
+    s
+}
+
+fn text_with_holes(src: [u8], pieces: Vec<Piece>, spans: Vec<(u64, u64)>, k: u64) -> str {
+    let (from, to) = spans[k]
+    let out: Vec<u8> = []
+    let at = from
+    for i in k + 1..pieces.len() {
+        if spans[i].0 >= to { break }
+        if pieces[i].parent != k { continue }
+        add_bytes(mut out, src[at..spans[i].0])
+        add_bytes(mut out, std.bytes.of_str(hole(i)))
+        at = spans[i].1
+    }
+    add_bytes(mut out, src[at..to])
+    std.text.from_utf8_lossy(out)
+}
+
+fn add_bytes(mut out: Vec<u8>, b: [u8]) { for x in b { out.push(x) } }
+
+fn objects_of(ast: krew.vm.Ast, st: krew.vm.Strings) -> Vec<Around> {
+    let out: Vec<Around> = []
+    for n in ast.nodes {
+        if n.k == krew.vm.Nk.Decl || n.k == krew.vm.Nk.Assign {
+            let value = ast.at(n.b)
+            let target = ast.at(n.a)
+            if value.k != krew.vm.Nk.Object && value.k != krew.vm.Nk.Class { continue }
+            let name = if target.k == krew.vm.Nk.Ident { target.a } else if target.k == krew.vm.Nk.Member { target.b } else { 0 }
+            if name != 0 { out.push(Around { from: value.from.to_u64(), to: value.to.to_u64(), name: word(st, name) }) }
+        } else if n.k == krew.vm.Nk.Prop && n.flag == krew.vm.PROP_VALUE {
+            let value = ast.at(n.b)
+            if value.k == krew.vm.Nk.Object { out.push(Around { from: value.from.to_u64(), to: value.to.to_u64(), name: word(st, n.a) }) }
+        } else if n.k == krew.vm.Nk.ClassDecl {
+            out.push(Around { from: n.from.to_u64(), to: n.to.to_u64(), name: word(st, ast.classes[n.a.to_u64()].name) })
+        }
+    }
+    out.sort_by_key { a => a.from }
+    out
+}
+
+fn word(st: krew.vm.Strings, atom: u32) -> str { std.text.from_utf8_lossy(krew.vm.utf8_of_units(st.atom_units(atom))) }
+
+fn title_of(objects: Vec<Around>, parent: (u64, u64), from: u64, f: krew.vm.Func, st: krew.vm.Strings) -> str {
+    let steps: Vec<str> = []
+    for a in objects { if a.from >= parent.0 && a.from <= from && a.to >= f.to.to_u64() { steps.push(a.name.clone()) } }
+    if f.name != 0 { steps.push(word(st, f.name)) }
+    let out = ""
+    for s in steps { out = if out.len() == 0 { s.clone() } else { "$out.$s" } }
+    out
+}
+
+fn line_start(src: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && src[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+fn indent_at(src: [u8], at: u64) -> u64 {
+    let from = line_start(src, at)
+    let i = from
+    while i < at && src[i] == ' ' { i += 1 }
+    i - from
+}
+
+/// Lines of comments that stand right above.
+fn note_above(src: [u8], at: u64) -> str {
+    let lines: Vec<str> = []
+    let from = line_start(src, at)
+    while from > 0 {
+        let before = line_start(src, from - 1)
+        let i = before
+        while i < from && src[i] == ' ' { i += 1 }
+        if !(krew.vm.peek_at(src, i) == '/' && krew.vm.peek_at(src, i + 1) == '/') { break }
+        lines.push(comment_text(src[i..from - 1]))
+        from = before
+    }
+    let out = ""
+    let k = lines.len()
+    while k > 0 { k -= 1; out = if out.len() == 0 { lines[k].clone() } else { "$out\n${lines[k]}" } }
+    out
+}
+
+/// A comment without its `//`; one from `///` keeps the third dash.
+fn comment_text(c: [u8]) -> str {
+    let i: u64 = 2
+    if krew.vm.peek_at(c, i) == ' ' { i += 1 }
+    std.text.from_utf8_lossy(c[i..c.len()])
+}
+
+fn first_word(src: [u8], at: u64) -> str {
+    let j = at
+    while j < src.len() && krew.vm.is_name_char(src[j]) { j += 1 }
+    let w = std.text.from_utf8_lossy(src[at..j])
+    if w == "static" { return first_word(src, j + 1) }
+    if w == "task" || w == "function" || w == "generator" || w == "prop" { w } else { "" }
+}
+
+/// The whole text of a piece, with the functions inside.
+pub fn Script.whole(s: Script, k: u64) -> str {
+    let out: Vec<u8> = []
+    s.pour(k, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+fn Script.pour(s: Script, k: u64, mut out: Vec<u8>) {
+    let t = std.bytes.of_str(s.pieces[k].text)
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < t.len() {
+        if t[i] != 0xC6 || krew.vm.peek_at(t, i + 1) != 0x92 { i += 1; continue }
+        let j = i + 2
+        let n: u64 = 0
+        while krew.vm.is_digit(krew.vm.peek_at(t, j)) { n = n * 10 + (t[j] - '0').to_u64(); j += 1 }
+        if j > i + 2 && n > 0 && n < s.pieces.len() && n != k {
+            add_bytes(mut out, t[from..i])
+            s.pour(n, mut out)
+            from = j
+        }
+        i = j
+    }
+    add_bytes(mut out, t[from..t.len()])
+}
+
+/// The text of a piece as a file of its own, so that it can be read; and how much stands before it.
+fn as_file(p: Piece) -> (str, u64) {
+    match p.written {
+        .Nowhere | .Statement => (p.text.clone(), 0)
+        .Value => ("(${p.text})", 1)
+        .Field => ("({${p.text}})", 2)
+        .Member => ("class X extends X {${p.text}}", 19)
+    }
+}
+
+/// Adds a function and says its number; it lives as soon as its name `ƒ…` stands in some text.
+pub fn Script.add(mut s: Script, parent: u64, move text: str, written: krew.vm.Written, title: str) -> u64 {
+    let word = first_word(std.bytes.of_str(text), 0)
+    s.pieces.push(Piece { text: move text, written, parent, title: title.clone(), note: "", indent: s.pieces[parent].indent + 4, word })
+    s.pieces.len() - 1
+}

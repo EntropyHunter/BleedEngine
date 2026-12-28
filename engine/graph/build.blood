@@ -1,0 +1,621 @@
+namespace krew.graph
+
+// From a script to nodes: every statement is a node on the white wire, what is calculated for it hangs on its pins.
+// Things as short as a name or a number are typed into the pin itself.
+
+struct Comment { from: u64, to: u64, own_line: bool }
+
+struct Builder { src: Vec<u8>, ast: krew.vm.Ast, st: krew.vm.Strings, graph: Graph, comments: Vec<Comment>, next_comment: u64, count: u64, sleep: u32 }
+
+/// Where a white wire begins.
+struct Tail { node: str, out: str }
+
+/// What a pin gets: a text typed in or the node that counts it.
+enum Got { Text(str), Node(str) }
+
+/// The graph of a piece.
+pub fn graph_of(p: Piece) -> Graph fails { Wrong } {
+    let (text, shift) = as_file(p)
+    let b = open_builder(text)?
+    let start = b.node("start", 0)
+    b.set(start, "word", krew.data.text(p.word.clone()))
+    let func = b.piece_function(p.written)
+    let tail = Tail { node: start.clone(), out: "next" }
+    if func == 0 {
+        let body = b.ast.at(b.ast.funcs[0].body)
+        let last = b.flow(b.children(body.a), move tail)
+        b.leave_comments(text.len(), last.node)
+    } else {
+        b.set(start, "head", krew.data.text(b.head_of(func, shift)))
+        let params: Vec<krew.data.Value> = []
+        for e in b.ast.funcs[func].params.clone() { params.push(krew.data.text(b.slice(e))) }
+        b.set(start, "params", krew.data.list(move params))
+        let body = b.ast.at(b.ast.funcs[func].body)
+        let last = b.flow(b.children(body.a), move tail)
+        b.leave_comments(body.to.to_u64(), last.node)
+    }
+    let Builder { graph, .. } = move b
+    graph
+}
+
+/// Nodes that count what the text says, joined to `pin` of the node `to` when it is given; the names of new nodes.
+pub fn spread_out(text: str, first_id: u64) -> (Graph, str) fails { Wrong } {
+    let b = open_builder("($text)")?
+    b.count = first_id
+    let s = b.ast.item(b.ast.at(b.ast.funcs[0].body).a, 0)
+    let e = b.ast.at(s).a
+    let got = b.whole_nodes(e)
+    let top = match got { .Node(id) => id, .Text(t) => t }
+    let Builder { graph, .. } = move b
+    (graph, top)
+}
+
+fn open_builder(text: str) -> Builder fails { Wrong } {
+    let st = krew.vm.Strings.new()
+    let src = std.bytes.of_str(text)
+    let ast = read(src, mut st)?
+    let sleep = st.word(SLEEP)
+    let comments = comments_of(src)
+    Builder { src, ast, st, graph: Graph.new(), comments, next_comment: 0, count: 0, sleep }
+}
+
+fn comments_of(src: [u8]) -> Vec<Comment> {
+    let out: Vec<Comment> = []
+    let i: u64 = 0
+    let own = true
+    // How deep in `${ … }` of strings: a string is passed whole, comments inside stay where they are.
+    while i < src.len() {
+        let c = src[i]
+        if c == '\n' { own = true; i += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '/' && krew.vm.peek_at(src, i + 1) == '/' {
+            let from = i
+            while i < src.len() && src[i] != '\n' { i += 1 }
+            out.push(Comment { from, to: i, own_line: own })
+            continue
+        }
+        own = false
+        let b = krew.vm.peek_at(src, i + 1)
+        if c == '"' { i = krew.vm.skip_string(src, i); continue }
+        if c == 'r' && (b == '"' || b == '#') && !(i > 0 && krew.vm.is_name_char(src[i - 1])) {
+            match (try krew.vm.next_token(src, i)) { .Ok(t) => { i = t.to; continue }, .Err(_) => {} }
+        }
+        i += 1
+    }
+    out
+}
+
+// ---- small things ----
+
+fn Builder.slice(b: Builder, n: u32) -> str {
+    let x = b.ast.at(n)
+    std.text.from_utf8_lossy(b.src.view_of()[x.from.to_u64()..x.to.to_u64()])
+}
+
+fn Builder.word(b: Builder, atom: u32) -> str { word(b.st, atom) }
+
+fn Builder.children(b: Builder, list: u32) -> Vec<u32> { [b.ast.item(list, i) for i in 0..b.ast.count(list)] }
+
+/// A new node; comments that stand before `from` become its comment.
+fn Builder.node(mut b: Builder, kind: str, from: u64) -> str {
+    let id = "n${b.count}"
+    b.count += 1
+    let note = b.take_comments(from)
+    b.graph.nodes.push(Node { id: id.clone(), kind: kind.clone(), fields: krew.data.record(), pins: krew.data.record(), notes: krew.data.record(), note, x: 0.0, y: 0.0 })
+    id
+}
+
+/// All nodes are made here, so the last ones are the most often asked about.
+fn Builder.place(b: Builder, id: str) -> u64 {
+    let i = b.graph.nodes.len()
+    while i > 0 { i -= 1; if b.graph.nodes[i].id == id { return i } }
+    0
+}
+
+fn Builder.set(mut b: Builder, id: str, name: str, move v: krew.data.Value) {
+    let i = b.place(id)
+    b.graph.nodes[i].fields = b.graph.nodes[i].fields.clone().with(name, move v)
+}
+
+fn Builder.set_text(mut b: Builder, id: str, name: str, text: str) { b.set(id, name, krew.data.text(text.clone())) }
+
+fn Builder.wire(mut b: Builder, from: str, out: str, to: str, pin: str) {
+    b.graph.wires.push(Wire { from: from.clone(), out: out.clone(), to: to.clone(), pin: pin.clone() })
+}
+
+/// Comments not used yet that start before `to`, one under another.
+fn Builder.take_comments(mut b: Builder, to: u64) -> str {
+    let out = ""
+    while b.next_comment < b.comments.len() && b.comments[b.next_comment].from < to {
+        let c = b.comments[b.next_comment].clone()
+        let line = comment_text(b.src.view_of()[c.from..c.to])
+        out = if out.len() == 0 { line } else { "$out\n$line" }
+        b.next_comment += 1
+    }
+    out
+}
+
+/// Comments inside a text that is kept whole stay in it.
+fn Builder.pass_comments(mut b: Builder, from: u64, to: u64) {
+    while b.next_comment < b.comments.len() && b.comments[b.next_comment].from < to && b.comments[b.next_comment].from >= from { b.next_comment += 1 }
+}
+
+/// Comments up to `to` that no node took are added to the node.
+fn Builder.leave_comments(mut b: Builder, to: u64, id: str) {
+    let more = b.take_comments(to)
+    if more.len() == 0 { return }
+    let i = b.place(id)
+    let old = b.graph.nodes[i].note.clone()
+    b.graph.nodes[i].note = if old.len() == 0 { more } else { "$old\n$more" }
+}
+
+/// The function that the piece is about, in the text made by `as_file`.
+fn Builder.piece_function(b: Builder, written: krew.vm.Written) -> u64 {
+    if written == krew.vm.Written.Nowhere { return 0 }
+    for i in 1..b.ast.funcs.len() { if b.ast.funcs[i].written == written { return i } }
+    0
+}
+
+/// Everything before the parameters: `task open`, `static function make`, "" for `x => …`.
+fn Builder.head_of(b: Builder, func: u64, shift: u64) -> str {
+    let f = b.ast.funcs[func]
+    if f.arrow { return if b.src[shift] == 't' && krew.vm.peek_at(b.src, shift + 1) == 'a' && f.is_task { "task" } else { "" } }
+    let to = f.from.to_u64()
+    // `prop x = v`: the name of the value is a parameter.
+    while to > shift && b.src[to - 1] == ' ' { to -= 1 }
+    std.text.from_utf8_lossy(b.src.view_of()[shift..to])
+}
+
+// ---- statements ----
+
+fn Builder.flow(mut b: Builder, items: Vec<u32>, move tail: Tail) -> Tail {
+    let at = tail
+    for n in items { if n != 0 { at = b.statement(n, move at) } }
+    at
+}
+
+/// Something stands in an empty line before the statement.
+fn Builder.has_gap(b: Builder, from: u64) -> bool {
+    let i = if b.next_comment < b.comments.len() && b.comments[b.next_comment].from < from { b.comments[b.next_comment].from } else { from }
+    let lines: u64 = 0
+    while i > 0 && (b.src[i - 1] == ' ' || b.src[i - 1] == '\n') { i -= 1; if b.src[i] == '\n' { lines += 1 } }
+    lines > 1 && i > 0 && b.src[i - 1] != '{'
+}
+
+/// One statement; gives the place where the next one starts.
+fn Builder.statement(mut b: Builder, n: u32, move tail: Tail) -> Tail {
+    let x = b.ast.at(n)
+    if x.k == krew.vm.Nk.Let && b.ast.count(x.a) > 1 {
+        let at = tail
+        for d in b.children(x.a) { at = b.one_statement(d, move at) }
+        return at
+    }
+    let next = b.one_statement(n, move tail)
+    // A comment at the end of the line is about this statement.
+    if b.next_comment < b.comments.len() {
+        let c = b.comments[b.next_comment].clone()
+        if !c.own_line && line_start(b.src, c.from) <= x.to.to_u64() { b.leave_comments(c.to, next.node) }
+    }
+    next
+}
+
+fn Builder.exec(mut b: Builder, kind: str, x: krew.vm.Node, move tail: Tail) -> str {
+    let gap = b.has_gap(x.from.to_u64())
+    let id = b.node(kind, x.from.to_u64())
+    if gap { b.set(id, "gap", krew.data.truth(true)) }
+    b.wire(tail.node, tail.out, id, "in")
+    id
+}
+
+fn after(id: str) -> Tail { Tail { node: id.clone(), out: "next" } }
+
+fn Builder.body(mut b: Builder, id: str, out: str, block: u32) {
+    let x = b.ast.at(block)
+    let items: Vec<u32> = if x.k == krew.vm.Nk.Block { b.children(x.a) } else { [block] }
+    let last = b.flow(items, Tail { node: id.clone(), out: out.clone() })
+    b.leave_comments(x.to.to_u64(), last.node)
+}
+
+fn Builder.one_statement(mut b: Builder, n: u32, move tail: Tail) -> Tail {
+    let x = b.ast.at(n)
+    match x.k {
+        .Let => b.one_statement(b.ast.item(x.a, 0), move tail)
+        .Decl => b.variable(x, move tail)
+        .Expr => b.deed(b.ast.at(x.a), x, x.a, move tail)
+        .If => {
+            let id = b.exec("if", x, move tail)
+            b.pin(id, "if", x.a)
+            b.body(id, "then", x.b)
+            if x.c != 0 { b.body(id, "else", x.c) }
+            after(id)
+        }
+        .While => {
+            let id = b.exec("while", x, move tail)
+            b.pin(id, "while", x.a)
+            b.body(id, "body", x.b)
+            after(id)
+        }
+        .Repeat => {
+            let id = b.exec("repeat", x, move tail)
+            b.body(id, "body", x.b)
+            b.pin(id, "while", x.a)
+            after(id)
+        }
+        .ForIn => {
+            let id = b.exec("each", x, move tail)
+            b.set_text(id, "name", b.slice(x.a))
+            b.pin(id, "list", x.b)
+            b.body(id, "body", x.c)
+            after(id)
+        }
+        .ForRange => {
+            let id = b.exec("count", x, move tail)
+            b.set_text(id, "name", b.slice(x.a))
+            b.pin(id, "from", x.b)
+            b.pin(id, "to", b.ast.item(x.c, 0))
+            b.body(id, "body", b.ast.item(x.c, 1))
+            after(id)
+        }
+        .For => {
+            let id = b.exec("for", x, move tail)
+            b.set_text(id, "start", if x.a == 0 { "" } else { b.slice(x.a) })
+            b.set_text(id, "while", if x.b == 0 { "" } else { b.slice(x.b) })
+            let step = b.ast.item(x.c, 0)
+            b.set_text(id, "step", if step == 0 { "" } else { b.slice(step) })
+            let body = b.ast.item(x.c, 1)
+            b.pass_comments(x.from.to_u64(), b.ast.at(body).from.to_u64())
+            b.body(id, "body", body)
+            after(id)
+        }
+        .Match => {
+            let id = b.exec("match", x, move tail)
+            b.pin(id, "value", x.a)
+            let cases: Vec<krew.data.Value> = []
+            for c in b.children(x.b) {
+                let y = b.ast.at(c)
+                let note = b.take_comments(y.pos.to_u64())
+                let values = if y.a == 0 { "else" } else { b.slice_of_list(b.children(y.a)) }
+                let row = krew.data.record().with("values", krew.data.text(values))
+                if note.len() > 0 { row = row.with("note", krew.data.text(note)) }
+                b.body(id, "case${cases.len()}", y.b)
+                cases.push(row)
+            }
+            b.set(id, "cases", krew.data.list(move cases))
+            after(id)
+        }
+        .Try => {
+            let id = b.exec("try", x, move tail)
+            b.body(id, "body", x.a)
+            if x.c != 0 {
+                b.set_text(id, "error", if x.b == 0 { "" } else { b.slice(x.b) })
+                b.body(id, "catch", b.ast.item(b.ast.at(x.c).a, 0))
+            }
+            if x.d != 0 { b.set(id, "always", krew.data.truth(true)); b.body(id, "finally", x.d) }
+            after(id)
+        }
+        .Throw => { let id = b.exec("throw", x, move tail); b.pin(id, "value", x.a); after(id) }
+        .Return => { let id = b.exec("return", x, move tail); if x.a != 0 { b.pin(id, "value", x.a) }; after(id) }
+        .Break | .Continue => {
+            let id = b.exec(if x.k == krew.vm.Nk.Break { "break" } else { "continue" }, x, move tail)
+            if x.a != 0 { b.set_text(id, "label", b.word(x.a)) }
+            after(id)
+        }
+        .Label => {
+            let next = b.one_statement(x.b, move tail)
+            b.set_text(next.node, "label", b.word(x.a))
+            next
+        }
+        .Block => { let id = b.exec("block", x, move tail); b.body(id, "body", n); after(id) }
+        .FuncDecl | .ClassDecl => b.as_text(x, move tail)
+        _ => b.as_text(x, move tail)
+    }
+}
+
+fn Builder.slice_of_list(b: Builder, items: Vec<u32>) -> str {
+    let out = ""
+    for i in items { out = if out.len() == 0 { b.slice(i) } else { "$out, ${b.slice(i)}" } }
+    out
+}
+
+/// A statement that is shown as its text.
+fn Builder.as_text(mut b: Builder, x: krew.vm.Node, move tail: Tail) -> Tail {
+    let id = b.exec("text", x, move tail)
+    b.pass_comments(x.from.to_u64(), x.to.to_u64())
+    b.set_text(id, "text", std.text.from_utf8_lossy(b.src.view_of()[x.from.to_u64()..x.to.to_u64()]))
+    after(id)
+}
+
+/// `let name = value`. A call keeps its own look and only gives its result a name.
+fn Builder.variable(mut b: Builder, d: krew.vm.Node, move tail: Tail) -> Tail {
+    let constant = b.word_before(d.from.to_u64(), "const")
+    let name = b.slice(d.a)
+    if d.b != 0 && !constant && b.ast.at(d.a).k == krew.vm.Nk.Ident && b.is_call(d.b) {
+        let id = b.exec("call", d, move tail)
+        b.call_into(id, d.b)
+        b.set_text(id, "result", name)
+        return after(id)
+    }
+    let id = b.exec("let", d, move tail)
+    b.set_text(id, "name", name)
+    if constant { b.set(id, "const", krew.data.truth(true)) }
+    if d.b != 0 { b.pin(id, "value", d.b) }
+    after(id)
+}
+
+/// The declaration that `at` belongs to starts with the word.
+fn Builder.word_before(b: Builder, at: u64, w: str) -> bool {
+    let i = at
+    while i > 0 && (b.src[i - 1] == ' ' || b.src[i - 1] == '\n') { i -= 1 }
+    i >= w.len() && b.src.view_of()[i - w.len()..i] == std.bytes.of_str(w).view_of()
+}
+
+/// An expression that stands alone.
+fn Builder.deed(mut b: Builder, e: krew.vm.Node, x: krew.vm.Node, n: u32, move tail: Tail) -> Tail {
+    if e.k == krew.vm.Nk.Assign {
+        let id = b.exec("set", x, move tail)
+        b.pass_comments(b.ast.at(e.a).from.to_u64(), b.ast.at(e.a).to.to_u64())
+        b.set_text(id, "target", b.slice(e.a))
+        if e.op != 0 { b.set_text(id, "op", krew.vm.op_text(e.op)) }
+        b.pin(id, "value", e.b)
+        return after(id)
+    }
+    if e.k == krew.vm.Nk.Await && b.sleeps(e) {
+        let id = b.exec("wait", x, move tail)
+        b.pin(id, "seconds", b.ast.item(b.ast.at(e.a).b, 0))
+        return after(id)
+    }
+    if b.is_call(n) {
+        let id = b.exec("call", x, move tail)
+        b.call_into(id, n)
+        return after(id)
+    }
+    let id = b.exec("do", x, move tail)
+    b.pin(id, "value", n)
+    after(id)
+}
+
+fn Builder.sleeps(b: Builder, e: krew.vm.Node) -> bool {
+    let c = b.ast.at(e.a)
+    if c.k != krew.vm.Nk.Call || b.ast.count(c.b) != 1 { return false }
+    let f = b.ast.at(c.a)
+    f.k == krew.vm.Nk.Ident && f.a == b.sleep && b.src.view_of()[e.from.to_u64()..e.from.to_u64() + 4] == b"wait"
+}
+
+// ---- values ----
+
+/// `f(…)`, `new F(…)`, `wait for f(…)`, also `a?.f(…)`.
+fn Builder.is_call(b: Builder, n: u32) -> bool {
+    let x = b.ast.at(n)
+    match x.k {
+        .Call | .New => true
+        .Await => !b.sleeps(x) && b.is_call(x.a) && b.ast.at(x.a).k != krew.vm.Nk.Await
+        .Chain => b.is_call(x.a)
+        _ => false
+    }
+}
+
+/// Fills a node with a call: `call` – what is called, pins 0, 1… – what it gets.
+fn Builder.call_into(mut b: Builder, id: str, n: u32) {
+    let x = b.ast.at(n)
+    if x.k == krew.vm.Nk.Await { b.set(id, "wait", krew.data.truth(true)); return b.call_into(id, x.a) }
+    if x.k == krew.vm.Nk.Chain { return b.call_into(id, x.a) }
+    if x.k == krew.vm.Nk.New { b.set(id, "new", krew.data.truth(true)) }
+    let f = b.ast.at(x.a)
+    let between = std.text.from_utf8_lossy(b.src.view_of()[f.to.to_u64()..x.pos.to_u64()])
+    let optional = if x.flag & 1 != 0 && x.k == krew.vm.Nk.Call { "?." } else { "" }
+    if x.k == krew.vm.Nk.New || b.is_path(x.a) {
+        b.set_text(id, "call", "${b.slice(x.a)}$optional")
+    } else if f.k == krew.vm.Nk.Member && b.ast.at(f.a).k != krew.vm.Nk.Chain {
+        b.pin(id, "of", f.a)
+        b.set_text(id, "call", "${if f.flag & 1 != 0 { "?." } else { "." }}${b.word(f.b)}$optional")
+    } else {
+        b.pin(id, "of", x.a)
+        b.set_text(id, "call", optional)
+    }
+    let _ = between
+    let items = b.children(x.b)
+    for i in 0..items.len() { b.item(id, "$i", items[i]) }
+}
+
+/// An element of a list or an argument; `..rest` keeps its dots in the notes of the node.
+fn Builder.item(mut b: Builder, id: str, pin: str, n: u32) {
+    let x = b.ast.at(n)
+    let note = b.take_comments(x.pos.to_u64())
+    if note.len() > 0 { b.pin_note(id, pin, note) }
+    if x.k == krew.vm.Nk.Spread {
+        let i = b.place(id)
+        let old = b.graph.nodes[i].fields.find("spread").unwrap_or(krew.data.list([]))
+        old.items.push(krew.data.text(pin.clone()))
+        b.graph.nodes[i].fields = b.graph.nodes[i].fields.clone().with("spread", old)
+        return b.pin(id, pin, x.a)
+    }
+    b.pin(id, pin, n)
+}
+
+fn Builder.pin_note(mut b: Builder, id: str, pin: str, note: str) {
+    let i = b.place(id)
+    b.graph.nodes[i].notes = b.graph.nodes[i].notes.clone().with(pin, krew.data.text(note.clone()))
+}
+
+fn Builder.pin(mut b: Builder, id: str, pin: str, n: u32) {
+    match b.value(n) {
+        .Text(t) => {
+            let i = b.place(id)
+            b.graph.nodes[i].pins = b.graph.nodes[i].pins.clone().with(pin, krew.data.text(t))
+        }
+        .Node(from) => b.wire(from, "value", id, pin)
+    }
+}
+
+/// A name or names joined with dots: `Game.stage`, `self.x`, `people[0].at`, `list[i]`.
+fn Builder.is_path(b: Builder, n: u32) -> bool {
+    let x = b.ast.at(n)
+    match x.k {
+        .Ident => true
+        .SuperMember => true
+        .Member => b.is_path(x.a)
+        .Index => b.is_path(x.a) && (b.is_path(x.b) || b.ast.at(x.b).k == krew.vm.Nk.Num || b.ast.at(x.b).k == krew.vm.Nk.Str)
+        .Chain => b.is_path(x.a)
+        _ => false
+    }
+}
+
+/// Short enough to be typed into a pin.
+fn Builder.is_plain(b: Builder, n: u32) -> bool {
+    let x = b.ast.at(n)
+    match x.k {
+        .Num | .Str | .True | .False | .Null | .Undef => true
+        .Template => true
+        .Func => true
+        .Unary => x.op == krew.vm.op1('-') && b.is_path(x.a)
+        .Array => b.ast.count(x.a) == 0 || (x.to - x.from < 28 && b.all_plain(x.a))
+        .Object => b.ast.count(x.a) == 0
+        _ => b.is_path(n)
+    }
+}
+
+fn Builder.all_plain(b: Builder, list: u32) -> bool {
+    for i in b.children(list) { let k = b.ast.at(i).k; if !b.is_plain(i) || k == krew.vm.Nk.Func || k == krew.vm.Nk.Template { return false } }
+    true
+}
+
+/// Signs in a calculation made only of names, numbers and `Math`; none when something else is inside.
+fn Builder.signs(b: Builder, n: u32) -> Option<u64> {
+    let x = b.ast.at(n)
+    match x.k {
+        .Num => .Some(0)
+        .Unary => if x.op == krew.vm.op1('!') { .None } else { .Some(b.signs(x.a)? + 1) }
+        .Binary => {
+            if x.op == krew.vm.op2('i', 's') || x.op == krew.vm.op2('=', '=') || x.op == krew.vm.op2('!', '=') { return .None }
+            let c = (x.op & 255).to_u8()
+            if (c == '<' || c == '>') && (x.op >> 8 == 0 || x.op >> 8 == 61) { return .None }
+            .Some(b.signs(x.a)? + b.signs(x.b)? + 1)
+        }
+        .Call => {
+            if !b.slice(x.a).starts_with("Math.") || x.flag != 0 { return .None }
+            let sum: u64 = 1
+            for i in b.children(x.b) { sum += b.signs(i)? }
+            .Some(sum)
+        }
+        _ => if b.is_path(n) { .Some(0) } else { .None }
+    }
+}
+
+/// A calculation with more signs than this is one node with its formula.
+const LONG_FORMULA: u64 = 3
+
+fn Builder.value(mut b: Builder, n: u32) -> Got {
+    if b.is_plain(n) || b.is_fields_only(n) { return .Text(b.whole_text(n)) }
+    if (b.signs(n) ?? 0) >= LONG_FORMULA { return .Node(b.formula(n)) }
+    b.whole_nodes(n)
+}
+
+/// `{ x, y }` with nothing but names.
+fn Builder.is_fields_only(b: Builder, n: u32) -> bool {
+    let x = b.ast.at(n)
+    if x.k != krew.vm.Nk.Object || b.ast.count(x.a) > 3 { return false }
+    for i in b.children(x.a) { let p = b.ast.at(i); if p.flag != krew.vm.PROP_VALUE || b.ast.at(p.b).k != krew.vm.Nk.Ident { return false } }
+    true
+}
+
+fn Builder.whole_text(mut b: Builder, n: u32) -> str {
+    let x = b.ast.at(n)
+    b.pass_comments(x.from.to_u64(), x.to.to_u64())
+    b.slice(n)
+}
+
+fn Builder.formula(mut b: Builder, n: u32) -> str {
+    let id = b.node("formula", b.ast.at(n).from.to_u64())
+    b.set_text(id, "text", b.whole_text(n))
+    id
+}
+
+/// The value as a node, whatever it is.
+fn Builder.whole_nodes(mut b: Builder, n: u32) -> Got {
+    let x = b.ast.at(n)
+    let from = x.from.to_u64()
+    match x.k {
+        .Binary | .And | .Or | .Coalesce => {
+            let id = b.node("op", from)
+            b.set_text(id, "op", match x.k { .And => "and", .Or => "or", .Coalesce => "??", _ => krew.vm.op_text(x.op) })
+            b.pin(id, "a", x.a)
+            b.pin(id, "b", x.b)
+            .Node(id)
+        }
+        .Unary => {
+            let id = b.node("op", from)
+            b.set_text(id, "op", if x.op == krew.vm.op1('!') { "not" } else { krew.vm.op_text(x.op) })
+            b.pin(id, "b", x.a)
+            .Node(id)
+        }
+        .Cond => {
+            let id = b.node("choose", from)
+            b.pin(id, "if", x.a)
+            b.pin(id, "then", x.b)
+            b.pin(id, "else", x.c)
+            .Node(id)
+        }
+        .Array => {
+            let id = b.node("list", from)
+            let items = b.children(x.a)
+            for i in 0..items.len() { b.item(id, "$i", items[i]) }
+            .Node(id)
+        }
+        .Object => .Node(b.fields_node(x))
+        .Member => {
+            if b.ast.at(x.a).k == krew.vm.Nk.Chain { return .Node(b.formula(n)) }
+            let id = b.node("field", from)
+            b.pin(id, "of", x.a)
+            b.set_text(id, "name", "${if x.flag & 1 != 0 { "?." } else { "." }}${b.word(x.b)}")
+            .Node(id)
+        }
+        .Index => {
+            if b.ast.at(x.a).k == krew.vm.Nk.Chain { return .Node(b.formula(n)) }
+            let id = b.node("item", from)
+            b.pin(id, "of", x.a)
+            b.pin(id, "key", x.b)
+            if x.flag & 1 != 0 { b.set(id, "maybe", krew.data.truth(true)) }
+            .Node(id)
+        }
+        .Chain => b.whole_nodes(x.a)
+        .Call | .New | .Await => {
+            if !b.is_call(n) { return .Node(b.formula(n)) }
+            let id = b.node("call", from)
+            b.call_into(id, n)
+            .Node(id)
+        }
+        .Typeof => {
+            let id = b.node("call", from)
+            b.set_text(id, "call", "typeof")
+            b.pin(id, "0", x.a)
+            .Node(id)
+        }
+        _ => .Node(b.formula(n))
+    }
+}
+
+/// `{ … }`: a pin for each field, in the same order. `keys` say how the field is written.
+fn Builder.fields_node(mut b: Builder, x: krew.vm.Node) -> str {
+    let id = b.node("record", x.from.to_u64())
+    let keys: Vec<krew.data.Value> = []
+    let items = b.children(x.a)
+    for i in 0..items.len() {
+        let p = b.ast.at(items[i])
+        let pin = "$i"
+        let note = b.take_comments(p.pos.to_u64())
+        if note.len() > 0 { b.pin_note(id, pin, note) }
+        let name = b.word(p.a)
+        let key = if p.flag == krew.vm.PROP_SPREAD { ".." } else if p.flag & krew.vm.PROP_COMPUTED != 0 { "[${b.slice(p.a)}]" } else if hole_number(name) is .Some(_) { "" } else { b.key_text(p) }
+        keys.push(krew.data.text(key))
+        b.pin(id, pin, p.b)
+    }
+    b.set(id, "keys", krew.data.list(move keys))
+    id
+}
+
+/// A key as it stands in the text, in quotes when it had them.
+fn Builder.key_text(b: Builder, p: krew.vm.Node) -> str {
+    let at = p.pos.to_u64()
+    if b.src[at] == '"' { return std.text.from_utf8_lossy(b.src.view_of()[at..krew.vm.skip_string(b.src, at)]) }
+    b.word(p.a)
+}

@@ -1,0 +1,85 @@
+namespace krew.pack
+
+// The container `.pak`:
+//
+//   8 bytes   "KREWPAK1"
+//   u32 LE    length of the index in bytes
+//   index     JSON in UTF-8: [{ "name": "voices/mum/ar24sh.mp3", "at": 0, "size": 15960, …extra data }, …]
+//   zeros     up to a multiple of 16
+//   data      the files one after another; "at" counts from the start of the data, every file starts at a multiple of 16
+//
+// The whole file has at most `LIMIT` bytes. Everything here is pure: bytes in, bytes or values out.
+
+/// The largest size of one container, in bytes.
+pub const LIMIT: u64 = 16_000_000
+/// Files start at multiples of this.
+pub const ALIGN: u64 = 16
+/// Bytes before the index: the magic text and the length of the index.
+pub const HEAD: u64 = 12
+
+/// Why a container or a change of one was refused. The message is for the author, in Polish.
+pub struct PackError { message: str }
+
+/// One file of a container, as its index describes it.
+pub struct Item {
+    name: str
+    /// Length of the file in bytes.
+    size: u64
+    /// The other fields of the entry as JSON members without braces, e.g. `"gain":0.5,"samples":120`.
+    extra: str = ""
+    /// Where the bytes are: the absolute position in the container that was read, or whatever number the caller gave.
+    from: u64 = 0
+}
+
+/// Rounds up to the next multiple of `ALIGN`.
+pub fn aligned(n: u64) -> u64 { (n + ALIGN - 1) / ALIGN * ALIGN }
+
+/// Makes the error.
+pub fn refuse(move message: str) -> PackError { PackError { message } }
+
+fn check_magic(head: [u8]) fails { PackError } {
+    if head.len() < HEAD { fail refuse("To nie jest kontener: plik jest za krótki") }
+    let magic: [u8; 8] = b"KREWPAK1"
+    for i in 0..8 { if head[i] != magic[i] { fail refuse("To nie jest kontener: brak znaku KREWPAK1") } }
+}
+
+/// Where the data of a container starts, told from its first 12 bytes.
+pub fn data_start(head: [u8]) -> u64 fails { PackError } {
+    check_magic(head)?
+    let length: u64 = head[8].to_u64() | (head[9].to_u64() << 8) | (head[10].to_u64() << 16) | (head[11].to_u64() << 24)
+    if length > LIMIT { fail refuse("Zepsuty kontener: spis ma niemożliwą długość $length") }
+    aligned(HEAD + length)
+}
+
+/// Checks that a name can be the name of a file in a container: parts divided by `/`, none empty, `.` or `..`.
+pub fn check_name(name: str) fails { PackError } {
+    let b = std.bytes.of_str(name)
+    if b.len() == 0 { fail refuse("Pusta nazwa pliku w kontenerze") }
+    let start: u64 = 0
+    for i in 0..b.len() + 1 {
+        if i < b.len() && b[i] != '/' {
+            if b[i] < 32 || b[i] == '\\' { fail refuse("Niedozwolony znak w nazwie „$name”") }
+            continue
+        }
+        let n = i - start
+        if n == 0 { fail refuse("Pusty człon w nazwie „$name”") }
+        if b[start] == '.' && (n == 1 || (n == 2 && b[start + 1] == '.')) { fail refuse("Nazwa „$name” nie może zawierać „.” ani „..”") }
+        start = i + 1
+    }
+}
+
+/// The folder of a name with its final `/`, or "" for a file at the top.
+pub fn folder_of(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let end: u64 = 0
+    for i in 0..b.len() { if b[i] == '/' { end = i + 1 } }
+    let out: str = ""
+    out.push(name[0..end])
+    out
+}
+
+/// The number of the file with this name.
+pub fn find(items: Vec<Item>, name: str) -> Option<u64> {
+    for i in 0..items.len() { if items[i].name == name { return .Some(i) } }
+    .None
+}

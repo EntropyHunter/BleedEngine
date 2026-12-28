@@ -1,0 +1,173 @@
+namespace krew.editor
+
+// Requests of the page: a JSON record with the name of the deed in "do" and what it needs; the answer is JSON too.
+
+fn yes(b: bool) -> krew.data.Value { krew.data.record().with("ok", krew.data.truth(b)) }
+
+fn wrong(message: str) -> krew.data.Value { krew.data.record().with("ok", krew.data.truth(false)).with("error", krew.data.text(message.clone())) }
+
+fn texts(v: krew.data.Value, name: str) -> Vec<str> { [t.s.clone() for t in v.find(name).unwrap_or(krew.data.nothing()).items] }
+
+/// Does what the JSON asks for.
+pub fn Studio.command(mut s: Studio, source: [u8]) -> str needs { krew.gl.Gl } {
+    match (try krew.data.parse(source)) {
+        .Ok(ask) => s.answer(ask).write_short()
+        .Err(e) => wrong(e.message).write_short()
+    }
+}
+
+fn Studio.answer(mut s: Studio, ask: krew.data.Value) -> krew.data.Value needs { krew.gl.Gl } {
+    let deed = ask.text_or("do", "")
+    let file = ask.text_or("file", s.scene)
+    let path = ask.text_or("path", "")
+    let value = ask.find("value").unwrap_or(krew.data.nothing())
+    match deed {
+        // files
+        "open" => { let e = s.open(file, std.bytes.of_str(ask.text_or("text", ""))); if e.len() == 0 { yes(true) } else { wrong(e) } }
+        "close" => { s.close(file); yes(true) }
+        "text" => s.with_document(file) { d => krew.data.record().with("ok", krew.data.truth(true)).with("text", krew.data.text(d.value.write())) }
+        "saved" => { if s.number_of(file) is .Some(i) { s.documents[i].mark_saved(); s.tell_changed(file) }; yes(true) }
+        "files" => s.list_files()
+        "scene" => yes(s.enter(file))
+        "get" => s.with_document(file) { d => krew.data.record().with("ok", krew.data.truth(true)).with("value", d.value.find(path).unwrap_or(krew.data.nothing())) }
+        "tree" => s.tree(file, path)
+        "search" => s.search(file, ask.text_or("text", ""))
+        // changes
+        "put" => yes(s.put(file, path, value, ask.text_or("title", "Zmiana wartości"), ask.truth_or("more", false)))
+        "insert" => yes(s.insert(file, path, value, ask.text_or("title", "Nowy wpis")))
+        "take" => { let paths = texts(ask, "paths"); yes(if paths.len() > 0 { s.take(file, paths) } else { s.take_chosen() }) }
+        "duplicate" => { s.duplicate(); yes(true) }
+        "group" => yes(s.group())
+        "ungroup" => yes(s.ungroup())
+        "drop" => { s.drop_down(); yes(true) }
+        "model" => yes(s.make_model(ask.text_or("name", "")))
+        "add" => yes(s.add(ask.text_or("list", "actors"), ask.text_or("name", ""), value, ask.number_or("x", 0.5), ask.number_or("y", 0.5)))
+        "move" => yes(s.move_in_tree(ask.text_or("from", ""), ask.text_or("to", "")))
+        "nudge" => { s.apply(asked_pull(ask)); yes(true) }
+        "undo" => yes(s.undo(file))
+        "redo" => yes(s.redo(file))
+        // the view
+        "choose" => { s.choose(texts(ask, "paths")); yes(true) }
+        "focus" => { let b = s.chosen_bounds(); s.viewer.show(if b.is_nothing() { s.solid.bounds } else { b }); yes(true) }
+        "tool" => { s.handles.tool = tool_named(ask.text_or("tool", "move")); yes(true) }
+        "steps" => { s.handles.step = ask.number_or("move", 0.0); s.handles.turn_step = ask.number_or("turn", 0.0); yes(true) }
+        "show" => { s.set_shown(ask); yes(true) }
+        "camera" => s.camera(ask)
+        "size" => { s.renderer.resize(ask.number_or("width", 640.0).max(1.0).to_u32(), ask.number_or("height", 400.0).max(1.0).to_u32()); yes(true) }
+        "textures" => { s.load_textures(ask); yes(true) }
+        "about" => s.about()
+        _ => wrong("Edytor nie zna polecenia „$deed”")
+    }
+}
+
+fn Studio.with_document(s: Studio, file: str, f: |Document| -> krew.data.Value) -> krew.data.Value {
+    match s.number_of(file) {
+        .Some(i) => f(s.documents[i])
+        .None => wrong("Plik „$file” nie jest otwarty")
+    }
+}
+
+fn asked_pull(ask: krew.data.Value) -> Pull {
+    let zero = krew.space.Vec3.new(0.0, 0.0, 0.0)
+    if ask.has("turn") { return Pull.Around { degrees: ask.number_or("turn", 0.0) } }
+    if ask.has("scale") { return Pull.Times { by: ask.point_or("scale", krew.space.Vec3.new(1.0, 1.0, 1.0)) } }
+    Pull.By { way: ask.point_or("by", zero) }
+}
+
+fn tool_named(name: str) -> Tool { match name { "choose" => Tool.Choose, "turn" => Tool.Turn, "scale" => Tool.Resize, _ => Tool.Move } }
+
+fn Studio.set_shown(mut s: Studio, ask: krew.data.Value) {
+    s.shown.solids = ask.truth_or("solids", s.shown.solids)
+    s.shown.covers = ask.truth_or("covers", s.shown.covers)
+    s.shown.floors = ask.truth_or("floors", s.shown.floors)
+    s.shown.points = ask.truth_or("points", s.shown.points)
+    s.shown.lamps = ask.truth_or("lamps", s.shown.lamps)
+    s.shown.grid = ask.truth_or("grid", s.shown.grid)
+    s.shown.fog = ask.truth_or("fog", s.shown.fog)
+    s.shown.light = ask.truth_or("light", s.shown.light)
+}
+
+/// Sets what is given of the camera and answers with all of it.
+fn Studio.camera(mut s: Studio, ask: krew.data.Value) -> krew.data.Value {
+    s.viewer.camera.at = ask.point_or("at", s.viewer.camera.at)
+    s.viewer.camera.turn = ask.number_or("turn", s.viewer.camera.turn)
+    s.viewer.camera.tilt = ask.number_or("tilt", s.viewer.camera.tilt)
+    s.viewer.speed = ask.number_or("speed", s.viewer.speed)
+    let c = s.viewer.camera
+    krew.data.record().with("ok", krew.data.truth(true)).with("at", krew.data.point(c.at)).with("turn", krew.data.number(c.turn))
+        .with("tilt", krew.data.number(c.tilt)).with("speed", krew.data.number(s.viewer.speed))
+}
+
+/// Textures: `names`, and for each how full it is in `density`. Their pictures wait on the page under the same numbers.
+fn Studio.load_textures(mut s: Studio, ask: krew.data.Value) needs { krew.gl.Gl } {
+    let names = texts(ask, "names")
+    let density: Vec<u8> = [d.x.max(0.0).min(255.0).to_u8() for d in ask.find("density").unwrap_or(krew.data.nothing()).items]
+    s.renderer.make_textures(names.len().to_u32(), ask.number_or("side", 128.0).to_u32())
+    for i in 0..names.len() { s.renderer.set_texture(i.to_u32(), i.to_u32()) }
+    s.renderer.textures_ready()
+    s.set_textures(names, move density)
+}
+
+fn Studio.list_files(s: Studio) -> krew.data.Value {
+    let out: Vec<krew.data.Value> = []
+    for i in 0..s.names.len() { out.push(krew.data.record().with("file", krew.data.text(s.names[i].clone())).with("changed", krew.data.truth(s.documents[i].is_changed()))) }
+    krew.data.record().with("ok", krew.data.truth(true)).with("files", krew.data.list(move out))
+}
+
+/// One level of the tree for the list on the page: name, title, what it is and how much there is inside.
+fn Studio.tree(s: Studio, file: str, path: str) -> krew.data.Value {
+    s.with_document(file) { d =>
+        let node = d.value.find(path).unwrap_or(krew.data.nothing())
+        let inside = path.clone()
+        // Inside a group only its parts are of interest.
+        if node.kind == krew.data.Kind.Record && node.has("parts") && path.len() > 0 { inside = krew.data.join(path, "parts"); node = node.find("parts").unwrap_or(krew.data.nothing()) }
+        let out: Vec<krew.data.Value> = []
+        for i in 0..node.items.len() {
+            let name = if node.kind == krew.data.Kind.Record { node.names[i].clone() } else { "$i" }
+            out.push(tree_row(krew.data.join(inside, name), name, node.items[i]))
+        }
+        krew.data.record().with("ok", krew.data.truth(true)).with("rows", krew.data.list(move out))
+    }
+}
+
+/// Things and texts whose title or value holds the text, at most `MOST_FOUND`.
+fn Studio.search(s: Studio, file: str, words: str) -> krew.data.Value {
+    s.with_document(file) { d =>
+        let out: Vec<krew.data.Value> = []
+        look_inside(d.value, "", words.lower(), mut out)
+        krew.data.record().with("ok", krew.data.truth(true)).with("rows", krew.data.list(move out))
+    }
+}
+
+const MOST_FOUND: u64 = 300
+
+fn look_inside(v: krew.data.Value, path: str, words: str, mut out: Vec<krew.data.Value>) {
+    for i in 0..v.items.len() {
+        if out.len() >= MOST_FOUND { return }
+        let name = if v.kind == krew.data.Kind.Record { v.names[i].clone() } else { "$i" }
+        let own = krew.data.join(path, name)
+        let is_text = v.items[i].kind == krew.data.Kind.Text && v.items[i].s.lower().contains(words)
+        let is_thing = v.items[i].kind == krew.data.Kind.Record && place_of(v.items[i]) is .Some(_)
+        // Fields of a thing that say its title would only repeat it.
+        if is_thing && (title_of(v.items[i]).lower().contains(words) || name.lower().contains(words)) { out.push(tree_row(own, name, v.items[i])) }
+        else if is_text && !(name == "name" || name == "texture") { out.push(tree_row(own, name, v.items[i])) }
+        look_inside(v.items[i], own, words, mut out)
+    }
+}
+
+fn tree_row(path: str, name: str, v: krew.data.Value) -> krew.data.Value {
+    let is_thing = v.kind == krew.data.Kind.Record && (place_of(v) is .Some(_))
+    let title = if is_thing { title_of(v) } else { name.clone() }
+    if is_thing && title == "obiekt" { title = name.clone() }
+    let kind = match v.kind { .Record => if is_thing { kind_of(v) } else { "record" }, .List => "list", .Text => "text", .Number => "number", .Truth => "truth", .Nothing => "nothing" }
+    let size = if v.has("parts") { v.find("parts").unwrap_or(krew.data.nothing()).size() } else if is_thing { 0 } else { v.size() }
+    krew.data.record().with("path", krew.data.text(path.clone())).with("title", krew.data.text(title)).with("kind", krew.data.text(kind)).with("size", krew.data.number(size.to_f64()))
+}
+
+/// Numbers about the scene for the bottom bar.
+fn Studio.about(s: Studio) -> krew.data.Value {
+    krew.data.record().with("ok", krew.data.truth(true)).with("triangles", krew.data.number((s.solid.count / 3).to_f64()))
+        .with("things", krew.data.number(s.built.pieces.len().to_f64())).with("lamps", krew.data.number(s.built.lamps.len().to_f64()))
+        .with("solids", krew.data.number(s.built.mesh.solids.len().to_f64()))
+        .with("problems", krew.data.list([krew.data.text(p.clone()) for p in s.built.problems]))
+}

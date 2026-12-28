@@ -1,0 +1,177 @@
+namespace krew.editor
+
+// Handles on the chosen things: arrows to move, rings to turn, boxes to resize.
+
+@derive(Copy, Eq)
+pub enum Tool { Choose, Move, Turn, Resize }
+
+/// Which part of the handles is held: one axis, a plane across an axis or all at once.
+@derive(Copy, Eq)
+pub enum Grip { None, X, Y, Z, PlaneX, PlaneY, PlaneZ, All }
+
+/// What a drag has done so far, since it began.
+@derive(Copy)
+pub enum Pull {
+    By { way: krew.space.Vec3 }
+    Around { degrees: f64 }
+    Times { by: krew.space.Vec3 }
+}
+
+pub struct Handles {
+    pub tool: Tool = Tool.Move,
+    pub at: krew.space.Vec3,
+    /// Shown only when something is chosen.
+    pub shown: bool = false,
+    pub hover: Grip = Grip.None,
+    pub held: Grip = Grip.None,
+    /// Steps: metres, degrees and parts of the size; 0 moves smoothly.
+    pub step: f64 = 0.0,
+    pub turn_step: f64 = 0.0,
+    start: krew.space.Vec3,
+    start_at: krew.space.Vec3
+}
+
+const RED: u32 = 0xE5484D
+const GREEN: u32 = 0x5BB98B
+const BLUE: u32 = 0x4F8FF0
+const YELLOW: u32 = 0xFFD84D
+const PLANE_FROM: f64 = 0.28
+const PLANE_TO: f64 = 0.48
+
+pub fn Handles.new() -> Handles {
+    let zero = krew.space.Vec3.new(0.0, 0.0, 0.0)
+    Handles { at: zero, start: zero, start_at: zero }
+}
+
+fn axis_of(g: Grip) -> krew.space.Vec3 {
+    match g {
+        .X | .PlaneX => krew.space.Vec3.new(1.0, 0.0, 0.0)
+        .Y | .PlaneY => krew.space.Vec3.new(0.0, 1.0, 0.0)
+        _ => krew.space.Vec3.new(0.0, 0.0, 1.0)
+    }
+}
+
+fn colour_of(g: Grip) -> u32 { match g { .X | .PlaneX => RED, .Y | .PlaneY => GREEN, .Z | .PlaneZ => BLUE, _ => YELLOW } }
+
+/// Handles look equally big from near and from far.
+fn Handles.size(h: Handles, view: krew.draw.View) -> f64 { (h.at.minus(view.eye).length() * view.half_height * 0.28).max(0.02) }
+
+fn close_to_line(from: krew.space.Vec3, way: krew.space.Vec3, at: krew.space.Vec3, axis: krew.space.Vec3, length: f64, near: f64) -> Option<f64> {
+    let t = along_line(from, way, at, axis)
+    if t < 0.0 || t > length { return .None }
+    let p = at.plus(axis.times(t))
+    let ahead = p.minus(from).dot(way)
+    if ahead <= 0.0 { return .None }
+    let miss = p.minus(from.plus(way.times(ahead))).length()
+    if miss < near { .Some(miss) } else { .None }
+}
+
+/// Which grip lies under the ray.
+pub fn Handles.find(h: Handles, view: krew.draw.View, way: krew.space.Vec3) -> Grip {
+    if !h.shown || h.tool == Tool.Choose { return Grip.None }
+    let size = h.size(view)
+    let best = Grip.None
+    let least = size * 0.09
+    let axes: [Grip; 3] = [Grip.X, Grip.Y, Grip.Z]
+    if h.tool == Tool.Turn {
+        let .Some(p) = ray_to_plane(view.eye, way, h.at, krew.space.Vec3.new(0.0, 1.0, 0.0)) else { return Grip.None }
+        return if (p.minus(h.at).length() - size).abs() < size * 0.12 { Grip.Y } else { Grip.None }
+    }
+    for g in axes {
+        if close_to_line(view.eye, way, h.at, axis_of(g), size, least) is .Some(miss) { least = miss; best = g }
+    }
+    if best != Grip.None { return best }
+    if h.tool == Tool.Resize { return if h.at.minus(view.eye).cross(way).length() < size * 0.12 { Grip.All } else { Grip.None } }
+    let planes: [Grip; 3] = [Grip.PlaneX, Grip.PlaneY, Grip.PlaneZ]
+    for g in planes {
+        if ray_to_plane(view.eye, way, h.at, axis_of(g)) is .Some(p) {
+            let d = p.minus(h.at).times(1.0 / size)
+            let a = if g == Grip.PlaneX { d.y } else { d.x }
+            let b = if g == Grip.PlaneZ { d.y } else { d.z }
+            if a > PLANE_FROM && a < PLANE_TO && b > PLANE_FROM && b < PLANE_TO { return g }
+        }
+    }
+    Grip.None
+}
+
+/// The place on the held grip under the mouse.
+fn Handles.touch(h: Handles, view: krew.draw.View, way: krew.space.Vec3) -> krew.space.Vec3 {
+    let g = h.held
+    let across = if h.tool == Tool.Turn { axis_of(Grip.Y) } else if g == Grip.All { view.ahead } else { axis_of(g) }
+    if h.tool == Tool.Turn || g is .PlaneX | .PlaneY | .PlaneZ | .All { return ray_to_plane(view.eye, way, h.start_at, across).unwrap_or(h.start) }
+    h.start_at.plus(axis_of(g).times(along_line(view.eye, way, h.start_at, axis_of(g))))
+}
+
+/// Takes hold of a grip. `false`: there is none under the ray.
+pub fn Handles.grab(mut h: Handles, view: krew.draw.View, way: krew.space.Vec3) -> bool {
+    h.held = h.find(view, way)
+    if h.held == Grip.None { return false }
+    h.start_at = h.at
+    h.start = h.touch(view, way)
+    true
+}
+
+pub fn Handles.release(mut h: Handles) { h.held = Grip.None }
+
+fn stepped(x: f64, step: f64) -> f64 { if step > 0.0 { (x / step).round() * step } else { x } }
+
+/// What the drag has done since `grab`. With `smooth` the steps don't matter.
+pub fn Handles.pull(h: Handles, view: krew.draw.View, way: krew.space.Vec3, smooth: bool) -> Pull {
+    let now = h.touch(view, way)
+    if h.tool == Tool.Turn {
+        let a = h.start.minus(h.start_at)
+        let b = now.minus(h.start_at)
+        let degrees = (std.f64.atan2(a.z, a.x) - std.f64.atan2(b.z, b.x)) * 57.29577951308232
+        return Pull.Around { degrees: stepped(degrees, if smooth { 0.0 } else { h.turn_step }) }
+    }
+    let by = now.minus(h.start)
+    let step = if smooth { 0.0 } else { h.step }
+    if h.tool == Tool.Move { return Pull.By { way: krew.space.Vec3.new(stepped(by.x, step), stepped(by.y, step), stepped(by.z, step)) } }
+    let size = h.size(view)
+    if h.held == Grip.All {
+        let k = (1.0 + (by.dot(view.right) + by.dot(view.up)) / size).max(0.02)
+        return Pull.Times { by: krew.space.Vec3.new(k, k, k) }
+    }
+    let k = (1.0 + by.dot(axis_of(h.held)) / size).max(0.02)
+    Pull.Times { by: krew.space.Vec3.new(if h.held == Grip.X { k } else { 1.0 }, if h.held == Grip.Y { k } else { 1.0 }, if h.held == Grip.Z { k } else { 1.0 }) }
+}
+
+pub fn Handles.draw(h: Handles, view: krew.draw.View, mut lines: krew.draw.Lines) {
+    if !h.shown || h.tool == Tool.Choose { return }
+    let size = h.size(view)
+    let lit = if h.held != Grip.None { h.held } else { h.hover }
+    if h.tool == Tool.Turn {
+        lines.add_circle(h.at, axis_of(Grip.Y), size, if lit == Grip.Y { YELLOW } else { GREEN })
+        lines.add_circle(h.at, axis_of(Grip.Y), size * 0.97, if lit == Grip.Y { YELLOW } else { GREEN })
+        return
+    }
+    let axes: [Grip; 3] = [Grip.X, Grip.Y, Grip.Z]
+    for g in axes {
+        let colour = if lit == g || lit == Grip.All { YELLOW } else { colour_of(g) }
+        let axis = axis_of(g)
+        let end = h.at.plus(axis.times(size))
+        lines.add(h.at, end, colour)
+        if h.tool == Tool.Move { arrow_head(mut lines, end, axis, size * 0.14, colour) } else {
+            let r = krew.space.Vec3.new(size * 0.05, size * 0.05, size * 0.05)
+            lines.add_box(krew.space.Bounds { low: end.minus(r), high: end.plus(r) }, krew.space.Matrix.identity(), colour)
+        }
+    }
+    if h.tool != Tool.Move { return }
+    let planes: [Grip; 3] = [Grip.PlaneX, Grip.PlaneY, Grip.PlaneZ]
+    for g in planes {
+        let a = axis_of(if g == Grip.PlaneX { Grip.Y } else { Grip.X }).times(size)
+        let b = axis_of(if g == Grip.PlaneZ { Grip.Y } else { Grip.Z }).times(size)
+        let corner = h.at.plus(a.times(PLANE_TO)).plus(b.times(PLANE_TO))
+        let colour = if lit == g { YELLOW } else { colour_of(g) }
+        lines.add(h.at.plus(a.times(PLANE_TO)).plus(b.times(PLANE_FROM)), corner, colour)
+        lines.add(h.at.plus(a.times(PLANE_FROM)).plus(b.times(PLANE_TO)), corner, colour)
+    }
+}
+
+fn arrow_head(mut lines: krew.draw.Lines, end: krew.space.Vec3, axis: krew.space.Vec3, size: f64, colour: u32) {
+    let side = if axis.y > 0.5 { krew.space.Vec3.new(1.0, 0.0, 0.0) } else { krew.space.Vec3.new(0.0, 1.0, 0.0) }
+    let other = axis.cross(side)
+    let back = end.minus(axis.times(size))
+    let ways: [krew.space.Vec3; 4] = [side, side.times(-1.0), other, other.times(-1.0)]
+    for w in ways { lines.add(end, back.plus(w.times(size * 0.35)), colour) }
+}

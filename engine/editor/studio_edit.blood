@@ -1,0 +1,301 @@
+namespace krew.editor
+
+// Changes of the scene: moving, turning, resizing, copying, grouping, taking away. Each is one step to take back.
+
+fn Studio.start_drag(mut s: Studio, copied: bool) {
+    let nodes: Vec<krew.data.Value> = []
+    for p in s.chosen_roots() { nodes.push(s.node(p).unwrap_or(krew.data.nothing())) }
+    s.drag = .Some(Drag { nodes, last: Pull.By { way: krew.space.Vec3.new(0.0, 0.0, 0.0) }, copied })
+}
+
+fn Studio.end_drag(mut s: Studio) {
+    let .Some(d) = s.drag.take() else { return }
+    if d.copied { s.duplicate() }
+    s.apply(d.last)
+}
+
+/// Moves, turns or resizes everything that is chosen.
+pub fn Studio.apply(mut s: Studio, pull: Pull) {
+    let title = match pull { .By { .. } => "Przesunięcie", .Around { .. } => "Obrót", .Times { .. } => "Zmiana wielkości" }
+    let nothing_done = match pull {
+        .By { way } => way.length() < 1.0e-6
+        .Around { degrees } => degrees.abs() < 1.0e-6
+        .Times { by } => by.minus(krew.space.Vec3.new(1.0, 1.0, 1.0)).length() < 1.0e-6
+    }
+    if nothing_done { return }
+    let .Some(i) = s.number_of(s.scene) else { return }
+    s.documents[i].start(title, false)
+    for p in s.chosen_roots() {
+        let .Some(node) = s.node(p) else { continue }
+        let new = match pull {
+            .By { way } => shifted(node, way_inside(s.placement(p), way))
+            .Around { degrees } => turned(node, degrees)
+            .Times { by } => resized(node, by)
+        }
+        let _ = s.documents[i].put(p, new)
+    }
+    s.documents[i].finish()
+    s.after_change(i)
+}
+
+fn Studio.after_change(mut s: Studio, i: u64) {
+    let file = s.names[i].clone()
+    s.tell_changed(file)
+    if file == s.scene { s.choose(s.chosen.clone()) }
+}
+
+/// Changes a value in any open file. With `more` a row of such changes counts as one.
+pub fn Studio.put(mut s: Studio, file: str, path: str, move x: krew.data.Value, title: str, more: bool) -> bool {
+    let .Some(i) = s.number_of(file) else { return false }
+    s.documents[i].start(title, more)
+    let done = s.documents[i].put(path, move x)
+    if !more { s.documents[i].finish() }
+    s.after_change(i)
+    done
+}
+
+pub fn Studio.insert(mut s: Studio, file: str, path: str, move x: krew.data.Value, title: str) -> bool {
+    let .Some(i) = s.number_of(file) else { return false }
+    s.documents[i].start(title, false)
+    let done = s.documents[i].insert(path, move x)
+    s.documents[i].finish()
+    s.after_change(i)
+    done
+}
+
+/// Later places first, so that taking one away does not move the others.
+fn from_the_end(paths: Vec<str>) -> Vec<str> {
+    let out = [p.clone() for p in paths]
+    out.sort_by { a, b => compare_paths(b, a) }
+    out
+}
+
+/// Paths in the order of the file: numbers as numbers.
+fn compare_paths(a: str, b: str) -> Ordering {
+    let x = krew.data.steps(a)
+    let y = krew.data.steps(b)
+    for i in 0..(if x.len() < y.len() { x.len() } else { y.len() }) {
+        if krew.data.index_of(x[i]) is .Some(m) && krew.data.index_of(y[i]) is .Some(n) {
+            if m != n { return m.cmp(n) }
+        } else if x[i] != y[i] { return x[i].cmp(y[i]) }
+    }
+    x.len().cmp(y.len())
+}
+
+pub fn Studio.take(mut s: Studio, file: str, paths: Vec<str>) -> bool {
+    let .Some(i) = s.number_of(file) else { return false }
+    s.documents[i].start("Usunięcie", false)
+    let some = false
+    for p in from_the_end(paths) { if s.documents[i].take(p) is .Some(_) { some = true } }
+    s.documents[i].finish()
+    if file == s.scene { s.chosen = [] }
+    s.after_change(i)
+    some
+}
+
+/// Takes away what is chosen.
+pub fn Studio.take_chosen(mut s: Studio) -> bool {
+    let file = s.scene.clone()
+    s.take(file, s.chosen_roots())
+}
+
+/// A copy of each chosen thing next to it in the file; the copies become chosen.
+pub fn Studio.duplicate(mut s: Studio) {
+    let .Some(i) = s.number_of(s.scene) else { return }
+    s.documents[i].start("Powielenie", false)
+    let copies: Vec<str> = []
+    for p in from_the_end(s.chosen_roots()) {
+        let .Some(node) = s.node(p) else { continue }
+        let parent = krew.data.parent_path(p)
+        let list = s.documents[i].value.find(parent).unwrap_or(krew.data.nothing())
+        let name = if list.kind == krew.data.Kind.Record { free_name(list, krew.data.last_step(p)) } else { "${list.size()}" }
+        if node.has("id") { let _ = node.take("id") }
+        let path = krew.data.join(parent, name)
+        if s.documents[i].insert(path, move node) { copies.push(path) }
+    }
+    s.documents[i].finish()
+    s.chosen = copies
+    s.after_change(i)
+}
+
+/// A name that the record does not have yet: "lampa", "lampa2", "lampa3"…
+fn free_name(record: krew.data.Value, name: str) -> str {
+    if !record.has(name) { return name.clone() }
+    let n: u64 = 2
+    while record.has("$name$n") { n += 1 }
+    "$name$n"
+}
+
+/// Puts the chosen things from the same list into a new group around their middle.
+pub fn Studio.group(mut s: Studio) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    let roots = from_the_end(s.chosen_roots())
+    if roots.len() == 0 { return false }
+    let parent = krew.data.parent_path(roots[0])
+    for p in roots { if krew.data.parent_path(p) != parent || !(p.starts_with("actors/")) { return false } }
+    let box = krew.space.Bounds.nothing()
+    for p in roots { if s.node(p) is .Some(n) && place_of(n) is .Some(at) { box.add(at) } }
+    let middle = krew.space.Vec3.new(box.middle().x, box.low.y, box.middle().z)
+    s.documents[i].start("Grupa", false)
+    let inside: Vec<krew.data.Value> = []
+    for p in roots { if s.documents[i].take(p) is .Some(n) { inside.push(shifted(n, middle.times(-1.0))) } }
+    inside.reverse()
+    let new = krew.data.record().with("name", krew.data.text("grupa")).with("at", tidy_point(middle)).with("parts", krew.data.list(move inside))
+    let path = roots[roots.len() - 1].clone()
+    let _ = s.documents[i].insert(path, move new)
+    s.documents[i].finish()
+    s.chosen = [path]
+    s.after_change(i)
+    true
+}
+
+/// Takes the chosen group apart; its things stay where they were.
+pub fn Studio.ungroup(mut s: Studio) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    if s.chosen.len() != 1 { return false }
+    let path = s.chosen[0].clone()
+    let .Some(group) = s.node(path) else { return false }
+    let .Some(parts) = group.find("parts") else { return false }
+    let at = group.point_or("at", krew.space.Vec3.new(0.0, 0.0, 0.0))
+    let turn = group.number_or("turn", 0.0)
+    let scale = group.number_or("scale", 1.0)
+    let parent = krew.data.parent_path(path)
+    let first = krew.data.index_of(krew.data.last_step(path)).unwrap_or(0)
+    s.documents[i].start("Rozbicie grupy", false)
+    let _ = s.documents[i].take(path)
+    let chosen: Vec<str> = []
+    for k in 0..parts.items.len() {
+        let spot = krew.data.join(parent, "${first + k}")
+        if s.documents[i].insert(spot, freed(parts.items[k], at, turn, scale)) { chosen.push(spot) }
+    }
+    s.documents[i].finish()
+    s.chosen = chosen
+    s.after_change(i)
+    true
+}
+
+/// A thing out of its group: with the place, turn and size it had inside it.
+fn freed(node: krew.data.Value, at: krew.space.Vec3, turn: f64, scale: f64) -> krew.data.Value {
+    let v = node.clone()
+    if turn != 0.0 { v = turned(v, turn) }
+    if scale != 1.0 { v = resized(v, krew.space.Vec3.new(scale, scale, scale)) }
+    let old = place_of(v).unwrap_or(krew.space.Vec3.new(0.0, 0.0, 0.0))
+    let new = krew.space.Matrix.shift(at).times(krew.space.Matrix.turn_y(turn * 0.017453292519943295)).times(krew.space.Matrix.scale(scale, scale, scale)).point(old)
+    shifted(v, new.minus(old))
+}
+
+/// Puts the chosen things on the floor or on whatever is right below them.
+pub fn Studio.drop_down(mut s: Studio) {
+    let .Some(i) = s.number_of(s.scene) else { return }
+    s.documents[i].start("Postawienie", false)
+    for p in s.chosen_roots() {
+        let .Some(node) = s.node(p) else { continue }
+        let low = krew.space.Bounds.nothing()
+        let own: (u64, u64) = (0, 0)
+        for k in 0..s.built.pieces.len() { if s.built.pieces[k].path == p { low = s.built.pieces[k].bounds; own = (s.built.pieces[k].from, s.built.pieces[k].to) } }
+        if low.is_nothing() { if s.world_place(p) is .Some(at) { low.add(at) } else { continue } }
+        let from = krew.space.Vec3.new(low.middle().x, low.low.y + 0.05, low.middle().z)
+        let down = krew.space.Vec3.new(0.0, -1.0, 0.0)
+        let total = s.built.mesh.vertices.len() / krew.geo.VERTEX
+        let before = s.hit_vertices(0, own.0, from, down) ?? 1.0e9
+        let after = s.hit_vertices(own.1, total, from, down) ?? 1.0e9
+        let distance = before.min(after)
+        if distance < 1000.0 { let _ = s.documents[i].put(p, shifted(node, way_inside(s.placement(p), krew.space.Vec3.new(0.0, 0.05 - distance, 0.0)))) }
+    }
+    s.documents[i].finish()
+    s.after_change(i)
+}
+
+/// Makes a model file of the chosen thing and puts the model in its place, so that it can be used many times.
+pub fn Studio.make_model(mut s: Studio, name: str) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    let file = "models/$name.json"
+    if s.chosen.len() != 1 || name.len() == 0 || s.number_of(file) is .Some(_) { return false }
+    let path = s.chosen[0].clone()
+    let .Some(node) = s.node(path) else { return false }
+    if !path.starts_with("actors/") || node.has("model") { return false }
+    let at = place_of(node).unwrap_or(krew.space.Vec3.new(0.0, 0.0, 0.0))
+    let place = krew.data.record().with("name", krew.data.text(title_of(node))).with("model", krew.data.text(name.clone())).with("at", tidy_point(at))
+    let inside: krew.data.Value = if node.find("parts") is .Some(parts) && node.has("at") { parts } else { krew.data.list([shifted(node, at.times(-1.0))]) }
+    for f in ["turn", "scale"] { if node.has("at") && node.find(f) is .Some(x) { place = (move place).with(f, x) } }
+    s.names.push(file.clone())
+    s.documents.push(Document.new(krew.data.record().with("parts", inside)))
+    let last = s.documents.len() - 1
+    s.documents[last].saved = -1
+    s.documents[i].start("Nowy model", false)
+    let _ = s.documents[i].put(path, place)
+    s.documents[i].finish()
+    s.tell_changed(file)
+    s.after_change(i)
+    true
+}
+
+/// Adds a thing to the scene in front of the eye, or where the mouse points.
+pub fn Studio.add(mut s: Studio, list: str, name: str, move node: krew.data.Value, x: f64, y: f64) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    let way = s.ray(x, y)
+    let far = if s.under(way) is .Some(hit) { hit.1.min(30.0) } else { 3.0 }
+    let at = s.viewer.camera.at.plus(way.times(far))
+    let old = place_of(node).unwrap_or(krew.space.Vec3.new(0.0, 0.0, 0.0))
+    let step = s.handles.step
+    let new = if step > 0.0 { krew.space.Vec3.new((at.x / step).round() * step, at.y, (at.z / step).round() * step) } else { at }
+    s.documents[i].start("Nowa rzecz", false)
+    if !s.documents[i].value.has(list) { let _ = s.documents[i].put(list, if name.len() > 0 { krew.data.record() } else { krew.data.list([]) }) }
+    let all = s.documents[i].value.find(list).unwrap_or(krew.data.nothing())
+    let path = krew.data.join(list, if name.len() > 0 { free_name(all, name) } else { "${all.size()}" })
+    let done = s.documents[i].insert(path, shifted(node, new.minus(old)))
+    s.documents[i].finish()
+    if done { s.chosen = [path] }
+    s.after_change(i)
+    done
+}
+
+/// Moves a thing in the tree into another list, before element `to`; it stays where it was in the world.
+pub fn Studio.move_in_tree(mut s: Studio, from: str, to: str) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    if to == from || to.starts_with("$from/") { return false }
+    let .Some(node) = s.node(from) else { return false }
+    let place = s.world_place(from)
+    let home = s.placement_of_list(krew.data.parent_path(to))
+    s.documents[i].start("Przeniesienie w drzewie", false)
+    if place is .Some(at) && krew.data.parent_path(from) != krew.data.parent_path(to) {
+        let inside = way_inside(home, at.minus(krew.space.Vec3.new(home.x, home.y, home.z)))
+        node = shifted(node, inside.minus(place_of(node).unwrap_or(inside)))
+    }
+    // The later of the two places changes first, so that the other keeps its number.
+    let done = if compare_paths(from, to) == Ordering.Less {
+        let put = s.documents[i].insert(to, node)
+        if put { let _ = s.documents[i].take(from) }
+        put
+    } else {
+        let _ = s.documents[i].take(from)
+        s.documents[i].insert(to, node)
+    }
+    s.documents[i].finish()
+    s.chosen = []
+    s.after_change(i)
+    done
+}
+
+/// The placement that things in the list have, for example "actors/3/parts".
+fn Studio.placement_of_list(s: Studio, list: str) -> krew.geo.Placement {
+    let owner = krew.data.parent_path(list)
+    if owner.len() == 0 { return krew.geo.Placement {} }
+    let .Some(node) = s.node(owner) else { return krew.geo.Placement {} }
+    let at = node.point_or("at", krew.space.Vec3.new(0.0, 0.0, 0.0))
+    s.placement(owner).inside([at.x, at.y, at.z], node.number_or("turn", 0.0) * 0.017453292519943295, node.number_or("scale", 1.0))
+}
+
+pub fn Studio.undo(mut s: Studio, file: str) -> bool {
+    let .Some(i) = s.number_of(file) else { return false }
+    let done = s.documents[i].undo()
+    s.after_change(i)
+    done
+}
+
+pub fn Studio.redo(mut s: Studio, file: str) -> bool {
+    let .Some(i) = s.number_of(file) else { return false }
+    let done = s.documents[i].redo()
+    s.after_change(i)
+    done
+}

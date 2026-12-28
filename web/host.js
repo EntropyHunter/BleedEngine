@@ -33,9 +33,22 @@ const Krew = (() => {
   const letters = new TextDecoder('utf-16le');
   const utf8 = new TextEncoder();
 
-  /** One machine with its scripts. `module` is the compiled krew.wasm. */
+  /** Every function the engine may ask for; those that this page does not give say so when they are called. */
+  function complete(module, given) {
+    const env = {};
+    for (const { name } of WebAssembly.Module.imports(module))
+      env[name] = given[name] ?? (() => {
+        throw new Error(`Ta strona nie daje silnikowi funkcji ${name}`);
+      });
+    return env;
+  }
+
+  /**
+   * One machine with its scripts. `module` is the compiled krew.wasm; `parts(machine)` gives more functions to the
+   * engine, for example `glForEngine`.
+   */
   class Machine {
-    constructor(module, seed = Math.floor(Math.random() * 1e9)) {
+    constructor(module, { seed = Math.floor(Math.random() * 1e9), parts } = {}) {
       this.atoms = [];
       this.atomOf = new Map();
       // Things of the browser that scripts hold: number -> thing and back.
@@ -65,7 +78,7 @@ const Krew = (() => {
           this.answer = n ? this.read({ at }) : undefined;
         },
       };
-      this.wasm = new WebAssembly.Instance(module, { env }).exports;
+      this.wasm = new WebAssembly.Instance(module, { env: complete(module, { ...env, ...parts?.(this) }) }).exports;
       this.wasm.stack.value = ((this.wasm.blood_alloc(STACK, 16) + STACK) & ~15) >>> 0;
       this.refresh();
       this.vm = this.wasm.krew_new(seed);

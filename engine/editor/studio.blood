@@ -1,0 +1,212 @@
+namespace krew.editor
+
+// The editor: open files, the scene that is being edited, what is chosen in it and what the page should hear about.
+// The page only shows panels; every decision is made here.
+
+/// What the 3D view shows besides the scene itself.
+@derive(Copy)
+pub struct Shown {
+    pub solids: bool = false,
+    pub covers: bool = false,
+    pub floors: bool = false,
+    pub points: bool = true,
+    pub lamps: bool = true,
+    pub grid: bool = true,
+    pub fog: bool = false,
+    /// The light of the scene; without it everything is evenly bright.
+    pub light: bool = true
+}
+
+/// A thing without geometry – a person, a place, an entrance, a lamp – that is drawn as a mark.
+pub struct Mark { pub path: str, pub at: krew.space.Vec3, pub turn: Option<f64>, pub colour: u32, pub is_lamp: bool, pub range: f64 }
+
+/// A drag of handles that goes on: what the chosen things were when it began.
+struct Drag { nodes: Vec<krew.data.Value>, last: Pull, copied: bool }
+
+/// What the mouse does while a button is held.
+@derive(Copy, Eq)
+enum Hold { Nothing, Look, Circle, Slide, Handle, Click }
+
+pub struct Studio {
+    renderer: krew.draw.Renderer,
+    lines: krew.draw.Lines,
+    pub viewer: Viewer,
+    pub handles: Handles,
+    pub shown: Shown,
+    around: krew.draw.Surroundings,
+
+    names: Vec<str>,
+    documents: Vec<Document>,
+    /// The file with the scene in the view, "" when there is none.
+    pub scene: str,
+    textures: Map<str, u64>,
+    density: Vec<u8>,
+
+    built: krew.geo.Built,
+    marks: Vec<Mark>,
+    solid: krew.draw.Drawable,
+    glass: krew.draw.Drawable,
+    /// The light shown now, for the vertices of `built`.
+    lit: krew.geo.Baked,
+    relight: Option<krew.geo.Relight>,
+    /// Seconds until the light is counted again; below 0 = nothing to do.
+    light_in: f64,
+    scene_version: u64,
+
+    pub chosen: Vec<str>,
+    drag: Option<Drag>,
+    hold: Hold,
+    mouse: [f64; 2],
+    moved: f64,
+    flight: [f64; 3],
+    news: krew.data.Value,
+    time: f64
+}
+
+fn no_light() -> krew.geo.Baked { krew.geo.Baked { data: [], blink: [], shade: [] } }
+
+fn nothing_built() -> krew.geo.Built { krew.geo.Built { mesh: krew.geo.Mesh.new(), pieces: [], lamps: [], problems: [], density: [] } }
+
+fn no_mesh() -> krew.draw.Drawable { krew.draw.Drawable { bounds: krew.space.Bounds.nothing() } }
+
+pub fn Studio.new() -> Studio needs { krew.gl.Gl } {
+    Studio {
+        renderer: krew.draw.Renderer.new(), lines: krew.draw.Lines.new(), viewer: Viewer.new(), handles: Handles.new(), shown: Shown {},
+        around: krew.draw.Surroundings {}, names: [], documents: [], scene: "", textures: Map.new(), density: [], built: nothing_built(), marks: [],
+        solid: no_mesh(), glass: no_mesh(), lit: no_light(), relight: .None, light_in: -1.0, scene_version: 0, chosen: [], drag: .None,
+        hold: Hold.Nothing, mouse: [0.0, 0.0], moved: 0.0, flight: [0.0; 3], news: krew.data.record(), time: 0.0
+    }
+}
+
+// ---- files ----
+
+fn Studio.number_of(s: Studio, file: str) -> Option<u64> {
+    for i in 0..s.names.len() { if s.names[i] == file { return .Some(i) } }
+    .None
+}
+
+/// Opens a file or replaces the text of an open one. Returns what is wrong with it, "" when nothing.
+pub fn Studio.open(mut s: Studio, file: str, source: [u8]) -> str {
+    match (try krew.data.parse(source)) {
+        .Err(e) => "$file: ${e.message} (${place_in_text(source, e.at)})"
+        .Ok(value) => {
+            if s.number_of(file) is .Some(i) { s.documents[i] = Document.new(move value) } else {
+                s.names.push(file.clone())
+                s.documents.push(Document.new(move value))
+            }
+            s.scene_version = 0
+            ""
+        }
+    }
+}
+
+fn place_in_text(source: [u8], at: u64) -> str {
+    let line: u64 = 1
+    let from: u64 = 0
+    let end = if at < source.len() { at } else { source.len() }
+    for i in 0..end { if source[i] == '\n' { line += 1; from = i + 1 } }
+    "wiersz $line, znak ${end - from + 1}"
+}
+
+pub fn Studio.close(mut s: Studio, file: str) {
+    let .Some(i) = s.number_of(file) else { return }
+    let _ = (try s.names.remove(i)).ok()
+    let _ = (try s.documents.remove(i)).ok()
+    if s.scene == file { s.scene = ""; s.chosen = []; s.scene_version = 0 }
+}
+
+/// What the page should hear about: the newest value of every subject.
+pub fn Studio.tell(mut s: Studio, subject: str, move what: krew.data.Value) { let _ = s.news.put(subject, move what) }
+
+/// The news since the last question, as JSON; "" when there are none.
+pub fn Studio.take_news(mut s: Studio) -> str {
+    if s.news.size() == 0 { return "" }
+    let out = s.news.write_short()
+    s.news = krew.data.record()
+    out
+}
+
+fn Studio.tell_changed(mut s: Studio, file: str) {
+    let .Some(i) = s.number_of(file) else { return }
+    let state = krew.data.record().with("changed", krew.data.truth(s.documents[i].is_changed()))
+        .with("undo", krew.data.text(s.documents[i].undo_title())).with("redo", krew.data.text(s.documents[i].redo_title()))
+        .with("version", krew.data.number(s.documents[i].version.to_f64()))
+    let all = s.news.find("files").unwrap_or(krew.data.record())
+    if all.where_is(file) is .Some(k) { all.items[k] = move state } else { all.names.push(file.clone()); all.items.push(move state) }
+    s.tell("files", all)
+}
+
+fn Studio.tell_chosen(mut s: Studio) {
+    let paths = krew.data.list([krew.data.text(p.clone()) for p in s.chosen])
+    s.tell("chosen", paths)
+}
+
+// ---- choosing ----
+
+/// Chooses the things under these paths; things that no longer exist are left out.
+pub fn Studio.choose(mut s: Studio, paths: Vec<str>) {
+    let good: Vec<str> = []
+    if s.number_of(s.scene) is .Some(i) {
+        for p in paths { if s.documents[i].value.find(p) is .Some(_) { good.push(p.clone()) } }
+    }
+    s.chosen = good
+    s.place_handles()
+    s.tell_chosen()
+}
+
+/// Chosen things without those that lie inside other chosen things.
+fn Studio.chosen_roots(s: Studio) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.chosen {
+        let inside = false
+        for q in s.chosen { if p != q && p.starts_with("$q/") { inside = true } }
+        if !inside { out.push(p.clone()) }
+    }
+    out
+}
+
+fn Studio.node(s: Studio, path: str) -> Option<krew.data.Value> {
+    let .Some(i) = s.number_of(s.scene) else { return .None }
+    s.documents[i].value.find(path)
+}
+
+/// The surroundings in which the thing stands: those of its group, or of the world.
+fn Studio.placement(s: Studio, path: str) -> krew.geo.Placement {
+    for i in 0..s.built.pieces.len() { if s.built.pieces[i].path == path { return s.built.pieces[i].placement } }
+    krew.geo.Placement {}
+}
+
+fn to_world(p: krew.geo.Placement, v: krew.space.Vec3) -> krew.space.Vec3 {
+    let r = p.apply([v.x, v.y, v.z])
+    krew.space.Vec3.new(r[0], r[1], r[2])
+}
+
+/// A direction of the world seen from inside a placement.
+fn way_inside(p: krew.geo.Placement, v: krew.space.Vec3) -> krew.space.Vec3 {
+    krew.space.Vec3.new((v.x * p.cosine - v.z * p.sine) / p.scale, v.y / p.scale, (v.x * p.sine + v.z * p.cosine) / p.scale)
+}
+
+/// Where the thing stands in the world.
+fn Studio.world_place(s: Studio, path: str) -> Option<krew.space.Vec3> {
+    let .Some(node) = s.node(path) else { return .None }
+    let .Some(at) = place_of(node) else { return .None }
+    .Some(to_world(s.placement(path), at))
+}
+
+fn Studio.place_handles(mut s: Studio) {
+    s.handles.shown = false
+    let roots = s.chosen_roots()
+    if roots.len() == 0 { return }
+    if s.world_place(roots[0]) is .Some(at) { s.handles.at = at; s.handles.shown = true }
+}
+
+/// The box around the chosen things in the world.
+fn Studio.chosen_bounds(s: Studio) -> krew.space.Bounds {
+    let b = krew.space.Bounds.nothing()
+    for p in s.chosen {
+        let found = false
+        for i in 0..s.built.pieces.len() { if s.built.pieces[i].path == p { b.join(s.built.pieces[i].bounds); found = !s.built.pieces[i].bounds.is_nothing() } }
+        if !found && s.world_place(p) is .Some(at) { b.add(at.minus(krew.space.Vec3.new(0.4, 0.4, 0.4))); b.add(at.plus(krew.space.Vec3.new(0.4, 1.0, 0.4))) }
+    }
+    b
+}

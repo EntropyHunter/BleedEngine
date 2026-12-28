@@ -1,0 +1,394 @@
+namespace krew.geo
+
+// The light of a scene, counted once at every vertex: the sky, the moon or the sun, the lamps and what they reflect off
+// the floor, with shadows from covers and from the cubes. A lamp has a strong middle and a long tail.
+
+/// Numbers per lit vertex: x y z u v layer, the colour that is always there, the colour that needs the power.
+pub const LIT: u64 = 12
+/// Side of the squares of ground for which the lamps that reach them are listed.
+const LAMP_SQUARE: f64 = 5.0
+
+/// A lamp as the scene describes it.
+@derive(Copy)
+pub struct Lamp {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub color: [f64; 3] = [1.0, 1.0, 1.0]
+    pub range: f64 = 0.0
+    pub power: f64 = 1.0
+    /// It can be switched off with the power of the block.
+    pub electric: bool = false
+    /// Number of a blinking lamp, 0 = steady.
+    pub number: f64 = 0.0
+    pub shadows: bool = true
+    /// The floor throws some of its light back.
+    pub bounces: bool = true
+    pub soft: bool = false
+    /// Height of the floor under it, for the light the floor throws back.
+    pub floor: f64 = 0.0
+}
+
+/// Light that comes from no lamp.
+@derive(Copy)
+pub struct Sky {
+    pub above: [f64; 3]
+    pub below: [f64; 3]
+    /// The moon or the sun: direction towards it and its colour.
+    pub sun: Option<([f64; 3], [f64; 3])> = .None
+}
+
+@derive(Copy)
+pub struct BakeSettings {
+    pub outdoors: bool = false
+    /// Strength of the light of the surroundings.
+    pub ambient: f64 = 0.6
+    /// How far corners are looked for.
+    pub reach: f64 = 0.95
+    /// How strong a lamp is far off and how much stronger near it.
+    pub core: [f64; 2] = [0.62, 0.95]
+    /// The cubes throw no shadows along the way of the light (they still darken corners).
+    pub paths_clear: bool = false
+}
+
+/// The result: 12 numbers per vertex, then the number and strength of its blinking lamp (2 bytes) and the brightness of
+/// its texture (1 byte).
+pub struct Baked { pub data: Vec<f32>, pub blink: Vec<u8>, pub shade: Vec<u8> }
+
+struct Source {
+    x: f64
+    y: f64
+    z: f64
+    color: [f64; 3]
+    range: f64
+    /// Square of the distance it reaches.
+    reach: f64
+    power: f64
+    electric: bool
+    number: f64
+    soft: bool
+    /// Metres near the lamp where cubes are not counted.
+    skip: f64
+    covers: Vec<f64>
+}
+
+/// The boxes near enough to the lamp to shade anything it lights.
+fn covers_of(covers: [f64], x: f64, y: f64, z: f64, reach: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i + 6 <= covers.len() {
+        let dx = higher(higher(covers[i] - x, 0.0), x - covers[i + 3])
+        let dy = higher(higher(covers[i + 1] - y, 0.0), y - covers[i + 4])
+        let dz = higher(higher(covers[i + 2] - z, 0.0), z - covers[i + 5])
+        if dx * dx + dy * dy + dz * dz < reach { for k in i..i + 6 { out.push(covers[k]) } }
+        i += 6
+    }
+    out
+}
+
+/// The lamps of the scene and, to every stronger one indoors, the weak light thrown back by the floor.
+fn sources(lamps: [Lamp], settings: BakeSettings, grid: Option<Grid>, cells: [u8], covers: [f64]) -> Vec<Source> {
+    let out: Vec<Source> = []
+    for l in lamps {
+        let skip: f64 = 0.0
+        if grid is .Some(g) { skip = if density(g, cells, [], l.x, l.y, l.z) > 0.5 { 0.55 } else { 0.3 } }
+        let reach = l.range * l.range
+        out.push(Source {
+            x: l.x, y: l.y, z: l.z, color: l.color, range: l.range, reach, power: l.power, electric: l.electric,
+            number: l.number, soft: l.soft, skip, covers: if l.shadows { covers_of(covers, l.x, l.y, l.z, reach) } else { [] },
+        })
+        if grid is .Some(_) && l.bounces && !settings.outdoors && l.range > 2.0 && l.y - l.floor > 0.7 {
+            let y = l.floor + 0.2
+            let back = l.range * l.range * 0.9
+            let power = l.power * 0.3
+            out.push(Source {
+                x: l.x, y, z: l.z, color: [l.color[0], l.color[1] * 0.84, l.color[2] * 0.68], range: l.range * 0.95,
+                reach: back, power, electric: l.electric, number: l.number, soft: true, skip: 0.3,
+                covers: if l.shadows { covers_of(covers, l.x, y, l.z, back) } else { [] },
+            })
+        }
+    }
+    out
+}
+
+fn square_key(x: f64, z: f64) -> i64 { x.to_i64() * 4096 + z.to_i64() }
+
+/// For every square of ground the lamps that reach it.
+fn lamp_squares(list: [Source]) -> Map<i64, Vec<u32>> {
+    let out: Map<i64, Vec<u32>> = Map.new()
+    for n in 0..list.len() {
+        let x = ((list[n].x - list[n].range) / LAMP_SQUARE).floor()
+        let last_x = ((list[n].x + list[n].range) / LAMP_SQUARE).floor()
+        while x <= last_x {
+            let z = ((list[n].z - list[n].range) / LAMP_SQUARE).floor()
+            let last_z = ((list[n].z + list[n].range) / LAMP_SQUARE).floor()
+            while z <= last_z {
+                let key = square_key(x, z)
+                let here: Vec<u32> = out.remove(key) ?? []
+                here.push(n.to_u32())
+                out.insert(key, move here)
+                z += 1.0
+            }
+            x += 1.0
+        }
+    }
+    out
+}
+
+/// The light of one point.
+@derive(Copy)
+struct PointLight {
+    constant: [f64; 3]
+    switched: [f64; 3]
+    /// The strongest blinking lamp.
+    blink: f64
+    number: f64
+}
+
+struct Scene {
+    sky: Sky
+    settings: BakeSettings
+    grid: Option<Grid>
+    lamps: Vec<Source>
+    squares: Map<i64, Vec<u32>>
+    /// All lamps, for scenes with few of them.
+    every: Vec<u32>
+    by_square: bool
+    dirs: Directions
+}
+
+/// Adds the moon or the sun unless something hides it from the point.
+fn add_sun(s: Scene, covers: [f64], cells: [u8], p: [f64; 3], n: [f64; 3], corner: f64, mut light: PointLight) {
+    if s.sky.sun is .Some(sun) {
+        let way = sun.0
+        let towards = n[0] * way[0] + n[1] * way[1] + n[2] * way[2]
+        if !(towards > 0.0) { return }
+        let start = [p[0] + n[0] * 0.3, p[1] + n[1] * 0.3, p[2] + n[2] * 0.3]
+        if hidden(start, [start[0] + way[0] * 90.0, start[1] + way[1] * 90.0, start[2] + way[2] * 90.0], covers) { return }
+        let through: f64 = 1.0
+        if s.grid is .Some(g) && p[1] < 7.0 && !s.settings.paths_clear {
+            through = light_path(g, cells, [], start, [start[0] + way[0] * 11.0, start[1] + way[1] * 11.0, start[2] + way[2] * 11.0], 0.15, 0.0)
+        }
+        for k in 0..3 { light.constant[k] += sun.1[k] * towards * through * corner }
+    }
+}
+
+/// Adds one lamp to the light of a point.
+fn add_lamp(s: Scene, lamp: Source, cells: [u8], p: [f64; 3], n: [f64; 3], corner: f64, mut light: PointLight) {
+    let dx = lamp.x - p[0]
+    let dz = lamp.z - p[2]
+    let dy = lamp.y - p[1]
+    let square = dx * dx + dy * dy + dz * dz
+    if square >= lamp.reach { return }
+    let distance = square.sqrt()
+    let towards = (dx * n[0] + dy * n[1] + dz * n[2]) / (if distance == 0.0 || distance != distance { 1.0 } else { distance })
+    let lit = if lamp.soft { clamp(towards * 0.5 + 0.5, 0.0, 1.0) } else { clamp(towards * 0.84 + 0.16, 0.0, 1.0) }
+    if lit <= 0.0 { return }
+    if lamp.covers.len() != 0 && hidden([lamp.x, lamp.y, lamp.z], [p[0] + n[0] * 0.06, p[1] + n[1] * 0.06, p[2] + n[2] * 0.06], lamp.covers) { return }
+    let part = distance / lamp.range
+    let left = 1.0 - part
+    let core = s.settings.core
+    let strength = left * left * lit * lamp.power
+        * (if s.grid is .Some(_) { core[0] + core[1] * std.f64.exp(-3.4 * part) } else { 1.0 }) * corner
+    if s.grid is .Some(g) && distance > 0.5 && strength > 0.004 && !s.settings.paths_clear {
+        let off = g.side * 1.25
+        strength *= light_path(g, cells, [], [p[0] + n[0] * g.side * 1.25, p[1] + n[1] * g.side * 1.25, p[2] + n[2] * g.side * 1.25],
+            [lamp.x, lamp.y, lamp.z], g.side * 0.6, lamp.skip)
+    }
+    if lamp.number != 0.0 {
+        if lamp.number == light.number {
+            light.blink += strength
+        } else if strength > light.blink {
+            light.blink = strength
+            light.number = lamp.number
+        }
+        return
+    }
+    if lamp.electric {
+        for k in 0..3 { light.switched[k] += lamp.color[k] * strength }
+    } else {
+        for k in 0..3 { light.constant[k] += lamp.color[k] * strength }
+    }
+}
+
+/// The light that falls on a point with the normal `n`.
+fn point_light(s: Scene, covers: [f64], cells: [u8], near: [u8], p: [f64; 3], n: [f64; 3]) -> PointLight {
+    let up = n[1] * 0.5 + 0.5
+    let open: f64 = 1.0
+    if s.grid is .Some(g) { open = std.f64.pow(clamp(openness(g, cells, near, s.dirs, p, n, s.settings.reach), 0.0, 1.0), 1.35) }
+    let shading = (0.84 + 0.16 * n[0].abs()) * s.settings.ambient * (0.22 + 0.78 * open)
+    let corner = 0.5 + 0.5 * open
+    let light = PointLight {
+        constant: [mix(s.sky.below[0], s.sky.above[0], up) * shading, mix(s.sky.below[1], s.sky.above[1], up) * shading, mix(s.sky.below[2], s.sky.above[2], up) * shading],
+        switched: [0.0, 0.0, 0.0], blink: 0.0, number: 0.0,
+    }
+    add_sun(s, covers, cells, p, n, corner, mut light)
+    if s.by_square {
+        if s.squares.get_view(square_key((p[0] / LAMP_SQUARE).floor(), (p[2] / LAMP_SQUARE).floor())) is .Some(list) {
+            for k in list { add_lamp(s, s.lamps[k.to_u64()], cells, p, n, corner, mut light) }
+        }
+    } else {
+        for k in s.every { add_lamp(s, s.lamps[k.to_u64()], cells, p, n, corner, mut light) }
+    }
+    light
+}
+
+/// Brightness of the texture colour in sixteen steps; it fits the spare bits of a packed vertex.
+@inline
+fn shade_of(vertices: [f64], a: u64) -> u8 {
+    let most = higher(higher(vertices[a + 6], vertices[a + 7]), vertices[a + 8])
+    round_half_up(15.0 * clamp(most, 0.0, 1.0).sqrt()).to_u8()
+}
+
+/// What equal vertices share.
+struct Remembered {
+    table: Vec<u32>
+    x: Vec<i64>
+    y: Vec<i64>
+    z: Vec<i64>
+    normal: Vec<i64>
+    colour: Vec<f32>
+    blink: Vec<f32>
+    number: Vec<u8>
+    count: u32 = 0
+}
+
+fn Remembered.for_vertices(count: u64) -> Remembered {
+    let size: u64 = 1024
+    while size.to_f64() < count.to_f64() * 1.6 { size *= 2 }
+    Remembered {
+        table: Vec.filled(size, 0u32),
+        x: Vec.filled(count + 1, 0i64), y: Vec.filled(count + 1, 0i64), z: Vec.filled(count + 1, 0i64),
+        normal: Vec.filled(count + 1, 0i64), colour: Vec.filled((count + 1) * 6, 0.0f32),
+        blink: Vec.filled(count + 1, 0.0f32), number: Vec.filled(count + 1, 0u8),
+    }
+}
+
+@overflow(wrap)
+fn hash_of(x: i64, y: i64, z: i64, normal: i64) -> u64 {
+    let h = (x.to_u32() * 73_856_093) ^ (y.to_u32() * 19_349_663) ^ (z.to_u32() * 83_492_791) ^ (normal.to_u32() * 2_654_435_761)
+    (h ^ (h >> 15)).to_u64()
+}
+
+/// Puts the colour of vertex `i`, with its light (entry `e`, 0 = none) and its own glow, into the result.
+fn compose(vertices: [f64], a: u64, mut out: Baked, i: u64, e: u64, glow: f64, known: Remembered) {
+    let steady = if glow > 1.0 { 0.0 } else { glow }
+    let switched = if glow > 1.0 { glow - 1.0 } else { 0.0 }
+    let rest = 1.0 - steady - switched
+    if e != 0 && known.number[e] != 0 {
+        out.blink[i * 2] = known.number[e]
+        let grey = vertices[a + 6] * 0.3 + vertices[a + 7] * 0.59 + vertices[a + 8] * 0.11
+        out.blink[i * 2 + 1] = clamp(((known.blink[e].to_f64() * rest * grey) / 2.0).sqrt() * 255.0, 0.0, 255.0).to_u8()
+    }
+    for k in 0..3 {
+        let colour = vertices[a + 6 + k]
+        out.data[i * LIT + 6 + k] = (colour * (steady + (if e != 0 { rest * known.colour[e * 6 + k].to_f64() } else { 0.0 }))).to_f32()
+        out.data[i * LIT + 9 + k] = (colour * (switched + (if e != 0 { rest * known.colour[e * 6 + 3 + k].to_f64() } else { 0.0 }))).to_f32()
+    }
+}
+
+/// A bake that can be done in slices: everything but the vertices, covers and cubes, which the caller keeps.
+pub struct Baker {
+    pub scene: Scene
+    pub known: Remembered
+    pub out: Baked
+    /// Vertices already lit.
+    pub done: u64 = 0
+}
+
+/// Prepares the bake of `count` vertices. `cells` belongs to `grid` and is empty without it.
+pub fn Baker.new(count: u64, lamps: [Lamp], sky: Sky, covers: [f64], settings: BakeSettings, grid: Option<Grid>, cells: [u8]) -> Baker {
+    let list = sources(lamps, settings, grid, cells, covers)
+    let by_square = list.len() > 20
+    let squares: Map<i64, Vec<u32>> = if by_square { lamp_squares(list) } else { Map.new() }
+    let every: Vec<u32> = []
+    for k in 0..list.len() { every.push(k.to_u32()) }
+    Baker {
+        scene: Scene { sky, settings, grid, lamps: move list, squares: move squares, every: move every, by_square, dirs: Directions.new() },
+        known: Remembered.for_vertices(count),
+        out: Baked { data: Vec.filled(count * LIT, 0.0f32), blink: Vec.filled(count * 2, 0u8), shade: Vec.filled(count, 0u8) },
+    }
+}
+
+/// Lights the vertices up to number `upto`; true when all are done. Give the same arrays in every slice.
+pub fn Baker.run(mut b: Baker, vertices: [f64], covers: [f64], cells: [u8], near: [u8], upto: u64) -> bool {
+    let count = b.out.shade.len()
+    let end = if upto < count { upto } else { count }
+    for i in b.done..end { light_vertex(b.scene, mut b.known, mut b.out, vertices, covers, cells, near, i) }
+    if end > b.done { b.done = end }
+    b.done == count
+}
+
+/// Entry of the remembered light of a vertex, computed when its like was not met yet.
+fn entry_of(scene: Scene, mut known: Remembered, vertices: [f64], covers: [f64], cells: [u8], near: [u8], a: u64) -> u64 {
+    let x = round_half_up(vertices[a] * 100.0).to_i64()
+    let y = round_half_up(vertices[a + 1] * 100.0).to_i64()
+    let z = round_half_up(vertices[a + 2] * 100.0).to_i64()
+    let normal = round_half_up(vertices[a + 9] * 9.0).to_i64() * 361 + round_half_up(vertices[a + 10] * 9.0).to_i64() * 19
+        + round_half_up(vertices[a + 11] * 9.0).to_i64()
+    let mask = known.table.len() - 1
+    let slot = hash_of(x, y, z, normal) & mask
+    loop {
+        let e = known.table[slot].to_u64()
+        if e == 0 { break }
+        if known.x[e] == x && known.y[e] == y && known.z[e] == z && known.normal[e] == normal { return e }
+        slot = (slot + 1) & mask
+    }
+    let light = point_light(scene, covers, cells, near, [vertices[a], vertices[a + 1], vertices[a + 2]],
+        [vertices[a + 9], vertices[a + 10], vertices[a + 11]])
+    known.count += 1
+    let e = known.count.to_u64()
+    known.table[slot] = known.count
+    known.x[e] = x
+    known.y[e] = y
+    known.z[e] = z
+    known.normal[e] = normal
+    for k in 0..3 {
+        known.colour[e * 6 + k] = light.constant[k].to_f32()
+        known.colour[e * 6 + 3 + k] = light.switched[k].to_f32()
+    }
+    known.blink[e] = light.blink.to_f32()
+    known.number[e] = (light.number.to_u64() & 255).to_u8()
+    e
+}
+
+fn light_vertex(scene: Scene, mut known: Remembered, mut out: Baked, vertices: [f64], covers: [f64], cells: [u8], near: [u8], i: u64) {
+    let a = i * VERTEX
+    let glow = vertices[a + 12]
+    out.shade[i] = shade_of(vertices, a)
+    for k in 0..6 { out.data[i * LIT + k] = vertices[a + k].to_f32() }
+    // Glow: up to 1 always, 1–2 with the power, from 10 the number of a blinking lamp.
+    if glow >= 10.0 {
+        out.blink[i * 2] = (round_half_up(glow - 10.0).to_u64() & 255).to_u8()
+        out.blink[i * 2 + 1] = 255
+        return
+    }
+    let entry: u64 = if glow != 1.0 && glow != 2.0 { entry_of(scene, mut known, vertices, covers, cells, near, a) } else { 0 }
+    compose(vertices, a, mut out, i, entry, glow, known)
+}
+
+/// Bakes the light into the vertices of a scene at once. `cells` and `near` belong to `grid` and are empty without it.
+pub fn bake(vertices: [f64], lamps: [Lamp], sky: Sky, covers: [f64], settings: BakeSettings, grid: Option<Grid>, cells: [u8], near: [u8]) -> Baked {
+    let count = vertices.len() / VERTEX
+    let b = Baker.new(count, lamps, sky, covers, settings, grid, cells)
+    let _ = b.run(vertices, covers, cells, near, count)
+    b.out.clone()
+}
+
+/// The same for a moving model: the constant colour is its own shading, the switched one its glow.
+pub fn bake_model(vertices: [f64]) -> Baked {
+    let count = vertices.len() / VERTEX
+    let out = Baked { data: Vec.filled(count * LIT, 0.0f32), blink: [], shade: Vec.filled(count, 0u8) }
+    for i in 0..count {
+        let a = i * VERTEX
+        let glow = lower(1.0, vertices[a + 12])
+        out.shade[i] = shade_of(vertices, a)
+        for k in 0..6 { out.data[i * LIT + k] = vertices[a + k].to_f32() }
+        let shading = 0.66 + 0.42 * higher(0.0, vertices[a + 9] * -0.45 + vertices[a + 10] * 0.7 + vertices[a + 11] * 0.55)
+        for k in 0..3 {
+            out.data[i * LIT + 6 + k] = (vertices[a + 6 + k] * shading * (1.0 - glow)).to_f32()
+            out.data[i * LIT + 9 + k] = (vertices[a + 6 + k] * glow).to_f32()
+        }
+    }
+    out
+}

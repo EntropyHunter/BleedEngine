@@ -1,0 +1,576 @@
+namespace krew.geo
+
+// Builds a whole scene from the tree of its scene file (see krew/PLAN.md) into a `Mesh`, remembers for every node which
+// part of the mesh it made (the editor picks things by that), and bakes its light.
+//
+// A node may have `at` (metres), `turn` (degrees), `scale`, `detail`, `parts`, `model` (a model given by the caller) and
+// shapes: `box`, `quad`, `lathe`, `tube`, `cross`, `solid`, `limit`, `cover`, `floor`. All angles are in degrees.
+// What is wrong is reported in Polish with the path of the node, and that node is left out.
+
+/// Models may hold other models, but not without end.
+const DEEPEST: u64 = 32
+/// Nothing in a scene is further from its middle than this (metres).
+const FARTHEST: f64 = 10_000.0
+/// A scene never gets more vertices than this.
+const MOST_VERTICES: u64 = 3_000_000
+/// More cubes than this would not fit the memory of a page; then the light is baked without them.
+const MOST_CUBES: u64 = 120_000_000
+
+/// What one node of the scene made. Ranges count vertices, obstacles and covers, and include the children.
+pub struct Piece {
+    /// Like "actors/3/parts/0".
+    pub path: str
+    /// Number of the parent piece, -1 for a node of the top list.
+    pub parent: i64
+    pub from: u64
+    pub to: u64
+    pub glass_from: u64
+    pub glass_to: u64
+    pub solids_from: u64
+    pub solids_to: u64
+    pub covers_from: u64
+    pub covers_to: u64
+    /// The frame inside which the node stands (without its own `at`, `turn` and `scale`).
+    pub placement: Placement
+    pub bounds: krew.space.Bounds
+}
+
+pub struct Built {
+    pub mesh: Mesh
+    /// One per node, in the order of a walk that goes into children first.
+    pub pieces: Vec<Piece>
+    pub lamps: Vec<Lamp>
+    pub problems: Vec<str>
+    /// How full the texture of every layer is (0–255), for the shadows of bars and net curtains. `build` leaves it
+    /// empty, which means all are full; whoever knows the pictures fills it in before baking.
+    pub density: Vec<u8>
+}
+
+/// How finely the light is baked: `Draft` uses cubes twice as big.
+@derive(Copy, Eq)
+pub enum Quality { Full, Draft }
+
+struct Walk {
+    out: Built
+    path: str
+    depth: u64
+    /// Inside a model instance no pieces are made.
+    in_model: bool
+    parent: i64
+    nodes: u64
+}
+
+/// Builds the scene. `models` holds the files of models by name, `textures` the number of every texture.
+pub fn build(scene: krew.data.Value, models: Map<str, krew.data.Value>, textures: Map<str, u64>) -> Built {
+    let mesh = Mesh.new()
+    let outdoors = is_outdoors(scene)
+    mesh.detail = scene.number_or("detail", 1.4)
+    mesh.detail_factor = scene.number_or("detailFactor", if scene.text_or("id", "") == "podworko" { 1.0 } else { 0.55 })
+    mesh.layer_gap = if outdoors { 0.004 } else { 0.002 }
+    if textures.get_cloned("sufit") is .Some(n) { mesh.ceiling_layer = n.to_f64() }
+    let walk = Walk { out: Built { mesh: move mesh, pieces: [], lamps: [], problems: [], density: [] }, path: "actors", depth: 0, in_model: false, parent: -1, nodes: 0 }
+    if scene.where_is("actors") is .Some(i) { walk.list(scene.items[i], models, textures) }
+    if scene.where_is("lights") is .Some(i) { walk.lamps(scene.items[i]) }
+    walk.out.clone()
+}
+
+fn Walk.problem(mut w: Walk, message: str) {
+    if w.out.problems.len() < 200 {
+        let path = w.path.clone()
+        w.out.problems.push("$path: $message")
+    }
+}
+
+fn Walk.list(mut w: Walk, list: krew.data.Value, models: Map<str, krew.data.Value>, textures: Map<str, u64>) {
+    if list.kind != krew.data.Kind.List {
+        w.problem("tu powinna być lista części")
+        return
+    }
+    let base = w.path.clone()
+    for k in 0..list.items.len() {
+        if !w.in_model { w.path = "$base/$k" }
+        w.node(list.items[k], models, textures)
+    }
+    w.path = base.clone()
+}
+
+/// A model file: an object with `actors` or `parts`, a single node, or a list of nodes.
+fn Walk.file(mut w: Walk, file: krew.data.Value, models: Map<str, krew.data.Value>, textures: Map<str, u64>) {
+    if file.kind == krew.data.Kind.List {
+        w.list(file, models, textures)
+    } else if file.where_is("actors") is .Some(i) {
+        w.list(file.items[i], models, textures)
+    } else {
+        w.node(file, models, textures)
+    }
+}
+
+/// Whether every number under the value is one a scene can have.
+fn sane(v: krew.data.Value) -> bool {
+    if v.kind == krew.data.Kind.Number { return v.x >= - FARTHEST && v.x <= FARTHEST }
+    for k in 0..v.items.len() { if !sane(v.items[k]) { return false } }
+    true
+}
+
+/// The own settings of a node (not its parts) are numbers a scene can have.
+fn sane_node(node: krew.data.Value) -> bool {
+    for k in 0..node.items.len() {
+        if node.names[k] == "parts" || node.names[k] == "id" { continue }
+        if !sane(node.items[k]) { return false }
+    }
+    true
+}
+
+fn Walk.piece(mut w: Walk) -> u64 {
+    let m = w.out.mesh.vertices.len() / VERTEX
+    let g = w.out.mesh.glass.len() / VERTEX
+    let s = w.out.mesh.solids.len()
+    let c = w.out.mesh.covers.len() / 6
+    w.out.pieces.push(Piece {
+        path: w.path.clone(), parent: w.parent, from: m, to: m, glass_from: g, glass_to: g, solids_from: s, solids_to: s,
+        covers_from: c, covers_to: c, placement: w.out.mesh.place, bounds: krew.space.Bounds.nothing(),
+    })
+    w.out.pieces.len() - 1
+}
+
+/// Notes where the piece ends and how big it is.
+fn Walk.close(mut w: Walk, n: u64) {
+    w.out.pieces[n].to = w.out.mesh.vertices.len() / VERTEX
+    w.out.pieces[n].glass_to = w.out.mesh.glass.len() / VERTEX
+    w.out.pieces[n].solids_to = w.out.mesh.solids.len()
+    w.out.pieces[n].covers_to = w.out.mesh.covers.len() / 6
+    let bounds = piece_bounds(w.out.mesh, w.out.pieces[n])
+    w.out.pieces[n].bounds = bounds
+}
+
+fn add_points(mut bounds: krew.space.Bounds, vertices: [f64], from: u64, to: u64) {
+    for i in from..to {
+        let a = i * VERTEX
+        bounds.add(krew.space.Vec3.new(vertices[a], vertices[a + 1], vertices[a + 2]))
+    }
+}
+
+fn piece_bounds(m: Mesh, p: Piece) -> krew.space.Bounds {
+    let out = krew.space.Bounds.nothing()
+    add_points(mut out, m.vertices, p.from, p.to)
+    add_points(mut out, m.glass, p.glass_from, p.glass_to)
+    for i in p.covers_from..p.covers_to {
+        out.add(krew.space.Vec3.new(m.covers[i * 6], m.covers[i * 6 + 1], m.covers[i * 6 + 2]))
+        out.add(krew.space.Vec3.new(m.covers[i * 6 + 3], m.covers[i * 6 + 4], m.covers[i * 6 + 5]))
+    }
+    // Obstacles without heights reach from -99 to 99 m; only their ground plan counts.
+    if out.is_nothing() {
+        for i in p.solids_from..p.solids_to {
+            let s = m.solids[i]
+            out.add(krew.space.Vec3.new(s.x0, higher(s.y0, 0.0), s.z0))
+            out.add(krew.space.Vec3.new(s.x1, lower(s.y1, 2.0), s.z1))
+        }
+    }
+    out
+}
+
+fn Walk.node(mut w: Walk, node: krew.data.Value, models: Map<str, krew.data.Value>, textures: Map<str, u64>) {
+    w.nodes += 1
+    if w.nodes > 200_000 || w.out.mesh.vertices.len() > MOST_VERTICES * VERTEX {
+        if w.nodes == 200_001 { w.problem("scena jest za duża, reszta pominięta") }
+        return
+    }
+    if node.kind != krew.data.Kind.Record {
+        w.problem("część powinna być obiektem { … }")
+        return
+    }
+    if !sane_node(node) {
+        w.problem("liczby spoza zakresu, część pominięta")
+        return
+    }
+    let piece: Option<u64> = if w.in_model { .None } else { .Some(w.piece()) }
+    let placed = node.has("at") || node.has("turn") || node.has("scale")
+    if placed {
+        let at = node.point_or("at", krew.space.Vec3.new(0.0, 0.0, 0.0))
+        w.out.mesh.enter([at.x, at.y, at.z], node.number_or("turn", 0.0) * PI / 180.0, node.number_or("scale", 1.0))
+    }
+    let detail = w.out.mesh.detail
+    w.out.mesh.detail = higher(0.02, node.number_or("detail", detail))
+    w.shapes(node, textures)
+    w.children(node, models, textures, piece)
+    w.out.mesh.detail = detail
+    if placed { w.out.mesh.leave() }
+    if piece is .Some(n) { w.close(n) }
+}
+
+fn Walk.children(mut w: Walk, node: krew.data.Value, models: Map<str, krew.data.Value>, textures: Map<str, u64>, piece: Option<u64>) {
+    let path = w.path.clone()
+    let parent = w.parent
+    if piece is .Some(n) { w.parent = n.to_i64() }
+    if node.where_is("parts") is .Some(i) {
+        if w.depth < DEEPEST {
+            w.depth += 1
+            if !w.in_model { w.path = "$path/parts" }
+            w.list(node.items[i], models, textures)
+            w.depth -= 1
+        } else {
+            w.problem("części zagnieżdżone za głęboko")
+        }
+    }
+    w.path = path.clone()
+    if node.has("model") { w.model(node.text_or("model", ""), models, textures) }
+    w.parent = parent
+}
+
+fn Walk.model(mut w: Walk, name: str, models: Map<str, krew.data.Value>, textures: Map<str, u64>) {
+    if w.depth >= DEEPEST {
+        w.problem("model „$name” zawiera sam siebie")
+        return
+    }
+    if models.get_view(name) is .Some(file) {
+        let inside = w.in_model
+        w.in_model = true
+        w.depth += 1
+        w.file(file, models, textures)
+        w.depth -= 1
+        w.in_model = inside
+    } else {
+        w.problem("nieznany model „$name”")
+    }
+}
+
+fn Walk.shapes(mut w: Walk, node: krew.data.Value, textures: Map<str, u64>) {
+    if node.where_is("box") is .Some(i) { w.box(node.items[i], textures) }
+    if node.where_is("quad") is .Some(i) { w.quad(node.items[i], textures) }
+    if node.where_is("lathe") is .Some(i) { w.lathe(node.items[i], textures) }
+    if node.where_is("tube") is .Some(i) { w.tube(node.items[i], textures) }
+    if node.where_is("cross") is .Some(i) { w.cross(node.items[i], textures) }
+    if node.where_is("solid") is .Some(i) {
+        if w.ends(node.items[i], "solid") is .Some(e) { w.out.mesh.add_solid(e.0[0], e.0[2], e.1[0], e.1[2], e.0[1], e.1[1]) }
+    }
+    if node.where_is("limit") is .Some(i) {
+        if w.ends(node.items[i], "limit") is .Some(e) { w.out.mesh.add_limit(e.0[0], e.0[2], e.1[0], e.1[2]) }
+    }
+    if node.where_is("cover") is .Some(i) {
+        if w.ends(node.items[i], "cover") is .Some(e) { w.out.mesh.add_cover(e.0, e.1) }
+    }
+    if node.where_is("floor") is .Some(i) { w.floor(node.items[i]) }
+}
+
+/// Three numbers under the name.
+fn triple(v: krew.data.Value, name: str) -> Option<[f64; 3]> {
+    let .Some(i) = v.where_is(name) else { return .None }
+    if v.items[i].items.len() < 3 { return .None }
+    let p = v.items[i].as_point()
+    .Some([p.x, p.y, p.z])
+}
+
+/// `from` and `to` of a shape.
+fn Walk.ends(mut w: Walk, shape: krew.data.Value, what: str) -> Option<([f64; 3], [f64; 3])> {
+    if triple(shape, "from") is .Some(a) {
+        if triple(shape, "to") is .Some(b) { return .Some((a, b)) }
+    }
+    w.problem("$what: brakuje „from” albo „to” (po trzy liczby)")
+    .None
+}
+
+/// `true` or a number other than 0.
+fn yes(v: krew.data.Value, name: str) -> bool {
+    let .Some(i) = v.where_is(name) else { return false }
+    let kind = v.items[i].kind
+    if kind == krew.data.Kind.Truth || kind == krew.data.Kind.Number { v.items[i].x != 0.0 } else { kind != krew.data.Kind.Nothing }
+}
+
+/// The settings every shape knows.
+fn options(v: krew.data.Value) -> Options {
+    let o = Options {}
+    if triple(v, "tint") is .Some(t) { o.tint = t }
+    o.glow = v.number_or("glow", 0.0)
+    o.glass = yes(v, "glass")
+    o.metres = v.number_or("tile", 0.0)
+    let piece = v.number_or("piece", 0.0)
+    o.piece = if piece == 0.0 { 0.0 } else { higher(0.02, piece) }
+    o.flip = yes(v, "flip")
+    if v.where_is("repeat") is .Some(i) {
+        if v.items[i].items.len() >= 2 { o.repeat = .Some([v.items[i].items[0].x, v.items[i].items[1].x]) }
+    }
+    if v.where_is("uv") is .Some(i) {
+        if v.items[i].items.len() >= 4 { o.uv = .Some([v.items[i].items[0].x, v.items[i].items[1].x, v.items[i].items[2].x, v.items[i].items[3].x]) }
+    }
+    o
+}
+
+/// The number of a texture, or -1 and a problem.
+fn Walk.layer(mut w: Walk, name: str, textures: Map<str, u64>) -> f64 {
+    let key = name.clone()
+    if textures.get_cloned(key) is .Some(n) { return n.to_f64() }
+    w.problem("nieznana tekstura „$name”")
+    -1.0
+}
+
+/// `texture` of a box is a name, or an object with a name for `all` and for single sides.
+fn Walk.box_layers(mut w: Walk, shape: krew.data.Value, textures: Map<str, u64>) -> [f64; 6] {
+    let out: [f64; 6] = [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
+    let .Some(i) = shape.where_is("texture") else {
+        w.problem("bryła bez tekstury")
+        return out
+    }
+    for side in 0..6 {
+        let name: str = if shape.items[i].kind == krew.data.Kind.Text {
+            shape.items[i].s.clone()
+        } else {
+            shape.items[i].text_or(BOX_SIDES[side], shape.items[i].text_or("all", ""))
+        }
+        if name.len() != 0 { out[side] = w.layer(name, textures) }
+    }
+    out
+}
+
+fn Walk.box(mut w: Walk, shape: krew.data.Value, textures: Map<str, u64>) {
+    if w.ends(shape, "box") is .Some(e) {
+        let layers = w.box_layers(shape, textures)
+        let extra = BoxOptions { skip: shape.text_or("skip", ""), solid: yes(shape, "solid"), cover: yes(shape, "cover") }
+        if shape.where_is("whole") is .Some(i) {
+            if shape.items[i].kind == krew.data.Kind.Text { extra.whole_on = shape.items[i].s.clone() } else { extra.whole = yes(shape, "whole") }
+        }
+        w.out.mesh.box(e.0, e.1, layers, options(shape), extra)
+    }
+}
+
+fn Walk.quad(mut w: Walk, shape: krew.data.Value, textures: Map<str, u64>) {
+    let .Some(i) = shape.where_is("corners") else {
+        w.problem("quad: brakuje „corners”")
+        return
+    }
+    if shape.items[i].items.len() != 4 {
+        w.problem("quad: „corners” to cztery punkty")
+        return
+    }
+    let corners: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    for k in 0..4 {
+        let p = shape.items[i].items[k].as_point()
+        corners[k] = [p.x, p.y, p.z]
+    }
+    let layer = w.layer(shape.text_or("texture", ""), textures)
+    if layer >= 0.0 { w.out.mesh.quad(corners, layer, options(shape)) }
+}
+
+fn ring(v: krew.data.Value) -> Ring {
+    let r = v.number_or("r", 0.0)
+    let row: Option<f64> = if v.has("v") { .Some(v.number_or("v", 0.0)) } else { .None }
+    Ring { y: v.number_or("y", 0.0), rx: v.number_or("rx", r), rz: v.number_or("rz", r), v: row, dx: v.number_or("dx", 0.0), dz: v.number_or("dz", 0.0) }
+}
+
+/// `cap` is `true` (the same texture) or a texture name.
+fn Walk.cap_of(mut w: Walk, shape: krew.data.Value, layer: f64, textures: Map<str, u64>) -> Option<f64> {
+    let .Some(i) = shape.where_is("cap") else { return .None }
+    if shape.items[i].kind == krew.data.Kind.Text {
+        let other = w.layer(shape.items[i].s.clone(), textures)
+        return if other >= 0.0 { .Some(other) } else { .None }
+    }
+    if yes(shape, "cap") { .Some(layer) } else { .None }
+}
+
+fn Walk.lathe(mut w: Walk, shape: krew.data.Value, textures: Map<str, u64>) {
+    let name = shape.text_or("texture", "")
+    let snow = name.starts_with("snieg")
+    let layer = w.layer(name, textures)
+    if layer < 0.0 { return }
+    let rings: Vec<Ring> = []
+    if shape.where_is("rings") is .Some(i) {
+        for k in 0..shape.items[i].items.len() { rings.push(ring(shape.items[i].items[k])) }
+    }
+    if rings.len() == 0 || rings.len() > 256 {
+        w.problem("lathe: potrzebne od 1 do 256 przekrojów w „rings”")
+        return
+    }
+    let o = options(shape)
+    let t = Turned {
+        sides: clamp(shape.number_or("sides", 8.0), 1.0, 128.0).to_u64(), surface: Surface { layer, tint: o.tint, glow: o.glow },
+        cap: w.cap_of(shape, layer, textures), bulge: shape.number_or("bulge", 0.0), repeat_u: shape.number_or("repeatU", 1.0),
+        repeat_v: shape.number_or("repeatV", 1.0), turn: shape.number_or("turn", 0.0) * PI / 180.0, snow,
+    }
+    w.out.mesh.lathe(rings, t, o.glass)
+}
+
+fn Walk.tube(mut w: Walk, shape: krew.data.Value, textures: Map<str, u64>) {
+    if w.ends(shape, "tube") is .Some(e) {
+        let layer = w.layer(shape.text_or("texture", ""), textures)
+        if layer < 0.0 { return }
+        let o = options(shape)
+        // A pipe is wound the other way round than a wall, so its normals are turned unless the file says otherwise.
+        if !shape.has("flip") { o.flip = true }
+        w.out.mesh.tube(e.0, e.1, shape.number_or("r", 0.05), clamp(shape.number_or("sides", 4.0), 1.0, 64.0), layer, o)
+    }
+}
+
+fn Walk.cross(mut w: Walk, shape: krew.data.Value, textures: Map<str, u64>) {
+    let name = shape.text_or("texture", "")
+    // Outdoors it is winter: a bush is a bare one.
+    if name == "krzak" { name = "krzakS" }
+    let layer = w.layer(name, textures)
+    if layer < 0.0 { return }
+    let .Some(at) = triple(shape, "at") else {
+        w.problem("cross: brakuje „at”")
+        return
+    }
+    w.out.mesh.cross(at, shape.number_or("width", 1.0), shape.number_or("height", 1.0), clamp(shape.number_or("sides", 2.0), 1.0, 32.0),
+        shape.number_or("turn", 0.0) * PI / 180.0, layer, options(shape))
+}
+
+fn Walk.floor(mut w: Walk, shape: krew.data.Value) {
+    let y = shape.number_or("y", 0.0)
+    w.out.mesh.add_floor(Floor {
+        x0: shape.number_or("x0", 0.0), z0: shape.number_or("z0", 0.0), x1: shape.number_or("x1", 0.0), z1: shape.number_or("z1", 0.0),
+        y, y2: shape.number_or("y2", y), axis: shape.text_or("axis", "z"), ground: shape.text_or("ground", "beton"),
+    })
+}
+
+/// `lights`: `at`, `tint`, `range`, `power`, and if wanted `electric`, `number` (of a blinking lamp), `shadows`,
+/// `bounce` and `soft`.
+fn Walk.lamps(mut w: Walk, list: krew.data.Value) {
+    for k in 0..list.items.len() {
+        w.path = "lights/$k"
+        if !sane(list.items[k]) || triple(list.items[k], "at") is .None {
+            w.problem("lampa bez miejsca „at” albo z liczbami spoza zakresu")
+            continue
+        }
+        let at = list.items[k].point_or("at", krew.space.Vec3.new(0.0, 0.0, 0.0))
+        let tint = triple(list.items[k], "tint") ?? [1.0, 1.0, 1.0]
+        let power = list.items[k].number_or("power", 1.0)
+        w.out.lamps.push(Lamp {
+            x: at.x, y: at.y, z: at.z, color: tint, range: list.items[k].number_or("range", 5.0),
+            power: if power == 0.0 { 1.0 } else { power }, electric: yes(list.items[k], "electric"),
+            number: list.items[k].number_or("number", 0.0), shadows: !list.items[k].has("shadows") || yes(list.items[k], "shadows"),
+            bounces: !list.items[k].has("bounce") || yes(list.items[k], "bounce"), soft: yes(list.items[k], "soft"),
+        })
+    }
+}
+
+// ---- light ----
+
+/// Outdoors is a setting of the scene itself or of its `light`.
+pub fn is_outdoors(scene: krew.data.Value) -> bool {
+    if yes(scene, "outdoors") { return true }
+    let .Some(i) = scene.where_is("light") else { return false }
+    yes(scene.items[i], "outdoors")
+}
+
+/// What the scene says about its light. `light`: `above`, `below`, `sun` {`direction`, `color`}, `ambient`, `core`,
+/// `reach`, `cube` (side of a cube), `limits` (six numbers). Without `above` and `below` the game's
+/// `nastroj.swiatloOtoczenia` counts.
+struct LightPlan {
+    sky: Sky
+    settings: BakeSettings
+    cube: f64
+    limits: Option<[f64; 6]>
+}
+
+fn light_plan(scene: krew.data.Value) -> LightPlan {
+    let outdoors = is_outdoors(scene)
+    let above: [f64; 3] = [0.3, 0.3, 0.3]
+    let below: [f64; 3] = [0.2, 0.2, 0.2]
+    if scene.where_is("nastroj") is .Some(i) {
+        if scene.items[i].where_is("swiatloOtoczenia") is .Some(j) {
+            above = triple(scene.items[i].items[j], "zGory") ?? above
+            below = triple(scene.items[i].items[j], "zDolu") ?? below
+        }
+    }
+    let sky = Sky { above, below }
+    let settings = BakeSettings { outdoors, reach: if outdoors { 1.7 } else { 0.95 } }
+    let cube: f64 = if outdoors { 0.22 } else { 0.11 }
+    let limits: Option<[f64; 6]> = if outdoors { .Some(OUTDOOR_LIMITS) } else { .None }
+    if scene.where_is("light") is .Some(i) {
+        sky.above = triple(scene.items[i], "above") ?? sky.above
+        sky.below = triple(scene.items[i], "below") ?? sky.below
+        if scene.items[i].where_is("sun") is .Some(j) {
+            if triple(scene.items[i].items[j], "direction") is .Some(d) {
+                sky.sun = .Some((d, triple(scene.items[i].items[j], "color") ?? [0.2, 0.2, 0.2]))
+            }
+        }
+        settings.ambient = scene.items[i].number_or("ambient", settings.ambient)
+        settings.reach = scene.items[i].number_or("reach", settings.reach)
+        if scene.items[i].where_is("core") is .Some(j) {
+            if scene.items[i].items[j].items.len() >= 2 { settings.core = [scene.items[i].items[j].items[0].x, scene.items[i].items[j].items[1].x] }
+        }
+        cube = higher(0.05, scene.items[i].number_or("cube", cube))
+        if scene.items[i].where_is("limits") is .Some(j) {
+            if scene.items[i].items[j].items.len() >= 6 && outdoors {
+                let n: [f64; 6] = OUTDOOR_LIMITS
+                for k in 0..6 { n[k] = scene.items[i].items[j].items[k].x }
+                limits = .Some(n)
+            }
+        }
+    }
+    LightPlan { sky, settings, cube, limits }
+}
+
+/// Height of the floor under a point, the highest one not above `y - 0.01` like in the game; 0 without one.
+pub fn floor_height(floors: [Floor], x: f64, z: f64, y: f64) -> f64 {
+    let best: Option<f64> = .None
+    for i in 0..floors.len() {
+        if x < floors[i].x0 || x > floors[i].x1 || z < floors[i].z0 || z > floors[i].z1 { continue }
+        let t = if floors[i].axis == "z" { (z - floors[i].z0) / (floors[i].z1 - floors[i].z0) } else { (x - floors[i].x0) / (floors[i].x1 - floors[i].x0) }
+        let height = mix(floors[i].y, floors[i].y2, t)
+        if height <= y - 0.56 + 0.55 {
+            if best is .Some(b) {
+                if height > b { best = .Some(height) }
+            } else {
+                best = .Some(height)
+            }
+        }
+    }
+    best ?? 0.0
+}
+
+/// The light of a built scene being baked a slice at a time.
+pub struct Relight {
+    pub baker: Baker
+    pub cells: Vec<u8>
+    pub near: Vec<u8>
+}
+
+/// Fills the cubes and places the lamps. The mesh must not change until the last slice is done.
+pub fn start_bake(built: Built, scene: krew.data.Value, quality: Quality) -> Relight {
+    let plan = light_plan(scene)
+    let side = if quality == Quality.Draft { plan.cube * 2.0 } else { plan.cube }
+    let count = built.mesh.vertices.len() / VERTEX
+    let grid: Option<Grid> = if count == 0 { .None } else {
+        let g = Grid.around(built.mesh.vertices, side, plan.limits)
+        if g.nx < 100_000 && g.ny < 100_000 && g.nz < 100_000 && g.cells() < MOST_CUBES { .Some(g) } else { .None }
+    }
+    let cells: Vec<u8> = []
+    let near: Vec<u8> = []
+    if grid is .Some(g) {
+        cells = Vec.filled(g.cells(), 0u8)
+        near = Vec.filled(g.blocks(), 0u8)
+        fill(g, mut cells, built.mesh.vertices, plan.settings.outdoors, built.density)
+        mark_near(g, cells, mut near)
+    }
+    let lamps: Vec<Lamp> = []
+    for i in 0..built.lamps.len() {
+        let l = built.lamps[i]
+        l.floor = floor_height(built.mesh.floors, l.x, l.z, l.y)
+        lamps.push(l)
+    }
+    let baker = Baker.new(count, lamps, plan.sky, built.mesh.covers, plan.settings, grid, cells)
+    Relight { baker, cells: move cells, near: move near }
+}
+
+/// Lights the next `slice` vertices; true when all are done.
+pub fn Relight.step(mut r: Relight, built: Built, slice: u64) -> bool {
+    let upto = r.baker.done + slice
+    r.baker.run(built.mesh.vertices, built.mesh.covers, r.cells, r.near, upto)
+}
+
+/// The light so far; whole after `step` said true.
+pub fn Relight.result(r: Relight) -> Baked { r.baker.out.clone() }
+
+/// Bakes the light of the whole scene.
+pub fn bake_built(built: Built, scene: krew.data.Value, quality: Quality) -> Baked {
+    let r = start_bake(built, scene, quality)
+    let _ = r.step(built, built.mesh.vertices.len() / VERTEX)
+    r.result()
+}
+
+/// The light of the see-through surfaces: no cubes and nothing thrown back by floors, like in the game.
+pub fn bake_glass(built: Built, scene: krew.data.Value) -> Baked {
+    let plan = light_plan(scene)
+    let settings = BakeSettings { ambient: plan.settings.ambient }
+    bake(built.mesh.glass, built.lamps, plan.sky, built.mesh.covers, settings, .None, [], [])
+}

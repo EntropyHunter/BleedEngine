@@ -6,8 +6,8 @@ cd "$(dirname "$0")/engine"
 export PATH="$HOME/.blood/bin:$PATH"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-for part in "${@:-space data geo people shade sound pack editor}"; do
+for part in "${@:-space data gl draw geo people shade sound pack editor}"; do
   for folder in $part; do [ -d "$folder" ] && cp -r "$folder" "$out/"; done
 done
-echo 'Package { name: "krew" }' > "$out/package.blood"
+echo 'Package { name: "krew", ffi: Ffi { symbols: ["gl_*"] } }' > "$out/package.blood"
 cd "$out" && blood test .

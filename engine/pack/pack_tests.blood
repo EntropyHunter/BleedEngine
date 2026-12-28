@@ -1,0 +1,159 @@
+namespace krew.pack
+
+fn sample(name: str, text: str, extra: str) -> File {
+    let bytes: Vec<u8> = []
+    for c in std.bytes.of_str(text) { bytes.push(c) }
+    File { name: name.clone(), bytes, extra: extra.clone() }
+}
+
+fn refusal_of_index(bytes: Vec<u8>) -> str {
+    match try read_index(bytes, bytes.len()) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+/// A container with this index and `data` zero bytes after it.
+fn forged(index: str, data: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("KREWPAK1")
+    out.push_u32_le(index.len().to_u32())
+    out.push_str(index)
+    while out.len() % 16 != 0 { out.push_byte(0) }
+    for _ in 0..data { out.push_byte(0) }
+    out.into_vec()
+}
+
+fn item(name: str, size: u64) -> Item { Item { name: name.clone(), size } }
+
+test "a written container reads back" {
+    let files: Vec<File> = []
+    files.push(sample("a/one.txt", "hello", "\"gain\":0.5,\"who\":\"Pani \\\"z\\\" ósemki\""))
+    files.push(sample("a/two.txt", "seventeen bytes!!", ""))
+    files.push(sample("b/zażółć.txt", "", ""))
+    files.push(sample("c", "x", ""))
+    let pack = write(files)?
+    let items = read_index(pack, pack.len())?
+    assert items.len() == 4
+    for i in 0..4 {
+        assert items[i].name == files[i].name
+        assert items[i].size == files[i].bytes.len()
+        assert items[i].extra == files[i].extra
+        assert items[i].from % 16 == 0
+    }
+    let back = unpack(pack)?
+    for i in 0..4 { assert back[i].bytes == files[i].bytes }
+    let again = write(back)?
+    assert again == pack
+}
+
+test "the index can be read from the beginning of the file alone" {
+    let files: Vec<File> = []
+    files.push(sample("x.bin", "0123456789abcdefg", ""))
+    let pack = write(files)?
+    let start = data_start(pack)?
+    let items = read_index(pack[0..start], pack.len())?
+    assert items[0].from == start
+}
+
+test "an empty container" {
+    let files: Vec<File> = []
+    let pack = write(files)?
+    assert read_index(pack, pack.len())?.len() == 0
+}
+
+test "broken containers are refused with a message" {
+    let magic: Vec<u8> = b"KREWPAK2....."
+    assert refusal_of_index(magic).starts_with("To nie jest kontener")
+    let short: Vec<u8> = b"KREW"
+    assert refusal_of_index(short).starts_with("To nie jest kontener")
+    assert refusal_of_index(forged("{", 0)).starts_with("Spis kontenera nie jest poprawnym JSON")
+    assert refusal_of_index(forged("[{\"name\":\"a\",\"at\":0,\"size\":99}]", 3)).starts_with("Plik „a” wystaje")
+    assert refusal_of_index(forged("[{\"name\":\"a\",\"at\":8,\"size\":1}]", 32)).starts_with("Plik „a” nie zaczyna")
+    assert refusal_of_index(forged("[{\"name\":\"a\",\"at\":0,\"size\":20},{\"name\":\"b\",\"at\":16,\"size\":4}]", 40)).starts_with("Pliki „a” i „b” nachodzą")
+    assert refusal_of_index(forged("[{\"name\":\"a\",\"at\":0,\"size\":1},{\"name\":\"a\",\"at\":16,\"size\":1}]", 40)).starts_with("Nazwa „a”")
+    assert refusal_of_index(forged("[{\"name\":\"../a\",\"at\":0,\"size\":1}]", 4)).starts_with("Nazwa „../a”")
+    let cut: Vec<u8> = b"KREWPAK1\xff\x00\x00\x00[]..."
+    assert refusal_of_index(cut).starts_with("Zepsuty kontener")
+    let small = forged("[]", 0)
+    assert (try read_index(small, LIMIT + 1)) is .Err(_)
+}
+
+test "a container may not pass the limit" {
+    let items: Vec<Item> = []
+    items.push(item("big", LIMIT - 40))
+    assert (try header(items)) is .Err(_)
+    items[0].size = LIMIT - 100
+    let out = header(items)?
+    assert out.len() + data_length(items) <= LIMIT
+}
+
+test "splitting keeps folders together when they fit" {
+    let items: Vec<Item> = []
+    items.push(item("a/1", 6_000_000))
+    items.push(item("b/1", 6_000_000))
+    items.push(item("a/2", 6_000_000))
+    items.push(item("b/2", 6_000_000))
+    items.push(item("c/1", 1_000_000))
+    let packs = split(items)?
+    assert packs.len() == 2
+    let first: Vec<u64> = [0, 2, 4]
+    let second: Vec<u64> = [1, 3]
+    assert packs[0] == first
+    assert packs[1] == second
+}
+
+test "a folder larger than a container goes on in the next ones" {
+    let items: Vec<Item> = []
+    for i in 0..40 { items.push(item("voices/x/$i", 1_000_000)) }
+    let packs = split(items)?
+    assert packs.len() == 3
+    let n: u64 = 0
+    for p in packs {
+        let part: Vec<Item> = []
+        for i in p { part.push(items[i].clone()) }
+        let out = header(part)?
+        assert out.len() + data_length(part) <= LIMIT
+        n += p.len()
+    }
+    assert n == 40
+}
+
+test "a file too large for any container is refused" {
+    let items: Vec<Item> = []
+    items.push(item("a/1", LIMIT))
+    assert (try split(items)) is .Err(_)
+}
+
+test "files are replaced, added, removed and renamed" {
+    let items: Vec<Item> = []
+    items.push(item("a", 1))
+    items.push(item("b", 2))
+    put(mut items, item("a", 10))?
+    put(mut items, item("c", 3))?
+    assert items.len() == 3 && items[0].size == 10 && items[2].name == "c"
+    rename(mut items, "b", "d/b")?
+    assert items[1].name == "d/b"
+    remove(mut items, "a")?
+    assert items.len() == 2 && items[0].name == "d/b"
+    assert (try remove(mut items, "a")) is .Err(_)
+    assert (try rename(mut items, "c", "d/b")) is .Err(_)
+    assert (try rename(mut items, "zz", "y")) is .Err(_)
+    assert (try put(mut items, item("x//y", 1))) is .Err(_)
+}
+
+test "a list from the page reads with its extra data" {
+    let json: Vec<u8> = b"[{\"name\":\"a\",\"size\":5,\"from\":7,\"gain\":[1,{\"x\":2}]}]"
+    let items = read_list(json)?
+    assert items[0].from == 7 && items[0].size == 5 && items[0].extra == "\"gain\":[1,{\"x\":2}]"
+}
+
+test "a request of the page changes a list" {
+    let request: Vec<u8> = b"[[{\"name\":\"a\",\"size\":1,\"from\":1},{\"name\":\"b\",\"size\":2,\"from\":2}],[[\"put\",{\"name\":\"c\",\"size\":3,\"from\":3,\"gain\":2}],[\"rename\",\"a\",\"z/a\"],[\"remove\",\"b\"]]]"
+    let items = apply(request)?
+    let out = listing(items, "from")
+    let want: Vec<u8> = b"[{\"name\":\"z/a\",\"from\":1,\"size\":1},{\"name\":\"c\",\"from\":3,\"size\":3,\"gain\":2}]"
+    assert out.into_vec() == want
+    let bad: Vec<u8> = b"[[],[[\"remove\",\"q\"]]]"
+    assert (try apply(bad)) is .Err(_)
+}

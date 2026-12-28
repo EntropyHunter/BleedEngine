@@ -1,0 +1,217 @@
+namespace krew.geo
+
+// The builder of the engine: walls, pipes and turned bodies go to one list of vertices, and on the way the obstacles,
+// floors and light covers are collected.
+
+/// A block nobody can walk through.
+@derive(Copy)
+pub struct Solid {
+    pub x0: f64
+    pub z0: f64
+    pub x1: f64
+    pub z1: f64
+    pub y0: f64
+    pub y1: f64
+    /// The edge of the world: nothing stands there, so snow lies on it.
+    pub limit: bool = false
+}
+
+/// Ground to walk on; `y2` differs from `y` on a slope along `axis`.
+pub struct Floor { pub x0: f64, pub z0: f64, pub x1: f64, pub z1: f64, pub y: f64, pub y2: f64, pub axis: str, pub ground: str }
+
+/// Settings of a surface and of what it brings with it.
+pub struct Options {
+    pub tint: [f64; 3] = [1.0, 1.0, 1.0]
+    pub glow: f64 = 0.0
+    pub glass: bool = false
+    pub metres: f64 = 0.0
+    pub repeat: Option<[f64; 2]> = .None
+    pub uv: Option<[f64; 4]> = .None
+    /// Longest side of a piece; 0 = the detail of the builder.
+    pub piece: f64 = 0.0
+    pub flip: bool = false
+}
+
+pub struct Mesh {
+    /// Vertices, 13 numbers each.
+    pub vertices: Vec<f64>
+    /// The see-through ones.
+    pub glass: Vec<f64>
+    pub solids: Vec<Solid>
+    pub floors: Vec<Floor>
+    /// Light covers, 6 numbers each: the low corner and the high one.
+    pub covers: Vec<f64>
+    pub place: Placement = Placement {}
+    pub saved: Vec<Placement>
+    /// Longest side of a wall piece in metres; light is computed only at vertices.
+    pub detail: f64 = 1.4
+    pub detail_factor: f64 = 1.0
+    /// Smallest distance of two surfaces lying one on another.
+    pub layer_gap: f64 = 0.002
+    /// Texture number of the ceiling, which hides under whatever lies on it.
+    pub ceiling_layer: f64 = -1.0
+    /// Occupied rectangles by axis, side and centimetre.
+    pub planes: Map<u64, Vec<Taken>>
+}
+
+pub fn Mesh.new() -> Mesh {
+    Mesh { vertices: [], glass: [], solids: [], floors: [], covers: [], saved: [], planes: Map.new() }
+}
+
+/// Goes into a shifted, turned (radians) and scaled frame; `leave` comes back.
+pub fn Mesh.enter(mut m: Mesh, origin: [f64; 3], turn: f64, scale: f64) {
+    m.saved.push(m.place)
+    m.place = m.place.inside(origin, turn, scale)
+}
+
+pub fn Mesh.leave(mut m: Mesh) {
+    if m.saved.try_pop() is .Some(before) { m.place = before }
+}
+
+fn plane_key(axis: u64, side: f64, centimetres: f64) -> u64 {
+    let c = (centimetres.to_i64() + 1_000_000_000).to_u64()
+    c * 8 + axis * 2 + (if side > 0.0 { 0 } else { 1 })
+}
+
+fn Mesh.nearest_taken(m: Mesh, f: Footprint, from: f64, to: f64, at: f64) -> Option<f64> {
+    let best: Option<f64> = .None
+    let c = drawer(from)
+    let last = drawer(to)
+    while c <= last {
+        if m.planes.get_view(plane_key(f.axis, f.side, c)) is .Some(list) {
+            for t in list {
+                if t.level >= from && t.level <= to && f.covers(t) {
+                    if best is .Some(b) {
+                        if (t.level - at).abs() < (b - at).abs() { best = .Some(t.level) }
+                    } else {
+                        best = .Some(t.level)
+                    }
+                }
+            }
+        }
+        c += 1.0
+    }
+    best
+}
+
+/// Pushes a new straight wall away from the ones it covers and notes the place it takes.
+fn Mesh.spread(mut m: Mesh, mut corners: [[f64; 3]; 4], normal: [f64; 3], turn: f64, layer: f64) {
+    let found = footprint(corners, normal, turn, layer, m.ceiling_layer, m.layer_gap)
+    if found is .Some(f) {
+        let level = free_level(f) { from, to, at => m.nearest_taken(f, from, to, at) }
+        let key = plane_key(f.axis, f.side, drawer(level))
+        let taken = Taken { x0: f.x0, x1: f.x1, y0: f.y0, y1: f.y1, level }
+        if m.planes.get_view(key) is .None { m.planes.insert(key, []) }
+        if m.planes.get_cloned(key) is .Some(list) {
+            list.push(taken)
+            m.planes.insert(key, move list)
+        }
+        if level != f.level {
+            for k in 0..4 { corners[k][f.axis] += level - f.level }
+        }
+    }
+}
+
+/// A wall; corners in local coordinates as seen from the front, lower left first.
+pub fn Mesh.quad(mut m: Mesh, local: [[f64; 3]; 4], layer: f64, o: Options) {
+    let corners = [m.place.apply(local[0]), m.place.apply(local[1]), m.place.apply(local[2]), m.place.apply(local[3])]
+    let piece = (if o.piece == 0.0 { m.detail } else { o.piece }) * m.detail_factor
+    let repeat = o.repeat ?? [1.0, 1.0]
+    let plan = plan_quad(corners, Cut { uv: o.uv, metres: o.metres, repeat, piece, flip: o.flip })
+    if !o.glass { m.spread(mut corners, plan.normal, plan.facing, layer) }
+    let surface = Surface { layer, tint: o.tint, glow: o.glow }
+    if o.glass { emit_quad(mut m.glass, corners, plan, surface) } else { emit_quad(mut m.vertices, corners, plan, surface) }
+}
+
+/// Settings of a box besides those of its sides.
+pub struct BoxOptions {
+    /// Sides left out, like "pzny".
+    pub skip: str = ""
+    /// The texture once on the whole side: on all sides, or on the listed ones.
+    pub whole: bool = false
+    pub whole_on: str = ""
+    pub solid: bool = false
+    pub cover: bool = false
+}
+
+/// A box from `a` to `b`; `layers` gives the texture of every side like `BOX_SIDES`, a negative one leaves it out.
+pub fn Mesh.box(mut m: Mesh, a: [f64; 3], b: [f64; 3], layers: [f64; 6], o: Options, extra: BoxOptions) {
+    for side in 0..6 {
+        let name = BOX_SIDES[side]
+        if layers[side] < 0.0 || extra.skip.contains(name) { continue }
+        let each = o.clone()
+        each.metres = if extra.whole || extra.whole_on.contains(name) { 0.0 } else if o.metres == 0.0 { 2.0 } else { o.metres }
+        m.quad(box_side(a, b, side), layers[side], each)
+    }
+    if extra.solid { m.add_solid(a[0], a[2], b[0], b[2], a[1], b[1]) }
+    if extra.cover { m.add_cover(a, b) }
+}
+
+/// A turned body; see `Turned`.
+pub fn Mesh.lathe(mut m: Mesh, rings: [Ring], t: Turned, glass: bool) {
+    if glass { emit_turned(mut m.glass, m.place, rings, t) } else { emit_turned(mut m.vertices, m.place, rings, t) }
+}
+
+/// A pipe of `sides` walls between two points. Its texture repeats every `metres` along it.
+pub fn Mesh.tube(mut m: Mesh, from: [f64; 3], to: [f64; 3], radius: f64, sides: f64, layer: f64, o: Options) {
+    let p = pipe(from, to, radius, sides)
+    let each = o.clone()
+    if each.repeat is .None {
+        let metres = if o.metres == 0.0 { 1.0 } else { o.metres }
+        each.repeat = .Some([0.3, p.length / metres])
+    }
+    let i: f64 = 0.0
+    while i < sides {
+        m.quad(p.wall(i), layer, each)
+        i += 1.0
+    }
+}
+
+/// Crossed planes.
+pub fn Mesh.cross(mut m: Mesh, at: [f64; 3], width: f64, height: f64, count: f64, turn: f64, layer: f64, o: Options) {
+    let each = o.clone()
+    if each.piece == 0.0 { each.piece = 9.0 }
+    let i: f64 = 0.0
+    while i < count {
+        m.quad(cross_plane(at, width, height, i, count, turn), layer, each)
+        i += 1.0
+    }
+}
+
+/// The box round a local box, square to the scene: low corner, high corner.
+pub fn Mesh.bounds_of(m: Mesh, a: [f64; 3], b: [f64; 3]) -> [f64; 6] {
+    let points = [m.place.apply(a), m.place.apply(b), m.place.apply([a[0], a[1], b[2]]), m.place.apply([b[0], b[1], a[2]])]
+    let out: [f64; 6] = [points[0][0], points[0][1], points[0][2], points[0][0], points[0][1], points[0][2]]
+    for k in 1..4 {
+        for axis in 0..3 {
+            out[axis] = lower(out[axis], points[k][axis])
+            out[axis + 3] = higher(out[axis + 3], points[k][axis])
+        }
+    }
+    out
+}
+
+/// An invisible obstacle; without heights give -99 and 99.
+pub fn Mesh.add_solid(mut m: Mesh, x0: f64, z0: f64, x1: f64, z1: f64, y0: f64, y1: f64) {
+    let g = m.bounds_of([x0, y0, z0], [x1, y1, z1])
+    m.solids.push(Solid { x0: g[0], z0: g[2], x1: g[3], z1: g[5], y0: g[1], y1: g[4] })
+}
+
+/// A border in the open: nothing stands there.
+pub fn Mesh.add_limit(mut m: Mesh, x0: f64, z0: f64, x1: f64, z1: f64) {
+    m.add_solid(x0, z0, x1, z1, -99.0, 99.0)
+    m.solids[m.solids.len() - 1].limit = true
+}
+
+/// A box that stops the light of lamps.
+pub fn Mesh.add_cover(mut m: Mesh, a: [f64; 3], b: [f64; 3]) {
+    let g = m.bounds_of(a, b)
+    for x in g { m.covers.push(x) }
+}
+
+/// Ground; it moves with the frame it is built in.
+pub fn Mesh.add_floor(mut m: Mesh, move floor: Floor) {
+    let g = m.bounds_of([floor.x0, floor.y, floor.z0], [floor.x1, floor.y, floor.z1])
+    let y2 = m.place.y + floor.y2 * m.place.scale
+    m.floors.push(Floor { x0: g[0], z0: g[2], x1: g[3], z1: g[5], y: g[1], y2, axis: floor.axis.clone(), ground: floor.ground.clone() })
+}

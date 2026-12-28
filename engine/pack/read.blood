@@ -1,0 +1,115 @@
+namespace krew.pack
+
+// Reading the index of a container and lists of files given as JSON.
+
+/// Fields of an entry that belong to the container itself; the others are extra data.
+fn is_reserved(key: str) -> bool { key == "name" || key == "at" || key == "size" || key == "from" || key == "start" }
+
+/// An entry of a list before it is checked.
+struct Parsed {
+    item: Item
+    at: u64
+}
+
+fn add_member(mut extra: str, key_raw: [u8], value: [u8]) fails { PackError } {
+    if extra.len() != 0 { extra.push(",") }
+    extra.push("\"")
+    extra.push(text_of(key_raw)?)
+    extra.push("\":")
+    extra.push(text_of(value)?)
+}
+
+fn text_of(bytes: [u8]) -> str fails { PackError } {
+    let owned = std.bytes.Bytes.new()
+    owned.push_bytes(bytes)
+    match try owned.to_str() {
+        .Ok(s) => s,
+        .Err(_) => fail refuse("Spis kontenera nie jest tekstem UTF-8"),
+    }
+}
+
+fn parse_entry(c: std.json.Cursor) -> Parsed fails { PackError, std.json.Bad } {
+    let out = Parsed { item: Item { name: "", size: 0 }, at: 0 }
+    let sized = false
+    let fields = c
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "name" { out.item.name = f.value.as_str()? }
+        else if key == "size" { out.item.size = f.value.as_u64()?; sized = true }
+        else if key == "at" { out.at = f.value.as_u64()? }
+        else if key == "from" { out.item.from = f.value.as_u64()? }
+        else if !is_reserved(key) { add_member(mut out.item.extra, f.key_raw, f.value.raw()?)? }
+    }
+    if !sized { fail refuse("Wpis „${out.item.name}” w spisie nie ma rozmiaru") }
+    check_name(out.item.name)?
+    if out.item.size > LIMIT { fail refuse("Plik „${out.item.name}” jest większy niż kontener") }
+    out
+}
+
+fn parse_list(json: [u8]) -> Vec<Parsed> fails { PackError, std.json.Bad } {
+    let list: Vec<Parsed> = []
+    let c = std.json.Cursor.new(json)
+    while c.next_elem()? is .Some(e) { list.push(parse_entry(e)?) }
+    list
+}
+
+fn parsed(json: [u8]) -> Vec<Parsed> fails { PackError } {
+    try { parse_list(json)? } catch {
+        PackError { message } => fail refuse(message.clone()),
+        std.json.Bad { at, .. } => fail refuse("Spis kontenera nie jest poprawnym JSON (bajt $at)"),
+    }
+}
+
+fn check_unique(list: Vec<Parsed>) fails { PackError } {
+    let seen: Map<str, u64> = Map.new()
+    for p in list {
+        if seen.contains(p.item.name) { fail refuse("Nazwa „${p.item.name}” jest w kontenerze dwa razy") }
+        seen.insert(p.item.name.clone(), 0)
+    }
+}
+
+/// Reads a list of files written as JSON: `[{ "name": …, "size": …, "from": …, …extra }]`, as the page sends it.
+pub fn read_list(json: [u8]) -> Vec<Item> fails { PackError } {
+    let list = parsed(json)?
+    check_unique(list)?
+    let items: Vec<Item> = []
+    for p in move list { items.push(p.item.clone()) }
+    items
+}
+
+fn check_overlaps(list: Vec<Parsed>) fails { PackError } {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..list.len() { if list[i].item.size != 0 { order.push((list[i].at, i)) } }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    for k in 1..order.len() {
+        let before = order[k - 1].1
+        let now = order[k].1
+        if list[before].at + list[before].item.size > list[now].at {
+            fail refuse("Pliki „${list[before].item.name}” i „${list[now].item.name}” nachodzą na siebie")
+        }
+    }
+}
+
+/// Reads the index of a container. `head` is the container, or at least its beginning up to the data; `file_size` is
+/// the length of the whole container. In the answer `from` is the position of a file in the container.
+pub fn read_index(head: [u8], file_size: u64) -> Vec<Item> fails { PackError } {
+    let start = data_start(head)?
+    if file_size > LIMIT { fail refuse("Kontener ma $file_size bajtów, a może mieć najwyżej $LIMIT") }
+    if start > file_size || start > aligned(head.len()) { fail refuse("Zepsuty kontener: spis urywa się przed końcem") }
+    let length: u64 = head[8].to_u64() | (head[9].to_u64() << 8) | (head[10].to_u64() << 16) | (head[11].to_u64() << 24)
+    if HEAD + length > head.len() { fail refuse("Zepsuty kontener: spis urywa się przed końcem") }
+    let list = parsed(head[HEAD..HEAD + length])?
+    check_unique(list)?
+    for p in list {
+        if p.at % ALIGN != 0 { fail refuse("Plik „${p.item.name}” nie zaczyna się na wielokrotności 16") }
+        if p.at > file_size || start + p.at + p.item.size > file_size { fail refuse("Plik „${p.item.name}” wystaje poza kontener") }
+    }
+    check_overlaps(list)?
+    let items: Vec<Item> = []
+    for p in move list {
+        let item = p.item.clone()
+        item.from = start + p.at
+        items.push(move item)
+    }
+    items
+}

@@ -1,0 +1,116 @@
+namespace krew.geo
+
+fn square_wall(y: f64) -> [[f64; 3]; 4] { [[0.0, y, 1.0], [1.0, y, 1.0], [1.0, y, 0.0], [0.0, y, 0.0]] }
+
+test "a wall is cut into pieces no longer than the detail" {
+    let m = Mesh.new()
+    m.quad([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 1.0, 0.0], [0.0, 1.0, 0.0]], 4.0, Options {})
+    assert m.vertices.len() == 3 * 6 * VERTEX
+    assert m.vertices[5] == 4.0
+    assert m.vertices[11] == 1.0
+}
+
+test "a later floor in the same plane goes above the earlier one" {
+    let m = Mesh.new()
+    m.quad(square_wall(1.0), 0.0, Options {})
+    m.quad(square_wall(1.0), 0.0, Options {})
+    assert m.vertices[1] == 1.0
+    assert m.vertices[6 * VERTEX + 1] == 1.002
+}
+
+test "a placement turns and shifts what is built in it" {
+    let m = Mesh.new()
+    m.enter([10.0, 0.0, 0.0], PI / 2.0, 2.0)
+    m.add_solid(0.0, 0.0, 1.0, 1.0, 0.0, 1.0)
+    m.leave()
+    assert m.solids[0].x1 == 12.0
+    assert m.solids[0].y1 == 2.0
+    assert m.solids[0].z0 < -1.99
+}
+
+test "length is computed like Math.hypot" {
+    assert length3(3.0, 4.0, 12.0) == 13.0
+    assert length3(0.0, 0.0, 0.0) == 0.0
+}
+
+test "a cover hides what is behind it" {
+    let cover: [f64; 6] = [-1.0, -1.0, 0.9, 1.0, 1.0, 1.1]
+    assert hidden([0.0, 0.0, 0.0], [0.0, 0.0, 3.0], cover)
+    assert !hidden([0.0, 0.0, 0.0], [3.0, 0.0, 0.0], cover)
+}
+
+test "cubes survive squeezing" {
+    let m = Mesh.new()
+    m.quad([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], 0.0, Options {})
+    let g = Grid.around(m.vertices, 0.11, .None)
+    let cells: Vec<u8> = Vec.filled(g.cells(), 0u8)
+    let full: Vec<u8> = [255]
+    fill(g, mut cells, m.vertices, false, full)
+    let (numbers, blocks) = squeeze(g, cells)
+    let bytes: Vec<u8> = Vec.filled(numbers.len() * 4, 0u8)
+    for k in 0..numbers.len() { std.bytes.store_u32_le_slice(mut bytes, k * 4, numbers[k].to_u32()) }
+    let back = unsqueeze(g, bytes, blocks)
+    assert back == cells
+    assert density(g, cells, [], 0.5, 0.5, 0.0) == 1.0
+    assert density(g, blocks, bytes, 0.5, 0.5, 0.0) == 1.0
+}
+
+test "a lamp lights the floor under it and a cover shades it" {
+    let m = Mesh.new()
+    m.quad(square_wall(0.0), 0.0, Options {})
+    let lamp: [Lamp; 1] = [Lamp { x: 0.5, y: 2.0, z: 0.5, range: 6.0 }]
+    let sky = Sky { above: [0.0, 0.0, 0.0], below: [0.0, 0.0, 0.0] }
+    let lit = bake(m.vertices, lamp, sky, [], BakeSettings {}, .None, [], [])
+    assert lit.data[6] > 0.2
+    let cover: [f64; 6] = [-1.0, 0.9, -1.0, 2.0, 1.1, 2.0]
+    let shaded = bake(m.vertices, lamp, sky, cover, BakeSettings {}, .None, [], [])
+    assert shaded.data[6] == 0.0
+}
+
+test "packing keeps the position and puts light into ten bits" {
+    let data: Vec<f32> = [1.0f32, 2.0, 3.0, 0.0, 0.0, 7.0, 4.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let out = pack_vertices(data, [], [])
+    assert std.bytes.load_u32_le(out, 0) == std.f32.to_bits(1.0)
+    assert std.bytes.load_u16_le(out, 20) == 7
+    assert (std.bytes.load_u32_le(out, 24) & 1023) == 1023
+    assert ((std.bytes.load_u32_le(out, 24) >> 10) & 1023) == 512
+}
+
+test "triangles are cut into squares of ground" {
+    let data: Vec<f32> = Vec.filled(2 * 3 * LIT, 0.0f32)
+    for k in 0..3 { data[LIT * 3 + k * LIT] = 30.0f32 }
+    let squares = cut_into_squares(data, [], [], 26.0)
+    assert squares.len() == 2
+    assert squares[1].bounds[0] == 30.0
+}
+
+test "a scene tree builds solids and remembers the pieces" {
+    let scene = tree_of(r#"{ "detailFactor": 1, "actors": [
+        { "at": [2, 0, 0], "parts": [ { "box": { "from": [0,0,0], "to": [1,1,1], "texture": {"all": "deski", "py": "blat"}, "skip": "ny", "solid": true } } ] },
+        { "model": "stolek", "at": [0, 0, 5] },
+        { "tube": { "from": [0,0,0], "to": [0,1,0], "r": 0.1, "texture": "brak" } },
+        { "box": { "from": [1e300,0,0] } }
+    ], "lights": [ { "at": [2, 2, 0], "range": 6 } ] }"#)?
+    let models: Map<str, krew.data.Value> = Map.new()
+    models.insert("stolek", tree_of(r#"{ "parts": [ { "lathe": { "rings": [ {"y": 0, "r": 0.2}, {"y": 0.4, "r": 0.2} ], "sides": 6, "texture": "deski", "cap": true } } ] }"#)?)
+    let textures: Map<str, u64> = Map.new()
+    textures.insert("deski", 0)
+    textures.insert("blat", 1)
+    let built = build(scene, models, textures)
+    assert built.problems.len() == 2
+    assert built.problems[0] == "actors/2: nieznana tekstura „brak”"
+    assert built.pieces.len() == 4
+    assert built.pieces[1].path == "actors/0/parts/0"
+    assert built.pieces[1].parent == 0
+    assert built.pieces[1].to - built.pieces[1].from == 5 * 6
+    assert built.pieces[2].to - built.pieces[2].from == 6 * 6 + 6 * 3
+    assert built.pieces[0].bounds.low.x == 2.0
+    assert built.mesh.solids[0].x0 == 2.0
+    let light = bake_built(built, scene, Quality.Full)
+    assert light.shade.len() == built.mesh.vertices.len() / VERTEX
+    let r = start_bake(built, scene, Quality.Full)
+    while !r.step(built, 7) {}
+    assert r.result().data == light.data
+}
+
+fn tree_of(s: str) -> krew.data.Value fails { krew.data.BadData } { krew.data.parse(std.bytes.of_str(s))? }

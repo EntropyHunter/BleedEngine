@@ -1,0 +1,155 @@
+namespace krew.editor
+
+// What can stand in a scene and how to move, turn and resize it, whatever its shape in the JSON file is.
+
+/// Kinds of nodes made of geometry: their name is the field that describes them.
+const SHAPES: [str; 9] = ["box", "quad", "lathe", "tube", "cross", "solid", "limit", "cover", "floor"]
+
+/// What the node is: "group", "model" or the name of its shape; "point" for people, places, entrances and lamps.
+pub fn kind_of(node: krew.data.Value) -> str {
+    for s in SHAPES { if node.has(s) { return s.clone() } }
+    if node.has("model") { return "model" }
+    if node.has("parts") { return "group" }
+    "point"
+}
+
+/// Where the thing stands in its own surroundings (not in the world when it is inside a group).
+pub fn place_of(node: krew.data.Value) -> Option<krew.space.Vec3> {
+    if node.has("at") { return .Some(node.point_or("at", krew.space.Vec3.new(0.0, 0.0, 0.0))) }
+    if node.has("x") && node.has("z") { return .Some(krew.space.Vec3.new(node.number_or("x", 0.0), node.number_or("y", 0.0), node.number_or("z", 0.0))) }
+    let points = shape_points(node)
+    if points.len() == 0 { return if node.has("parts") || node.has("model") { .Some(krew.space.Vec3.new(0.0, 0.0, 0.0)) } else { .None } }
+    let box = krew.space.Bounds.nothing()
+    for p in points { box.add(p) }
+    .Some(box.middle())
+}
+
+/// All points that say where a shape is.
+fn shape_points(node: krew.data.Value) -> Vec<krew.space.Vec3> {
+    let out: Vec<krew.space.Vec3> = []
+    let .Some(shape) = node.find(kind_of(node)) else { return out }
+    let ends: [str; 3] = ["from", "to", "at"]
+    for name in ends { if shape.has(name) { out.push(shape.point_or(name, krew.space.Vec3.new(0.0, 0.0, 0.0))) } }
+    if shape.find("corners") is .Some(corners) { for c in corners.items { out.push(c.as_point()) } }
+    if shape.has("x0") {
+        let y = shape.number_or("y", 0.0)
+        out.push(krew.space.Vec3.new(shape.number_or("x0", 0.0), y, shape.number_or("z0", 0.0)))
+        out.push(krew.space.Vec3.new(shape.number_or("x1", 0.0), y, shape.number_or("z1", 0.0)))
+    }
+    if shape.find("rings") is .Some(rings) {
+        for r in rings.items { out.push(krew.space.Vec3.new(r.number_or("dx", 0.0), r.number_or("y", 0.0), r.number_or("dz", 0.0))) }
+    }
+    out
+}
+
+/// Rounds to a tenth of a millimetre: nobody sees less and the files stay short.
+fn tidy(x: f64) -> f64 { (x * 10000.0).round() / 10000.0 }
+
+fn tidy_point(p: krew.space.Vec3) -> krew.data.Value { krew.data.point(krew.space.Vec3.new(tidy(p.x), tidy(p.y), tidy(p.z))) }
+
+fn shift_number(mut v: krew.data.Value, name: str, by: f64) {
+    if by != 0.0 && v.has(name) { let _ = v.put(name, krew.data.number(tidy(v.number_or(name, 0.0) + by))) }
+}
+
+fn shift_point(mut v: krew.data.Value, path: str, by: krew.space.Vec3) {
+    if v.find(path) is .Some(old) { let _ = v.put(path, tidy_point(old.as_point().plus(by))) }
+}
+
+/// The thing moved by a vector given in its own surroundings.
+pub fn shifted(node: krew.data.Value, by: krew.space.Vec3) -> krew.data.Value {
+    let v = node.clone()
+    if v.has("at") { shift_point(mut v, "at", by); return v }
+    if v.has("x") && v.has("z") {
+        shift_number(mut v, "x", by.x)
+        if by.y != 0.0 && !v.has("y") { let _ = v.put("y", krew.data.number(0.0)) }
+        shift_number(mut v, "y", by.y)
+        shift_number(mut v, "z", by.z)
+        return v
+    }
+    let kind = kind_of(v)
+    if kind == "group" || kind == "model" { let _ = v.put("at", tidy_point(by)); return v }
+    let .Some(shape) = v.find(kind) else { return v }
+    let ends: [str; 3] = ["from", "to", "at"]
+    for name in ends { if shape.has(name) { shift_point(mut shape, name, by) } }
+    let corners = shape.find("corners").unwrap_or(krew.data.nothing()).size()
+    for i in 0..corners { shift_point(mut shape, "corners/$i", by) }
+    let rings = shape.find("rings").unwrap_or(krew.data.nothing()).size()
+    for i in 0..rings {
+        let ring = shape.find("rings/$i").unwrap_or(krew.data.record())
+        let place = krew.space.Vec3.new(ring.number_or("dx", 0.0), ring.number_or("y", 0.0), ring.number_or("dz", 0.0)).plus(by)
+        let _ = shape.put("rings/$i/y", krew.data.number(tidy(place.y)))
+        if by.x != 0.0 || ring.has("dx") { let _ = shape.put("rings/$i/dx", krew.data.number(tidy(place.x))) }
+        if by.z != 0.0 || ring.has("dz") { let _ = shape.put("rings/$i/dz", krew.data.number(tidy(place.z))) }
+    }
+    let sides: [(str, f64); 6] = [("x0", by.x), ("x1", by.x), ("z0", by.z), ("z1", by.z), ("y", by.y), ("y2", by.y)]
+    for s in sides { shift_number(mut shape, s.0, s.1) }
+    let _ = v.put(kind, shape)
+    v
+}
+
+/// A bare shape can't be turned, so it gets a group of its own around its middle.
+fn wrapped(node: krew.data.Value) -> krew.data.Value {
+    let middle = place_of(node).unwrap_or(krew.space.Vec3.new(0.0, 0.0, 0.0))
+    let inside = shifted(node, middle.times(-1.0))
+    let group = krew.data.record()
+    if node.find("name") is .Some(name) { group = (move group).with("name", name) }
+    (move group).with("at", tidy_point(middle)).with("parts", krew.data.list([inside]))
+}
+
+/// The field with the turn: people and entrances from old files call it by the same name as groups do.
+const TURN: str = "turn"
+
+/// The thing turned around the vertical axis by so many degrees.
+pub fn turned(node: krew.data.Value, degrees: f64) -> krew.data.Value {
+    let kind = kind_of(node)
+    let v = if kind == "group" || kind == "model" || kind == "point" { node.clone() } else { wrapped(node) }
+    let angle = v.number_or(TURN, 0.0) + degrees
+    while angle > 180.0 { angle -= 360.0 }
+    while angle <= -180.0 { angle += 360.0 }
+    let _ = v.put(TURN, krew.data.number(tidy(angle)))
+    v
+}
+
+/// The thing made larger or smaller. A box takes a separate factor for each direction; the rest takes the largest change.
+pub fn resized(node: krew.data.Value, by: krew.space.Vec3) -> krew.data.Value {
+    let kind = kind_of(node)
+    if kind == "point" { return node.clone() }
+    if node.find(kind) is .Some(shape) && shape.has("from") && shape.has("to") && kind != "tube" {
+        let zero = krew.space.Vec3.new(0.0, 0.0, 0.0)
+        let a = shape.point_or("from", zero)
+        let b = shape.point_or("to", zero)
+        let middle = a.plus(b).times(0.5)
+        let half = b.minus(a).times(0.5)
+        let grown = krew.space.Vec3.new(half.x * by.x, half.y * by.y, half.z * by.z)
+        let v = node.clone()
+        let _ = v.put("$kind/from", tidy_point(middle.minus(grown)))
+        let _ = v.put("$kind/to", tidy_point(middle.plus(grown)))
+        return v
+    }
+    let factor = if (by.x - 1.0).abs() > (by.y - 1.0).abs() { by.x } else { by.y }
+    if (by.z - 1.0).abs() > (factor - 1.0).abs() { factor = by.z }
+    let v = if kind == "group" || kind == "model" { node.clone() } else { wrapped(node) }
+    let _ = v.put("scale", krew.data.number(tidy(v.number_or("scale", 1.0) * factor)))
+    v
+}
+
+/// A name for a list: the thing's own name or what it is.
+pub fn title_of(node: krew.data.Value) -> str {
+    for field in ["name", "imie", "etykieta", "label", "model"] {
+        let s = node.text_or(field, "")
+        if s.len() > 0 { return s }
+    }
+    match kind_of(node) {
+        "group" => "grupa"
+        "box" => "pudełko"
+        "quad" => "płaszczyzna"
+        "lathe" => "bryła obrotowa"
+        "tube" => "rura"
+        "cross" => "krzyżak"
+        "solid" => "przeszkoda"
+        "limit" => "granica"
+        "cover" => "zasłona światła"
+        "floor" => "podłoga"
+        _ => "obiekt"
+    }
+}

@@ -1,0 +1,80 @@
+namespace krew.pack
+
+// Changes of the list of files of a container; the editor writes the container anew from the changed list.
+
+/// Adds a file, or puts it in the place of the file with the same name.
+pub fn put(mut items: Vec<Item>, move item: Item) fails { PackError } {
+    check_name(item.name)?
+    match find(items, item.name) {
+        .Some(i) => { items[i] = move item },
+        .None => items.push(move item),
+    }
+}
+
+/// Takes a file out; the others keep their order.
+pub fn remove(mut items: Vec<Item>, name: str) fails { PackError } {
+    let kept: Vec<Item> = []
+    let found = false
+    for item in items {
+        if item.name == name { found = true } else { kept.push(item.clone()) }
+    }
+    if !found { fail refuse("W kontenerze nie ma pliku „$name”") }
+    items = move kept
+}
+
+/// Gives a file a new name; its place in the list stays.
+pub fn rename(mut items: Vec<Item>, old: str, new: str) fails { PackError } {
+    check_name(new)?
+    if find(items, new) is .Some(_) { fail refuse("Plik „$new” już jest w kontenerze") }
+    match find(items, old) {
+        .Some(i) => { items[i].name = new.clone() },
+        .None => fail refuse("W kontenerze nie ma pliku „$old”"),
+    }
+}
+
+/// The files of a container with their bytes.
+pub fn unpack(pack: [u8]) -> Vec<File> fails { PackError } {
+    let files: Vec<File> = []
+    for item in read_index(pack, pack.len())? {
+        let bytes: Vec<u8> = Vec.with_capacity(item.size)
+        for k in item.from..item.from + item.size { bytes.push(pack[k]) }
+        files.push(File { name: item.name.clone(), bytes, extra: item.extra.clone() })
+    }
+    files
+}
+
+fn change_list(mut items: Vec<Item>, changes: std.json.Cursor) fails { PackError, std.json.Bad } {
+    let list = changes
+    while list.next_elem()? is .Some(change) {
+        let what = change.index(0)?.as_str()?
+        if what == "put" {
+            let text = std.bytes.Bytes.new()
+            text.push_byte('[')
+            text.push_bytes(change.index(1)?.raw()?)
+            text.push_byte(']')
+            for item in read_list(text.view_of())? { put(mut items, item.clone())? }
+        } else if what == "remove" {
+            remove(mut items, change.index(1)?.as_str()?)?
+        } else if what == "rename" {
+            rename(mut items, change.index(1)?.as_str()?, change.index(2)?.as_str()?)?
+        } else {
+            fail refuse("Nieznana zmiana kontenera: $what")
+        }
+    }
+}
+
+fn changed(request: [u8]) -> Vec<Item> fails { PackError, std.json.Bad } {
+    let root = std.json.Cursor.new(request)
+    let items = read_list(root.index(0)?.raw()?)?
+    change_list(mut items, root.index(1)?)?
+    items
+}
+
+/// Changes a list of files as the request says: `[files, changes]`, where a change is `["put", entry]`,
+/// `["remove", name]` or `["rename", old, new]`.
+pub fn apply(request: [u8]) -> Vec<Item> fails { PackError } {
+    try { changed(request)? } catch {
+        PackError { message } => fail refuse(message.clone()),
+        std.json.Bad { at, .. } => fail refuse("Lista zmian nie jest poprawnym JSON (bajt $at)"),
+    }
+}

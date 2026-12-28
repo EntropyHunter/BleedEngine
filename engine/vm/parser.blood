@@ -14,6 +14,8 @@ pub struct Parser {
     no_arrow: bool = false
     /// How many assignments were read so far; tells whether a part of an expression changes a variable.
     assigns: u64 = 0
+    /// Where the last word `task` stood.
+    task_at: u32 = 0
     scope: u32 = 0
     func: u32 = 0
     ast: Ast
@@ -32,7 +34,7 @@ pub fn parse_file(src: [u8], mut st: Strings, sleep_name: str) -> Ast fails { Sy
     let items: Vec<u32> = []
     while p.tok.kind != Tok.End { items.push(p.statement(mut st)?) }
     let list = p.ast.list(items)
-    let body = p.ast.add(Node { k: Nk.Block, a: list, d: 0 })
+    let body = p.add(Node { k: Nk.Block, a: list, d: 0 })
     p.ast.funcs[0].body = body
     let Parser { ast, .. } = move p
     ast
@@ -63,7 +65,7 @@ fn Parser.expect(mut p: Parser, op: u32) fails { SyntaxError } {
     p.wrong("tu powinno być `$want`")?
 }
 
-fn op_text(op: u32) -> str {
+pub fn op_text(op: u32) -> str {
     let b: Vec<u8> = []
     let x = op
     while x != 0 { b.push((x & 255).to_u8()); x = x >> 8 }
@@ -116,6 +118,20 @@ fn is_keyword(k: Tok) -> bool {
     }
 }
 
+/// Adds a node that ends with the token read last.
+fn Parser.add(mut p: Parser, n: Node) -> u32 {
+    let made = n
+    if made.from == 0 { made.from = n.pos }
+    made.to = p.last.to_u32()
+    p.ast.add(made)
+}
+
+/// Remembers how the function was written and where it starts.
+fn Parser.written(mut p: Parser, id: u32, how: Written, start: u32) {
+    p.ast.funcs[id.to_u64()].written = how
+    p.ast.funcs[id.to_u64()].start = start
+}
+
 fn Parser.pos(p: Parser) -> u32 { p.tok.from.to_u32() }
 
 // ---- scopes ----
@@ -160,7 +176,7 @@ fn Parser.declare(mut p: Parser, atom: u32) {
 }
 
 fn Parser.ident(mut p: Parser, atom: u32, pos: u32) -> u32 {
-    let n = p.ast.add(Node { k: Nk.Ident, a: atom, pos })
+    let n = p.add(Node { k: Nk.Ident, a: atom, pos })
     p.ast.scopes[p.scope.to_u64()].loose.push((n, p.func))
     n
 }
@@ -177,7 +193,7 @@ fn Parser.pattern(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
         let items: Vec<u32> = []
         while !p.is_op(op1(']')) {
             if p.eat(op1(','))? {
-                items.push(p.ast.add(Node { k: Nk.PElem, pos }))
+                items.push(p.add(Node { k: Nk.PElem, pos }))
                 continue
             }
             items.push(p.pattern_element(mut st)?)
@@ -186,7 +202,7 @@ fn Parser.pattern(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
         p.nested = nested
         p.advance()?
         let list = p.ast.list(items)
-        return p.ast.add(Node { k: Nk.PArray, a: list, pos })
+        return p.add(Node { k: Nk.PArray, a: list, pos })
     }
     if p.is_op(op1('{')) {
         let nested = p.nested
@@ -197,7 +213,7 @@ fn Parser.pattern(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
             let at = p.pos()
             if p.eat(op2('.', '.'))? {
                 let target = p.pattern(mut st)?
-                items.push(p.ast.add(Node { k: Nk.PProp, flag: 1, b: target, pos: at }))
+                items.push(p.add(Node { k: Nk.PProp, flag: 1, b: target, pos: at }))
             } else {
                 items.push(p.pattern_field(mut st, at)?)
             }
@@ -206,7 +222,7 @@ fn Parser.pattern(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
         p.nested = nested
         p.advance()?
         let list = p.ast.list(items)
-        return p.ast.add(Node { k: Nk.PObject, a: list, pos })
+        return p.add(Node { k: Nk.PObject, a: list, pos })
     }
     let atom = p.name(mut st)?
     p.declare(atom)
@@ -239,7 +255,7 @@ fn Parser.pattern_field(mut p: Parser, mut st: Strings, pos: u32) -> u32 fails {
     }
     let def: u32 = 0
     if p.eat(op1('='))? { def = p.assignment(mut st)? }
-    p.ast.add(Node { k: Nk.PProp, flag, a: key, b: target, c: def, pos })
+    p.add(Node { k: Nk.PProp, flag, a: key, b: target, c: def, pos })
 }
 
 /// One element of a list pattern or one parameter: `a`, `a = 1`, `..rest`.
@@ -247,12 +263,12 @@ fn Parser.pattern_element(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxE
     let pos = p.pos()
     if p.eat(op2('.', '.'))? {
         let target = p.pattern(mut st)?
-        return p.ast.add(Node { k: Nk.PElem, flag: 1, a: target, pos })
+        return p.add(Node { k: Nk.PElem, flag: 1, a: target, pos })
     }
     let target = p.pattern(mut st)?
     let def: u32 = 0
     if p.eat(op1('='))? { def = p.assignment(mut st)? }
-    p.ast.add(Node { k: Nk.PElem, a: target, b: def, pos })
+    p.add(Node { k: Nk.PElem, a: target, b: def, pos })
 }
 
 /// Turns an expression that was already read into a target of an assignment.
@@ -274,10 +290,10 @@ fn Parser.as_target(mut p: Parser, n: u32) -> u32 fails { SyntaxError } {
                     let t = p.as_target(e)?
                     Node { k: Nk.PElem, a: t, pos: y.pos }
                 }
-                items.push(p.ast.add(made))
+                items.push(p.add(made))
             }
             let list = p.ast.list(items)
-            p.ast.add(Node { k: Nk.PArray, a: list, pos: x.pos })
+            p.add(Node { k: Nk.PArray, a: list, pos: x.pos })
         }
         .Object => {
             let items: Vec<u32> = []
@@ -293,10 +309,10 @@ fn Parser.as_target(mut p: Parser, n: u32) -> u32 fails { SyntaxError } {
                     let t = p.as_target(y.b)?
                     Node { k: Nk.PProp, flag: y.flag & 4, a: y.a, b: t, pos: y.pos }
                 }
-                items.push(p.ast.add(made))
+                items.push(p.add(made))
             }
             let list = p.ast.list(items)
-            p.ast.add(Node { k: Nk.PObject, a: list, pos: x.pos })
+            p.add(Node { k: Nk.PObject, a: list, pos: x.pos })
         }
         _ => fail SyntaxError { at: x.pos.to_u64(), message: "do tego nie można nic przypisać" }
     }
@@ -362,7 +378,9 @@ fn Parser.func_rest(mut p: Parser, mut st: Strings, name: u32, is_task: bool, is
 /// An arrow function that starts at the current token.
 fn Parser.arrow(mut p: Parser, mut st: Strings, is_task: bool) -> u32 fails { SyntaxError } {
     let pos = p.pos()
+    let start = if is_task { p.task_at } else { pos }
     let (id, was) = p.open_func(0, true, is_task, false)
+    p.written(id, Written.Value, start)
     if p.is_op(op1('(')) {
         p.params(mut st, id)?
     } else {
@@ -370,7 +388,7 @@ fn Parser.arrow(mut p: Parser, mut st: Strings, is_task: bool) -> u32 fails { Sy
         let atom = p.name(mut st)?
         p.declare(atom)
         let target = p.ident(atom, at)
-        let e = p.ast.add(Node { k: Nk.PElem, a: target, pos: at })
+        let e = p.add(Node { k: Nk.PElem, a: target, pos: at })
         p.ast.funcs[id.to_u64()].params.push(e)
     }
     p.nested = was.nested
@@ -389,7 +407,7 @@ fn Parser.arrow(mut p: Parser, mut st: Strings, is_task: bool) -> u32 fails { Sy
         p.ast.funcs[id.to_u64()].expr_body = true
     }
     p.close_func(id, was)
-    p.ast.add(Node { k: Nk.Func, a: id, pos })
+    p.add(Node { k: Nk.Func, a: id, pos, from: start })
 }
 
 /// The current token starts `x =>` or `(…) =>`.
@@ -435,19 +453,19 @@ fn Parser.assignment(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError 
     if p.tok.kind == Tok.KwYield {
         p.advance()?
         if p.tok.kind == Tok.End || p.fresh_line() || p.is_op(op1(';')) || p.is_op(op1('}')) || p.is_op(op1(')')) || p.is_op(op1(']')) || p.is_op(op1(',')) {
-            return p.ast.add(Node { k: Nk.Yield, pos })
+            return p.add(Node { k: Nk.Yield, pos })
         }
         let star: u8 = if p.eat(op2('.', '.'))? { 1 } else { 0 }
         let a = p.assignment(mut st)?
-        return p.ast.add(Node { k: Nk.Yield, flag: star, a, pos })
+        return p.add(Node { k: Nk.Yield, flag: star, a, pos })
     }
     if p.tok.kind == Tok.KwWait && !p.wait_for_ahead() {
         p.advance()?
         let a = p.assignment(mut st)?
         let sleep = p.ident(p.sleep_atom, pos)
         let args = p.ast.list([a])
-        let call = p.ast.add(Node { k: Nk.Call, a: sleep, b: args, pos })
-        return p.ast.add(Node { k: Nk.Await, a: call, pos })
+        let call = p.add(Node { k: Nk.Call, a: sleep, b: args, pos })
+        return p.add(Node { k: Nk.Await, a: call, pos })
     }
     let left = p.conditional(mut st)?
     if p.tok.kind != Tok.Op || p.fresh_line() { return left }
@@ -460,7 +478,7 @@ fn Parser.assignment(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError 
     let value = p.assignment(mut st)?
     p.assigns += 1
     if op == 0 { p.name_function(target, value) }
-    p.ast.add(Node { k: Nk.Assign, op: op.to_u32(), a: target, b: value, pos })
+    p.add(Node { k: Nk.Assign, op: op.to_u32(), a: target, b: value, pos })
 }
 
 fn Parser.wait_for_ahead(p: Parser) -> bool {
@@ -495,7 +513,7 @@ fn Parser.conditional(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError
     p.nested = nested
     p.expect(op1(':'))?
     let b = p.assignment(mut st)?
-    p.ast.add(Node { k: Nk.Cond, a: cond, b: a, c: b, pos })
+    p.add(Node { k: Nk.Cond, a: cond, b: a, c: b, pos })
 }
 
 /// Strength of the operator under the cursor, or 0 when it is not a binary operator.
@@ -539,7 +557,7 @@ fn Parser.binary(mut p: Parser, mut st: Strings, least: u64) -> u32 fails { Synt
         if least > 4 { p.wrong("`not` musi tu stać w nawiasie")? }
         p.advance()?
         let a = p.binary(mut st, 4)?
-        let n = p.ast.add(Node { k: Nk.Unary, op: op1('!'), a, pos })
+        let n = p.add(Node { k: Nk.Unary, op: op1('!'), a, pos })
         return p.binary_rest(mut st, n, least, pos)?
     }
     let left = p.prefix(mut st)?
@@ -558,7 +576,7 @@ fn Parser.binary_rest(mut p: Parser, mut st: Strings, first: u32, least: u64, po
         let right = p.binary(mut st, if s == 13 { 13 } else { s + 1 })?
         let flag: u8 = if p.assigns != before { 2 } else { 0 }
         let k = if kind == Tok.KwOr { Nk.Or } else if kind == Tok.KwAnd { Nk.And } else if s == 1 { Nk.Coalesce } else { Nk.Binary }
-        left = p.ast.add(Node { k, op: if kind == Tok.KwIs { op2('i', 's') } else { op }, flag, a: left, b: right, pos })
+        left = p.add(Node { k, op: if kind == Tok.KwIs { op2('i', 's') } else { op }, flag, a: left, b: right, pos })
     }
 }
 
@@ -571,15 +589,15 @@ fn Parser.prefix(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
                 p.advance()?
                 let a = p.prefix(mut st)?
                 let x = p.ast.at(a)
-                if x.k == Nk.Num && o == op1('-') { return p.ast.add(Node { k: Nk.Num, num: -x.num, pos }) }
-                return p.ast.add(Node { k: Nk.Unary, op: o, a, pos })
+                if x.k == Nk.Num && o == op1('-') { return p.add(Node { k: Nk.Num, num: -x.num, pos }) }
+                return p.add(Node { k: Nk.Unary, op: o, a, pos })
             }
             if o == op2('+', '+') || o == op2('-', '-') {
                 p.advance()?
                 let a = p.prefix(mut st)?
                 let t = p.as_target(a)?
                 p.assigns += 1
-                return p.ast.add(Node { k: Nk.Update, flag: if o == op2('-', '-') { 3 } else { 1 }, a: t, pos })
+                return p.add(Node { k: Nk.Update, flag: if o == op2('-', '-') { 3 } else { 1 }, a: t, pos })
             }
         }
         .KwWait => {
@@ -587,12 +605,12 @@ fn Parser.prefix(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
             if p.tok.kind != Tok.KwFor { p.wrong("`wait` w środku wyrażenia musi stać w nawiasie")? }
             p.advance()?
             let a = p.prefix(mut st)?
-            return p.ast.add(Node { k: Nk.Await, a, pos })
+            return p.add(Node { k: Nk.Await, a, pos })
         }
         .KwDelete => {
             p.advance()?
             let a = p.prefix(mut st)?
-            return p.ast.add(Node { k: Nk.Delete, a, pos })
+            return p.add(Node { k: Nk.Delete, a, pos })
         }
         _ => {}
     }
@@ -602,7 +620,7 @@ fn Parser.prefix(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
         let t = p.as_target(a)?
         p.advance()?
         p.assigns += 1
-        return p.ast.add(Node { k: Nk.Update, flag: if minus { 2 } else { 0 }, a: t, pos })
+        return p.add(Node { k: Nk.Update, flag: if minus { 2 } else { 0 }, a: t, pos })
     }
     a
 }
@@ -621,7 +639,7 @@ fn Parser.arguments(mut p: Parser, mut st: Strings) -> (u32, u8) fails { SyntaxE
         let pos = p.pos()
         if p.eat(op2('.', '.'))? {
             let a = p.assignment(mut st)?
-            items.push(p.ast.add(Node { k: Nk.Spread, a, pos }))
+            items.push(p.add(Node { k: Nk.Spread, a, pos }))
             flag = 2
         } else {
             items.push(p.assignment(mut st)?)
@@ -636,6 +654,7 @@ fn Parser.arguments(mut p: Parser, mut st: Strings) -> (u32, u8) fails { SyntaxE
 }
 
 fn Parser.postfix(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
+    let from = p.pos()
     let x = p.primary(mut st)?
     let optional = false
     let start = p.ast.at(x).pos
@@ -646,42 +665,42 @@ fn Parser.postfix(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
         if o == op1('.') {
             p.advance()?
             let f = p.field_name(mut st)?
-            x = p.ast.add(Node { k: Nk.Member, a: x, b: f, pos })
+            x = p.add(Node { k: Nk.Member, a: x, b: f, pos, from })
         } else if o == op2('?', '.') {
             optional = true
             p.advance()?
             if p.is_op(op1('(')) {
                 let (list, flag) = p.arguments(mut st)?
-                x = p.ast.add(Node { k: Nk.Call, a: x, b: list, flag: flag | 1, pos })
+                x = p.add(Node { k: Nk.Call, a: x, b: list, flag: flag | 1, pos, from })
             } else if p.is_op(op1('[')) {
-                x = p.index(mut st, x, 1)?
+                x = p.index(mut st, x, 1, from)?
             } else {
                 let f = p.field_name(mut st)?
-                x = p.ast.add(Node { k: Nk.Member, a: x, b: f, flag: 1, pos })
+                x = p.add(Node { k: Nk.Member, a: x, b: f, flag: 1, pos, from })
             }
         } else if o == op1('[') && !p.fresh_line() {
-            x = p.index(mut st, x, 0)?
+            x = p.index(mut st, x, 0, from)?
         } else if o == op1('(') && !p.fresh_line() {
             let (list, flag) = p.arguments(mut st)?
-            x = p.call_or_typeof(st, x, list, flag, pos)
+            x = p.call_or_typeof(st, x, list, flag, pos, from)
         } else {
             break
         }
     }
-    if optional { x = p.ast.add(Node { k: Nk.Chain, a: x, pos: start }) }
+    if optional { x = p.add(Node { k: Nk.Chain, a: x, pos: start, from }) }
     x
 }
 
 /// `typeof(x)` is a part of the language, not a function: it may ask about a name that does not exist.
-fn Parser.call_or_typeof(mut p: Parser, st: Strings, callee: u32, list: u32, flag: u8, pos: u32) -> u32 {
+fn Parser.call_or_typeof(mut p: Parser, st: Strings, callee: u32, list: u32, flag: u8, pos: u32, from: u32) -> u32 {
     let c = p.ast.at(callee)
     if c.k == Nk.Ident && p.ast.count(list) == 1 && same_word(st.atom_units(c.a), "typeof") {
-        return p.ast.add(Node { k: Nk.Typeof, a: p.ast.item(list, 0), pos: c.pos })
+        return p.add(Node { k: Nk.Typeof, a: p.ast.item(list, 0), pos: c.pos })
     }
-    p.ast.add(Node { k: Nk.Call, a: callee, b: list, flag, pos })
+    p.add(Node { k: Nk.Call, a: callee, b: list, flag, pos, from })
 }
 
-fn Parser.index(mut p: Parser, mut st: Strings, object: u32, flag: u8) -> u32 fails { SyntaxError } {
+fn Parser.index(mut p: Parser, mut st: Strings, object: u32, flag: u8, from: u32) -> u32 fails { SyntaxError } {
     let pos = p.pos()
     let head = p.head
     let no_arrow = p.no_arrow
@@ -695,7 +714,7 @@ fn Parser.index(mut p: Parser, mut st: Strings, object: u32, flag: u8) -> u32 fa
     p.head = head
     p.no_arrow = no_arrow
     p.expect(op1(']'))?
-    p.ast.add(Node { k: Nk.Index, a: object, b: key, flag: flag | (if p.assigns != before { 2u8 } else { 0u8 }), pos })
+    p.add(Node { k: Nk.Index, a: object, b: key, flag: flag | (if p.assigns != before { 2u8 } else { 0u8 }), pos, from })
 }
 
 fn Parser.primary(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
@@ -705,14 +724,14 @@ fn Parser.primary(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
         .Num => {
             let num = p.tok.num
             p.advance()?
-            p.ast.add(Node { k: Nk.Num, num, pos })
+            p.add(Node { k: Nk.Num, num, pos })
         }
         .Str => p.string(mut st)?
         .RawStr => {
             let u = units_of_utf8(raw_string_body(p.src, p.tok))
             let s = st.intern(u)
             p.advance()?
-            p.ast.add(Node { k: Nk.Str, a: st.atoms[s.to_u64()].text, pos })
+            p.add(Node { k: Nk.Str, a: st.atoms[s.to_u64()].text, pos })
         }
         .Name => {
             let a = p.name(mut st)?
@@ -732,20 +751,22 @@ fn Parser.primary(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
                 let (list, flag) = p.arguments(mut st)?
                 // The constructor above works on the same `self`.
                 let me = p.ident(p.self_atom, pos)
-                return p.ast.add(Node { k: Nk.SuperCall, a: me, b: list, flag, pos })
+                return p.add(Node { k: Nk.SuperCall, a: me, b: list, flag, pos })
             }
             p.expect(op1('.'))?
             let f = p.field_name(mut st)?
             let me = p.ident(p.self_atom, pos)
-            p.ast.add(Node { k: Nk.SuperMember, a: me, b: f, pos })
+            p.add(Node { k: Nk.SuperMember, a: me, b: f, pos })
         }
         .KwNew => p.new_object(mut st)?
         .KwTask => {
+            p.task_at = pos
             p.advance()?
             if p.tok.kind == Tok.KwFunction {
                 p.advance()?
                 let id = p.func_rest(mut st, 0, true, false)?
-                return p.ast.add(Node { k: Nk.Func, a: id, pos })
+                p.written(id, Written.Value, pos)
+                return p.add(Node { k: Nk.Func, a: id, pos })
             }
             if !p.arrow_ahead() { p.wrong("po `task` powinna tu być funkcja")? }
             p.arrow(mut st, true)?
@@ -753,16 +774,18 @@ fn Parser.primary(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
         .KwFunction => {
             p.advance()?
             let id = p.func_rest(mut st, 0, false, false)?
-            p.ast.add(Node { k: Nk.Func, a: id, pos })
+            p.written(id, Written.Value, pos)
+            p.add(Node { k: Nk.Func, a: id, pos })
         }
         .KwGenerator => {
             p.advance()?
             let id = p.func_rest(mut st, 0, false, true)?
-            p.ast.add(Node { k: Nk.Func, a: id, pos })
+            p.written(id, Written.Value, pos)
+            p.add(Node { k: Nk.Func, a: id, pos })
         }
         .KwClass => {
             let c = p.class_rest(mut st, 0)?
-            p.ast.add(Node { k: Nk.Class, a: c, pos })
+            p.add(Node { k: Nk.Class, a: c, pos })
         }
         .Op => {
             if p.is_op(op1('(')) { return p.group(mut st)? }
@@ -784,7 +807,7 @@ fn Parser.primary(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
 fn Parser.simple(mut p: Parser, k: Nk) -> u32 fails { SyntaxError } {
     let pos = p.pos()
     p.advance()?
-    p.ast.add(Node { k, pos })
+    p.add(Node { k, pos })
 }
 
 /// `(a)` or `(a; b; c)`.
@@ -808,7 +831,7 @@ fn Parser.group(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
     p.expect(op1(')'))?
     if items.len() == 1 { return items[0] }
     let list = p.ast.list(items)
-    p.ast.add(Node { k: Nk.Seq, a: list, pos })
+    p.add(Node { k: Nk.Seq, a: list, pos })
 }
 
 fn Parser.array(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
@@ -824,7 +847,7 @@ fn Parser.array(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
         let at = p.pos()
         if p.eat(op2('.', '.'))? {
             let a = p.assignment(mut st)?
-            items.push(p.ast.add(Node { k: Nk.Spread, a, pos: at }))
+            items.push(p.add(Node { k: Nk.Spread, a, pos: at }))
         } else {
             items.push(p.assignment(mut st)?)
         }
@@ -835,7 +858,7 @@ fn Parser.array(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
     p.no_arrow = no_arrow
     p.advance()?
     let list = p.ast.list(items)
-    p.ast.add(Node { k: Nk.Array, a: list, pos })
+    p.add(Node { k: Nk.Array, a: list, pos })
 }
 
 /// The token after the current one.
@@ -888,14 +911,14 @@ fn Parser.object(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
     p.no_arrow = no_arrow
     p.advance()?
     let list = p.ast.list(items)
-    p.ast.add(Node { k: Nk.Object, a: list, pos })
+    p.add(Node { k: Nk.Object, a: list, pos })
 }
 
 fn Parser.object_field(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
     let pos = p.pos()
     if p.eat(op2('.', '.'))? {
         let a = p.assignment(mut st)?
-        return p.ast.add(Node { k: Nk.Prop, flag: PROP_SPREAD, b: a, pos })
+        return p.add(Node { k: Nk.Prop, flag: PROP_SPREAD, b: a, pos })
     }
     let kind = p.tok.kind
     let next = p.second()
@@ -904,16 +927,18 @@ fn Parser.object_field(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxErro
         p.advance()?
         let (key, computed) = p.key(mut st)?
         let id = p.func_rest(mut st, if computed { 0 } else { key }, kind == Tok.KwTask, kind == Tok.KwGenerator)?
-        let f = p.ast.add(Node { k: Nk.Func, a: id, pos })
-        return p.ast.add(Node { k: Nk.Prop, flag: if computed { PROP_COMPUTED } else { PROP_VALUE }, a: key, b: f, pos })
+        p.written(id, Written.Field, pos)
+        let f = p.add(Node { k: Nk.Func, a: id, pos })
+        return p.add(Node { k: Nk.Prop, flag: if computed { PROP_COMPUTED } else { PROP_VALUE }, a: key, b: f, pos })
     }
     if p.is_word(b"prop") && starts_key(p, next) {
         p.advance()?
         let (key, computed) = p.key(mut st)?
         let (id, setter) = p.accessor(mut st, if computed { 0 } else { key })?
-        let f = p.ast.add(Node { k: Nk.Func, a: id, pos })
+        p.written(id, Written.Field, pos)
+        let f = p.add(Node { k: Nk.Func, a: id, pos })
         let flag = (if setter { PROP_SET } else { PROP_GET }) | (if computed { PROP_COMPUTED } else { 0u8 })
-        return p.ast.add(Node { k: Nk.Prop, flag, a: key, b: f, pos })
+        return p.add(Node { k: Nk.Prop, flag, a: key, b: f, pos })
     }
     let shorthand = kind == Tok.Name
     let (key, computed) = p.key(mut st)?
@@ -921,7 +946,7 @@ fn Parser.object_field(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxErro
         let v = p.assignment(mut st)?
         let x = p.ast.at(v)
         if !computed && x.k == Nk.Func && p.ast.funcs[x.a.to_u64()].name == 0 { p.ast.funcs[x.a.to_u64()].name = key }
-        return p.ast.add(Node { k: Nk.Prop, flag: if computed { PROP_COMPUTED } else { PROP_VALUE }, a: key, b: v, pos })
+        return p.add(Node { k: Nk.Prop, flag: if computed { PROP_COMPUTED } else { PROP_VALUE }, a: key, b: v, pos })
     }
     if !shorthand { p.wrong("tu powinien być dwukropek")? }
     let v = p.ident(key, pos)
@@ -929,9 +954,9 @@ fn Parser.object_field(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxErro
         // `{ a = 1 }` makes sense only as a pattern; `as_target` takes it from here.
         p.advance()?
         let def = p.assignment(mut st)?
-        v = p.ast.add(Node { k: Nk.Assign, a: v, b: def, pos })
+        v = p.add(Node { k: Nk.Assign, a: v, b: def, pos })
     }
-    p.ast.add(Node { k: Nk.Prop, a: key, b: v, pos })
+    p.add(Node { k: Nk.Prop, a: key, b: v, pos })
 }
 
 /// After the name of a `prop`: `{ … }` reads it, `= v { … }` writes it.
@@ -941,7 +966,7 @@ fn Parser.accessor(mut p: Parser, mut st: Strings, name: u32) -> (u32, bool) fai
     if setter {
         let at = p.pos()
         let target = p.pattern(mut st)?
-        let e = p.ast.add(Node { k: Nk.PElem, a: target, pos: at })
+        let e = p.add(Node { k: Nk.PElem, a: target, pos: at })
         p.ast.funcs[id.to_u64()].params.push(e)
     }
     p.nested = 0
@@ -969,7 +994,7 @@ fn Parser.new_object(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError 
         let at = p.pos()
         p.advance()?
         let f = p.field_name(mut st)?
-        callee = p.ast.add(Node { k: Nk.Member, a: callee, b: f, pos: at })
+        callee = p.add(Node { k: Nk.Member, a: callee, b: f, pos: at })
     }
     let list: u32 = 0
     let flag: u8 = 0
@@ -978,7 +1003,7 @@ fn Parser.new_object(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError 
         list = got.0
         flag = got.1
     }
-    p.ast.add(Node { k: Nk.New, a: callee, b: list, flag, pos })
+    p.add(Node { k: Nk.New, a: callee, b: list, flag, pos })
 }
 
 /// `class` was read by the caller only as the current token.
@@ -1000,6 +1025,9 @@ fn Parser.class_rest(mut p: Parser, mut st: Strings, given: u32) -> u32 fails { 
     p.expect(op1('{'))?
     while !p.is_op(op1('}')) {
         if p.eat(op1(';'))? { continue }
+        // The editor puts a function that is shown elsewhere under a name like `ƒ12`.
+        if p.is_hole() { p.advance()?; continue }
+        let start = p.pos()
         let is_static = false
         if p.is_word(b"static") { is_static = true; p.advance()? }
         let kind = p.tok.kind
@@ -1007,6 +1035,7 @@ fn Parser.class_rest(mut p: Parser, mut st: Strings, given: u32) -> u32 fails { 
             p.advance()?
             let (key, computed) = p.key(mut st)?
             let (id, setter) = p.accessor(mut st, if computed { 0 } else { key })?
+            p.written(id, Written.Member, start)
             let flag = (if setter { PROP_SET } else { PROP_GET }) | (if computed { PROP_COMPUTED } else { 0u8 })
             info.members.push(ClassMember { flag, is_static, key, func: id })
             continue
@@ -1015,11 +1044,14 @@ fn Parser.class_rest(mut p: Parser, mut st: Strings, given: u32) -> u32 fails { 
         p.advance()?
         if p.tok.kind == Tok.KwNew && !is_static {
             p.advance()?
-            info.ctor = p.func_rest(mut st, name, false, false)? + 1
+            let id = p.func_rest(mut st, name, false, false)?
+            p.written(id, Written.Member, start)
+            info.ctor = id + 1
             continue
         }
         let (key, computed) = p.key(mut st)?
         let id = p.func_rest(mut st, if computed { 0 } else { key }, kind == Tok.KwTask, kind == Tok.KwGenerator)?
+        p.written(id, Written.Member, start)
         info.members.push(ClassMember { flag: if computed { PROP_COMPUTED } else { PROP_VALUE }, is_static, key, func: id })
     }
     p.nested = nested
@@ -1028,6 +1060,8 @@ fn Parser.class_rest(mut p: Parser, mut st: Strings, given: u32) -> u32 fails { 
     p.ast.classes.push(move info)
     (p.ast.classes.len() - 1).to_u32()
 }
+
+fn Parser.is_hole(p: Parser) -> bool { p.tok.kind == Tok.Name && peek_at(p.src, p.tok.from) == 0xC6 && peek_at(p.src, p.tok.from + 1) == 0x92 }
 
 /// The constructor of a class that has none: it passes everything to the class above.
 fn Parser.plain_constructor(mut p: Parser, name: u32, derived: bool) -> u32 {
@@ -1038,19 +1072,19 @@ fn Parser.plain_constructor(mut p: Parser, name: u32, derived: bool) -> u32 {
         // The name cannot be written in a script, so nothing can be confused with it.
         p.declare(0)
         let target = p.ident(0, pos)
-        let rest = p.ast.add(Node { k: Nk.PElem, flag: 1, a: target, pos })
+        let rest = p.add(Node { k: Nk.PElem, flag: 1, a: target, pos })
         p.ast.funcs[id.to_u64()].params.push(rest)
         let given = p.ident(0, pos)
-        let spread = p.ast.add(Node { k: Nk.Spread, a: given, pos })
+        let spread = p.add(Node { k: Nk.Spread, a: given, pos })
         let args = p.ast.list([spread])
         let me = p.ident(p.self_atom, pos)
-        let call = p.ast.add(Node { k: Nk.SuperCall, a: me, b: args, flag: 2, pos })
-        items.push(p.ast.add(Node { k: Nk.Expr, a: call, pos }))
+        let call = p.add(Node { k: Nk.SuperCall, a: me, b: args, flag: 2, pos })
+        items.push(p.add(Node { k: Nk.Expr, a: call, pos }))
     }
     let s = p.open_scope()
     p.close_scope()
     let list = p.ast.list(items)
-    let body = p.ast.add(Node { k: Nk.Block, a: list, d: s, pos })
+    let body = p.add(Node { k: Nk.Block, a: list, d: s, pos })
     p.ast.funcs[id.to_u64()].body = body
     p.close_func(id, was)
     id
@@ -1156,12 +1190,12 @@ fn Parser.string(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
     if parts.len() == 0 { return p.string_node(mut st, u, pos) }
     if u.len() > 0 { parts.push(p.string_node(mut st, u, pos)) }
     let list = p.ast.list(parts)
-    p.ast.add(Node { k: Nk.Template, a: list, pos })
+    p.add(Node { k: Nk.Template, a: list, pos })
 }
 
 fn Parser.string_node(mut p: Parser, mut st: Strings, u: Vec<u16>, pos: u32) -> u32 {
     let atom = st.intern(u)
-    p.ast.add(Node { k: Nk.Str, a: st.atoms[atom.to_u64()].text, pos })
+    p.add(Node { k: Nk.Str, a: st.atoms[atom.to_u64()].text, pos })
 }
 
 // ---- statements ----
@@ -1188,7 +1222,7 @@ fn Parser.block(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
     p.no_arrow = no_arrow
     p.advance()?
     let list = p.ast.list(items)
-    p.ast.add(Node { k: Nk.Block, a: list, d: s, pos })
+    p.add(Node { k: Nk.Block, a: list, d: s, pos })
 }
 
 /// An expression in the head of a statement.
@@ -1225,14 +1259,14 @@ fn Parser.statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError }
             let name = p.ast.classes[c.to_u64()].name
             p.declare(name)
             let id = p.ident(name, pos)
-            p.ast.add(Node { k: Nk.ClassDecl, a: c, b: id, pos })
+            p.add(Node { k: Nk.ClassDecl, a: c, b: id, pos })
         }
         .KwIf => p.if_statement(mut st)?
         .KwWhile => {
             p.advance()?
             let a = p.head_expression(mut st)?
             let b = p.block(mut st)?
-            p.ast.add(Node { k: Nk.While, a, b, pos })
+            p.add(Node { k: Nk.While, a, b, pos })
         }
         .KwRepeat => {
             p.advance()?
@@ -1241,7 +1275,7 @@ fn Parser.statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError }
             p.advance()?
             let a = p.expression(mut st)?
             p.end_statement()?
-            p.ast.add(Node { k: Nk.Repeat, a, b, pos })
+            p.add(Node { k: Nk.Repeat, a, b, pos })
         }
         .KwFor => p.for_statement(mut st)?
         .KwMatch => p.match_statement(mut st)?
@@ -1250,14 +1284,14 @@ fn Parser.statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError }
             p.advance()?
             let a = p.expression(mut st)?
             p.end_statement()?
-            p.ast.add(Node { k: Nk.Throw, a, pos })
+            p.add(Node { k: Nk.Throw, a, pos })
         }
         .KwReturn => {
             p.advance()?
             let a: u32 = 0
             if !(p.tok.nl || p.is_op(op1(';')) || p.is_op(op1('}')) || p.tok.kind == Tok.End) { a = p.expression(mut st)? }
             p.end_statement()?
-            p.ast.add(Node { k: Nk.Return, a, pos })
+            p.add(Node { k: Nk.Return, a, pos })
         }
         .KwBreak | .KwContinue => {
             let k = if p.tok.kind == Tok.KwBreak { Nk.Break } else { Nk.Continue }
@@ -1265,7 +1299,7 @@ fn Parser.statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError }
             let a: u32 = 0
             if p.tok.kind == Tok.Name && !p.tok.nl { a = p.name(mut st)? }
             p.end_statement()?
-            p.ast.add(Node { k, a, pos })
+            p.add(Node { k, a, pos })
         }
         .Name => {
             let after = p.second()
@@ -1273,7 +1307,7 @@ fn Parser.statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError }
                 let a = p.name(mut st)?
                 p.advance()?
                 let b = p.statement(mut st)?
-                return p.ast.add(Node { k: Nk.Label, a, b, pos })
+                return p.add(Node { k: Nk.Label, a, b, pos })
             }
             p.expression_statement(mut st)?
         }
@@ -1298,7 +1332,7 @@ fn Parser.expression_statement(mut p: Parser, mut st: Strings) -> u32 fails { Sy
     let pos = p.pos()
     let a = p.expression(mut st)?
     p.end_statement()?
-    p.ast.add(Node { k: Nk.Expr, a, pos })
+    p.add(Node { k: Nk.Expr, a, pos })
 }
 
 fn Parser.function_declaration(mut p: Parser, mut st: Strings, is_task: bool, is_generator: bool, pos: u32) -> u32 fails { SyntaxError } {
@@ -1307,7 +1341,8 @@ fn Parser.function_declaration(mut p: Parser, mut st: Strings, is_task: bool, is
     p.declare(name)
     let id_node = p.ident(name, at)
     let f = p.func_rest(mut st, name, is_task, is_generator)?
-    let n = p.ast.add(Node { k: Nk.FuncDecl, a: f, b: id_node, pos })
+    p.written(f, Written.Statement, pos)
+    let n = p.add(Node { k: Nk.FuncDecl, a: f, b: id_node, pos })
     p.ast.scopes[p.scope.to_u64()].funcs.push(n)
     n
 }
@@ -1325,11 +1360,11 @@ fn Parser.declaration(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError
             value = p.assignment(mut st)?
             p.name_function(target, value)
         }
-        items.push(p.ast.add(Node { k: Nk.Decl, a: target, b: value, pos: at }))
+        items.push(p.add(Node { k: Nk.Decl, a: target, b: value, pos: at }))
         if !p.eat(op1(','))? { break }
     }
     let list = p.ast.list(items)
-    p.ast.add(Node { k: Nk.Let, a: list, pos })
+    p.add(Node { k: Nk.Let, a: list, pos })
 }
 
 fn Parser.if_statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
@@ -1342,7 +1377,7 @@ fn Parser.if_statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxErro
         p.advance()?
         c = if p.tok.kind == Tok.KwIf { p.if_statement(mut st)? } else { p.block(mut st)? }
     }
-    p.ast.add(Node { k: Nk.If, a, b, c, pos })
+    p.add(Node { k: Nk.If, a, b, c, pos })
 }
 
 fn Parser.for_statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError } {
@@ -1359,7 +1394,7 @@ fn Parser.for_statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxErr
             p.head = false
         } else if !p.is_op(op1(';')) {
             let e = p.head_expression(mut st)?
-            init = p.ast.add(Node { k: Nk.Expr, a: e, pos })
+            init = p.add(Node { k: Nk.Expr, a: e, pos })
         }
         p.expect(op1(';'))?
         let cond: u32 = 0
@@ -1370,7 +1405,7 @@ fn Parser.for_statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxErr
         let body = p.block(mut st)?
         p.close_scope()
         let rest = p.ast.list([step, body])
-        return p.ast.add(Node { k: Nk.For, a: init, b: cond, c: rest, d: s, pos })
+        return p.add(Node { k: Nk.For, a: init, b: cond, c: rest, d: s, pos })
     }
     let target = p.pattern(mut st)?
     if p.tok.kind != Tok.KwIn { p.wrong("tu powinno być `in`")? }
@@ -1384,12 +1419,12 @@ fn Parser.for_statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxErr
         let body = p.block(mut st)?
         p.close_scope()
         let rest = p.ast.list([to, body])
-        return p.ast.add(Node { k: Nk.ForRange, a: target, b: from, c: rest, d: s, pos })
+        return p.add(Node { k: Nk.ForRange, a: target, b: from, c: rest, d: s, pos })
     }
     p.scope = s
     let body = p.block(mut st)?
     p.close_scope()
-    p.ast.add(Node { k: Nk.ForIn, a: target, b: from, c: body, d: s, pos })
+    p.add(Node { k: Nk.ForIn, a: target, b: from, c: body, d: s, pos })
 }
 
 /// The head of `for` is `pattern in …` and not a full loop.
@@ -1432,13 +1467,13 @@ fn Parser.match_statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxE
         }
         p.expect(op2('=', '>'))?
         let body = p.case_body(mut st)?
-        cases.push(p.ast.add(Node { k: Nk.Case, a: list, b: body, pos: at }))
+        cases.push(p.add(Node { k: Nk.Case, a: list, b: body, pos: at }))
     }
     p.nested = nested
     p.head = head
     p.advance()?
     let list = p.ast.list(cases)
-    p.ast.add(Node { k: Nk.Match, a, b: list, pos })
+    p.add(Node { k: Nk.Match, a, b: list, pos })
 }
 
 /// The body of a case: a block or one statement, then a comma or a new line.
@@ -1461,13 +1496,13 @@ fn Parser.case_body(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError }
         }
         if !p.eat(op1(','))? { p.end_statement()? }
         let k = if kind == Tok.KwReturn { Nk.Return } else if kind == Tok.KwBreak { Nk.Break } else if kind == Tok.KwContinue { Nk.Continue } else { Nk.Throw }
-        return p.ast.add(Node { k, a, pos })
+        return p.add(Node { k, a, pos })
     }
     if kind == Tok.Name || kind == Tok.KwSelf || kind == Tok.KwWait || kind == Tok.Op || kind == Tok.KwDelete || kind == Tok.KwYield || kind == Tok.KwSuper || kind == Tok.KwNew {
         let pos = p.pos()
         let a = p.expression(mut st)?
         if !p.eat(op1(','))? { p.end_statement()? }
-        return p.ast.add(Node { k: Nk.Expr, a, pos })
+        return p.add(Node { k: Nk.Expr, a, pos })
     }
     let s = p.statement(mut st)?
     let _ = p.eat(op1(','))?
@@ -1488,12 +1523,12 @@ fn Parser.try_statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxErr
         if !p.is_op(op1('{')) { param = p.pattern(mut st)? }
         let body = p.block(mut st)?
         p.close_scope()
-        handler = p.ast.add(Node { k: Nk.Block, a: p.ast.list([body]), d: s, pos })
+        handler = p.add(Node { k: Nk.Block, a: p.ast.list([body]), d: s, pos })
     }
     if p.tok.kind == Tok.KwFinally {
         p.advance()?
         last = p.block(mut st)?
     }
     if handler == 0 && last == 0 { p.wrong("po `try` powinno być `catch` albo `finally`")? }
-    p.ast.add(Node { k: Nk.Try, a, b: param, c: handler, d: last, pos })
+    p.add(Node { k: Nk.Try, a, b: param, c: handler, d: last, pos })
 }

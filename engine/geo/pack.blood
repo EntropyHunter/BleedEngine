@@ -1,0 +1,91 @@
+namespace krew.geo
+
+// Lit vertices as the graphics card wants them, their bounds, and a big scene cut into squares of which only the seen
+// ones are drawn.
+
+/// Light as its square root in 10 bits: the most steps are in the half dark.
+@inline
+fn ten_bits(light: f64) -> u32 {
+    if light <= 0.0 { 0 } else if light >= 4.0 { 1023 } else { ((light * 0.25).sqrt() * 1023.0 + 0.5).to_u32() & 1023 }
+}
+
+fn put_f32(mut out: Vec<u8>, at: u64, x: f32) { std.bytes.store_u32_le_slice(mut out, at, std.f32.to_bits(x)) }
+
+/// 32 bytes per vertex instead of 48. `blink` may be empty and `shade` missing (then every vertex is at full).
+pub fn pack_vertices(data: [f32], blink: [u8], shade: [u8]) -> Vec<u8> {
+    let count = data.len() / LIT
+    let out: Vec<u8> = Vec.filled(count * 32, 0u8)
+    for i in 0..count {
+        let a = i * LIT
+        let at = i * 32
+        for k in 0..5 { put_f32(mut out, at + k * 4, data[a + k]) }
+        std.bytes.store_u16_le_slice(mut out, at + 20, (data[a + 5].to_f64().to_i64().to_u64() & 0xFFFF).to_u16())
+        if blink.len() != 0 {
+            out[at + 22] = blink[i * 2]
+            out[at + 23] = blink[i * 2 + 1]
+        }
+        let brightness: u32 = if shade.len() != 0 { shade[i].to_u32() } else { 15 }
+        let constant = ten_bits(data[a + 6].to_f64()) | (ten_bits(data[a + 7].to_f64()) << 10) | (ten_bits(data[a + 8].to_f64()) << 20)
+            | ((brightness & 3) << 30)
+        let switched = ten_bits(data[a + 9].to_f64()) | (ten_bits(data[a + 10].to_f64()) << 10) | (ten_bits(data[a + 11].to_f64()) << 20)
+            | ((brightness >> 2) << 30)
+        std.bytes.store_u32_le_slice(mut out, at + 24, constant)
+        std.bytes.store_u32_le_slice(mut out, at + 28, switched)
+    }
+    out
+}
+
+/// Low and high corner of lit vertices.
+pub fn bounds(data: [f32]) -> [f64; 6] {
+    let out: [f64; 6] = [1e9, 1e9, 1e9, -1e9, -1e9, -1e9]
+    let i: u64 = 0
+    while i + 3 <= data.len() {
+        for k in 0..3 {
+            let v = data[i + k].to_f64()
+            if v < out[k] { out[k] = v }
+            if v > out[k + 3] { out[k + 3] = v }
+        }
+        i += LIT
+    }
+    out
+}
+
+/// One square of a big scene.
+pub struct Square { pub data: Vec<f32>, pub blink: Vec<u8>, pub shade: Vec<u8>, pub bounds: [f64; 6] }
+
+fn square_of(a: f32, b: f32, c: f32, side: f64) -> i64 { (((a.to_f64() + b.to_f64() + c.to_f64()) / 3.0 / side).floor()).to_i64() }
+
+/// Cuts lit triangles into squares of ground `side` metres wide, in the order the squares first appear. `blink` and
+/// `shade` are cut with them when they are there.
+pub fn cut_into_squares(data: [f32], blink: [u8], shade: [u8], side: f64) -> Vec<Square> {
+    let place: Map<i64, u32> = Map.new()
+    let which: Vec<u32> = []
+    let sizes: Vec<u32> = []
+    let i: u64 = 0
+    while i + 3 * LIT <= data.len() {
+        let key = square_of(data[i], data[i + 12], data[i + 24], side) * 1_000_003 + square_of(data[i + 2], data[i + 14], data[i + 26], side)
+        let n: u32 = place.get_cloned(key) ?? sizes.len().to_u32()
+        if n.to_u64() == sizes.len() {
+            place.insert(key, n)
+            sizes.push(0)
+        }
+        sizes[n.to_u64()] += 1
+        which.push(n)
+        i += 3 * LIT
+    }
+    let out: Vec<Square> = []
+    for n in sizes {
+        out.push(Square {
+            data: Vec.with_capacity(n.to_u64() * 3 * LIT), blink: Vec.with_capacity(if blink.len() != 0 { n.to_u64() * 6 } else { 0 }),
+            shade: Vec.with_capacity(if shade.len() != 0 { n.to_u64() * 3 } else { 0 }), bounds: [0.0f64; 6],
+        })
+    }
+    for t in 0..which.len() {
+        let n = which[t].to_u64()
+        for k in t * 36..t * 36 + 36 { out[n].data.push(data[k]) }
+        if blink.len() != 0 { for k in t * 6..t * 6 + 6 { out[n].blink.push(blink[k]) } }
+        if shade.len() != 0 { for k in t * 3..t * 3 + 3 { out[n].shade.push(shade[k]) } }
+    }
+    for n in 0..out.len() { out[n].bounds = bounds(out[n].data) }
+    out
+}

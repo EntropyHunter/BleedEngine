@@ -1,0 +1,143 @@
+namespace krew.editor
+
+// An open JSON file with everything that was done to it, so that every change can be taken back.
+
+@derive(Copy, Eq)
+enum Deed { Put, Insert, Take }
+
+/// One change of the tree. `before` is what was there, `after` what is there now.
+struct Change {
+    deed: Deed,
+    path: str,
+    field: u64,
+    before: krew.data.Value,
+    after: krew.data.Value,
+    /// The field was not there before `Put`.
+    fresh: bool
+}
+
+/// Changes that belong together: they are taken back at once.
+struct Move { title: str, changes: Vec<Change> }
+
+pub struct Document {
+    pub value: krew.data.Value,
+    past: Vec<Move>,
+    future: Vec<Move>,
+    /// How long the past was when the file was saved; -1 when that state is lost.
+    saved: i64,
+    open: bool,
+    /// Grows with every change.
+    pub version: u64
+}
+
+pub fn Document.new(move value: krew.data.Value) -> Document {
+    Document { value: move value, past: [], future: [], saved: 0, open: false, version: 1 }
+}
+
+pub fn Document.is_changed(d: Document) -> bool { d.saved != d.past.len().to_i64() }
+
+pub fn Document.mark_saved(mut d: Document) {
+    d.saved = d.past.len().to_i64()
+    d.open = false
+}
+
+/// Titles of what can be taken back and done again; empty when there is nothing.
+pub fn Document.undo_title(d: Document) -> str { if d.past.len() > 0 { d.past[d.past.len() - 1].title.clone() } else { "" } }
+
+pub fn Document.redo_title(d: Document) -> str { if d.future.len() > 0 { d.future[d.future.len() - 1].title.clone() } else { "" } }
+
+/// Starts a move; the changes that follow are taken back together. With `go_on` they join the last move of the same
+/// title, for example while a slider is being dragged.
+pub fn Document.start(mut d: Document, title: str, go_on: bool) {
+    let last = d.past.len()
+    if go_on && d.open && last > 0 && d.past[last - 1].title == title { return }
+    if d.saved > last.to_i64() { d.saved = -1 }
+    d.future.clear()
+    d.past.push(Move { title: title.clone(), changes: [] })
+    d.open = true
+}
+
+/// The next move will not join the last one.
+pub fn Document.finish(mut d: Document) {
+    let last = d.past.len()
+    if d.open && last > 0 && d.past[last - 1].changes.len() == 0 { let _ = d.past.try_pop() }
+    d.open = false
+}
+
+fn Document.remember(mut d: Document, move c: Change) {
+    d.version += 1
+    let last = d.past.len() - 1
+    let n = d.past[last].changes.len()
+    // The same place changed again: only the first "before" matters.
+    if n > 0 && c.deed == Deed.Put && d.past[last].changes[n - 1].deed == Deed.Put && d.past[last].changes[n - 1].path == c.path {
+        d.past[last].changes[n - 1].after = c.after.clone()
+        return
+    }
+    d.past[last].changes.push(move c)
+}
+
+/// Sets what lies under the path. `false`: there is no such place.
+pub fn Document.put(mut d: Document, path: str, move x: krew.data.Value) -> bool {
+    let old = d.value.find(path)
+    let fresh = old is .None
+    let before = old.unwrap_or(krew.data.nothing())
+    if !fresh && before == x { return true }
+    if !d.value.put(path, x.clone()) { return false }
+    d.remember(Change { deed: Deed.Put, path: path.clone(), field: 0, before: move before, after: move x, fresh })
+    true
+}
+
+/// Inserts into a list before the element named by the path, or adds a field to a record.
+pub fn Document.insert(mut d: Document, path: str, move x: krew.data.Value) -> bool {
+    if !d.value.insert(path, x.clone(), .None) { return false }
+    let field = d.field_number(path)
+    d.remember(Change { deed: Deed.Insert, path: path.clone(), field, before: krew.data.nothing(), after: move x, fresh: true })
+    true
+}
+
+pub fn Document.take(mut d: Document, path: str) -> Option<krew.data.Value> {
+    let field = d.field_number(path)
+    let .Some(old) = d.value.take(path) else { return .None }
+    d.remember(Change { deed: Deed.Take, path: path.clone(), field, before: old.clone(), after: krew.data.nothing(), fresh: false })
+    .Some(old)
+}
+
+fn Document.field_number(d: Document, path: str) -> u64 {
+    let .Some(parent) = d.value.find(krew.data.parent_path(path)) else { return 0 }
+    parent.where_is(krew.data.last_step(path)).unwrap_or(0)
+}
+
+/// Takes back the last move. `false`: there was none.
+pub fn Document.undo(mut d: Document) -> bool {
+    d.finish()
+    let .Some(m) = d.past.try_pop() else { return false }
+    let i = m.changes.len()
+    while i > 0 {
+        i -= 1
+        let path = m.changes[i].path.clone()
+        match m.changes[i].deed {
+            .Put => if m.changes[i].fresh { let _ = d.value.take(path) } else { let _ = d.value.put(path, m.changes[i].before.clone()) }
+            .Insert => { let _ = d.value.take(path) }
+            .Take => { let _ = d.value.insert(path, m.changes[i].before.clone(), .Some(m.changes[i].field)) }
+        }
+    }
+    d.future.push(m)
+    d.version += 1
+    true
+}
+
+/// Does again what was taken back.
+pub fn Document.redo(mut d: Document) -> bool {
+    let .Some(m) = d.future.try_pop() else { return false }
+    for i in 0..m.changes.len() {
+        let path = m.changes[i].path.clone()
+        match m.changes[i].deed {
+            .Put => { let _ = d.value.put(path, m.changes[i].after.clone()) }
+            .Insert => { let _ = d.value.insert(path, m.changes[i].after.clone(), .Some(m.changes[i].field)) }
+            .Take => { let _ = d.value.take(path) }
+        }
+    }
+    d.past.push(m)
+    d.version += 1
+    true
+}

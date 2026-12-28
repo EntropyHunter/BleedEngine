@@ -1,0 +1,193 @@
+namespace krew.pack
+
+// Writing containers, and splitting a long list of files into several of them.
+
+/// A file that is to be packed.
+pub struct File {
+    name: str
+    bytes: Vec<u8>
+    extra: str = ""
+}
+
+/// Writes a text as a JSON string.
+pub fn push_quoted(mut out: std.bytes.Bytes, text: str) {
+    let hex = std.bytes.of_str("0123456789abcdef")
+    out.push_byte('"')
+    for c in std.bytes.of_str(text) {
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c < 32 {
+            out.push_str("\\u00")
+            out.push_byte(hex[(c >> 4).to_u64()])
+            out.push_byte(hex[(c & 15).to_u64()])
+        } else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}
+
+/// Writes one entry of an index; `place` is the member that says where the file is, e.g. `"at":32`.
+pub fn push_entry(mut out: std.bytes.Bytes, item: Item, key: str, place: u64) {
+    out.push_str("{\"name\":")
+    push_quoted(mut out, item.name)
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    out.push_u64(place)
+    out.push_str(",\"size\":")
+    out.push_u64(item.size)
+    if item.extra.len() != 0 {
+        out.push_str(",")
+        out.push_str(item.extra)
+    }
+    out.push_str("}")
+}
+
+/// The position of every file, counted from the start of the data.
+pub fn places(items: Vec<Item>) -> Vec<u64> {
+    let at: u64 = 0
+    let out: Vec<u64> = []
+    for item in items {
+        out.push(at)
+        at += aligned(item.size)
+    }
+    out
+}
+
+fn index_of(items: Vec<Item>) -> std.bytes.Bytes {
+    let at = places(items)
+    let index = std.bytes.Bytes.new()
+    index.push_byte('[')
+    for i in 0..items.len() {
+        if i != 0 { index.push_byte(',') }
+        push_entry(mut index, items[i], "at", at[i])
+    }
+    index.push_byte(']')
+    index
+}
+
+/// Everything of a container that stands before the data: magic, index and padding. The files follow in the order of
+/// the list, each padded to a multiple of 16 bytes (the last one is not).
+pub fn header(items: Vec<Item>) -> std.bytes.Bytes fails { PackError } {
+    let seen: Map<str, u64> = Map.new()
+    for item in items {
+        check_name(item.name)?
+        if seen.contains(item.name) { fail refuse("Nazwa „${item.name}” jest w kontenerze dwa razy") }
+        seen.insert(item.name.clone(), 0)
+    }
+    let index = index_of(items)
+    let out = std.bytes.Bytes.with_capacity(aligned(HEAD + index.len()))
+    out.push_str("KREWPAK1")
+    out.push_u32_le(index.len().to_u32())
+    out.push_bytes(index.view_of())
+    while out.len() % ALIGN != 0 { out.push_byte(0) }
+    let total = out.len() + data_length(items)
+    if total > LIMIT { fail refuse("Kontener miałby $total bajtów, a może mieć najwyżej $LIMIT") }
+    out
+}
+
+/// Bytes from the start of the data to the end of the last file.
+pub fn data_length(items: Vec<Item>) -> u64 {
+    let n = items.len()
+    if n == 0 { return 0 }
+    let at = places(items)
+    at[n - 1] + items[n - 1].size
+}
+
+/// Writes a whole container.
+pub fn write(files: Vec<File>) -> Vec<u8> fails { PackError } {
+    let items: Vec<Item> = []
+    for f in files { items.push(Item { name: f.name.clone(), size: f.bytes.len(), extra: f.extra.clone() }) }
+    let out = header(items)?
+    for f in files {
+        while out.len() % ALIGN != 0 { out.push_byte(0) }
+        out.push_bytes(f.bytes)
+    }
+    out.into_vec()
+}
+
+/// What an entry adds to the size of a container at most: its line of the index and its data.
+pub fn cost(item: Item) -> u64 {
+    let line = std.bytes.Bytes.new()
+    // The largest position has 8 digits.
+    push_entry(mut line, item, "at", LIMIT)
+    line.len() + 1 + aligned(item.size)
+}
+
+/// Bytes of a container besides what `cost` counts: head, brackets and padding before the data.
+const FRAME: u64 = 32
+
+/// Files of one folder, in the order of the list.
+struct Folder {
+    name: str
+    files: Vec<u64>
+    cost: u64
+}
+
+fn by_folder(items: Vec<Item>) -> Vec<Folder> {
+    let folders: Vec<Folder> = []
+    let number: Map<str, u64> = Map.new()
+    for i in 0..items.len() {
+        let name = folder_of(items[i].name)
+        let k = match number.get_view(name) {
+            .Some(k) => k,
+            .None => folders.len(),
+        }
+        if k == folders.len() {
+            number.insert(name.clone(), k)
+            folders.push(Folder { name: move name, files: [], cost: 0 })
+        }
+        folders[k].files.push(i)
+        folders[k].cost += cost(items[i])
+    }
+    folders
+}
+
+/// A container that is being filled.
+struct Bin {
+    files: Vec<u64>
+    used: u64
+}
+
+/// The first container with room for `need` bytes, or a new one.
+fn bin_with_room(mut bins: Vec<Bin>, need: u64) -> u64 {
+    for k in 0..bins.len() { if bins[k].used + need <= LIMIT { return k } }
+    bins.push(Bin { files: [], used: FRAME })
+    bins.len() - 1
+}
+
+/// Splits files into as few containers as it easily can. A folder stays in one container when it fits in one at all.
+/// The answer lists, for every container, the numbers of its files.
+pub fn split(items: Vec<Item>) -> Vec<Vec<u64>> fails { PackError } {
+    let bins: Vec<Bin> = []
+    for folder in by_folder(items) {
+        if folder.cost + FRAME <= LIMIT {
+            let k = bin_with_room(mut bins, folder.cost)
+            for i in folder.files { bins[k].files.push(i) }
+            bins[k].used += folder.cost
+            continue
+        }
+        for i in folder.files {
+            let need = cost(items[i])
+            if need + FRAME > LIMIT { fail refuse("Plik „${items[i].name}” nie zmieści się w żadnym kontenerze") }
+            let k = bin_with_room(mut bins, need)
+            bins[k].files.push(i)
+            bins[k].used += need
+        }
+    }
+    let out: Vec<Vec<u64>> = []
+    for b in move bins { out.push(b.files.clone()) }
+    out
+}
+
+/// A list of files as JSON; `key` names the member that holds `from`.
+pub fn listing(items: Vec<Item>, key: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i != 0 { out.push_byte(',') }
+        push_entry(mut out, items[i], key, items[i].from)
+    }
+    out.push_byte(']')
+    out
+}

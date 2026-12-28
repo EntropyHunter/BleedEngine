@@ -1,0 +1,297 @@
+namespace krew.geo
+
+// The scene in little cubes: they give the shadows of furniture, trees and cars and the dark corners. A cube holds how
+// dense it is, 0 empty to 255 full. After the bake only the blocks of 8×8×8 cubes that hold something are kept.
+
+/// Cubes along one side of a block.
+const BLOCK: u64 = 8
+/// Bytes of one block.
+pub const BLOCK_BYTES: u64 = 512
+/// Numbers of the outdoor limits used when a scene gives none.
+pub const OUTDOOR_LIMITS: [f64; 6] = [-108.0, -0.2, -3.0, 108.0, 8.5, 143.0]
+
+/// Where the cubes lie and how many there are.
+@derive(Copy)
+pub struct Grid {
+    /// Side of a cube in metres.
+    pub side: f64
+    /// Low corner and high corner of what is filled.
+    pub box: [f64; 6]
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub blocks_x: u64
+    pub blocks_y: u64
+    pub blocks_z: u64
+}
+
+fn count_along(length: f64, side: f64) -> u64 { ((length / side).ceil() + 2.0).to_u64() }
+
+/// A grid round all the vertices, cut to the limits if there are any.
+pub fn Grid.around(vertices: [f64], side: f64, limits: Option<[f64; 6]>) -> Grid {
+    let box: [f64; 6] = [1e9, 1e9, 1e9, -1e9, -1e9, -1e9]
+    for i in 0..vertices.len() / VERTEX {
+        for j in 0..3 {
+            let v = vertices[i * VERTEX + j]
+            if v < box[j] { box[j] = v }
+            if v > box[j + 3] { box[j + 3] = v }
+        }
+    }
+    if limits is .Some(l) {
+        for j in 0..3 {
+            box[j] = higher(box[j], l[j])
+            box[j + 3] = lower(box[j + 3], l[j + 3])
+        }
+    }
+    let nx = count_along(box[3] - box[0], side)
+    let ny = count_along(box[4] - box[1], side)
+    let nz = count_along(box[5] - box[2], side)
+    Grid { side, box, nx, ny, nz, blocks_x: (nx + BLOCK - 1) / BLOCK, blocks_y: (ny + BLOCK - 1) / BLOCK, blocks_z: (nz + BLOCK - 1) / BLOCK }
+}
+
+pub fn Grid.cells(g: Grid) -> u64 { g.nx * g.ny * g.nz }
+pub fn Grid.blocks(g: Grid) -> u64 { g.blocks_x * g.blocks_y * g.blocks_z }
+
+/// A triangle that glows, or lies on the ground outdoors, throws no shadow.
+pub fn casts_shadow(vertices: [f64], a: u64, outdoors: bool) -> bool {
+    !(vertices[a + 12] > 0.05 || (outdoors && vertices[a + 10] > 0.9 && vertices[a + 1] < 0.16 && vertices[a + VERTEX + 1] < 0.16))
+}
+
+fn steps_along(length: f64, step: f64) -> f64 {
+    let n = (length / step).ceil()
+    lower(60.0, if n == 0.0 || n != n { 1.0 } else { n })
+}
+
+/// Marks the cubes every triangle goes through. `density_of[layer]` says how full a texture is (0–255).
+pub fn fill(g: Grid, mut cells: [u8], vertices: [f64], outdoors: bool, density_of: [u8]) {
+    let count = vertices.len() / VERTEX
+    let step = g.side * 0.72
+    let i: u64 = 0
+    while i + 2 < count {
+        let a = i * VERTEX
+        i += 3
+        if !casts_shadow(vertices, a, outdoors) { continue }
+        let layer = vertices[a + 5].to_u64()
+        let density: u8 = if layer < density_of.len() { density_of[layer] } else { 255 }
+        if density < 20 { continue }
+        fill_triangle(g, mut cells, vertices, a, density, step)
+    }
+}
+
+fn fill_triangle(g: Grid, mut cells: [u8], vertices: [f64], a: u64, density: u8, step: f64) {
+    let b = a + VERTEX
+    let c = b + VERTEX
+    let ax = vertices[a]
+    let ay = vertices[a + 1]
+    let az = vertices[a + 2]
+    let ab = [vertices[b] - ax, vertices[b + 1] - ay, vertices[b + 2] - az]
+    let ac = [vertices[c] - ax, vertices[c + 1] - ay, vertices[c + 2] - az]
+    let along_ab = steps_along(length3(ab[0], ab[1], ab[2]), step)
+    let along_ac = steps_along(length3(ac[0], ac[1], ac[2]), step)
+    let nx = g.nx.to_f64()
+    let ny = g.ny.to_f64()
+    let nz = g.nz.to_f64()
+    let s: f64 = 0.0
+    while s <= along_ab {
+        let t: f64 = 0.0
+        let most = along_ac * (1.0 - s / along_ab) + 0.001
+        let part_ab = s / along_ab
+        while t <= most {
+            let part_ac = t / along_ac
+            t += 1.0
+            let x = ((ax + ab[0] * part_ab + ac[0] * part_ac - g.box[0]) / g.side).floor()
+            let y = ((ay + ab[1] * part_ab + ac[1] * part_ac - g.box[1]) / g.side).floor()
+            let z = ((az + ab[2] * part_ab + ac[2] * part_ac - g.box[2]) / g.side).floor()
+            if x < 0.0 || y < 0.0 || z < 0.0 || x >= nx || y >= ny || z >= nz { continue }
+            let j = x.to_u64() + g.nx * (y.to_u64() + g.ny * z.to_u64())
+            if cells[j] < density { cells[j] = density }
+        }
+        s += 1.0
+    }
+}
+
+/// Marks in `near` the blocks round which there is anything that could hide the sky.
+pub fn mark_near(g: Grid, cells: [u8], mut near: [u8]) {
+    let taken: Vec<u8> = Vec.filled(g.blocks(), 0u8)
+    let j: u64 = 0
+    for z in 0..g.nz {
+        for y in 0..g.ny {
+            let row = g.blocks_x * ((y >> 3) + g.blocks_y * (z >> 3))
+            for x in 0..g.nx {
+                if cells[j] != 0 { taken[(x >> 3) + row] = 1 }
+                j += 1
+            }
+        }
+    }
+    for z in 0..g.blocks_z {
+        for y in 0..g.blocks_y {
+            for x in 0..g.blocks_x {
+                if taken[x + g.blocks_x * (y + g.blocks_y * z)] != 0 { mark_round(g, mut near, x, y, z) }
+            }
+        }
+    }
+}
+
+fn mark_round(g: Grid, mut near: [u8], x: u64, y: u64, z: u64) {
+    for nz in (if z == 0 { 0 } else { z - 1 })..(if z + 2 < g.blocks_z { z + 2 } else { g.blocks_z }) {
+        for ny in (if y == 0 { 0 } else { y - 1 })..(if y + 2 < g.blocks_y { y + 2 } else { g.blocks_y }) {
+            for nx in (if x == 0 { 0 } else { x - 1 })..(if x + 2 < g.blocks_x { x + 2 } else { g.blocks_x }) {
+                near[nx + g.blocks_x * (ny + g.blocks_y * nz)] = 1
+            }
+        }
+    }
+}
+
+/// Keeps only the blocks that hold something: for every block its place in `full`, or -1.
+pub fn squeeze(g: Grid, cells: [u8]) -> (Vec<i32>, Vec<u8>) {
+    let numbers: Vec<i32> = Vec.filled(g.blocks(), -1i32)
+    let count: i32 = 0
+    let j: u64 = 0
+    for z in 0..g.nz {
+        for y in 0..g.ny {
+            let row = g.blocks_x * ((y >> 3) + g.blocks_y * (z >> 3))
+            for x in 0..g.nx {
+                if cells[j] != 0 && numbers[row + (x >> 3)] < 0 {
+                    numbers[row + (x >> 3)] = count
+                    count += 1
+                }
+                j += 1
+            }
+        }
+    }
+    let full: Vec<u8> = Vec.filled(count.to_u64() * BLOCK_BYTES, 0u8)
+    j = 0
+    for z in 0..g.nz {
+        for y in 0..g.ny {
+            let row = g.blocks_x * ((y >> 3) + g.blocks_y * (z >> 3))
+            let inside = ((z & 7) << 6) + ((y & 7) << 3)
+            for x in 0..g.nx {
+                if cells[j] != 0 { full[numbers[row + (x >> 3)].to_u64() * BLOCK_BYTES + inside + (x & 7)] = cells[j] }
+                j += 1
+            }
+        }
+    }
+    (numbers, full)
+}
+
+/// The number of block `k` in little-endian bytes of signed numbers.
+@inline
+fn block_number(numbers: [u8], k: u64) -> i32 { std.bytes.load_u32_le(numbers, k * 4).to_i32() }
+
+/// Puts the full array of cubes back.
+pub fn unsqueeze(g: Grid, numbers: [u8], full: [u8]) -> Vec<u8> {
+    let cells: Vec<u8> = Vec.filled(g.cells(), 0u8)
+    let j: u64 = 0
+    for z in 0..g.nz {
+        for y in 0..g.ny {
+            let row = g.blocks_x * ((y >> 3) + g.blocks_y * (z >> 3))
+            let inside = ((z & 7) << 6) + ((y & 7) << 3)
+            for x in 0..g.nx {
+                let n = block_number(numbers, row + (x >> 3))
+                if n >= 0 { cells[j] = full[n.to_u64() * BLOCK_BYTES + inside + (x & 7)] }
+                j += 1
+            }
+        }
+    }
+    cells
+}
+
+/// How dense the cube at a point is, 0–1. `cells` is the full array when `numbers` is empty, else the kept blocks.
+@inline
+pub fn density(g: Grid, cells: [u8], numbers: [u8], x: f64, y: f64, z: f64) -> f64 {
+    let i = ((x - g.box[0]) / g.side).floor()
+    let j = ((y - g.box[1]) / g.side).floor()
+    let k = ((z - g.box[2]) / g.side).floor()
+    if i < 0.0 || j < 0.0 || k < 0.0 || i >= g.nx.to_f64() || j >= g.ny.to_f64() || k >= g.nz.to_f64() { return 0.0 }
+    let a = i.to_u64()
+    let b = j.to_u64()
+    let c = k.to_u64()
+    if numbers.len() == 0 { return cells[a + g.nx * (b + g.ny * c)].to_f64() / 255.0 }
+    let n = block_number(numbers, (a >> 3) + g.blocks_x * ((b >> 3) + g.blocks_y * (c >> 3)))
+    if n < 0 { 0.0 } else { cells[n.to_u64() * BLOCK_BYTES + ((c & 7) << 6) + ((b & 7) << 3) + (a & 7)].to_f64() / 255.0 }
+}
+
+/// How much light gets from one point to another (0–1); the two skips are metres at the ends that are not counted.
+pub fn light_path(g: Grid, cells: [u8], numbers: [u8], from: [f64; 3], to: [f64; 3], skip_start: f64, skip_end: f64) -> f64 {
+    let dx = to[0] - from[0]
+    let dy = to[1] - from[1]
+    let dz = to[2] - from[2]
+    let length = length3(dx, dy, dz)
+    let step = g.side * 0.8
+    let through: f64 = 1.0
+    let gone = skip_start
+    while gone < length - skip_end {
+        let t = gone / length
+        let d = density(g, cells, numbers, from[0] + dx * t, from[1] + dy * t, from[2] + dz * t)
+        if d != 0.0 {
+            through *= 1.0 - d * 0.62 * lower(1.0, (gone - skip_start) / 0.3 + 0.15)
+            if through < 0.06 { return 0.0 }
+        }
+        gone += step
+    }
+    through
+}
+
+/// Twenty six directions spread evenly over a ball, to look for hidden sky.
+pub struct Directions { pub x: [f64; 26], pub y: [f64; 26], pub z: [f64; 26] }
+
+pub fn Directions.new() -> Directions {
+    let d = Directions { x: [0.0f64; 26], y: [0.0f64; 26], z: [0.0f64; 26] }
+    for i in 0..26 {
+        let y = 1.0 - (i.to_f64() + 0.5) / 13.0
+        let radius = (1.0 - y * y).sqrt()
+        let angle = i.to_f64() * 2.39996
+        d.x[i] = std.f64.cos(angle) * radius
+        d.y[i] = y
+        d.z[i] = std.f64.sin(angle) * radius
+    }
+    d
+}
+
+/// Whether there is nothing round the point, so the hidden sky need not be counted.
+pub fn nothing_near(g: Grid, near: [u8], x: f64, y: f64, z: f64) -> bool {
+    let block = g.side * 8.0
+    let i = ((x - g.box[0]) / block).floor()
+    let j = ((y - g.box[1]) / block).floor()
+    let k = ((z - g.box[2]) / block).floor()
+    if i < -1.0 || j < -1.0 || k < -1.0 || i > g.blocks_x.to_f64() || j > g.blocks_y.to_f64() || k > g.blocks_z.to_f64() { return true }
+    let a = clamp(i, 0.0, g.blocks_x.to_f64() - 1.0).to_u64()
+    let b = clamp(j, 0.0, g.blocks_y.to_f64() - 1.0).to_u64()
+    let c = clamp(k, 0.0, g.blocks_z.to_f64() - 1.0).to_u64()
+    near[a + g.blocks_x * (b + g.blocks_y * c)] == 0
+}
+
+/// How much a point with normal `n` sees of the sky: 1 open, 0 a dark corner. `cells` is the full array.
+pub fn openness(g: Grid, cells: [u8], near: [u8], dirs: Directions, p: [f64; 3], n: [f64; 3], reach: f64) -> f64 {
+    if reach < g.side * 7.4 && nothing_near(g, near, p[0], p[1], p[2]) { return 1.0 }
+    let per_cube = 1.0 / g.side
+    let start_x = (p[0] + n[0] * 0.1 - g.box[0]) * per_cube
+    let start_y = (p[1] + n[1] * 0.1 - g.box[1]) * per_cube
+    let start_z = (p[2] + n[2] * 0.1 - g.box[2]) * per_cube
+    let reach_cubes = reach * per_cube
+    let far = [reach_cubes * 0.22, reach_cubes * 0.5, reach_cubes * 1.0]
+    let strength: [f64; 3] = [1.0, 0.75, 0.45]
+    let nx = g.nx.to_f64()
+    let ny = g.ny.to_f64()
+    let nz = g.nz.to_f64()
+    let hidden: f64 = 0.0
+    let all: f64 = 0.0
+    for d in 0..26 {
+        let i = dirs.x[d]
+        let j = dirs.y[d]
+        let k = dirs.z[d]
+        let towards = i * n[0] + j * n[1] + k * n[2]
+        if towards < 0.12 { continue }
+        let weight = towards + 0.25
+        all += weight * 2.2
+        for s in 0..3 {
+            let x = (start_x + i * far[s]).floor()
+            let y = (start_y + j * far[s]).floor()
+            let z = (start_z + k * far[s]).floor()
+            if x < 0.0 || y < 0.0 || z < 0.0 || x >= nx || y >= ny || z >= nz { continue }
+            let found = cells[x.to_u64() + g.nx * (y.to_u64() + g.ny * z.to_u64())]
+            if found != 0 { hidden += weight * strength[s] * found.to_f64() }
+        }
+    }
+    if all != 0.0 { 1.0 - hidden / (255.0 * all) } else { 1.0 }
+}
