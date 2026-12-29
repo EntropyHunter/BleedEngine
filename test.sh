@@ -19,7 +19,7 @@ for part in "${@:-space data gl draw geo people world shade sound pack editor pi
     fi
   done
 done
-echo 'Package { name: "krew", ffi: Ffi { symbols: ["gl_*"] } }' > "$out/package.blood"
+echo 'Package { name: "bleed", ffi: Ffi { symbols: ["gl_*"] } }' > "$out/package.blood"
 cd "$out" && blood test .
-# What scripts rely on, checked in the built engine (web/krew.wasm: build.sh makes it from these sources).
+# What scripts rely on, checked in the built engine (web/bleed.wasm: build.sh makes it from these sources).
 [ $# -gt 0 ] || node "$here/tools/test-language.js"

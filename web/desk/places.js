@@ -1,5 +1,8 @@
 /* Puts the things that are not drawn by the window into the places it left for them. */
 
+/** Surfaces numbered from here are the 3D views that are not live. */
+const VIEWS = 9000000;
+
 export class Places {
   constructor(files, view3d, game, thumbs, long) {
     /** The field for long texts. */
@@ -16,6 +19,8 @@ export class Places {
     /** Sharpness of the 3D picture: 1, or less for big points as in the game. */
     this.sharp = 1;
     this.size = '';
+    /** The pictures of the 3D views that are not live, by their slot. */
+    this.views = new Map();
   }
 
   /** Shows the points of the painted picture: enlarged with what is chosen, and laid three by three. */
@@ -50,7 +55,10 @@ export class Places {
     const painting = new Set();
     for (const s of surfaces) {
       if (!s.visible) continue;
-      if (s.slotId === 1) {
+      if (s.slotId >= VIEWS) {
+        this.otherView(s);
+        seen.add(s.slotId);
+      } else if (s.slotId === 1) {
         view = true;
         this.box(this.view3d, s);
         const scale = devicePixelRatio * this.sharp;
@@ -84,11 +92,57 @@ export class Places {
     this.game.style.display = game ? 'block' : 'none';
     this.long.style.display = long ? 'block' : 'none';
     for (const canvas of [this.big, this.tiled]) canvas.style.display = painting.has(canvas) ? 'block' : 'none';
+    for (const [id, canvas] of this.views) {
+      if (seen.has(id)) continue;
+      canvas.remove();
+      this.views.delete(id);
+    }
     for (const [id, canvas] of this.pictures) {
       if (seen.has(id)) continue;
       canvas.remove();
       this.pictures.delete(id);
     }
+  }
+
+  /** A canvas under the window, beside the live picture, for a view that only keeps what it was last shown. */
+  otherView(s) {
+    let canvas = this.views.get(s.slotId);
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      canvas.style.cssText = 'position:absolute;pointer-events:none';
+      this.view3d.after(canvas);
+      this.views.set(s.slotId, canvas);
+      canvas.fresh = true;
+    }
+    this.box(canvas, s);
+    const scale = devicePixelRatio * this.sharp;
+    const width = Math.max(1, Math.round(s.rect[2] * scale));
+    const height = Math.max(1, Math.round(s.rect[3] * scale));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+      canvas.fresh = true;
+    }
+  }
+
+  /** Draws again those other views whose picture is out of date, in the live canvas, and copies them out. */
+  drawViews(editor) {
+    const live = [this.view3d.width, this.view3d.height];
+    let drawn = false;
+    for (const [slot, canvas] of this.views) {
+      const node = slot - VIEWS;
+      if (!editor.wasm.desk_stale(editor.handle, node, canvas.width, canvas.height, canvas.fresh ? 1 : 0)) continue;
+      canvas.fresh = false;
+      drawn = true;
+      [this.view3d.width, this.view3d.height] = [canvas.width, canvas.height];
+      editor.wasm.desk_view(editor.handle, canvas.width, canvas.height);
+      editor.wasm.desk_other(editor.handle, node);
+      canvas.getContext('2d').drawImage(this.view3d, 0, 0);
+    }
+    if (!drawn) return false;
+    [this.view3d.width, this.view3d.height] = live;
+    editor.wasm.desk_view(editor.handle, ...live);
+    return true;
   }
 
   box(node, s) {

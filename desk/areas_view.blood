@@ -1,0 +1,221 @@
+namespace desk
+
+// Drawing the tree of areas: borders that can be dragged, headers with their corners, and what each kind shows.
+
+/// The row of workspaces.
+pub fn space_tabs(s: App, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(BACK)), clip_children: true })
+    v.row("spaces", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: SPACES_HIGH }, gap: 2.0, align: ui.Align.Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        for i in 0..s.spaces.len() { space_tab(s, mut v, i) }
+        v.button_box("add", "+", ui.Sizing.Fixed { pt: 24.0 }, ui.Sizing.Fixed { pt: 22.0 }, tab_style(mut v, false), Msg.SpaceOp(0u32))
+        v.button_box("more", "▾", ui.Sizing.Fixed { pt: 24.0 }, ui.Sizing.Fixed { pt: 22.0 }, tab_style(mut v, false), Msg.Pick("", 6.0, s.bar_high(), Menu.Spaces))
+    }
+}
+
+fn tab_style(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: 5.0, font: face(12.5, on), text_align: .Some(.Center), color: .Some(rgb(if on { 0xFFFFFF } else { DIM })),
+        bg: .Some(rgb(if on { 0x3D4148 } else { BACK })), hover_bg: .Some(rgb(if on { 0x3D4148 } else { HOVER }))
+    })
+}
+
+fn space_tab(s: App, mut v: ui.View<Msg>, i: u64) {
+    let name = s.spaces[i].name.clone()
+    let style = tab_style(mut v, i == s.space)
+    v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+        v.button_box("space", name, ui.Sizing.Fixed { pt: wide(name) + 22.0 }, ui.Sizing.Fixed { pt: 22.0 }, style, Msg.Space(i))
+    }
+}
+
+/// A piece of the tree of areas in a box of this size.
+pub fn area_tree(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
+    let .Some(p) = place_in(s, node) else { return }
+    if !s.spaces[s.space].nodes[node].split || s.full is .Some(_) { area(s, mut v, p.node, width, height); return }
+    let across = s.spaces[s.space].nodes[node].across
+    let box = ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }
+    if across { v.row_ix(node, box) { mut v => halves(s, mut v, node, width, height) } }
+    else { v.col_ix(node, box) { mut v => halves(s, mut v, node, width, height) } }
+}
+
+fn place_in(s: App, node: u64) -> Option<Place> {
+    for p in s.places { if p.node == node { return .Some(p) } }
+    .None
+}
+
+fn halves(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
+    let across = s.spaces[s.space].nodes[node].across
+    let a = s.spaces[s.space].nodes[node].first
+    let b = s.spaces[s.space].nodes[node].second
+    let pa = s.place_of(a)
+    let pb = s.place_of(b)
+    area_tree(s, mut v, a, pa.w, pa.h)
+    border_line(s, mut v, node, across, width, height)
+    area_tree(s, mut v, b, pb.w, pb.h)
+}
+
+/// The gap between two halves: dragged to change their sizes, with a menu under the right button.
+fn border_line(s: App, mut v: ui.View<Msg>, node: u64, across: bool, width: f32, height: f32) {
+    let held = s.border_held is .Some(n) && n == node
+    let style = v.style(ui.Style { bg: .Some(rgb(if held { 0x4772B3 } else { GAPS })), hover_bg: .Some(rgb(0x4772B3)) })
+    let w = if across { GAP } else { width }
+    let h = if across { height } else { GAP }
+    v.stack_ix(1000000u64 + node, ui.Box { style, w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h } }) { mut v => () }
+    // The menu of a border is about the area before it, when that is an area.
+    let before = s.spaces[s.space].nodes[node].first
+    let after = s.spaces[s.space].nodes[node].second
+    let about = if !s.spaces[s.space].nodes[before].split { before } else { after }
+    v.on_input({ move ev =>
+        let x = ev.rect.x + ev.x
+        let y = ev.rect.y + ev.y
+        match ev.kind {
+            .Down { button, clicks } => if button == .Right { .Send(Msg.AreaMenu(about, 1u32, x, y)) } else { .Send(Msg.Border(node, 0u32, x, y)) }
+            .Move => if held { .Send(Msg.Border(node, 1u32, x, y)) } else { .Pass }
+            .Up { button } => .Send(Msg.Border(node, 2u32, x, y))
+            .Cancel => .Send(Msg.Border(node, 2u32, x, y))
+            _ => .Pass
+        }
+    })
+}
+
+fn area(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
+    // A view has no ground of its own: the picture lies under the window and shows through.
+    let style = if s.kind_at(node) == AreaKind.View { v.style(ui.Style { clip_children: true }) } else { v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 6.0, clip_children: true }) }
+    v.col_ix(node, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let kind = s.kind_at(node)
+        let head = s.head_high(node, width)
+        area_header(s, mut v, node, width)
+        if head > HEADER && node == s.main_area && holds_files(kind) { files_row(s, mut v, width) }
+        if kind == AreaKind.View && head >= HEADER * 2.0 && width < 400.0 { view_header(s, mut v, width, node) }
+        area_content(s, mut v, node, width, (height - head).max(0.0))
+    }
+}
+
+/// The kind of the area with the list of kinds, the buttons of the view, and the menu of the area; its ends are the
+/// corners that are dragged to cut and join.
+fn area_header(s: App, mut v: ui.View<Msg>, node: u64, width: f32) {
+    let kind = s.kind_at(node)
+    let on = node == s.active
+    let style = v.style(ui.Style { bg: .Some(rgb(HEAD)), clip_children: true })
+    v.row("head", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: HEADER }, gap: 3.0, align: ui.Align.Center }) { mut v =>
+        grip(s, mut v, "grip-a", node)
+        kind_button(mut v, node, kind, on)
+        v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+        if kind == AreaKind.View && width >= 400.0 { area_view_icons(s, mut v, node) }
+        more_button(mut v, node)
+        grip(s, mut v, "grip-b", node)
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => if button == .Right { .Send(Msg.AreaMenu(node, 2u32, ev.rect.x + ev.x, ev.rect.y + ev.y)) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+fn kind_button(mut v: ui.View<Msg>, node: u64, kind: AreaKind, on: bool) {
+    let name = kind_name(kind)
+    let style = v.style(ui.Style {
+        radius: 4.0, font: face(12.5, false), text_align: .Some(.Center), color: .Some(rgb(if on { 0xFFFFFF } else { INK })),
+        bg: .Some(rgb(0x303236)), hover_bg: .Some(rgb(0x45494F))
+    })
+    let label = "$name ▾"
+    v.button_box("kind", label, ui.Sizing.Fixed { pt: wide(label) + 14.0 }, ui.Sizing.Fixed { pt: 22.0 }, style, Msg.AreaMenu(node, 0u32, 0.0, 0.0))
+}
+
+fn more_button(mut v: ui.View<Msg>, node: u64) {
+    let style = v.style(ui.Style { radius: 4.0, font: face(12.5, false), text_align: .Some(.Center), color: .Some(rgb(DIM)), hover_bg: .Some(rgb(0x45494F)) })
+    v.button_box("more", "≡", ui.Sizing.Fixed { pt: 20.0 }, ui.Sizing.Fixed { pt: 22.0 }, style, Msg.AreaMenu(node, 3u32, 0.0, 0.0))
+}
+
+/// A corner of an area.
+fn grip(s: App, mut v: ui.View<Msg>, key: str, node: u64) {
+    let held = s.corner_held is .Some(n) && n == node
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: 11.0 }, h: ui.Sizing.Fixed { pt: HEADER } }) { mut v =>
+        v.canvas("dots", ui.Size.new(11.0, HEADER)) { mut c, t =>
+            let style = ui.canvas.StrokeStyle { width: 1.5, ink: rgb(0x6A6F77) }
+            c.line(ui.canvas.Pt.new(3.0, 5.0), ui.canvas.Pt.new(8.0, 5.0), style)
+            c.line(ui.canvas.Pt.new(3.0, 9.0), ui.canvas.Pt.new(6.0, 9.0), style)
+        }
+    }
+    v.on_input({ move ev =>
+        let x = ev.rect.x + ev.x
+        let y = ev.rect.y + ev.y
+        match ev.kind {
+            .Down { button, clicks } => if button == .Left { .Send(Msg.Corner(node, 0u32, x, y)) } else { .Pass }
+            .Move => if held { .Send(Msg.Corner(node, 1u32, x, y)) } else { .Pass }
+            .Up { button } => .Send(Msg.Corner(node, 2u32, x, y))
+            .Cancel => .Send(Msg.Corner(node, 2u32, x, y))
+            _ => .Pass
+        }
+    })
+}
+
+fn area_content(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
+    let kind = s.kind_at(node)
+    let main = node == s.main_area
+    if main && holds_files(kind) {
+        if s.disputes.open { disputes_area(s, mut v, width, height); return }
+        if s.paint.open { paint_area(s, mut v, width, height); return }
+    }
+    if list_tab(kind) is .Some(tab) { left_panel(s, mut v, tab, width, height); return }
+    match kind {
+        .View => view_area(s, mut v, node, width, height)
+        .Graph => if s.boards.len() > 0 { graph_area(s, mut v, node, width, height) } else { nothing_here(mut v, width, "Otwórz graf z listy „Grafy”.") }
+        .Properties => properties_area(s, mut v, height)
+        .Map => map_area(s, mut v, width, height)
+        _ => panel_area(s, mut v, kind, width, height)
+    }
+}
+
+fn nothing_here(mut v: ui.View<Msg>, width: f32, words: str) {
+    v.col("nothing", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, pad: ui.Insets.xy(10.0, 10.0) }) { mut v => paragraph(mut v, "words", words, width - 20.0, DIM) }
+}
+
+/// The properties, or what stands in their place while playing and painting.
+fn properties_area(s: App, mut v: ui.View<Msg>, height: f32) {
+    if s.playing { play_panel(s, mut v, s.right_width, height) } else if s.paint.open { paint_panel(s, mut v, height) } else { right_panel(s, mut v, height) }
+}
+
+/// A panel in an area too low for it moves with the wheel.
+fn panel_area(s: App, mut v: ui.View<Msg>, kind: AreaKind, width: f32, height: f32) {
+    let least: f32 = match kind { .Looks => 330.0, .History => 220.0, .Rehearsal => 220.0, _ => 90.0 }
+    if height >= least { panel_of(s, mut v, kind, width, height); return }
+    v.scroll("low", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        v.col("tall", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: least } }) { mut v => panel_of(s, mut v, kind, width, least) }
+    }
+}
+
+fn panel_of(s: App, mut v: ui.View<Msg>, kind: AreaKind, width: f32, height: f32) {
+    match kind {
+        .Timeline => timeline_panel(s, mut v, width, height)
+        .Problems => problem_list(s, mut v, width, height)
+        .Uses => use_list(s, mut v, width, height)
+        .History => history_panel(s, mut v, width, height)
+        .Rehearsal => trial_panel(s, mut v, width, height)
+        .Looks => view_settings(s, mut v, width, height)
+        _ => ()
+    }
+}
+
+/// What dragging a corner would do, painted over the window.
+pub fn corner_layer(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let plan = s.corner_plan()
+    let shade: f32 = 0.6
+    let thin: f32 = 3.0
+    let half: f32 = 1.0
+    let (x, y, w, h, dark) = match plan {
+        .Nothing => return
+        .Cut { across, ratio, new_first } => {
+            let p = s.place_of(s.corner_held ?? 0)
+            if across { (p.x + p.w * ratio - half, p.y, thin, p.h, false) } else { (p.x, p.y + p.h * ratio - half, p.w, thin, false) }
+        }
+        .Swallow { target } => {
+            let p = s.place_of(target)
+            (p.x, p.y, p.w, p.h, true)
+        }
+    }
+    let back = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("corner", ui.Box { style: back, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        box_mark(mut v, x, y, w, h, if dark { ui.Color.from_rgb(0x000000, shade) } else { rgb(0x6FA8FF) }, 2.0)
+    }
+}

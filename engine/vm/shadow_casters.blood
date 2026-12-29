@@ -1,0 +1,604 @@
+namespace bleed.vm
+
+// Who and what casts shadows of lamps. The engine keeps a record of every person and thing near Tomek, and of every pair
+// "this one and that lamp", side by side in memory. Scripts only draw people and tell which shadows are switched on.
+
+/// A mesh drawn as a part of someone, with its place in the world.
+@derive(Copy)
+struct Drawn { gl: u32, from: u32 = 0, count: u32, place: [f64; 16], box: [f64; 6] }
+
+/// What one frame needs to know of a caster.
+@derive(Copy)
+struct Body {
+    at: [f64; 3] = [0.0; 3]
+    radius: f64 = 0.0
+    box: [f64; 6] = [0.0; 6]
+    /// People and animals; Tomek; things that never move.
+    alive: bool = false
+    player: bool = false
+    still: bool = false
+    /// From the eye, and how much of the shadow is left at that distance.
+    distance: f64 = 0.0
+    nearness: f64 = 1.0
+    /// All the light that falls on it.
+    light: f64 = 0.0
+}
+
+/// A lamp that reaches a caster.
+@derive(Copy)
+struct Reach { lamp: u64, seen: bool }
+
+struct Caster {
+    /// The person or the thing of the script; 0 in a free record.
+    owner: u64 = 0
+    body: Body = Body {}
+    meshes: Vec<Drawn> = []
+    /// The frame a person was drawn in.
+    drawn: f64 = -1.0
+    /// A thing: its mesh and place when it was measured, the frame it last moved in and how many times it did.
+    mesh: u64 = UNDEF
+    place: u64 = UNDEF
+    moved: f64 = -1000.0
+    version: u32 = 0
+    flat: bool = false
+    /// Lamps are looked for a few times a second, as it costs.
+    lamps: Vec<Reach> = []
+    lamps_known: bool = false
+    checked_at: [f64; 3] = [0.0; 3]
+    check_time: f64 = 0.0
+    /// Whether Tomek sees it, looked at a few times a second as well.
+    watch_time: f64 = -1.0
+    in_sight: f64 = 1.0
+    fresh: bool = true
+    pairs: Vec<u32> = []
+}
+
+/// A shadow of one caster from one lamp.
+struct Pair {
+    caster: u32 = 0
+    lamp: LampRow = LampRow {}
+    /// A cut scene told where the lamp is and how strong the shadow.
+    staged: bool = false
+    listed: bool = false
+    strength: f64 = 0.0
+    goal: f64 = 0.0
+    /// The pass in which the lamp lit the caster.
+    pass: u64 = 0
+    shown: bool = false
+    importance: f64 = 0.0
+    /// The box that holds the caster and the whole shadow.
+    box: [f64; 6] = [0.0; 6]
+    number: u32 = 0
+    tile: u32 = 0
+    painted: u32 = 0
+    /// How the lamp saw the caster when the tile was painted.
+    lamp_at: [f64; 3] = [0.0; 3]
+    lamp_size: f64 = 0.0
+    view: bleed.shade.LampEye = bleed.shade.LampEye.none()
+    walls: Vec<[f64; 6]> = []
+    used: bool = false
+}
+
+/// Everything the engine remembers of shadows.
+struct Casting {
+    casters: Vec<Caster> = []
+    free_casters: Vec<u32> = []
+    pairs: Vec<Pair> = []
+    free_pairs: Vec<u32> = []
+    /// Meshes of the one that is being drawn now.
+    drawing: Vec<Drawn> = []
+    /// Things drawn in this frame, with their matrices.
+    seen: Vec<(u64, u64)> = []
+    /// Casters near the eye in this frame.
+    near: Vec<u32> = []
+    /// Pairs that have or had a shadow lately, the most important first.
+    listed: Vec<u32> = []
+    pass: u64 = 0
+    frame_time: f64 = 0.016
+    /// How far Tomek holds the torch from his eyes: by a wall he draws his hand in.
+    torch_reach: f64 = 1.0
+    lamp_colour: [f64; 3] = [1.0; 3]
+    around_colour: [f64; 3] = [1.0; 3]
+}
+
+/// The record of a person or a thing, made when there is none.
+fn Vm.caster_of(mut vm: Vm, owner: u64) -> u64 {
+    let o = id_of(owner).to_u64()
+    let at = vm.objs[o].x.to_u64()
+    if at < vm.casting.casters.len() && vm.casting.casters[at].owner == owner { return at }
+    let place = vm.casting.casters.len()
+    if vm.casting.free_casters.try_pop() is .Some(free) {
+        place = free.to_u64()
+        vm.casting.casters[place] = Caster { owner }
+    } else { vm.casting.casters.push(Caster { owner }) }
+    vm.objs[o].x = place.to_u32()
+    place
+}
+
+/// Lets go of the records of people, things and lamps that the scripts have forgotten. Called before the marks are wiped.
+fn Vm.forget_casters(mut vm: Vm) {
+    for i in 0..vm.casting.pairs.len() {
+        if !vm.casting.pairs[i].used { continue }
+        let owner = vm.casting.casters[vm.casting.pairs[i].caster.to_u64()].owner
+        if vm.is_alive(owner) && (vm.casting.pairs[i].staged || vm.is_alive(vm.casting.pairs[i].lamp.lamp)) { continue }
+        vm.drop_pair(i.to_u32())
+    }
+    for i in 0..vm.casting.casters.len() {
+        let owner = vm.casting.casters[i].owner
+        if owner == 0 { continue }
+        if !vm.is_alive(owner) {
+            vm.casting.casters[i] = Caster {}
+            vm.casting.free_casters.push(i.to_u32())
+            continue
+        }
+        let kept: Vec<Reach> = []
+        for r in vm.casting.casters[i].lamps { if vm.is_alive(r.lamp) { kept.push(r) } }
+        vm.casting.casters[i].lamps = move kept
+        if !vm.is_alive(vm.casting.casters[i].mesh) { vm.casting.casters[i].mesh = UNDEF }
+        // Another matrix may get the number of this one.
+        vm.casting.casters[i].place = UNDEF
+    }
+}
+
+fn Vm.is_alive(vm: Vm, v: u64) -> bool { is_obj(v) && vm.objs[id_of(v).to_u64()].mark != 0 }
+
+fn Vm.drop_pair(mut vm: Vm, number: u32) {
+    let i = number.to_u64()
+    vm.draw.shadows.leave_tile(vm.casting.pairs[i].number, vm.casting.pairs[i].tile)
+    let caster = vm.casting.pairs[i].caster.to_u64()
+    vm.casting.casters[caster].pairs = [p for p in vm.casting.casters[caster].pairs if p != number]
+    vm.casting.listed = [p for p in vm.casting.listed if p != number]
+    vm.casting.pairs[i] = Pair {}
+    vm.casting.free_pairs.push(number)
+}
+
+/// The pair of a caster and a lamp, made when there is none. For a cut scene `lamp` is `.None`.
+fn Vm.pair_of(mut vm: Vm, caster: u64, lamp: Option<LampRow>) -> u64 {
+    for p in vm.casting.casters[caster].pairs {
+        let i = p.to_u64()
+        if lamp is .Some(row) {
+            if !vm.casting.pairs[i].staged && vm.casting.pairs[i].lamp.lamp == row.lamp { return i }
+        } else if vm.casting.pairs[i].staged { return i }
+    }
+    vm.draw.pairs += 1
+    let made = Pair { caster: caster.to_u32(), lamp: lamp ?? LampRow {}, staged: lamp is .None, number: vm.draw.pairs, used: true }
+    let place = vm.casting.pairs.len()
+    if vm.casting.free_pairs.try_pop() is .Some(free) {
+        place = free.to_u64()
+        vm.casting.pairs[place] = move made
+    } else { vm.casting.pairs.push(move made) }
+    vm.casting.casters[caster].pairs.push(place.to_u32())
+    place
+}
+
+/// In another scene, or when shadows are switched off, everything starts anew.
+fn Vm.forget_shadows(mut vm: Vm) {
+    for i in 0..vm.casting.pairs.len() { if vm.casting.pairs[i].used { vm.draw.shadows.leave_tile(vm.casting.pairs[i].number, vm.casting.pairs[i].tile) } }
+    vm.casting.pairs = []
+    vm.casting.free_pairs = []
+    vm.casting.listed = []
+    for i in 0..vm.casting.casters.len() {
+        vm.casting.casters[i].pairs = []
+        vm.casting.casters[i].lamps_known = false
+    }
+}
+
+// ---------- what is near ----------
+
+/// Measures a caster from its meshes: the sphere and the box that hold it.
+fn Caster.measure(mut c: Caster) {
+    let box = bleed.shade.empty_box()
+    for part in c.meshes { bleed.shade.include_moved(mut box, part.box, part.place) }
+    c.fit(box)
+}
+
+fn Caster.fit(mut c: Caster, box: [f64; 6]) {
+    c.body.box = box
+    c.body.at = [(box[0] + box[3]) / 2.0, (box[1] + box[4]) / 2.0, (box[2] + box[5]) / 2.0]
+    c.body.radius = bleed.people.length3(box[3] - box[0], box[4] - box[1], box[5] - box[2]) / 2.0
+}
+
+/// A mesh of a script with its place, the way shadows need it.
+fn Vm.drawn_mesh(mut vm: Vm, mesh: u64, place: [f64; 16]) -> Drawn needs { Page } fails { Thrown } {
+    Drawn {
+        gl: vm.whole(mesh, vm.draw.names.mesh)?, count: vm.whole(mesh, vm.draw.names.count)?, place,
+        box: vm.box_of(vm.bf(mesh, vm.bind.bounds)?)?,
+    }
+}
+
+/// What was drawn since the recording began is this person in this frame.
+fn Vm.keep_drawn(mut vm: Vm, person: u64, frame: f64, is_player: bool) {
+    let i = vm.caster_of(person)
+    vm.casting.casters[i].meshes = vm.casting.drawing.clone()
+    vm.casting.drawing.clear()
+    vm.casting.casters[i].drawn = frame
+    vm.casting.casters[i].body.alive = true
+    vm.casting.casters[i].body.player = is_player
+    vm.casting.casters[i].measure()
+    vm.draw.recording = false
+    vm.draw.hidden = false
+}
+
+/// Finds everything of this frame that is near enough to the eye to have a shadow. `tomek` is drawn for his shadow only.
+fn Vm.gather_casters(mut vm: Vm, scene: u64, tomek: u64, frame: f64) needs { Page } fails { Thrown } {
+    let outside = vm.bt(scene, vm.bind.is_outdoors)?
+    let reach: f64 = if outside { 24.0 } else { 12.0 }
+    vm.casting.near.clear()
+    vm.gather_still(vm.bf(scene, vm.cast.small_items)?, reach)?
+    let people = vm.bf(scene, vm.cast.characters)?
+    for i in 0..vm.list_length(people)? {
+        let person = vm.bat(people, i)?
+        let k = vm.objs[id_of(person).to_u64()].x.to_u64()
+        if k >= vm.casting.casters.len() || vm.casting.casters[k].owner != person { continue }
+        if vm.casting.casters[k].drawn != frame || vm.casting.casters[k].meshes.len() == 0 { continue }
+        if vm.bt(person, vm.cast.ghost)? || vm.bt(vm.bf(person, vm.cast.options)?, vm.cast.own_lamp)? { continue }
+        vm.consider(k, reach)
+    }
+    for (prop, matrix) in vm.casting.seen.clone() { vm.gather_thing(scene, prop, matrix, frame, outside, reach)? }
+    vm.casting.seen.clear()
+    if vm.truthy(tomek) { vm.consider(vm.caster_of(tomek), reach) }
+}
+
+/// Things that never move: there are thousands of them, so those farther than 44 m are passed over at once.
+fn Vm.gather_still(mut vm: Vm, things: u64, reach: f64) needs { Page } fails { Thrown } {
+    if !vm.truthy(things) { return }
+    vm.see_still(things)?
+    let eye = vm.draw.renderer.view.eye
+    for i in 0..vm.tables.still.places.len() {
+        let place = vm.tables.still.places[i]
+        if !((place[0] - eye.x).abs() < 44.0 && (place[1] - eye.z).abs() < 44.0) { continue }
+        let thing = vm.bat(things, i)?
+        let k = vm.caster_of(thing)
+        if !vm.casting.casters[k].body.still {
+            let outline = vm.box_of(vm.bf(thing, vm.bind.outline)?)?
+            vm.casting.casters[k].fit(outline)
+            let meshes = vm.bf(thing, vm.draw.names.meshes)?
+            let parts: Vec<Drawn> = []
+            for j in 0..vm.list_length(meshes)? {
+                let entry = vm.bat(meshes, j)?
+                let mesh = vm.bat(entry, 0)?
+                parts.push(Drawn {
+                    gl: vm.whole(mesh, vm.draw.names.mesh)?, from: vm.batn(entry, 2)?.to_u32(), count: vm.batn(entry, 3)?.to_u32(),
+                    place: vm.matrix_of(vm.bat(entry, 1)?)?.m, box: [0.0; 6],
+                })
+            }
+            vm.casting.casters[k].meshes = move parts
+            vm.casting.casters[k].body.still = true
+        }
+        vm.consider(k, reach)
+    }
+}
+
+/// A thing that may move. It is measured only when it stands elsewhere or has another mesh: an unfolded newspaper has a
+/// different shadow than a folded one.
+fn Vm.gather_thing(mut vm: Vm, scene: u64, prop: u64, matrix: u64, frame: f64, outside: bool, reach: f64) needs { Page } fails { Thrown } {
+    let mesh = vm.bf(prop, vm.bind.mesh_obj)?
+    if !vm.truthy(mesh) || !vm.bt(mesh, vm.bind.bounds)? || vm.bt(prop, vm.cast.shadowless)? || vm.bt(prop, vm.cast.highlight)? { return }
+    let k = vm.caster_of(prop)
+    if vm.casting.casters[k].mesh != mesh || vm.casting.casters[k].place != matrix {
+        let place = vm.matrix_of(matrix)?.m
+        if vm.casting.casters[k].mesh != mesh || is_other_place(vm.casting.casters[k].meshes, place) {
+            let part = vm.drawn_mesh(mesh, place)?
+            vm.casting.casters[k].meshes = [part]
+            vm.casting.casters[k].measure()
+            vm.casting.casters[k].mesh = mesh
+            vm.casting.casters[k].version += 1
+            vm.casting.casters[k].moved = frame
+            let body = vm.casting.casters[k].body
+            vm.casting.casters[k].flat = vm.has_no_shadow(scene, body, part.box, outside)?
+        }
+        vm.casting.casters[k].place = matrix
+    }
+    if !vm.casting.casters[k].flat { vm.consider(k, reach) }
+}
+
+fn is_other_place(meshes: Vec<Drawn>, place: [f64; 16]) -> bool {
+    if meshes.len() == 0 { return true }
+    for i in 0..16 { if (meshes[0].place[i] - place[i]).abs() > 0.0001 { return true } }
+    false
+}
+
+/// No shadow: a poster on a wall, things too big and ones that are almost invisible.
+fn Vm.has_no_shadow(mut vm: Vm, scene: u64, body: Body, own: [f64; 6], outside: bool) -> bool needs { Page } fails { Thrown } {
+    if body.radius > (if outside { 6.0 } else { 2.6 }) || body.radius < 0.05 || body.box[4] - body.box[1] < 0.05 { return true }
+    let thinnest = bleed.people.smaller(own[3] - own[0], bleed.people.smaller(own[4] - own[1], own[5] - own[2]))
+    if !(thinnest < 0.04) { return false }
+    let ask = vm.bf(scene, vm.cast.floor_y)?
+    let floor = vm.call(ask, scene, [num(body.at[0]), num(body.at[2]), num(body.box[1] + 0.1)])?
+    vm.truthy(floor) && body.box[1] > vm.bn(floor, vm.bind.y)? + 0.5
+}
+
+/// Puts a caster on the list when it is near enough to the eye. A post is seen from farther than a bucket.
+fn Vm.consider(mut vm: Vm, k: u64, reach: f64) {
+    let eye = vm.draw.renderer.view.eye
+    let ahead = vm.draw.renderer.view.ahead
+    let body = vm.casting.casters[k].body
+    let dx = body.at[0] - eye.x
+    let dz = body.at[2] - eye.z
+    let distance = std.f64.hypot(dx, dz)
+    let range = reach + bleed.people.smaller(body.radius * 3.0, 14.0)
+    if distance - body.radius > range || (distance > 4.0 + body.radius && dx * ahead.x + dz * ahead.z < -3.0 - body.radius) { return }
+    vm.casting.casters[k].body.distance = std.f64.hypot(distance, bleed.people.larger(0.0, (body.at[1] - eye.y).abs() - 1.5))
+    vm.casting.casters[k].body.nearness = bleed.people.clamp((range - distance + body.radius) / 4.0, 0.0, 1.0)
+    vm.casting.near.push(k.to_u32())
+}
+
+// ---------- which lamps light it ----------
+
+/// What is the same for all casters in one frame.
+@derive(Copy)
+struct Shading {
+    scene: u64
+    lit: Lit
+    time: f64
+    dt: f64
+    /// Light that is everywhere.
+    base: f64
+    outside: bool
+    eye: [f64; 3]
+    ahead: [f64; 3]
+    /// The torch and the glow of the sky as lamps.
+    torch: LampRow
+    torch_power: f64
+    sky: LampRow
+}
+
+/// Which lamps reach a caster and whether a wall hides them.
+fn Vm.find_lamps(mut vm: Vm, k: u64, time: f64) {
+    let body = vm.casting.casters[k].body
+    let wait: f64 = 0.07
+    if !body.player { wait = 0.14 + vm.random() * 0.06 }
+    let at = body.at
+    let found: Vec<Reach> = []
+    for i in 0..vm.tables.shadow_lamps.rows.len() {
+        let source = vm.tables.shadow_lamps.rows[i].at
+        let moon = vm.tables.shadow_lamps.rows[i].moon
+        let inside = false
+        if moon { source = [at[0] + source[0] * 30.0, at[1] + source[1] * 30.0, at[2] + source[2] * 30.0] } else {
+            let distance = bleed.people.length3(source[0] - at[0], source[1] - at[1], source[2] - at[2])
+            if distance >= vm.tables.shadow_lamps.rows[i].range { continue }
+            inside = body.has_lamp(source, distance)
+        }
+        let seen = !inside && !vm.tables.walls.hide(source, [at[0], at[1] + bleed.people.smaller(body.radius * 0.4, 0.4), at[2]], !moon)
+        found.push(Reach { lamp: vm.tables.shadow_lamps.rows[i].lamp, seen })
+    }
+    vm.casting.casters[k].lamps = move found
+    vm.casting.casters[k].lamps_known = true
+    vm.casting.casters[k].checked_at = at
+    vm.casting.casters[k].check_time = time + wait
+}
+
+/// Is the lamp inside the thing or right at it, like a candle on a table? Then the thing casts no shadow from it.
+fn Body.has_lamp(b: Body, lamp: [f64; 3], distance: f64) -> bool {
+    let o = b.box
+    distance < b.radius * 0.55 ||
+        (lamp[0] > o[0] - 0.06 && lamp[0] < o[3] + 0.06 && lamp[2] > o[2] - 0.06 && lamp[2] < o[5] + 0.06 && lamp[1] < o[4] + 0.3 && lamp[1] > o[1])
+}
+
+/// How much light a lamp gives to a thing: on the floor by it and on its side, half way up, that stands facing the lamp.
+fn light_on(lit: Lit, lamp: LampRow, body: Body) -> (f64, f64) {
+    if lamp.moon {
+        let all = lamp.power * lit.around * lit.sky * 0.46
+        return (all, all)
+    }
+    let at = lamp.at
+    let bottom = body.box[1]
+    let to_floor = bleed.people.length3(at[0] - body.at[0], at[1] - bottom, at[2] - body.at[2])
+    let to_side = bleed.people.length3(at[0] - body.at[0], at[1] - body.at[1], at[2] - body.at[2])
+    if to_floor >= lamp.range && to_side >= lamp.range { return (0.0, 0.0) }
+    let power = lamp.brightness(lit)
+    let low = if to_floor >= lamp.range { 0.0 } else { power * bleed.shade.fade(to_floor / lamp.range) * bleed.shade.floor_share(at[1] - bottom, to_floor) }
+    let high = if to_side >= lamp.range { 0.0 } else { power * bleed.shade.fade(to_side / lamp.range) }
+    (low, high)
+}
+
+/// The lamps that light a caster, the strongest first, each with the strength of the shadow it gives.
+fn Vm.lamps_of(mut vm: Vm, around: Shading, k: u64, mut out: Vec<f64>, mut out_lamps: Vec<LampRow>) needs { Page } fails { Thrown } {
+    let body = vm.casting.casters[k].body
+    let known = vm.casting.casters[k].lamps_known
+    if !known || (!body.still && around.time > vm.casting.casters[k].check_time && (body.alive || vm.casting.casters[k].is_elsewhere())) {
+        vm.find_lamps(k, around.time)
+    }
+    let total = around.base
+    let from_torch: f64 = 0.0
+    if around.torch_power != 0.0 && !body.player {
+        let eye = around.eye
+        from_torch = bleed.shade.flashlight_on([body.at[0] - eye[0], body.at[1] - eye[1], body.at[2] - eye[2]], around.ahead, body.radius, around.torch_power)
+    }
+    let lights: Vec<f64> = []
+    let sources: Vec<u64> = []
+    let rows: Vec<LampRow> = []
+    for i in 0..vm.casting.casters[k].lamps.len() {
+        let reach = vm.casting.casters[k].lamps[i]
+        let row = vm.lamp_row(around.scene, reach.lamp)?
+        // A candle on a table hardly reaches the floor, but its shadow falls on the wall.
+        let light = light_on(around.lit, row, body)
+        let brightness = bleed.people.larger(light.0, light.1 * 0.55)
+        if !reach.seen {
+            total += brightness * 0.25
+            continue
+        }
+        total += brightness
+        if brightness > 0.004 {
+            // Kept from the brightest; equal ones stay in the order of the lamps.
+            let at = lights.len()
+            while at > 0 && lights[at - 1] < brightness { at -= 1 }
+            put_number(mut lights, at, brightness)
+            put_word(mut sources, at, rows.len())
+            rows.push(row)
+        }
+    }
+    let most: u64 = if body.player { 5 } else if body.alive { 4 } else { 3 }
+    lights.truncate(most)
+    vm.casting.casters[k].body.light = total
+    let caster = bleed.shade.Caster { total, alive: body.alive, player: body.player, standing: body.still, outside: around.outside, nearness: body.nearness }
+    let powers: Vec<f64> = []
+    bleed.shade.strengths(caster, lights, mut powers)
+    for i in 0..powers.len() {
+        if powers[i] == bleed.shade.LEFT_OUT { continue }
+        out.push(powers[i])
+        out_lamps.push(rows[sources[i]])
+    }
+    // In the shade of a block, where neither the moon nor any lantern reaches, a soft patch from the bright sky stays.
+    if out.len() == 0 && around.outside {
+        out.push(0.3 * body.nearness)
+        out_lamps.push(around.sky)
+    }
+    // What the shadow of the torch really takes is counted by the card at every point.
+    if from_torch > 0.02 {
+        out.push(bleed.people.clamp(from_torch * 12.0, 0.0, 1.0) * body.nearness)
+        out_lamps.push(around.torch)
+    }
+}
+
+fn Caster.is_elsewhere(c: Caster) -> bool {
+    let a = c.body.at
+    let b = c.checked_at
+    bleed.people.length3(a[0] - b[0], a[1] - b[1], a[2] - b[2]) > 0.03
+}
+
+// ---------- which shadows are drawn ----------
+
+/// A cut scene casts a shadow from a place it tells itself; its casters are left out of the usual choice.
+fn Vm.stage_shadow(mut vm: Vm, person: u64, lamp: [f64; 3], strength: f64, beside: u64) {
+    let k = vm.caster_of(person)
+    let like = vm.casting.casters[vm.caster_of(beside)].body
+    vm.casting.casters[k].body.distance = like.distance
+    vm.casting.casters[k].body.nearness = like.nearness
+    vm.casting.near = [n for n in vm.casting.near if n.to_u64() != k]
+    let p = vm.pair_of(k, .None)
+    vm.casting.pairs[p].lamp = LampRow { at: lamp, range: 40.0 }
+    vm.casting.pairs[p].strength = strength
+    vm.casting.pairs[p].goal = strength
+    vm.casting.pairs[p].pass = vm.casting.pass + 1
+    if !vm.casting.pairs[p].listed {
+        vm.casting.pairs[p].listed = true
+        vm.casting.listed.push(p.to_u32())
+    }
+}
+
+/// Joins the near casters with the lamps that light them and gives the pairs to draw in this frame, the most important
+/// first. The strength of every shadow goes to its goal slowly.
+fn Vm.choose_shadows(mut vm: Vm, around: Shading, only_alive: bool, new_scene: bool) -> Vec<u32> needs { Page } fails { Thrown } {
+    vm.casting.pass += 1
+    let pass = vm.casting.pass
+    for n in vm.casting.near.clone() {
+        let k = n.to_u64()
+        if only_alive && !vm.casting.casters[k].body.alive { continue }
+        let powers: Vec<f64> = []
+        let lamps: Vec<LampRow> = []
+        vm.lamps_of(around, k, mut powers, mut lamps)?
+        let at_once = new_scene || (vm.casting.casters[k].fresh && vm.casting.casters[k].body.distance > 9.0)
+        for i in 0..powers.len() {
+            let p = vm.pair_of(k, .Some(lamps[i]))
+            vm.casting.pairs[p].lamp = lamps[i]
+            if !vm.casting.pairs[p].listed {
+                vm.casting.pairs[p].listed = true
+                vm.casting.pairs[p].strength = if at_once { powers[i] } else { 0.0 }
+                vm.casting.listed.push(p.to_u32())
+            }
+            vm.casting.pairs[p].goal = powers[i]
+            vm.casting.pairs[p].pass = pass
+        }
+        vm.casting.casters[k].fresh = false
+    }
+    vm.weigh_pairs(around)?
+    vm.pick_pairs(around)
+}
+
+/// How much each pair matters now; `listed` comes out with the most important first.
+fn Vm.weigh_pairs(mut vm: Vm, around: Shading) needs { Page } fails { Thrown } {
+    let view = vm.draw.renderer.view.whole.m
+    let pass = vm.casting.pass
+    for i in 0..vm.casting.listed.len() {
+        let number = vm.casting.listed[i]
+        let p = number.to_u64()
+        let k = vm.casting.pairs[p].caster.to_u64()
+        if vm.casting.pairs[p].pass != pass {
+            vm.casting.pairs[p].goal = 0.0
+            if !vm.casting.pairs[p].staged { vm.casting.pairs[p].lamp = vm.lamp_row(around.scene, vm.casting.pairs[p].lamp.lamp)? }
+        }
+        let strength = vm.casting.pairs[p].strength
+        let goal = vm.casting.pairs[p].goal
+        let body = vm.casting.casters[k].body
+        let shown = false
+        if goal > 0.02 || strength > 0.02 {
+            vm.casting.pairs[p].box = shadow_box_of(body, vm.casting.pairs[p].lamp, longest(body, vm.casting.pairs[p].staged || around.outside))
+            shown = bleed.shade.in_view(view, vm.casting.pairs[p].box)
+        }
+        let importance: f64 = 0.0
+        if shown {
+            importance = bleed.people.larger(strength, goal) * (if body.alive { 2.2 } else { 1.0 }) * (0.4 + body.radius) * vm.how_in_sight(around, k) / (2.5 + body.distance)
+            // A drawn shadow has priority, otherwise two similar ones would push each other off the list in turns.
+            if strength > 0.02 { importance *= 1.2 }
+        }
+        vm.casting.pairs[p].shown = shown
+        vm.casting.pairs[p].importance = importance
+        // The list is nearly in order since the last frame, so looking for the place from the end is quick.
+        let at = i
+        while at > 0 && vm.casting.pairs[vm.casting.listed[at - 1].to_u64()].importance < importance {
+            vm.casting.listed[at] = vm.casting.listed[at - 1]
+            at -= 1
+        }
+        vm.casting.listed[at] = number
+    }
+}
+
+/// The longest shadow of a caster, in metres.
+fn longest(body: Body, outside: bool) -> f64 { if outside { bleed.shade.longest_outside(body.radius) } else { 9.0 } }
+
+fn shadow_box_of(body: Body, lamp: LampRow, longest: f64) -> [f64; 6] {
+    let at = lamp.at
+    let away: [f64; 3] = if lamp.moon { [-at[0], -at[1], -at[2]] } else { [body.at[0] - at[0], body.at[1] - at[1], body.at[2] - at[2]] }
+    bleed.shade.shadow_box(body.box, body.at, body.radius, away, longest, lamp.moon)
+}
+
+/// Whether a caster is seen from where Tomek stands: a shadow of a thing behind a wall matters less.
+fn Vm.how_in_sight(mut vm: Vm, around: Shading, k: u64) -> f64 {
+    let body = vm.casting.casters[k].body
+    if body.player { return 1.0 }
+    if !(around.time < vm.casting.casters[k].watch_time) {
+        vm.casting.casters[k].watch_time = around.time + 0.25 + vm.random() * 0.1
+        let hidden = vm.tables.walls.hide(around.eye, [body.at[0], body.box[4], body.at[2]], false)
+        vm.casting.casters[k].in_sight = if hidden { 0.3 } else { 1.0 }
+    }
+    vm.casting.casters[k].in_sight
+}
+
+/// The most shadows kept in a frame.
+const MOST_SHADOWS: u64 = 230
+
+/// Moves every shadow a step to its goal, lets go of those that vanished and gives the ones to draw.
+fn Vm.pick_pairs(mut vm: Vm, around: Shading) -> Vec<u32> {
+    let pass = vm.casting.pass
+    // On a weak computer, when frames are slow, only the most important shadows remain.
+    vm.casting.frame_time += (around.dt - vm.casting.frame_time) * around.dt * 0.6
+    let time = vm.casting.frame_time
+    let most: u64 = if time > 0.05 { 90 } else if time > 0.036 { 140 } else { MOST_SHADOWS }
+    let kept: Vec<u32> = Vec.with_capacity(vm.casting.listed.len())
+    let chosen: Vec<u32> = []
+    for number in vm.casting.listed.clone() {
+        let p = number.to_u64()
+        let shown = vm.casting.pairs[p].shown
+        let own_goal = vm.casting.pairs[p].goal
+        let last = vm.casting.pairs[p].strength
+        let goal = if shown && kept.len() >= most { 0.0 } else { own_goal }
+        // Softly but fast: a shadow must not stay after a lamp that went out or is left around a corner.
+        let step = around.dt * (if vm.casting.pairs[p].lamp.torch || vm.casting.pairs[p].lamp.blinks { 9.0 } else { 4.0 })
+        let strength = last + bleed.people.clamp(goal - last, -step, step)
+        let is_lit = vm.casting.pairs[p].pass == pass
+        if !shown && is_lit { strength = own_goal }
+        if strength < 0.012 && own_goal < 0.012 {
+            vm.casting.pairs[p].listed = false
+            vm.casting.pairs[p].strength = 0.0
+            vm.draw.shadows.leave_tile(vm.casting.pairs[p].number, vm.casting.pairs[p].tile)
+            vm.casting.pairs[p].tile = 0
+            continue
+        }
+        vm.casting.pairs[p].strength = strength
+        kept.push(number)
+        if shown && strength >= 0.012 && chosen.len() < bleed.draw.MOST_PAIRS { chosen.push(number) }
+    }
+    vm.casting.listed = move kept
+    chosen
+}

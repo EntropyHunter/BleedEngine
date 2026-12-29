@@ -1,40 +1,32 @@
-namespace krew.vm
+namespace bleed.vm
 
-// The global object `Shade` of scripts: the maths of shadows of lamps. Arguments are unpacked here; the work is done
-// in `engine/shade/`.
+// The global object `Shade` of scripts: shadows of lamps. The engine finds what casts them, which lamps shine on it and
+// draws the shadows; a script only tells who is being drawn and what a cut scene wants differently.
 
 @derive(Copy, Eq, Part)
 pub enum ShadeFun {
-    /// covered(x0, y0, z0, x1, y1, z1, boxes): Whether a box stands on the way between two points.
-    Covered
-    /// measure(thing, meshes): The sphere that holds a thing made of meshes, and its bottom.
-    Measure
-    /// addNear(thing, result, eye, ahead, reach): Puts a thing on the list when it is near enough to the eye.
-    AddNear
-    /// nearAll(things, result, eye, ahead, reach): Puts on the list those of many things that are near enough.
-    NearAll
-    /// nearDrawn(scene, result, eye, ahead, reach, frame): Puts on the list the people and things drawn in this frame that are near enough.
-    NearDrawn
-    /// choose(shadows, scene, near, lamps, game, graphics, clearSky, onlyAlive, isNewScene): The pairs of a thing and a lamp whose shadows are drawn in this frame.
-    Choose
-    /// shadowBox(shadows, pair): The box that holds a thing and its whole shadow.
-    ShadowBox
-    /// inView(shadows, pair, graphics): Whether a shadow may be on the screen.
-    InView
-    /// screenRect(box, view): A box on the screen.
-    ScreenRect
-    /// fields(shadows, drawn, graphics): For every field of the screen, the shadows that may reach it.
-    Fields
-    /// lampEye(pair, thing, towards, distance): The view of a lamp at one thing.
-    LampEye
-    /// walls(shadows, scene, pair, towards): The walls in the light that falls on a thing and its shadow.
-    Walls
-    /// brightening(shadows, scene, chosen, eye): The brightest lamps that make other shadows paler.
-    Brightening
-    /// lampLight(lamps, x, y, z): Light of the chosen lamps at one point.
-    LampLight
-    /// flashlightWalls(shadows, scene, eye, ahead): Walls that may hide the light of the flashlight.
-    FlashlightWalls
+    /// record(isHidden): From now on meshes that are drawn belong to one person. Hidden ones are not drawn, only remembered.
+    Record
+    /// keep(person, frame, isPlayer): What was drawn since `record` is this person in this frame.
+    Keep
+    /// gather(scene, tomek, frame): Finds everything near the eye that can have a shadow. `tomek` is drawn for his shadow only, or null.
+    Gather
+    /// isNear(person): Whether the person was found by `gather`.
+    IsNear
+    /// stage(person, lamp, strength, beside): In a cut scene, a shadow of a person from a lamp that is not in the scene.
+    Stage
+    /// paint(scene, lamps, game, torch, sky, clearSky, onlyAlive, isNewScene): Draws all shadows of this frame.
+    Paint
+    /// light(lampsTint, surroundTint): The colour of the lamps and of the light around in this frame.
+    Light
+    /// forget(): Starts anew, after shadows were switched off or in another scene.
+    Forget
+    /// about(person, scene): What the engine knows of the shadow of a person: place, box, lamps that reach it and shadows it casts; null when nothing.
+    About
+    /// lamps(): Lamps that cast some shadow now.
+    Lamps
+    /// count(): How many shadows there are.
+    Count
 }
 
 fn Vm.make_shade(mut vm: Vm) {
@@ -44,52 +36,110 @@ fn Vm.make_shade(mut vm: Vm) {
     vm.engine_part("Shade", ShadeFun.descriptions(), [Fun.Shade { f } for f in ShadeFun.functions()])
 }
 
+/// Names of fields of scripts that shadows read.
+@derive(Copy)
+struct CastNames {
+    characters: u32 = 0
+    small_items: u32 = 0
+    options: u32 = 0
+    own_lamp: u32 = 0
+    ghost: u32 = 0
+    highlight: u32 = 0
+    shadowless: u32 = 0
+    shadow_matrix: u32 = 0
+    floor_y: u32 = 0
+    frame_number: u32 = 0
+    dt: u32 = 0
+    goal: u32 = 0
+    shadows: u32 = 0
+    lamps: u32 = 0
+    light: u32 = 0
+    has_lamp: u32 = 0
+}
+
+fn Vm.make_cast(mut vm: Vm) {
+    vm.cast = CastNames {
+        characters: vm.st.word("characters"), small_items: vm.st.word("smallItems"), options: vm.st.word("options"),
+        own_lamp: vm.st.word("ownLamp"), ghost: vm.st.word("ghost"), highlight: vm.st.word("highlight"),
+        shadowless: vm.st.word("shadowless"), shadow_matrix: vm.st.word("shadowMatrix"), floor_y: vm.st.word("floorY"),
+        frame_number: vm.st.word("frameNumber"), dt: vm.st.word("dt"), goal: vm.st.word("goal"), shadows: vm.st.word("shadows"),
+        lamps: vm.st.word("lamps"), light: vm.st.word("light"), has_lamp: vm.st.word("holdsLamp"),
+    }
+}
+
 fn Vm.native_shade(mut vm: Vm, f: ShadeFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
     let a = vm.arg(at, n, 0)
     let b = vm.arg(at, n, 1)
     let c = vm.arg(at, n, 2)
     let d = vm.arg(at, n, 3)
-    let e = vm.arg(at, n, 4)
     match f {
-        .Covered => {
-            let p: [f64; 6] = [0.0; 6]
-            for i in 0..6 { p[i] = vm.num_arg(at, n, i)? }
-            boolean(vm.covered([p[0], p[1], p[2]], [p[3], p[4], p[5]], vm.arg(at, n, 6))?)
+        .Record => {
+            vm.casting.drawing.clear()
+            vm.draw.recording = true
+            vm.draw.hidden = vm.truthy(a)
         }
-        .Measure => vm.measure(a, b)?
-        .AddNear => vm.add_near(a, b, c, d, vm.num_arg(at, n, 4)?)?
-        .NearAll => vm.near_all(a, b, c, d, vm.num_arg(at, n, 4)?)?
-        .NearDrawn => vm.near_drawn(a, b, c, d, vm.num_arg(at, n, 4)?, vm.num_arg(at, n, 5)?)?
-        .Choose => {
-            let around = vm.shading(a, b, d, e, vm.arg(at, n, 5), vm.num_arg(at, n, 6)?)?
-            vm.choose_shadows(mut around, c, vm.truthy(vm.arg(at, n, 7)), vm.truthy(vm.arg(at, n, 8)))?
+        .Keep => vm.keep_drawn(a, vm.number_of(b)?, vm.truthy(c))
+        .Gather => vm.gather_casters(a, b, vm.number_of(c)?)?
+        .IsNear => {
+            if !is_obj(a) { return FALSE }
+            let k = vm.caster_of(a).to_u32()
+            return boolean(vm.casting.near.contains(k))
         }
-        .ShadowBox => {
-            let box = vm.shadow_of(a, b)?
-            vm.blist(box)
+        .Stage => vm.stage_shadow(a, vm.coords(b)?, vm.number_of(c)?, d)
+        .Paint => {
+            let own = ShadowLamps { torch: d, sky: vm.arg(at, n, 4) }
+            vm.paint_shadows(a, b, c, own, vm.num_arg(at, n, 5)?, vm.truthy(vm.arg(at, n, 6)), vm.truthy(vm.arg(at, n, 7)))?
         }
-        .InView => {
-            let box = vm.shadow_of(a, b)?
-            let view = vm.bf(c, vm.bind.view_matrix)?
-            let m = vm.matrix_of(view)?
-            boolean(krew.shade.in_view(m.m, box))
+        .Light => {
+            vm.casting.lamp_colour = vm.triple(a)?
+            vm.casting.around_colour = vm.triple(b)?
         }
-        .ScreenRect => {
-            let box = vm.box_of(a)?
-            let m = vm.matrix_of(b)?
-            let rect = krew.shade.screen_rect(m.m, box)
-            vm.blist(rect)
+        .Forget => vm.forget_shadows()
+        .About => return vm.about_shadow(a, b)?
+        .Lamps => {
+            let out: Vec<u64> = []
+            for p in vm.casting.listed { if !vm.casting.pairs[p.to_u64()].staged { out.push(vm.casting.pairs[p.to_u64()].lamp.lamp) } }
+            return vm.array(move out)
         }
-        .Fields => vm.fields_of(a, b, c)?
-        .LampEye => vm.eye_of_lamp(a, b, c, vm.num_arg(at, n, 3)?)?
-        .Walls => vm.walls_in_the_way(a, b, c, d)?
-        .Brightening => vm.brightening(a, b, c, d)?
-        .LampLight => {
-            let x = vm.num_arg(at, n, 1)?
-            let y = vm.num_arg(at, n, 2)?
-            let z = vm.num_arg(at, n, 3)?
-            num(vm.lamp_light(a, [x, y, z])?)
-        }
-        .FlashlightWalls => vm.flashlight_walls(a, b, c, d)?
+        .Count => return int(vm.casting.listed.len())
     }
+    UNDEF
+}
+
+/// Tells a script about the shadow of a person, for the preview of lights.
+fn Vm.about_shadow(mut vm: Vm, person: u64, scene: u64) -> u64 needs { Page } fails { Thrown } {
+    if !is_obj(person) { return NULL }
+    let k = vm.caster_of(person)
+    if vm.casting.casters[k].meshes.len() == 0 { return NULL }
+    let body = vm.casting.casters[k].body
+    let lit = Lit { lamp_colour: vm.casting.lamp_colour, around_colour: vm.casting.around_colour, around: 1.0, sky: 1.0 }
+    let out = vm.plain()
+    for (atom, x) in [(vm.bind.x, body.at[0]), (vm.bind.y, body.at[1]), (vm.bind.z, body.at[2]), (vm.bind.y0, body.box[1])] { vm.put_own(out, atom, num(x)) }
+    let lamps: Vec<u64> = []
+    for reach in vm.casting.casters[k].lamps.clone() {
+        let row = vm.lamp_row(scene, reach.lamp)?
+        let light = light_on(lit, row, body)
+        let entry = vm.plain()
+        vm.put_own(entry, vm.bind.lamp, reach.lamp)
+        vm.put_own(entry, vm.bind.is_visible, boolean(reach.seen))
+        vm.put_own(entry, vm.cast.light, num(light.1))
+        let distance = bleed.people.length3(row.at[0] - body.at[0], row.at[1] - body.at[1], row.at[2] - body.at[2])
+        vm.put_own(entry, vm.cast.has_lamp, boolean(!row.moon && body.has_lamp(row.at, distance)))
+        lamps.push(obj_value(entry))
+    }
+    let shadows: Vec<u64> = []
+    for p in vm.casting.casters[k].pairs.clone() {
+        let i = p.to_u64()
+        if !vm.casting.pairs[i].listed || vm.casting.pairs[i].staged { continue }
+        let entry = vm.plain()
+        vm.put_own(entry, vm.bind.lamp, vm.casting.pairs[i].lamp.lamp)
+        vm.put_own(entry, vm.bind.strength, num(vm.casting.pairs[i].strength))
+        vm.put_own(entry, vm.cast.goal, num(vm.casting.pairs[i].goal))
+        shadows.push(obj_value(entry))
+    }
+    let lamp_list = vm.array(move lamps)
+    vm.put_own(out, vm.cast.lamps, lamp_list)
+    let shadow_list = vm.array(move shadows)
+    vm.put_own(out, vm.cast.shadows, shadow_list)
+    obj_value(out)
 }

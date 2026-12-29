@@ -1275,4 +1275,4 @@ function fail(err) {
   }
 }
 
-// Changed for Krew: the page starts its own host, so this one does not start by itself.
+// Changed for Bleed: the page starts its own host, so this one does not start by itself.

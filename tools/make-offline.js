@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { sumOf } = require('../web/packs.js');
 
-const NEEDED = /\.(html|js|css|json|wasm|wgsl|krew|pak|woff2|txt)$/;
+const NEEDED = /\.(html|js|css|json|wasm|wgsl|bleed|pak|woff2|txt)$/;
 
 /** Folders whose files the page takes out of the packs. */
 const IN_PACKS = ['recordings', 'scripts', 'data'];

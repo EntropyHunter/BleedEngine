@@ -133,7 +133,7 @@ export class Files {
   async forGame() {
     const texts = {};
     for (const name of await Packs.changed()) {
-      if ((name.endsWith('.json') || name.endsWith('.krew')) && Packs.info(name)) texts[name] = new TextDecoder().decode(await Packs.bytes(name));
+      if ((name.endsWith('.json') || name.endsWith('.bleed')) && Packs.info(name)) texts[name] = new TextDecoder().decode(await Packs.bytes(name));
     }
     return inGame(texts);
   }
@@ -155,7 +155,7 @@ export class Files {
 
   async store(mode) {
     this.base ??= await new Promise((done, fail) => {
-      const open = indexedDB.open('krew-editor', 1);
+      const open = indexedDB.open('bleed-editor', 1);
       open.onupgradeneeded = () => open.result.createObjectStore('texts');
       open.onsuccess = () => done(open.result);
       open.onerror = () => fail(open.error);

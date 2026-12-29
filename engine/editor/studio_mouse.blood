@@ -1,7 +1,7 @@
-namespace krew.editor
+namespace bleed.editor
 
 // The mouse and the keyboard over the 3D view.
-// Left: choose, hold handles. Right: look around. Middle: slide; with Alt: circle around the chosen thing.
+// Left: choose, hold handles. Right: look around. Middle: circle; with Shift: slide.
 
 /// Keys held together with the mouse.
 @derive(Copy)
@@ -10,25 +10,25 @@ pub struct Keys { pub shift: bool, pub control: bool, pub alt: bool }
 /// The place in the picture from -1 to 1, the way the camera wants it.
 fn in_picture(s: Studio, x: f64, y: f64) -> [f64; 2] { [x * 2.0 - 1.0, 1.0 - y * 2.0] }
 
-fn Studio.ray(s: Studio, x: f64, y: f64) -> krew.space.Vec3 {
+fn Studio.ray(s: Studio, x: f64, y: f64) -> bleed.space.Vec3 {
     let p = in_picture(s, x, y)
-    s.viewer.camera.view(s.renderer.width, s.renderer.height).ray(p[0], p[1])
+    s.viewer.lens().view(s.renderer.width, s.renderer.height).ray(p[0], p[1])
 }
 
 /// A button went down; `x` and `y` are parts of the view from its top left corner. Button 0 left, 1 middle, 2 right.
 pub fn Studio.press(mut s: Studio, button: u32, x: f64, y: f64, keys: Keys) {
     s.mouse = [x, y]
     s.moved = 0.0
-    let view = s.viewer.camera.view(s.renderer.width, s.renderer.height)
+    let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
     if button == 2 { s.hold = Hold.Look }
-    else if button == 1 { s.hold = if keys.alt { Hold.Circle } else { Hold.Slide } }
+    else if button == 1 { s.hold = if keys.shift { Hold.Slide } else { Hold.Circle } }
     else if s.posing.open {
         // While posing the left button holds a handle or looks around; nothing gets chosen or moved.
         s.hold = if keys.alt { Hold.Circle } else if s.grab_pose(x, y) { Hold.Pose } else { Hold.Look }
     }
     else if !keys.alt && s.press_path(view, s.ray(x, y)) { s.hold = Hold.Path }
     else if keys.alt && !s.handles.shown { s.hold = Hold.Circle }
-    else if s.handles.grab(view, s.ray(x, y)) {
+    else if s.shown.gizmos && s.handles.grab(view, s.ray(x, y)) {
         s.hold = Hold.Handle
         s.start_drag(keys.alt)
     }
@@ -43,7 +43,7 @@ pub fn Studio.move_mouse(mut s: Studio, x: f64, y: f64, keys: Keys) {
     let dy = y - s.mouse[1]
     s.mouse = [x, y]
     s.moved += dx.abs() + dy.abs()
-    let view = s.viewer.camera.view(s.renderer.width, s.renderer.height)
+    let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
     match s.hold {
         .Look => s.viewer.look(dx, dy)
         .Circle => s.viewer.circle(dx, dy)
@@ -76,7 +76,7 @@ pub fn Studio.let_go(mut s: Studio, x: f64, y: f64, keys: Keys, double: bool) {
         return
     }
     if hold == Hold.Path {
-        let view = s.viewer.camera.view(s.renderer.width, s.renderer.height)
+        let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
         s.drag_path(view, s.ray(x, y), keys.control, true)
         return
     }
@@ -99,19 +99,19 @@ pub fn Studio.wheel(mut s: Studio, steps: f64) {
 /// Keys of flying: right, up and ahead from -1 to 1.
 pub fn Studio.set_flight(mut s: Studio, right: f64, up: f64, ahead: f64) { s.flight = [right, up, ahead] }
 
-fn describe(p: Pull) -> krew.data.Value {
+fn describe(p: Pull) -> bleed.data.Value {
     match p {
-        .By { way } => krew.data.record().with("move", krew.data.point(way))
-        .Around { degrees } => krew.data.record().with("turn", krew.data.number(degrees))
-        .Times { by } => krew.data.record().with("scale", krew.data.point(by))
+        .By { way } => bleed.data.record().with("move", bleed.data.point(way))
+        .Around { degrees } => bleed.data.record().with("turn", bleed.data.number(degrees))
+        .Times { by } => bleed.data.record().with("scale", bleed.data.point(by))
     }
 }
 
 // ---- clicking ----
 
 /// The nearest thing under the ray: its path and distance.
-pub fn Studio.under(s: Studio, way: krew.space.Vec3) -> Option<(str, f64)> {
-    let from = s.viewer.camera.at
+pub fn Studio.under(s: Studio, way: bleed.space.Vec3) -> Option<(str, f64)> {
+    let from = s.viewer.lens().at
     let best: Option<u64> = .None
     let nearest: f64 = 1.0e9
     let i: u64 = 0
@@ -119,7 +119,7 @@ pub fn Studio.under(s: Studio, way: krew.space.Vec3) -> Option<(str, f64)> {
     let parents = s.parent_pieces()
     // Pieces go from groups to what is inside, so a later piece with the same distance is the more exact one.
     while i < n {
-        let leaf = !parents[i]
+        let leaf = !parents[i] && s.shown.pick_things
         if leaf && s.built.pieces[i].to > s.built.pieces[i].from && ray_to_box(from, way, s.built.pieces[i].bounds) is .Some(near) && near < nearest {
             if s.hit_vertices(s.built.pieces[i].from, s.built.pieces[i].to, from, way) is .Some(d) && d <= nearest { nearest = d; best = .Some(i) }
         }
@@ -127,7 +127,7 @@ pub fn Studio.under(s: Studio, way: krew.space.Vec3) -> Option<(str, f64)> {
     }
     let path = if best is .Some(k) { s.built.pieces[k].path.clone() } else { "" }
     for m in s.marks {
-        if m.is_lamp && !s.shown.lamps || !m.is_lamp && !s.shown.points { continue }
+        if !s.shown.overlays || m.is_lamp && !(s.shown.lamps && s.shown.pick_lamps) || !m.is_lamp && !(s.shown.points && s.shown.pick_points) { continue }
         let ahead = m.at.minus(from).dot(way)
         if ahead <= 0.0 || ahead > nearest + 0.4 { continue }
         let miss = m.at.minus(from.plus(way.times(ahead))).length()
@@ -143,7 +143,7 @@ fn Studio.parent_pieces(s: Studio) -> Vec<bool> {
     out
 }
 
-fn Studio.hit_vertices(s: Studio, from: u64, to: u64, eye: krew.space.Vec3, way: krew.space.Vec3) -> Option<f64> {
+fn Studio.hit_vertices(s: Studio, from: u64, to: u64, eye: bleed.space.Vec3, way: bleed.space.Vec3) -> Option<f64> {
     let best: Option<f64> = .None
     let i = from
     while i + 3 <= to {
@@ -162,9 +162,9 @@ fn Studio.is_cut_off(s: Studio, i: u64) -> bool {
     s.shown.cut != 0.0 && s.vertex(i).y >= cut && s.vertex(i + 1).y >= cut && s.vertex(i + 2).y >= cut
 }
 
-fn Studio.vertex(s: Studio, i: u64) -> krew.space.Vec3 {
-    let k = i * krew.geo.VERTEX
-    krew.space.Vec3.new(s.built.mesh.vertices[k], s.built.mesh.vertices[k + 1], s.built.mesh.vertices[k + 2])
+fn Studio.vertex(s: Studio, i: u64) -> bleed.space.Vec3 {
+    let k = i * bleed.geo.VERTEX
+    bleed.space.Vec3.new(s.built.mesh.vertices[k], s.built.mesh.vertices[k + 1], s.built.mesh.vertices[k + 2])
 }
 
 /// A click chooses a whole thing; a double click goes one step into it; with Shift it is added or taken away.
@@ -183,11 +183,11 @@ fn Studio.click(mut s: Studio, x: f64, y: f64, keys: Keys, double: bool) {
 /// How much of the path a click means: the top thing, or – when something inside the same group is chosen – its
 /// neighbour; `deeper` goes one step further than what is chosen.
 fn Studio.whole_thing(s: Studio, path: str, deeper: bool) -> str {
-    let all = krew.data.steps(path)
+    let all = bleed.data.steps(path)
     // "actors/3" is a top thing; every level inside adds "parts/n".
     let level: u64 = 2
     for c in s.chosen {
-        let own = krew.data.steps(c)
+        let own = bleed.data.steps(c)
         if own.len() >= all.len() && !(own.len() == all.len()) { continue }
         let same = true
         for i in 0..own.len() - 1 { if own[i] != all[i] { same = false } }
@@ -197,6 +197,6 @@ fn Studio.whole_thing(s: Studio, path: str, deeper: bool) -> str {
     }
     if level > all.len() { level = all.len() }
     let out = ""
-    for i in 0..level { out = krew.data.join(out, all[i]) }
+    for i in 0..level { out = bleed.data.join(out, all[i]) }
     out
 }

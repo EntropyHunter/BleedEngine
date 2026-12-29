@@ -14,7 +14,11 @@ const BUTTONS = [0, 2, 1];
 const held = (e) => (e.ctrlKey || e.metaKey ? 1 : 0) | (e.shiftKey ? 2 : 0) | (e.altKey ? 4 : 0);
 const isInput = (node) => node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement;
 
+/** The number pad is told apart from the digits above the letters: its own codes, for moving the view. */
+const PAD = { Numpad0: 0xe000, Numpad1: 0xe001, Numpad3: 0xe003, Numpad5: 0xe005, Numpad7: 0xe007, NumpadDecimal: 0xe00a };
+
 function keyCode(e) {
+  if (e.code in PAD) return PAD[e.code];
   if (e.key in KEYS) return KEYS[e.key];
   // By the place of the key, so that shortcuts work with any layout of letters.
   if (/^Key[A-Z]$/.test(e.code) && (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1 || e.key.codePointAt(0) > 127)) {

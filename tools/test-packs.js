@@ -50,7 +50,7 @@ globalThis.fetch = async (address) => {
   return server.has(name) ? new Response(server.get(name)) : new Response('', { status: 404 });
 };
 
-const engine = new WebAssembly.Module(fs.readFileSync(path.join(__dirname, '..', 'web', 'krew.wasm')));
+const engine = new WebAssembly.Module(fs.readFileSync(path.join(__dirname, '..', 'web', 'bleed.wasm')));
 const desk = new PackDesk(engine);
 const text = (value) => new TextEncoder().encode(value);
 

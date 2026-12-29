@@ -4,8 +4,10 @@ namespace desk
 
 /// Recounts everything the panels list.
 pub fn App.refresh(mut s: App) {
+    s.lay_out()
     s.refresh_rows()
-    s.items = s.list_items()
+    s.items = s.list_of(s.tab, s.search)
+    s.list_others()
     s.props = s.property_rows()
     s.clamp_scroll()
     s.follow_file()
@@ -19,12 +21,14 @@ pub fn App.refresh(mut s: App) {
     let wanted = s.wanted_field()
     if wanted != s.typing_in {
         s.typing_in = wanted.clone()
-        if wanted.len() > 0 { s.order(deed("type").with("label", krew.data.text(wanted))) }
+        if wanted.len() > 0 { s.order(deed("type").with("label", bleed.data.text(wanted))) }
     }
+    s.lay_out()
+    s.keep_layout()
     let unsaved = s.unsaved_count() > 0
     if unsaved != s.unsaved {
         s.unsaved = unsaved
-        s.order(deed("dirty").with("on", krew.data.truth(unsaved)))
+        s.order(deed("dirty").with("on", bleed.data.truth(unsaved)))
     }
 }
 
@@ -32,21 +36,23 @@ pub fn App.refresh(mut s: App) {
 /// until the file, the words or the open branches change.
 fn App.refresh_rows(mut s: App) {
     if s.file.len() == 0 { s.rows = []; s.found_for = ""; return }
-    let key = "${s.file}|${s.studio.version_of(s.file)}|${s.search}"
-    if s.search.len() == 0 { for branch in s.open { key = "$key|$branch" } }
+    let search = s.search_of(Tab.Scene)
+    let key = "${s.file}|${s.studio.version_of(s.file)}|$search"
+    if search.len() == 0 { for branch in s.open { key = "$key|$branch" } }
     if key == s.found_for { return }
-    s.rows = if s.search.len() == 0 { s.studio.tree_rows(s.file, s.open) } else { s.studio.found_rows(s.file, s.search) }
+    s.rows = if search.len() == 0 { s.studio.tree_rows(s.file, s.open) } else { s.studio.found_rows(s.file, search) }
     s.found_for = key
 }
 
-fn App.list_items(s: App) -> Vec<Item> {
+/// What a list shows with these search words.
+pub fn App.list_of(s: App, tab: Tab, search: str) -> Vec<Item> {
     let out: Vec<Item> = []
-    let words = s.search.lower()
-    if s.tab == Tab.Textures {
+    let words = search.lower()
+    if tab == Tab.Textures {
         for t in s.textures { if words.len() == 0 || t.name.lower().contains(words) { out.push(Item { label: t.name.clone(), path: t.file.clone() }) } }
         return out
     }
-    if s.tab == Tab.Graphs {
+    if tab == Tab.Graphs {
         let order: Vec<str> = []
         for f in s.files { if is_talk_file(f.name) && f.name.starts_with("talks/") { order.push(f.name.clone()) } }
         for f in s.scripts { order.push(f.name.clone()) }
@@ -66,29 +72,50 @@ fn App.list_items(s: App) -> Vec<Item> {
         }
         return out
     }
-    let folder = match s.tab { .Models => "models/", .Sounds => "sounds/", .Data => "", _ => "-" }
+    let folder = match tab { .Models => "models/", .Sounds => "sounds/", .Data => "", _ => "-" }
     if folder == "-" { return out }
     for f in s.files {
-        let wanted = if s.tab == Tab.Data { f.name.ends_with(".json") && !f.name.starts_with("scenes/") && !f.name.starts_with("models/") && f.name != "packs.json" }
-            else { f.name.starts_with(folder) && !(s.tab == Tab.Sounds && f.name.ends_with(".json")) }
+        let wanted = if tab == Tab.Data { f.name.ends_with(".json") && !f.name.starts_with("scenes/") && !f.name.starts_with("models/") && f.name != "packs.json" && !f.name.starts_with("editor/") }
+            else { f.name.starts_with(folder) && !(tab == Tab.Sounds && f.name.ends_with(".json")) }
         if !wanted { continue }
-        let end = if s.tab == Tab.Models && f.name.ends_with(".json") { f.name.len() - 5 } else { f.name.len() }
+        let end = if tab == Tab.Models && f.name.ends_with(".json") { f.name.len() - 5 } else { f.name.len() }
         let label = f.name[folder.len()..end].clone()
         if words.len() == 0 || label.lower().contains(words) { out.push(Item { label, path: f.name.clone() }) }
     }
     out
 }
 
-/// How many rows the left list has now.
-pub fn App.left_count(s: App) -> u64 { if s.tab == Tab.Scene { s.rows.len() } else { s.items.len() } }
+/// The lists on the screen that are not at work are counted too.
+fn App.list_others(mut s: App) {
+    for tab in [Tab.Graphs, Tab.Data, Tab.Models, Tab.Textures, Tab.Sounds] {
+        if tab == s.tab || !s.shows(tab_kind(tab)) { continue }
+        let n = tab_number(tab)
+        s.others[n] = s.list_of(tab, s.searches[n])
+    }
+}
 
-/// Height of the left list.
-pub fn App.left_room(s: App) -> f32 { s.height - s.bar_high() - s.foot_high() - s.left_tabs_high() - 32.0 - if s.tab == Tab.Graphs || s.tab == Tab.Textures { 30.0 } else { 0.0 } }
+pub fn App.search_of(s: App, tab: Tab) -> str { if tab == s.tab { s.search.clone() } else { s.searches[tab_number(tab)].clone() } }
+
+/// How far a list is scrolled: side 0 is the list of this tab, 1 the properties.
+pub fn App.scroll_of(s: App, side: u32, tab: Tab) -> f32 { if side != 0u32 || tab == s.tab { s.scroll[side] } else { s.scrolls[tab_number(tab)] } }
+
+pub fn App.items_of(s: App, tab: Tab) -> Vec<Item> { if tab == s.tab { s.items.clone() } else { s.others[tab_number(tab)].clone() } }
+
+/// How many rows a list has now.
+pub fn App.count_of(s: App, tab: Tab) -> u64 { if tab == Tab.Scene { s.rows.len() } else if tab == s.tab { s.items.len() } else { s.others[tab_number(tab)].len() } }
+
+pub fn App.left_count(s: App) -> u64 { s.count_of(s.tab) }
+
+/// Height of a list in an area whose content is this high.
+pub fn App.list_room(s: App, tab: Tab, width: f32, height: f32) -> f32 { height - left_tabs_high_in(width) - 32.0 - if tab == Tab.Graphs || tab == Tab.Textures { 30.0 } else { 0.0 } }
+
+/// Height of the list at work.
+pub fn App.left_room(s: App) -> f32 { s.list_room(s.tab, s.left_width, s.left_high) }
 
 /// Height of the list of properties.
-pub fn App.right_room(s: App) -> f32 { s.height - s.bar_high() - s.foot_high() - s.build_high() }
+pub fn App.right_room(s: App) -> f32 { s.right_high - s.build_high() }
 
-pub fn App.row_height(s: App, side: u32) -> f32 { if side == 0 { s.left_row_high() } else if s.props.len() > 1 && s.props[1].kind == PropKind.Help { 36.0 } else { 26.0 } }
+pub fn App.row_height(s: App, side: u32) -> f32 { if side == 0 { s.left_row_high() } else if s.props.len() > 1 && s.props[1].kind == PropKind.Help { s.help_row_high() } else { 26.0 } }
 
 pub fn App.scroll_room(s: App, side: u32) -> f32 { if side == 0 { s.left_room() } else { s.right_room() } }
 

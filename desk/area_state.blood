@@ -1,0 +1,487 @@
+namespace desk
+
+// What the window does with its areas: where they are now, which one the hands are in, and how they are changed.
+
+/// The row of workspaces under the top bar.
+pub const SPACES_HIGH: f32 = 26.0
+/// Below this width the buttons of the view's header go to a row of their own.
+const VIEW_HEAD_WIDE: f32 = 400.0
+
+/// What dragging a corner of an area would do where the mouse is now.
+pub enum CornerPlan { Nothing, Cut { across: bool, ratio: f32, new_first: bool }, Swallow { target: u64 } }
+
+fn App.body_place(s: App, node: u64) -> Place {
+    let top = s.bar_high()
+    Place { node, x: 0.0, y: top, w: s.width, h: s.height - top - s.foot_high() }
+}
+
+/// The kinds whose main area carries the row of open files.
+pub fn holds_files(kind: AreaKind) -> bool { kind == AreaKind.View || kind == AreaKind.Graph || kind == AreaKind.Map }
+
+/// The key under which what belongs to an area of this workspace is kept.
+pub fn App.area_key(s: App, node: u64) -> u64 { s.space * 1000 + node }
+
+/// The area that shows this kind, in the workspace on the screen.
+pub fn App.area_of(s: App, kind: AreaKind) -> Option<u64> {
+    for p in s.places { if !s.spaces[s.space].nodes[p.node].split && s.spaces[s.space].nodes[p.node].kind == kind { return .Some(p.node) } }
+    .None
+}
+
+pub fn App.shows(s: App, kind: AreaKind) -> bool { s.area_of(kind) is .Some(_) }
+
+pub fn App.kind_at(s: App, node: u64) -> AreaKind { s.spaces[s.space].nodes[node].kind }
+
+pub fn App.place_of(s: App, node: u64) -> Place {
+    for p in s.places { if p.node == node { return p } }
+    Place { node, x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// How high the head of an area is: its header, the row of open files in the main one, and a second row for the
+/// buttons of a narrow view.
+pub fn App.head_high(s: App, node: u64, width: f32) -> f32 {
+    let kind = s.kind_at(node)
+    let files = if node == s.main_area && holds_files(kind) { s.tabs_high_in(width) } else { 0.0 }
+    HEADER + files + if kind == AreaKind.View && width < VIEW_HEAD_WIDE { HEADER } else { 0.0 }
+}
+
+/// The place under the head of an area.
+fn App.content_place(s: App, node: u64) -> Place {
+    let p = s.place_of(node)
+    let head = s.head_high(node, p.w)
+    Place { node, x: p.x, y: p.y + head, w: p.w, h: (p.h - head).max(0.0) }
+}
+
+/// Lays the areas out again and remembers what the parts that work by the mouse need to know.
+pub fn App.lay_out(mut s: App) {
+    if s.width <= 0.0 { return }
+    let root = s.spaces[s.space].root
+    let full: Option<u64> = if s.full is .Some(n) && !s.spaces[s.space].nodes[n].split { Option.Some(n) } else { Option.None }
+    s.full = full
+    let places = s.spaces[s.space].places(s.body_place(root))
+    if full is .Some(n) { places.clear(); places.push(s.body_place(n)) }
+    s.places = places
+    let view = s.pick_live(s.live_view, AreaKind.View)
+    let graph = s.pick_live(s.live_graph, AreaKind.Graph)
+    if view != s.live_view { s.take_camera(view) }
+    if graph != s.live_graph { s.take_board_place(graph) }
+    let main = s.main_area
+    let still = s.has_leaf(main) && holds_files(s.kind_at(main))
+    if !still { s.main_area = if s.has_leaf(view) { view } else if s.has_leaf(graph) { graph } else { s.places[0].node } }
+    if s.has_leaf(view) { s.view_place = s.content_place(view) }
+    if s.has_leaf(graph) { s.board_place = s.content_place(graph) }
+    if s.area_of(AreaKind.Properties) is .Some(n) { let p = s.content_place(n); s.right_width = p.w; s.right_x = p.x; s.right_high = p.h }
+    if s.area_of(AreaKind.Timeline) is .Some(n) { s.line_place = s.content_place(n) }
+    if s.area_of(tab_kind(s.tab)) is .Some(n) { let p = s.content_place(n); s.left_width = p.w; s.left_high = p.h }
+    s.map.open = s.shows(AreaKind.Map)
+}
+
+fn App.has_leaf(s: App, node: u64) -> bool {
+    for p in s.places { if p.node == node { return !s.spaces[s.space].nodes[node].split } }
+    false
+}
+
+/// The area of a kind that keeps the live picture: the one that had it, else the first.
+fn App.pick_live(s: App, had: u64, kind: AreaKind) -> u64 {
+    if s.has_leaf(had) && s.kind_at(had) == kind { return had }
+    s.area_of(kind) ?? had
+}
+
+/// Gives the camera to another view: the one that had it keeps what it saw.
+fn App.take_camera(mut s: App, node: u64) {
+    let _ = s.cameras.insert(s.area_key(s.live_view), s.studio.viewer.clone())
+    s.live_view = node
+    if (try s.cameras.get(s.area_key(node))) is .Ok(seen) { s.studio.viewer = seen.clone() }
+    s.view_changed = true
+}
+
+/// The same for the place on the board that a graph area looks at.
+fn App.take_board_place(mut s: App, node: u64) {
+    let _ = s.board_seen.insert(s.area_key(s.live_graph), [s.canvas.x, s.canvas.y, s.canvas.zoom])
+    s.live_graph = node
+    if (try s.board_seen.get(s.area_key(node))) is .Ok(seen) { s.canvas.x = seen[0]; s.canvas.y = seen[1]; s.canvas.zoom = seen[2] }
+}
+
+/// The area under a point of the window.
+pub fn App.area_at(s: App, x: f32, y: f32) -> Option<u64> {
+    for p in s.places { if !s.spaces[s.space].nodes[p.node].split && x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h { return .Some(p.node) } }
+    .None
+}
+
+/// The hands are now in this area: its camera, its list and its file are the ones at work.
+pub fn App.activate(mut s: App, node: u64) needs { bleed.gl.Gl } {
+    s.active = node
+    let kind = s.kind_at(node)
+    if list_tab(kind) is .Some(tab) { s.switch_tab(tab) }
+    if kind == AreaKind.View {
+        if node != s.live_view { s.resize_for(node); s.take_camera(node) }
+        if s.graph_shown() && s.studio.scene.len() > 0 { s.file = s.studio.scene.clone(); s.picked = [] }
+    }
+    if kind == AreaKind.Graph {
+        if node != s.live_graph { s.take_board_place(node) }
+        if s.boards.len() > 0 && !s.graph_shown() { s.file = s.boards[0].file.clone(); s.picked = [] }
+    }
+    s.lay_out()
+    s.refresh()
+}
+
+/// The picture gets the size of the view that takes over before the press reaches it, so that it picks what is seen.
+fn App.resize_for(mut s: App, node: u64) needs { bleed.gl.Gl } {
+    if s.view_place.w <= 0.0 { return }
+    let points = s.studio.renderer.width.to_f32() / s.view_place.w
+    let next = s.content_place(node)
+    s.studio.resize_view((next.w * points).to_u32(), (next.h * points).to_u32())
+}
+
+/// Takes another list to work with; each keeps its own search and place.
+pub fn App.switch_tab(mut s: App, tab: Tab) {
+    if s.tab == tab { return }
+    let old = tab_number(s.tab)
+    s.searches[old] = s.search.clone()
+    s.scrolls[old] = s.scroll[0]
+    s.tab = tab
+    s.search = s.searches[tab_number(tab)].clone()
+    s.scroll[0] = s.scrolls[tab_number(tab)]
+}
+
+/// Brings a list to the screen: the area that has it, or the area of another list takes it.
+pub fn App.show_list(mut s: App, tab: Tab) {
+    s.switch_tab(tab)
+    let kind = tab_kind(tab)
+    if !s.shows(kind) {
+        for other in [AreaKind.Tree, AreaKind.Graphs, AreaKind.Data, AreaKind.Models, AreaKind.Textures, AreaKind.Sounds, AreaKind.Properties] {
+            if s.area_of(other) is .Some(n) { s.spaces[s.space].show(n, kind); break }
+        }
+    }
+    s.lay_out()
+}
+
+/// Opens an area of a kind when there is none: below the main area for a panel, in its place for the rest.
+pub fn App.show_kind(mut s: App, kind: AreaKind) {
+    if s.shows(kind) { return }
+    s.full = .None
+    s.lay_out()
+    if is_lower(kind) {
+        for other in [AreaKind.Timeline, AreaKind.Problems, AreaKind.Uses, AreaKind.History, AreaKind.Rehearsal, AreaKind.Looks] {
+            if s.area_of(other) is .Some(n) { s.spaces[s.space].nodes[n].kind = kind; s.lay_out(); return }
+        }
+        let main = s.main_area
+        let p = s.place_of(main)
+        let lower = s.timeline_high.min(p.h * 0.6)
+        let ratio = 1.0 - (lower + GAP) / p.h.max(1.0)
+        let new = s.spaces[s.space].cut(main, false, ratio, kind, false)
+        s.spaces[s.space].nodes[new].popped = true
+        s.main_area = s.spaces[s.space].nodes[main].first
+        s.live_view = s.main_area
+        s.live_graph = s.main_area
+    } else if kind == AreaKind.View || kind == AreaKind.Graph || kind == AreaKind.Map {
+        let main = s.main_area
+        let before = s.kind_at(main)
+        s.spaces[s.space].nodes[main].kind = kind
+        s.spaces[s.space].nodes[main].back = if kind == AreaKind.Map { .Some(before) } else { .None }
+        if kind == AreaKind.View { s.live_view = main }
+        if kind == AreaKind.Graph { s.live_graph = main }
+    }
+    s.lay_out()
+}
+
+/// Closes what `show_kind` opened, or whatever shows the kind.
+pub fn App.hide_kind(mut s: App, kind: AreaKind) {
+    let .Some(n) = s.area_of(kind) else { return }
+    if s.spaces[s.space].nodes[n].back is .Some(before) {
+        s.spaces[s.space].nodes[n].kind = before
+        s.spaces[s.space].nodes[n].back = .None
+    } else { s.close_area(n) }
+    s.full = .None
+    s.lay_out()
+}
+
+pub fn App.close_area(mut s: App, node: u64) {
+    if !s.spaces[s.space].close(node) { s.say("To jedyny obszar okna.", false) }
+    s.full = .None
+    s.lay_out()
+}
+
+fn dock_kind(d: Dock) -> AreaKind {
+    match d { .Timeline => .Timeline, .Problems => .Problems, .Uses => .Uses, .History => .History, .Rehearsal => .Rehearsal, _ => .Looks }
+}
+
+/// Whether a panel of this sort is on the screen.
+pub fn App.docked(s: App, d: Dock) -> bool { d != Dock.Closed && s.shows(dock_kind(d)) }
+
+pub fn App.open_dock(mut s: App, d: Dock) { if d != Dock.Closed { s.show_kind(dock_kind(d)) } }
+
+/// What the entries of menus and the count of problems do: open the panel, or close it when it is open.
+pub fn App.toggle_dock(mut s: App, d: Dock) needs { bleed.gl.Gl } {
+    s.menu = Menu.Closed
+    s.whole.first = 0
+    if s.docked(d) { s.hide_kind(dock_kind(d)) } else { s.open_dock(d) }
+    s.recount()
+    if d == Dock.History && s.docked(d) { s.past.first = 0; let file = s.past.file.clone(); s.look_at_version(s.past.history.versions.len(), file) }
+}
+
+/// Splits or joins as the menu of an area or of a border says: 0 cut side by side, 1 cut one over the other, 2 join
+/// with the neighbour, 3 change places with it, 4 close, 5 fill the window.
+pub fn App.area_op(mut s: App, op: u32) {
+    let node = s.menu_area
+    s.menu = Menu.Closed
+    if !s.has_leaf(node) { return }
+    s.full = .None
+    let other = s.spaces[s.space].neighbour(node)
+    match op {
+        0u32 => { let _ = s.spaces[s.space].cut(node, true, 0.5, s.kind_for_copy(node), false) }
+        1u32 => { let _ = s.spaces[s.space].cut(node, false, 0.5, s.kind_for_copy(node), false) }
+        2u32 => if other is .Some(o) { s.close_area(o) } else { s.say("Obok nie ma pojedynczego obszaru, z którym można połączyć.", false) }
+        3u32 => if other is .Some(o) { s.spaces[s.space].swap(node, o) } else { s.say("Obok nie ma pojedynczego obszaru do zamiany.", false) }
+        4u32 => s.close_area(node)
+        _ => s.full = .Some(node)
+    }
+    s.lay_out()
+}
+
+/// What a new half of an area shows: the same when two of it may be open, else the first panel not yet on the screen.
+fn App.kind_for_copy(s: App, node: u64) -> AreaKind {
+    let kind = s.kind_at(node)
+    if kind == AreaKind.View || kind == AreaKind.Graph { return kind }
+    for k in [AreaKind.Properties, AreaKind.Tree, AreaKind.Timeline, AreaKind.Models, AreaKind.Problems] { if !s.shows(k) { return k } }
+    AreaKind.View
+}
+
+/// Ctrl+Space: the area under the mouse fills the window, and again goes back.
+pub fn App.maximize(mut s: App) {
+    s.full = if s.full is .Some(_) { .None } else { s.area_at(s.pointer_x, s.pointer_y) }
+    s.lay_out()
+}
+
+// ---- borders and corners ----
+
+/// A border is dragged: phase 0 down, 1 move, 2 up.
+pub fn App.border(mut s: App, node: u64, phase: u32, x: f32, y: f32) {
+    if phase == 0u32 { s.border_held = .Some(node) }
+    if phase == 2u32 { s.border_held = .None; return }
+    if phase != 1u32 || s.border_held is .None { return }
+    let p = s.place_of(node)
+    let across = s.spaces[s.space].nodes[node].across
+    let length = if across { p.w } else { p.h }
+    let at = if across { x - p.x } else { y - p.y }
+    s.spaces[s.space].nodes[node].ratio = first_length(at / (length - GAP).max(1.0), length, across) / (length - GAP).max(1.0)
+    if s.spaces[s.space].nodes[node].across == false {
+        let low = s.spaces[s.space].nodes[node].second
+        if !s.spaces[s.space].nodes[low].split && is_lower(s.spaces[s.space].nodes[low].kind) { s.timeline_high = (p.h - (y - p.y) - GAP).max(80.0) }
+    }
+    s.lay_out()
+    s.view_changed = true
+}
+
+/// A corner is dragged: phase 0 down, 1 move, 2 up.
+pub fn App.corner(mut s: App, node: u64, phase: u32, x: f32, y: f32) {
+    if phase == 0u32 { s.corner_held = .Some(node); s.corner_x = x; s.corner_y = y; s.drag_x = x; s.drag_y = y; return }
+    s.drag_x = x
+    s.drag_y = y
+    if phase != 2u32 { return }
+    let plan = s.corner_plan()
+    s.corner_held = .None
+    match plan {
+        .Nothing => ()
+        .Cut { across, ratio, new_first } => { s.full = .None; let _ = s.spaces[s.space].cut(node, across, ratio, s.kind_for_copy(node), new_first) }
+        .Swallow { target } => s.close_area(target)
+    }
+    s.lay_out()
+    s.view_changed = true
+}
+
+/// Into the area itself a drag cuts it, along the way it went; into its neighbour it swallows the neighbour.
+pub fn App.corner_plan(s: App) -> CornerPlan {
+    let .Some(node) = s.corner_held else { return .Nothing }
+    let p = s.place_of(node)
+    let x = s.drag_x
+    let y = s.drag_y
+    if x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h {
+        let dx = (x - s.corner_x).abs()
+        let dy = (y - s.corner_y).abs()
+        if dx < 30.0 && dy < 30.0 { return .Nothing }
+        let across = dx > dy
+        let ratio = if across { (x - p.x) / p.w } else { (y - p.y) / p.h }
+        return .Cut { across, ratio: ratio.max(0.1).min(0.9), new_first: !across || s.corner_x < p.x + p.w / 2.0 }
+    }
+    let .Some(other) = s.spaces[s.space].neighbour(node) else { return .Nothing }
+    if s.area_at(x, y) is .Some(under) && under == other { return .Swallow { target: other } }
+    .Nothing
+}
+
+// ---- workspaces ----
+
+pub fn App.go_space(mut s: App, to: u64) needs { bleed.gl.Gl } {
+    s.menu = Menu.Closed
+    if to >= s.spaces.len() || to == s.space { return }
+    let _ = s.cameras.insert(s.area_key(s.live_view), s.studio.viewer.clone())
+    let _ = s.board_seen.insert(s.area_key(s.live_graph), [s.canvas.x, s.canvas.y, s.canvas.zoom])
+    s.space = to
+    s.full = .None
+    s.places = []
+    s.live_view = 1000000
+    s.live_graph = 1000000
+    s.main_area = 1000000
+    s.lay_out()
+    if (try s.cameras.get(s.area_key(s.live_view))) is .Ok(seen) { s.studio.viewer = seen.clone() }
+    if s.area_of(AreaKind.View) is .Some(n) { s.activate(n) }
+    if s.area_of(AreaKind.Graph) is .Some(n) { s.open_first_graph(); s.activate(n) }
+    s.view_changed = true
+}
+
+/// A workspace with a board opens the first talk or script; the ones for talks and for scripts when the other sort is open.
+fn App.open_first_graph(mut s: App) needs { bleed.gl.Gl } {
+    let name = s.spaces[s.space].name.clone()
+    let talks = name == "Rozmowy"
+    if s.boards.len() > 0 && (!talks && name != "Skrypty" || s.boards[0].is_talk() == talks) { return }
+    let was = s.tab
+    let items = s.list_of(Tab.Graphs, "")
+    // Talks for the workspace of talks, scripts for the others.
+    for item in items {
+        if talks != is_talk_file(item.path) || item.path.contains("#") { continue }
+        s.switch_tab(Tab.Graphs)
+        if talks { s.open_talks(item.path.clone(), 0) } else { s.open_graph(item.path.clone(), 0) }
+        s.switch_tab(was)
+        return
+    }
+}
+
+/// The menu of the workspaces: 0 a new one like this, 1 rename, 2 delete, 3 this one as it came, 4 all as they came.
+pub fn App.space_op(mut s: App, op: u32) needs { bleed.gl.Gl } {
+    s.menu = Menu.Closed
+    let here = s.space
+    match op {
+        0u32 => {
+            let written = write_spaces(s.spaces, here)
+            if read_spaces(written) is .Some(copy) {
+                let (all, shown) = copy
+                let one = Workspace { name: s.space_copy_name(s.spaces[here].name), nodes: all[shown].nodes.clone(), root: all[shown].root }
+                s.spaces.push(move one)
+                s.go_space(s.spaces.len() - 1)
+            }
+        }
+        1u32 => { s.ask(Question.SpaceName); s.answer = s.spaces[here].name.clone() }
+        2u32 => {
+            if s.spaces.len() < 2 { s.say("Musi zostać choć jeden układ.", false); return }
+            let left: Vec<Workspace> = []
+            for i in 0..s.spaces.len() { if i != here { left.push(s.spaces[i].clone()) } }
+            s.spaces = move left
+            s.space = if here == 0 { 0 } else { here - 1 }
+            s.forget_places()
+        }
+        3u32 => { let name = s.spaces[here].name.clone(); s.spaces[here] = standard_space(name); s.forget_places() }
+        _ => { s.spaces = [standard_space(name) for name in space_names()]; s.space = 0; s.forget_places() }
+    }
+    if s.shows(AreaKind.Graph) { s.open_first_graph() }
+}
+
+/// After the areas of the screen were replaced, nothing kept by their numbers holds.
+pub fn App.forget_places(mut s: App) {
+    s.cameras = Map.new()
+    s.other_keys = Map.new()
+    s.board_seen = Map.new()
+    s.full = .None
+    s.places = []
+    s.live_view = 1000000
+    s.live_graph = 1000000
+    s.main_area = 1000000
+    s.lay_out()
+    s.view_changed = true
+}
+
+fn App.space_copy_name(s: App, base: str) -> str {
+    for k in 2..100u64 {
+        let name = "$base $k"
+        let taken = false
+        for w in s.spaces { if w.name == name { taken = true } }
+        if !taken { return name }
+    }
+    base.clone()
+}
+
+/// The file of the project that carries the shape of the window to another computer.
+pub const LAYOUT_FILE: str = "editor/layout.json"
+
+/// Puts the shape of the window into the project, before it is carried out to a file.
+pub fn App.write_layout(mut s: App) {
+    s.order(file_deed("write", LAYOUT_FILE).with("text", bleed.data.text(write_spaces(s.spaces, s.space))))
+}
+
+/// The shape of the window at the start: the one kept here, else the one the project brought.
+pub fn App.start_layout(mut s: App, kept: str) {
+    if kept.len() > 0 { s.take_layout(kept); return }
+    if s.file_number(LAYOUT_FILE) is .Some(_) { s.order(file_deed("read", LAYOUT_FILE)) }
+}
+
+/// Sends the shape of the window to the page whenever it has changed, to be there next time.
+pub fn App.keep_layout(mut s: App) {
+    if !s.ready || s.border_held is .Some(_) { return }
+    let now = write_spaces(s.spaces, s.space)
+    if now == s.layout_kept { return }
+    s.layout_kept = now.clone()
+    s.order(deed("layout").with("text", bleed.data.text(now)))
+}
+
+/// Takes the shape of the window remembered from before.
+pub fn App.take_layout(mut s: App, text: str) {
+    let .Some(read) = read_spaces(text) else { return }
+    let (spaces, shown) = read
+    s.spaces = move spaces
+    s.space = shown
+    s.layout_kept = text.clone()
+    s.forget_places()
+}
+
+/// Opens a menu about an area: 0 its kinds, 1 its border, 2 the area under the right button, 3 from its own button.
+pub fn App.open_area_menu(mut s: App, node: u64, which: u32, x: f32, y: f32) {
+    let p = s.place_of(node)
+    s.menu_area = node
+    s.menu = match which { 0u32 => Menu.Kinds, 1u32 => Menu.BorderOps, _ => Menu.AreaOps }
+    s.menu_x = if which == 0u32 { p.x + 8.0 } else if which == 3u32 { p.x + p.w - 260.0 } else { x }
+    s.menu_y = if which == 0u32 || which == 3u32 { p.y + HEADER } else { y }
+}
+
+pub fn App.set_kind(mut s: App, kind: AreaKind) needs { bleed.gl.Gl } {
+    let node = s.menu_area
+    s.menu = Menu.Closed
+    if !s.has_leaf(node) { return }
+    s.spaces[s.space].show(node, kind)
+    s.lay_out()
+    if kind == AreaKind.Graph { s.open_first_graph() }
+    if s.has_leaf(node) { s.activate(node) }
+}
+
+/// A list was chosen on a tab: the area it was chosen in now shows it.
+pub fn App.choose_list(mut s: App, tab: Tab) {
+    s.menu = Menu.Closed
+    s.switch_tab(tab)
+    if !s.shows(tab_kind(tab)) {
+        if s.has_leaf(s.active) && list_tab(s.kind_at(s.active)) is .Some(_) { s.spaces[s.space].nodes[s.active].kind = tab_kind(tab) }
+        else { s.show_list(tab) }
+    }
+    s.lay_out()
+}
+
+/// Makes the main area a view or a graph when neither kind of thing to show is on the screen.
+pub fn App.show_main(mut s: App, kind: AreaKind) { if !s.shows(kind) { s.show_kind(kind) } }
+
+/// Whether the picture of a view that is not live has to be drawn again at this size.
+pub fn App.other_stale(mut s: App, node: u64, width: u32, height: u32, fresh: bool) -> bool {
+    if s.studio.scene.len() == 0 { return false }
+    let key = "${s.studio.scene}|${s.studio.version_of(s.studio.scene)}|${s.others_serial}|${(s.light * 8.0).to_u32()}|$width|$height"
+    let had = s.other_keys.get(s.area_key(node)) ?? ""
+    if had == key && !fresh { return false }
+    let _ = s.other_keys.insert(s.area_key(node), key.clone())
+    true
+}
+
+/// Draws the scene with the camera of another view; the live camera stays as it was.
+pub fn App.draw_other(mut s: App, node: u64) needs { bleed.gl.Gl } {
+    let live = s.studio.viewer.clone()
+    if (try s.cameras.get(s.area_key(node))) is .Ok(seen) { s.studio.viewer = seen.clone() }
+    else { let _ = s.cameras.insert(s.area_key(node), live.clone()) }
+    s.studio.draw(0.0)
+    s.studio.viewer = live
+}
+
+/// Whether the main area is a 3D view, where a running game is seen.
+pub fn App.has_view_in_front(s: App) -> bool { s.has_leaf(s.main_area) && s.kind_at(s.main_area) == AreaKind.View }

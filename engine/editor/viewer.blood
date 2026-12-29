@@ -1,25 +1,40 @@
-namespace krew.editor
+namespace bleed.editor
 
 // The eye of the editor: flying with the keyboard, looking and circling with the mouse.
 
 pub struct Viewer {
-    pub camera: krew.draw.Camera,
+    pub camera: bleed.draw.Camera,
     /// Metres per second.
     pub speed: f64 = 4.0,
     /// The place the eye circles around.
-    pub middle: krew.space.Vec3
+    pub middle: bleed.space.Vec3,
+    /// Without perspective.
+    pub flat: bool = false,
+    /// Set by a look along an axis: circling away brings the perspective back.
+    pub snapped: bool = false,
+    /// A turn that is still under way: where to and how many seconds are left.
+    pub aim_turn: f64 = 0.0,
+    pub aim_tilt: f64 = 0.0,
+    pub aim_left: f64 = 0.0
 }
 
 const STEEPEST: f64 = 1.55
 
 pub fn Viewer.new() -> Viewer {
-    Viewer { camera: krew.draw.Camera { at: krew.space.Vec3.new(0.0, 1.6, 6.0), angle: 1.1 }, middle: krew.space.Vec3.new(0.0, 1.0, 0.0) }
+    Viewer { camera: bleed.draw.Camera { at: bleed.space.Vec3.new(0.0, 1.6, 6.0), angle: 1.1 }, middle: bleed.space.Vec3.new(0.0, 1.0, 0.0) }
 }
 
 fn steep(x: f64) -> f64 { x.max(-STEEPEST).min(STEEPEST) }
 
-/// Turns the head. Distances in parts of the picture's height.
+/// Turns the head. Distances in parts of the picture's height. What the eye circles around goes along.
 pub fn Viewer.look(mut v: Viewer, dx: f64, dy: f64) {
+    let far = v.middle.minus(v.camera.at).length().max(0.3)
+    v.turn_by(dx, dy)
+    v.middle = v.camera.at.plus(v.camera.ahead().times(far))
+}
+
+fn Viewer.turn_by(mut v: Viewer, dx: f64, dy: f64) {
+    v.leave_axis()
     v.camera.turn += dx * 2.2
     v.camera.tilt = steep(v.camera.tilt - dy * 2.2)
 }
@@ -27,8 +42,85 @@ pub fn Viewer.look(mut v: Viewer, dx: f64, dy: f64) {
 /// Circles around the middle and keeps looking at it.
 pub fn Viewer.circle(mut v: Viewer, dx: f64, dy: f64) {
     let far = v.middle.minus(v.camera.at).length().max(0.3)
-    v.look(dx, dy)
+    v.turn_by(dx, dy)
     v.camera.at = v.middle.minus(v.camera.ahead().times(far))
+}
+
+/// Gives up a look along an axis: the perspective comes back.
+fn Viewer.leave_axis(mut v: Viewer) {
+    v.aim_left = 0.0
+    if v.snapped { v.snapped = false; v.flat = false }
+}
+
+/// So far behind what is looked at stands the eye of a picture without perspective.
+const FLAT_FAR: f64 = 2000.0
+
+/// The camera the picture is taken with: the eye as it is, or one far behind for a picture without perspective that
+/// shows the middle in the same size.
+pub fn Viewer.lens(v: Viewer) -> bleed.draw.Camera {
+    if !v.flat { return v.camera }
+    let far = v.middle.minus(v.camera.at).length().max(0.2)
+    let height = far * std.f64.tan(v.camera.angle / 2.0)
+    let out = v.camera
+    out.at = v.camera.at.plus(v.camera.ahead().times(far - FLAT_FAR))
+    out.angle = 2.0 * std.f64.atan2(height, FLAT_FAR)
+    out.flat = FLAT_FAR
+    out
+}
+
+/// The turn and the tilt of looks along the axes: +X, -X, +Y, -Y, +Z, -Z, each named by the side the eye stands on.
+pub fn axis_look(axis: u32) -> (f64, f64) {
+    let quarter: f64 = 1.5707963267948966
+    let turns: [f64; 6] = [-quarter, quarter, 0.0, 0.0, 0.0, 2.0 * quarter]
+    let tilts: [f64; 6] = [0.0, 0.0, -quarter, quarter, 0.0, 0.0]
+    let i = if axis < 6u32 { axis.to_u64() } else { 0 }
+    (turns[i], tilts[i])
+}
+
+/// Whether the eye looks, or is turning to look, straight along the axis.
+pub fn Viewer.looks_along(v: Viewer, axis: u32) -> bool {
+    let (turn, tilt) = axis_look(axis)
+    let at_turn = if v.aim_left > 0.0 { v.aim_turn } else { v.camera.turn }
+    let at_tilt = if v.aim_left > 0.0 { v.aim_tilt } else { v.camera.tilt }
+    v.snapped && short_way(turn - at_turn).abs() < 0.001 && (tilt - at_tilt).abs() < 0.001
+}
+
+/// An angle as a turn from -180° to 180°.
+fn short_way(angle: f64) -> f64 {
+    let circle = 6.283185307179586
+    angle - circle * (angle / circle).round()
+}
+
+/// Seconds of the smooth turn to an axis.
+const TURNING: f64 = 0.25
+
+/// Begins to turn to look along an axis, without perspective. The axis already looked along gives the other side.
+pub fn Viewer.face(mut v: Viewer, axis: u32) {
+    let wanted = if v.looks_along(axis) { if axis % 2 == 0 { axis + 1 } else { axis - 1 } } else { axis }
+    let (turn, tilt) = axis_look(wanted)
+    v.aim_turn = v.camera.turn + short_way(turn - v.camera.turn)
+    v.aim_tilt = tilt
+    v.aim_left = TURNING
+    v.flat = true
+    v.snapped = true
+}
+
+/// Moves the turn on; true while it goes.
+pub fn Viewer.turn_on(mut v: Viewer, seconds: f64) -> bool {
+    if v.aim_left <= 0.0 { return false }
+    let part = (seconds.max(0.016) / v.aim_left).min(1.0)
+    let far = v.middle.minus(v.camera.at).length().max(0.3)
+    v.camera.turn += (v.aim_turn - v.camera.turn) * part
+    v.camera.tilt += (v.aim_tilt - v.camera.tilt) * part
+    v.camera.at = v.middle.minus(v.camera.ahead().times(far))
+    v.aim_left -= seconds.max(0.016)
+    true
+}
+
+/// With or without perspective, by choice: it stays when the eye circles.
+pub fn Viewer.toggle_flat(mut v: Viewer) {
+    v.flat = !v.flat
+    v.snapped = false
 }
 
 /// Slides the picture along itself.
@@ -43,7 +135,7 @@ pub fn Viewer.slide(mut v: Viewer, dx: f64, dy: f64) {
 /// Flies: right, up and ahead from -1 to 1.
 pub fn Viewer.fly(mut v: Viewer, right: f64, up: f64, ahead: f64, seconds: f64) {
     let view = v.camera.view(100, 100)
-    let by = view.right.times(right).plus(krew.space.Vec3.new(0.0, up, 0.0)).plus(view.ahead.times(ahead)).times(v.speed * seconds)
+    let by = view.right.times(right).plus(bleed.space.Vec3.new(0.0, up, 0.0)).plus(view.ahead.times(ahead)).times(v.speed * seconds)
     v.camera.at = v.camera.at.plus(by)
     v.middle = v.middle.plus(by)
 }
@@ -56,8 +148,9 @@ pub fn Viewer.approach(mut v: Viewer, steps: f64) {
 }
 
 /// Shows the whole box.
-pub fn Viewer.show(mut v: Viewer, b: krew.space.Bounds) {
+pub fn Viewer.show(mut v: Viewer, b: bleed.space.Bounds) {
     if b.is_nothing() { return }
+    v.aim_left = 0.0
     let size = b.high.minus(b.low).length().max(0.5)
     v.middle = b.middle()
     v.camera.at = v.middle.minus(v.camera.ahead().times(size * 0.95 + 0.4))

@@ -19,7 +19,7 @@ fn kind_of(file: str) -> str {
     else if file.starts_with("data/") { "dane" }
     else if file.starts_with("scripts/") { "skrypt" }
     else if file.starts_with("models/") { "model" }
-    else if file.ends_with(".krew") { "skrypt" }
+    else if file.ends_with(".bleed") { "skrypt" }
     else { "plik" }
 }
 
@@ -47,10 +47,11 @@ fn App.tab_widths(s: App, tabs: [FileTab]) -> Vec<f32> {
     [wide(s.marked(tabs[i])) + 24.0 + if tabs[i].closes { 18.0 } else { 0.0 } for i in 0..tabs.len()]
 }
 
-/// How high the row of open files is: it takes more rows when they don't fit.
-pub fn App.tabs_high(s: App) -> f32 {
+/// How high the row of open files is in a room this wide: it takes more rows when they don't fit.
+pub fn App.tabs_high_in(s: App, width: f32) -> f32 {
     let tabs = s.file_tabs()
-    flow_rows(s.tab_widths(tabs), s.board_width(), 1.0).to_f32() * TABS
+    if tabs.len() == 0 { return 0.0 }
+    flow_rows(s.tab_widths(tabs), width, 1.0).to_f32() * TABS
 }
 
 fn file_tab(s: App, mut v: ui.View<Msg>, ix: u64, t: FileTab, width: f32) {
@@ -79,50 +80,33 @@ fn App.script_changed(s: App, file: str) -> bool {
     false
 }
 
-/// The part in the middle.
-pub fn middle(s: App, mut v: ui.View<Msg>, height: f32) {
-    let room = s.width - s.left_width - s.right_width - 8.0
-    let tabs = s.tabs_high()
-    v.col("middle", ui.Box { w: ui.Sizing.Fixed { pt: room }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
-        v.col("tabs", ui.Box { style, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: tabs } }) { mut v =>
-            let open = s.file_tabs()
-            let widths = s.tab_widths(open)
-            flow(mut v, "files", widths, room, 1.0, TABS) { i, mut v =>
-                let open = s.file_tabs()
-                let widths = s.tab_widths(open)
-                file_tab(s, mut v, i, open[i], widths[i])
-            }
-        }
-        let high = s.dock_high(height)
-        if s.disputes.open { disputes_area(s, mut v, room, height - tabs - if high > 0.0 { high + 4.0 } else { 0.0 }) } else if s.paint.open { paint_area(s, mut v, room, height - tabs - if high > 0.0 { high + 4.0 } else { 0.0 }) } else if s.map.open { map_area(s, mut v, room, height - tabs - if high > 0.0 { high + 4.0 } else { 0.0 }) } else if s.graph_shown() { graph_area(s, mut v, room) } else { view_area(s, mut v, room, height - tabs - if high > 0.0 { high + 4.0 } else { 0.0 }) }
-        if high > 0.0 {
-            // The panel below, and the edge above it that can be dragged.
-            edge(s, mut v, room)
-            dock(s, mut v, room, high)
-        }
+/// The row of open files over the main area.
+pub fn files_row(s: App, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    v.col("tabs", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: s.tabs_high_in(width) } }) { mut v =>
+        let widths = s.tab_widths(s.file_tabs())
+        flow_row(s, mut v, widths, width)
     }
 }
 
-fn edge(s: App, mut v: ui.View<Msg>, width: f32) {
-    let held = s.dragging == Dragging.TimelineEdge
-    let style = v.style(ui.Style { bg: .Some(rgb(if held { AMBER } else { LINE })), hover_bg: .Some(rgb(AMBER)) })
-    v.stack("edge", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 4.0 } }) { mut v => () }
-    v.on_input({ move ev =>
-        match ev.kind {
-            .Down { button, clicks } => .Send(Msg.TimelineEdge(ev.rect.y + ev.y))
-            .Move => if held { .Send(Msg.TimelineEdge(ev.rect.y + ev.y)) } else { .Pass }
-            .Up { button } => .Send(Msg.Land)
-            _ => .Pass
-        }
-    })
+fn flow_row(s: App, mut v: ui.View<Msg>, widths: Vec<f32>, width: f32) {
+    flow(mut v, "files", widths, width, 1.0, TABS) { i, mut v =>
+        let open = s.file_tabs()
+        let widths = s.tab_widths(open)
+        file_tab(s, mut v, i, open[i].clone(), widths[i])
+    }
 }
 
-fn view_area(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+/// A 3D view: the live picture or what another view last saw, with the navigation in its corner.
+fn view_area(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
+    let live = node == s.live_view
+    let game = s.playing && node == s.main_area
     v.col("view", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
         v.stack("picture", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
-            v.surface("scene", if s.playing { s.game_slot() } else { 1u32 }, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: height })
-            if s.light < 1.0 && !s.playing {
+            let slot = if game { s.game_slot() } else if live { 1u32 } else { VIEW_SLOT + node.to_u32() }
+            v.surface("scene", slot, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: height })
+            if !game && live && !s.nav_hidden { navigation(s, mut v, width, height) }
+            if s.light < 1.0 && live && !game {
                 v.col("hint", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, justify: ui.Justify.End }) { mut v =>
                     let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BACK, 0.75)), color: .Some(rgb(INK)), font: face(12.5, false), radius: 4.0, text_align: .Some(.Center) })
                     v.text_box("light", "Liczę światło: ${(s.light * 100.0).to_u32()}%", ui.Sizing.Fixed { pt: 150.0 }, ui.Sizing.Fixed { pt: 22.0 }, style)
@@ -130,7 +114,11 @@ fn view_area(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
             }
         }
     }
-    if s.playing { return }
+    if game { return }
+    view_input(s, mut v)
+}
+
+fn view_input(s: App, mut v: ui.View<Msg>) {
     let flying = s.looking
     let double = s.double
     v.on_input({ move ev =>

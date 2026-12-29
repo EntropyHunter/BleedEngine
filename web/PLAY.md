@@ -5,7 +5,7 @@ plain objects sent with `postMessage`; both sides accept only their own origin. 
 repeats it as `re`. Orders are done one after another. The sound starts only after a click somewhere in the page, and
 keys reach the game while the iframe has the focus.
 
-The code: `web/play.js` (the page: clock, restart, messages), `web/editorPlay.krew` (what needs the scripts).
+The code: `web/play.js` (the page: clock, restart, messages), `web/editorPlay.bleed` (what needs the scripts).
 `tools/convert.sh` puts both into the converted game.
 
 ## Editor → game
@@ -29,11 +29,13 @@ The code: `web/play.js` (the page: clock, restart, messages), `web/editorPlay.kr
 | `director` | | Answer `director` |
 | `scare` | one of `thread`, `apparition`, `vision` | Shows it now; answer `scared` with `shown` (null: not possible here) |
 | `glass` | `on` | Looks through the green glass shard, also without owning it |
+| `look` | `look`, `wires`, `marks` | What the picture shows: `""` the game, `unlit`, `light`, `shadows`, `facing`, `distance`, `wire`; `wires` adds edges of triangles; `marks` lists outlines: `obstacles`, `walls`, `floors`, `places`, `people` |
+| `lamps` | `on` | Draws the lamps over the picture: rings, reach on the floor, lines of Tomek's shadow |
 | `profile` | `on` | While on, a `profile` message every second |
 | `stop` | | Takes the game off the page |
 
 Fields of `start`: `turn` and `tilt` in degrees (`turn` as `rotation` of a scene's entrances). `files` are the editor's
-unsaved files by their path in the game folder (`scripts/engine/gameLoop.krew`, `data/scenes/house.json`); they replace
+unsaved files by their path in the game folder (`scripts/engine/gameLoop.bleed`, `data/scenes/house.json`); they replace
 the served ones for this play. `state` as below, over a new game; `data/situations.json` holds ready ones
 (`[{name, title, state}]`, made by `tools/make-situations.js`). Play never writes the player's saves or settings.
 

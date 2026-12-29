@@ -17,8 +17,8 @@ const Game = {
   keptPictures: null,
 
   async read(name) {
-    const answer = await Game.fetch(`${Game.scripts}${name}.krew`);
-    if (!answer.ok) throw new Error(`Nie ma skryptu ${name}.krew (${answer.status})`);
+    const answer = await Game.fetch(`${Game.scripts}${name}.bleed`);
+    if (!answer.ok) throw new Error(`Nie ma skryptu ${name}.bleed (${answer.status})`);
     return answer.text();
   },
 
@@ -36,7 +36,7 @@ const Game = {
     const texts = await Promise.all(names.map(Game.read));
     names.forEach((name, i) => {
       Game.sources.set(name, texts[i]);
-      Game.machine.run(`${name}.krew`, texts[i]);
+      Game.machine.run(`${name}.bleed`, texts[i]);
     });
   },
 
@@ -120,9 +120,9 @@ const Game = {
 
   async start(engine) {
     if (new URLSearchParams(location.search).has('play')) return Game.startPlay(engine);
-    const module = await Krew.load(engine);
+    const module = await Bleed.load(engine);
     await Packs.open(Game.packs, { engine: module });
-    const machine = new Krew.Machine(module, { parts: glForEngine.parts });
+    const machine = new Bleed.Machine(module, { parts: glForEngine.parts });
     machine.globals.openDrawing = glForEngine.openDrawing(machine);
     Game.machine = machine;
     machine.globals.runScripts = Game.runScripts;

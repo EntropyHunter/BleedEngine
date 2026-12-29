@@ -1,4 +1,4 @@
-/* The editor's page: only what a browser must do. What is shown and what happens is decided in Blood (krew/desk). */
+/* The editor's page: only what a browser must do. What is shown and what happens is decided in Blood (bleed/desk). */
 import { EV } from '../ui/abi.js';
 import { openWindow } from '../ui/window.js';
 import { renderer } from '../ui/render.js';
@@ -88,6 +88,7 @@ async function start() {
       // Pictures of the catalogue are drawn in the same view and copied before the scene is drawn over them.
       let pictured = 0;
       for (let slot; pictured < 4 && (slot = editor.wasm.desk_portrait(editor.handle)); pictured++) places.portrait(slot);
+      places.drawViews(editor);
       const passed = last ? Math.min((now - last) / 1000, 0.1) : 0.016;
       const from = performance.now();
       const state = editor.wasm.desk_frame(editor.handle, passed);
@@ -103,15 +104,15 @@ async function start() {
 
   /** The whole project or only the changes, out to a file and back from one. */
   async function project(what) {
-    if (what === 'save') files.offer('projekt.krew', await Packs.exportProject());
-    else if (what === 'saveChanges') files.offer('zmiany.krew', await Packs.exportChanges());
+    if (what === 'save') files.offer('projekt.bleed', await Packs.exportProject());
+    else if (what === 'saveChanges') files.offer('zmiany.bleed', await Packs.exportChanges());
     else {
-      const file = await files.pick('.krew');
+      const file = await files.pick('.bleed');
       if (!file) return;
       if (what === 'load') await Packs.importProject(file);
       else await Packs.importChanges(file);
       // Conflicts that a file brought are worded differently from those a new version of the game brought.
-      localStorage.setItem('krew-editor-conflicts', what === 'load' ? 'game' : 'file');
+      localStorage.setItem('bleed-editor-conflicts', what === 'load' ? 'game' : 'file');
       location.reload();
     }
   }
@@ -120,18 +121,18 @@ async function start() {
   async function disputes() {
     const list = [];
     const text = async (name, side) => {
-      if (!/\.(json|krew)$/.test(name)) return '';
+      if (!/\.(json|bleed)$/.test(name)) return '';
       const bytes = await Packs.conflictBytes(name, side);
       return bytes ? new TextDecoder().decode(bytes) : '';
     };
     for (const { name } of Packs.conflicts()) list.push({ name, mine: await text(name, 'mine'), theirs: await text(name, 'theirs') });
-    if (list.length || Packs.problem) hear({ do: 'disputes', list, problem: Packs.problem ?? '', fromFile: localStorage.getItem('krew-editor-conflicts') === 'file' });
+    if (list.length || Packs.problem) hear({ do: 'disputes', list, problem: Packs.problem ?? '', fromFile: localStorage.getItem('bleed-editor-conflicts') === 'file' });
   }
 
   /** The places of boards remembered on this computer. */
   function remembered() {
     try {
-      return JSON.parse(localStorage.getItem('krew-editor-marks')) ?? [];
+      return JSON.parse(localStorage.getItem('bleed-editor-marks')) ?? [];
     } catch {
       return [];
     }
@@ -250,7 +251,9 @@ async function start() {
       await Packs.resolve(order.name, order.side);
       location.reload();
     } else if (name === 'marks') {
-      localStorage.setItem('krew-editor-marks', JSON.stringify(order.list));
+      localStorage.setItem('bleed-editor-marks', JSON.stringify(order.list));
+    } else if (name === 'layout') {
+      localStorage.setItem('bleed-editor-layout', order.text);
     } else if (name === 'sound') {
       const seconds = await files.play(file);
       if (!order.quiet) tell(`${file} – ${seconds.toFixed(1)} s`);
@@ -332,7 +335,7 @@ async function start() {
     if (unsaved) e.preventDefault();
   });
   resize();
-  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered() });
+  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered(), layout: localStorage.getItem('bleed-editor-layout') ?? '' });
   byId('start').hidden = true;
   await disputes();
   surface.focus();

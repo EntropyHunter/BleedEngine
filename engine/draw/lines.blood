@@ -1,4 +1,4 @@
-namespace krew.draw
+namespace bleed.draw
 
 // Coloured lines over the scene: frames of chosen things, handles, the grid. Only the editor draws them.
 
@@ -6,14 +6,14 @@ const LINE_VERTEX: str = """
     #version 300 es
     precision highp float;
     in vec4 aP;
-    uniform mat4 uVP;
+    uniform mat4 uVP;uniform vec4 uDeep;
     out vec3 vC;
     out float vW;
     void main() {
       float c = aP.w;
       vC = vec3(floor(c / 65536.), mod(floor(c / 256.), 256.), mod(c, 256.)) / 255.;
       gl_Position = uVP * vec4(aP.xyz, 1.);
-      vW = gl_Position.w;
+      vW = dot(uDeep, vec4(aP.xyz, 1.));
     }
     """
 
@@ -32,18 +32,25 @@ const LINE_FRAGMENT: str = """
     """
 
 /// Lines collected for a frame: x, y, z and colour of every end.
-pub struct Lines { values: Vec<f32>, program: u32, uVP: u32, uA: u32, mesh: u32 }
+pub struct Lines { values: Vec<f32>, program: u32, uVP: u32, uA: u32, uDeep: u32, mesh: u32 }
 
 /// Colours as 0xRRGGBB.
-pub fn Lines.new() -> Lines needs { krew.gl.Gl } {
+pub fn Lines.new() -> Lines needs { bleed.gl.Gl } {
     let program = program_of(LINE_VERTEX, LINE_FRAGMENT, "aP")
-    Lines { values: [], program, uVP: place_of(program, "uVP"), uA: place_of(program, "uA"), mesh: krew.gl.Gl.simple_mesh(4) }
+    Lines { values: [], program, uVP: place_of(program, "uVP"), uA: place_of(program, "uA"), uDeep: place_of(program, "uDeep"), mesh: bleed.gl.Gl.simple_mesh(4) }
 }
+
+/// Lines of a page that has no canvas yet, or that nobody has asked for.
+pub fn Lines.none() -> Lines { Lines { values: [], program: 0, uVP: 0, uA: 0, uDeep: 0, mesh: 0 } }
+
+pub fn Lines.is_ready(l: Lines) -> bool { l.program != 0 }
 
 pub fn Lines.empty(mut l: Lines) { l.values.clear() }
 
-pub fn Lines.add(mut l: Lines, a: krew.space.Vec3, b: krew.space.Vec3, colour: u32) {
-    let ends: [krew.space.Vec3; 2] = [a, b]
+pub fn Lines.is_empty(l: Lines) -> bool { l.values.len() == 0 }
+
+pub fn Lines.add(mut l: Lines, a: bleed.space.Vec3, b: bleed.space.Vec3, colour: u32) {
+    let ends: [bleed.space.Vec3; 2] = [a, b]
     for p in ends {
         l.values.push(p.x.to_f32())
         l.values.push(p.y.to_f32())
@@ -52,8 +59,34 @@ pub fn Lines.add(mut l: Lines, a: krew.space.Vec3, b: krew.space.Vec3, colour: u
     }
 }
 
+/// Sends the lines to the graphics card once, for lines that stay over many frames.
+pub fn Lines.keep(mut l: Lines) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.fill_simple_mesh(l.mesh, l.values)
+}
+
+/// Draws the lines sent by `keep`, all of them, also those behind things.
+pub fn Lines.draw_kept(l: Lines, view: View, strength: f64) needs { bleed.gl.Gl } {
+    if l.values.len() == 0 { return }
+    l.use_for(view)
+    bleed.gl.Gl.bind_mesh(l.mesh)
+    bleed.gl.Gl.blend(1)
+    bleed.gl.Gl.depth(false, false)
+    bleed.gl.Gl.uniform_1(l.uA, strength.to_f32())
+    bleed.gl.Gl.draw(1, 0, (l.values.len() / 4).to_u32())
+    bleed.gl.Gl.depth(true, true)
+    bleed.gl.Gl.blend(0)
+}
+
+fn Lines.use_for(l: Lines, view: View) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.use_program(l.program)
+    bleed.gl.Gl.uniform_matrix(l.uVP, view.whole.numbers())
+    // Depth as in the program of the scene: how far ahead of the eye.
+    let ahead = view.ahead.times(view.deep)
+    bleed.gl.Gl.uniform_4(l.uDeep, ahead.x.to_f32(), ahead.y.to_f32(), ahead.z.to_f32(), (-ahead.dot(view.eye)).to_f32())
+}
+
 /// The twelve edges of a box standing in a placement.
-pub fn Lines.add_box(mut l: Lines, b: krew.space.Bounds, place: krew.space.Matrix, colour: u32) {
+pub fn Lines.add_box(mut l: Lines, b: bleed.space.Bounds, place: bleed.space.Matrix, colour: u32) {
     for i in 0..8 {
         let bits: [u64; 3] = [1, 2, 4]
         for bit in bits { if i & bit == 0 { l.add(place.point(b.corner(i)), place.point(b.corner(i | bit)), colour) } }
@@ -61,8 +94,8 @@ pub fn Lines.add_box(mut l: Lines, b: krew.space.Bounds, place: krew.space.Matri
 }
 
 /// A circle around a point, across the direction `axis`.
-pub fn Lines.add_circle(mut l: Lines, middle: krew.space.Vec3, axis: krew.space.Vec3, radius: f64, colour: u32) {
-    let up = if axis.y.abs() < 0.9 { krew.space.Vec3.new(0.0, 1.0, 0.0) } else { krew.space.Vec3.new(1.0, 0.0, 0.0) }
+pub fn Lines.add_circle(mut l: Lines, middle: bleed.space.Vec3, axis: bleed.space.Vec3, radius: f64, colour: u32) {
+    let up = if axis.y.abs() < 0.9 { bleed.space.Vec3.new(0.0, 1.0, 0.0) } else { bleed.space.Vec3.new(1.0, 0.0, 0.0) }
     let side = axis.cross(up).unit()
     let other = axis.cross(side)
     let last = middle.plus(side.times(radius))
@@ -76,22 +109,21 @@ pub fn Lines.add_circle(mut l: Lines, middle: krew.space.Vec3, axis: krew.space.
 
 /// Draws all lines into the current picture: full where nothing covers them, and with strength `behind` where
 /// something does (0 = not at all).
-pub fn Lines.draw(l: Lines, view: View, behind: f64) needs { krew.gl.Gl } {
+pub fn Lines.draw(l: Lines, view: View, behind: f64) needs { bleed.gl.Gl } {
     if l.values.len() == 0 { return }
-    krew.gl.Gl.use_program(l.program)
-    krew.gl.Gl.uniform_matrix(l.uVP, view.whole.numbers())
-    krew.gl.Gl.fill_simple_mesh(l.mesh, l.values)
-    krew.gl.Gl.bind_mesh(l.mesh)
+    l.use_for(view)
+    bleed.gl.Gl.fill_simple_mesh(l.mesh, l.values)
+    bleed.gl.Gl.bind_mesh(l.mesh)
     let count = (l.values.len() / 4).to_u32()
-    krew.gl.Gl.blend(1)
+    bleed.gl.Gl.blend(1)
     if behind > 0.0 {
-        krew.gl.Gl.depth(false, false)
-        krew.gl.Gl.uniform_1(l.uA, behind.to_f32())
-        krew.gl.Gl.draw(1, 0, count)
+        bleed.gl.Gl.depth(false, false)
+        bleed.gl.Gl.uniform_1(l.uA, behind.to_f32())
+        bleed.gl.Gl.draw(1, 0, count)
     }
-    krew.gl.Gl.depth(true, false)
-    krew.gl.Gl.uniform_1(l.uA, 1.0)
-    krew.gl.Gl.draw(1, 0, count)
-    krew.gl.Gl.depth(true, true)
-    krew.gl.Gl.blend(0)
+    bleed.gl.Gl.depth(true, false)
+    bleed.gl.Gl.uniform_1(l.uA, 1.0)
+    bleed.gl.Gl.draw(1, 0, count)
+    bleed.gl.Gl.depth(true, true)
+    bleed.gl.Gl.blend(0)
 }

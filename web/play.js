@@ -2,7 +2,7 @@
  * The game's side of the editor's play mode, loaded by game.js only when the page is opened with ?play.
  * The editor shows the page in an iframe and talks to it with postMessage (same origin only); the messages are
  * listed in PLAY.md. This file owns the machine: it builds it again for every start, gives the scripts their own
- * clock (so the game can stand, step and change speed), and passes orders to the script editorPlay.krew.
+ * clock (so the game can stand, step and change speed), and passes orders to the script editorPlay.bleed.
  */
 'use strict';
 
@@ -44,7 +44,7 @@ const Play = (() => {
   let sounds = [];
   let module = null;
   let machine = null;
-  /** What editorPlay.krew gives: functions under `api`, and the calls it makes back. */
+  /** What editorPlay.bleed gives: functions under `api`, and the calls it makes back. */
   let script = null;
   let firstPage = null;
   let order = null;
@@ -60,8 +60,8 @@ const Play = (() => {
   const seenErrors = new Map();
 
   function report(error) {
-    const stack = String(error?.krew ?? error?.stack ?? error?.message ?? error);
-    const place = /\(([^()\n]+\.(?:krew|json)):(\d+)\)/.exec(stack);
+    const stack = String(error?.bleed ?? error?.stack ?? error?.message ?? error);
+    const place = /\(([^()\n]+\.(?:bleed|json)):(\d+)\)/.exec(stack);
     const message = {
       type: 'error',
       text: String(error?.text ?? error?.message ?? stack.split('\n')[0]),
@@ -365,7 +365,7 @@ const Play = (() => {
   }
 
   function prepare(files) {
-    machine = new Krew.Machine(module, { parts: glForEngine.parts });
+    machine = new Bleed.Machine(module, { parts: glForEngine.parts });
     machine.globals.openDrawing = glForEngine.openDrawing(machine);
     Game.machine = machine;
     Game.sources.clear();
@@ -389,7 +389,7 @@ const Play = (() => {
     machine.globals.editorPlay = script;
     machine.globals.runScripts = async (names) => {
       try {
-        await Game.runScripts([...names, 'engine/editorPlay']);
+        await Game.runScripts([...names, 'engine/freeCamera', 'engine/lampRings', 'engine/editorPlay']);
       } catch (error) {
         report(error);
         script.failed = true;
@@ -509,6 +509,8 @@ const Play = (() => {
     director: (message) => send({ type: 'director', re: message.id, ...script.api.director() }),
     scare: (message) => send({ type: 'scared', re: message.id, ...script.api.scare(message) }),
     glass: (message) => script.api.glass(message.on !== false),
+    lamps: (message) => script.api.lamps(message.on !== false),
+    look: (message) => script.api.look(message.look ?? '', !!message.wires, message.marks ?? []),
     profile: (message) => {
       profiler.on = message.on !== false;
       profiler.start();
@@ -555,7 +557,7 @@ const Play = (() => {
   }
 
   async function open(engine) {
-    module = await Krew.load(engine);
+    module = await Bleed.load(engine);
     await Packs.open(Game.packs, { engine: module });
     firstPage = {
       body: document.body.innerHTML,

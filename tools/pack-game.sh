@@ -1,6 +1,6 @@
 #!/bin/sh
-# Makes krew/game ready to play from its own files, without the old game: brings in the engine and the editor from
-# krew/web, checks the scripts, makes the editor's situations from the story, packs scripts, data, sounds and textures
+# Makes bleed/game ready to play from its own files, without the old game: brings in the engine and the editor from
+# bleed/web, checks the scripts, makes the editor's situations from the story, packs scripts, data, sounds and textures
 # and writes the list for work without network. See pack-game.js.
 #
 #   pack-game.sh [<game folder>]
@@ -12,7 +12,7 @@ case " $* " in
 esac
 game=${1:-$tools/../game}
 web="$tools/../web"
-for f in index.html style.css overlays.css sounds.js host.js packs.js game.js play.js offline.js offline-worker.js krew.wasm editor.html editor.wasm gl.js; do
+for f in index.html style.css overlays.css sounds.js host.js packs.js game.js play.js offline.js offline-worker.js bleed.wasm editor.html editor.wasm gl.js; do
     cp "$web/$f" "$game/$f"
 done
 rm -rf "$game/fonts" "$game/desk" "$game/ui"

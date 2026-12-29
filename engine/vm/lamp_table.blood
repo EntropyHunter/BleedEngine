@@ -1,0 +1,157 @@
+namespace bleed.vm
+
+// Lamps of the scene side by side in memory. Hundreds of people and things ask every frame which lamps shine on them;
+// asking the objects of scripts each time took half of all reads of a frame. The tables are read anew once in a frame,
+// so a script may still move a lamp, dim it or change its colour whenever it likes.
+
+/// One lamp as it is in this frame.
+@derive(Copy)
+struct LampRow {
+    /// The object of the script.
+    lamp: u64 = 0
+    /// Where it is; for the moon and the sky the way to them, as they are too far to be anywhere.
+    at: [f64; 3] = [0.0; 3]
+    range: f64 = 0.0
+    /// Its power times how much its blinking lets through now.
+    power: f64 = 0.0
+    colour: [f64; 3] = [0.0; 3]
+    /// Goes out with the power in the block.
+    mains: bool = false
+    blinks: bool = false
+    moon: bool = false
+    sky: bool = false
+    torch: bool = false
+    /// How big its light is; 0 when the script does not tell.
+    size: f64 = 0.0
+}
+
+struct LampTable { list: u64 = 0, frame: u64 = 0, rows: Vec<LampRow> = [] }
+
+/// Things that never move, only where they are: enough to pass over those far away.
+struct PlaceTable { list: u64 = 0, places: Vec<[f64; 2]> = [] }
+
+struct WallTable { list: u64 = 0, frame: u64 = 0, boxes: Vec<[f64; 6]> = [] }
+
+struct SceneTables {
+    /// Counts pictures; tables of an earlier one are read anew.
+    frame: u64 = 1
+    lights: LampTable = LampTable {}
+    shadow_lamps: LampTable = LampTable {}
+    still: PlaceTable = PlaceTable {}
+    /// Boxes of the scene that light does not go through.
+    walls: WallTable = WallTable {}
+}
+
+/// After cleaning the memory another object may have the number of a list that is gone.
+fn SceneTables.forget(mut t: SceneTables) {
+    t.lights.list = 0
+    t.shadow_lamps.list = 0
+    t.still.list = 0
+    t.walls.list = 0
+}
+
+fn Vm.read_lamp(mut vm: Vm, scene: u64, lamp: u64) -> LampRow needs { Page } fails { Thrown } {
+    let blink: f64 = 1.0
+    let number = vm.bf(lamp, vm.bind.lamp_index)?
+    if vm.truthy(number) {
+        let blinking = vm.bf(scene, vm.bind.flickering_lamps)?
+        blink = vm.bor(vm.bat(blinking, vm.number_of(number)?.to_u64() - 1)?, vm.bind.brightness, 0.0)?
+    }
+    let colour = vm.bf(lamp, vm.bind.color)?
+    let row = LampRow {
+        lamp, power: vm.bor(lamp, vm.bind.intensity, 1.0)? * blink, colour: if vm.truthy(colour) { vm.triple(colour)? } else { [0.8, 0.8, 0.8] },
+        mains: vm.bt(lamp, vm.bind.mains_powered)?, moon: vm.bt(lamp, vm.bind.is_moon)?, blinks: vm.truthy(number),
+    }
+    if row.moon {
+        row.at = vm.triple(vm.bf(lamp, vm.bind.facing)?)?
+        row.sky = vm.bt(lamp, vm.bind.is_sky)?
+        row.size = vm.bor(lamp, vm.draw.names.size, 0.0)?
+        row.range = 100_000.0
+    } else {
+        row.at = vm.coords(lamp)?
+        row.range = vm.bn(lamp, vm.bind.range)?
+        row.torch = vm.bt(lamp, vm.bind.is_torch)?
+    }
+    row
+}
+
+fn Vm.read_lamps(mut vm: Vm, scene: u64, list: u64) -> Vec<LampRow> needs { Page } fails { Thrown } {
+    let count = vm.list_length(list)?
+    let rows: Vec<LampRow> = Vec.with_capacity(count)
+    for i in 0..count {
+        let lamp = vm.bat(list, i)?
+        rows.push(vm.read_lamp(scene, lamp)?)
+    }
+    rows
+}
+
+/// Makes `tables.lights` true for this frame.
+fn Vm.see_lights(mut vm: Vm, scene: u64) needs { Page } fails { Thrown } {
+    let list = vm.bf(scene, vm.geo.lights)?
+    let t = vm.tables.lights
+    if t.list == list && t.frame == vm.tables.frame && t.rows.len() == vm.list_length(list)? { return }
+    let rows = vm.read_lamps(scene, list)?
+    vm.tables.lights = LampTable { list, frame: vm.tables.frame, rows: move rows }
+}
+
+/// Makes `tables.shadow_lamps` true for this frame.
+fn Vm.see_shadow_lamps(mut vm: Vm, scene: u64, list: u64) needs { Page } fails { Thrown } {
+    let rows = vm.read_lamps(scene, list)?
+    // Every lamp knows its place in the table; plain objects have no other use for the number.
+    for i in 0..rows.len() { vm.objs[id_of(rows[i].lamp).to_u64()].x = i.to_u32() }
+    vm.tables.shadow_lamps = LampTable { list, frame: vm.tables.frame, rows: move rows }
+}
+
+/// A lamp from the table, or read from its object when it is not there: the torch, the glow of the sky, a lamp that is gone.
+fn Vm.lamp_row(mut vm: Vm, scene: u64, lamp: u64) -> LampRow needs { Page } fails { Thrown } {
+    if is_obj(lamp) {
+        let at = vm.objs[id_of(lamp).to_u64()].x.to_u64()
+        if at < vm.tables.shadow_lamps.rows.len() && vm.tables.shadow_lamps.rows[at].lamp == lamp { return vm.tables.shadow_lamps.rows[at] }
+    }
+    vm.read_lamp(scene, lamp)?
+}
+
+/// How bright a lamp is now in the light of the scene, without the fading with distance.
+fn LampRow.brightness(r: LampRow, lit: Lit) -> f64 {
+    (r.power / 3.0) * bleed.people.dot(r.colour, if r.mains { lit.lamp_colour } else { lit.around_colour })
+}
+
+/// Makes `tables.still` the places of these things.
+fn Vm.see_still(mut vm: Vm, things: u64) needs { Page } fails { Thrown } {
+    let count = vm.list_length(things)?
+    if vm.tables.still.list == things && vm.tables.still.places.len() == count { return }
+    let places: Vec<[f64; 2]> = Vec.with_capacity(count)
+    for i in 0..count {
+        let thing = vm.bat(things, i)?
+        places.push([vm.bn(thing, vm.bind.x)?, vm.bn(thing, vm.bind.z)?])
+    }
+    vm.tables.still = PlaceTable { list: things, places: move places }
+}
+
+/// Makes `tables.walls` true for this frame.
+fn Vm.see_walls(mut vm: Vm, scene: u64) needs { Page } fails { Thrown } {
+    let list = vm.bf(vm.bf(scene, vm.bind.builder)?, vm.bind.occluders)?
+    if vm.tables.walls.list == list && vm.tables.walls.frame == vm.tables.frame && vm.tables.walls.boxes.len() == vm.list_length(list)? { return }
+    let count = vm.list_length(list)?
+    let boxes: Vec<[f64; 6]> = Vec.with_capacity(count)
+    for i in 0..count {
+        let box = vm.bat(list, i)?
+        boxes.push(vm.box_of(box)?)
+    }
+    vm.tables.walls = WallTable { list, frame: vm.tables.frame, boxes: move boxes }
+}
+
+/// Does a wall stand on the way? A wall that holds the lamp itself (a shade, the case of a neon sign) does not count.
+fn WallTable.hide(t: WallTable, from: [f64; 3], to: [f64; 3], lamp_inside: bool) -> bool {
+    for box in t.boxes {
+        if bleed.shade.blocks(box, from, to) && !(lamp_inside && bleed.shade.holds(box, from, 0.05)) { return true }
+    }
+    false
+}
+
+/// The same as the lights baked into walls count it.
+fn WallTable.cross(t: WallTable, from: [f64; 3], to: [f64; 3]) -> bool {
+    let way = [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
+    for box in t.boxes { if bleed.geo.crosses(from, way, box) { return true } }
+    false
+}

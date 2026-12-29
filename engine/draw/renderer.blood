@@ -1,9 +1,9 @@
-namespace krew.draw
+namespace bleed.draw
 
 // Draws a frame: sky, the scene, things seen through, snow and the finished picture.
-// Order: begin, draw…, snow, end. A mesh is a number from `krew.gl.Gl` and a count of vertices.
+// Order: begin, draw…, snow, end. A mesh is a number from `bleed.gl.Gl` and a count of vertices.
 
-/// Bytes of one vertex on the graphics card; made by `krew.geo`.
+/// Bytes of one vertex on the graphics card; made by `bleed.geo`.
 pub const VERTEX_BYTES: u64 = 32
 /// Layers in one texture stack. Every browser can do 256.
 const LAYERS_IN_STACK: u32 = 256
@@ -12,7 +12,7 @@ const FLAKES: u32 = 1100
 
 /// A mesh ready to be drawn. `gl` 0 is an empty one.
 @derive(Copy)
-pub struct Drawable { pub gl: u32 = 0, pub count: u32 = 0, pub bounds: krew.space.Bounds }
+pub struct Drawable { pub gl: u32 = 0, pub count: u32 = 0, pub bounds: bleed.space.Bounds }
 
 /// Mixing with what is already drawn.
 @derive(Copy, Eq)
@@ -27,7 +27,7 @@ struct SceneProgram {
     id: u32, uVP: u32, uM: u32, uKA: u32, uKB: u32, uEye: u32, uKM: u32, uAff: u32, uRoz: u32, uGas: u32, uGl: u32,
     uWi: u32, uFa: u32, uPk: u32, uKt: u32, uT: u32, uT2: u32, uT3: u32, uT4: u32, uFogC: u32, uFd: u32, uZ: u32, uG: u32,
     uFog: u32, uFp: u32, uFl: u32, uAl: u32, uAdd: u32, uMip: u32, uOst: u32, uMn: u32, uNa: u32, uMb: u32, uDr: u32,
-    uOp: u32, uFw: u32, uDa: u32, uOs: u32
+    uOp: u32, uFw: u32, uDa: u32, uOs: u32, uLook: u32
 }
 
 @derive(Copy)
@@ -40,7 +40,13 @@ struct SnowProgram { id: u32, uVP: u32, uEye: u32, uTm: u32, uC: u32 }
 struct PictureProgram { id: u32, uS: u32, uFade: u32, uTm: u32, uNz: u32, uGr: u32, uCia: u32, uSz: u32 }
 
 pub struct Renderer {
+    /// The program that draws the scene now: the usual one or that of the looks.
     scene: SceneProgram,
+    usual: SceneProgram,
+    inspecting: Option<SceneProgram>,
+    pub look: Look,
+    /// Edges of triangles over the picture.
+    pub wires: bool,
     sky: SkyProgram,
     flakes_program: SnowProgram,
     picture: PictureProgram,
@@ -59,14 +65,22 @@ pub struct Renderer {
 @derive(Copy)
 struct Placed { matrix: [f64; 16], lit: [f64; 3], electric: [f64; 3] }
 
-fn place_of(program: u32, name: str) -> u32 needs { krew.gl.Gl } { krew.gl.Gl.uniform(program, std.bytes.of_str(name)) }
+fn place_of(program: u32, name: str) -> u32 needs { bleed.gl.Gl } { bleed.gl.Gl.uniform(program, std.bytes.of_str(name)) }
 
-fn program_of(vertex: str, fragment: str, attributes: str) -> u32 needs { krew.gl.Gl } {
-    krew.gl.Gl.program(std.bytes.of_str(vertex), std.bytes.of_str(fragment), std.bytes.of_str(attributes))
+fn program_of(vertex: str, fragment: str, attributes: str) -> u32 needs { bleed.gl.Gl } {
+    bleed.gl.Gl.program(std.bytes.of_str(vertex), std.bytes.of_str(fragment), std.bytes.of_str(attributes))
 }
 
-fn SceneProgram.make() -> SceneProgram needs { krew.gl.Gl } {
-    let id = program_of(SCENE_VERTEX, SCENE_FRAGMENT, "aP aU aL aA aB aM")
+fn SceneProgram.none() -> SceneProgram {
+    SceneProgram {
+        id: 0, uVP: 0, uM: 0, uKA: 0, uKB: 0, uEye: 0, uKM: 0, uAff: 0, uRoz: 0, uGas: 0, uGl: 0, uWi: 0, uFa: 0, uPk: 0, uKt: 0, uT: 0,
+        uT2: 0, uT3: 0, uT4: 0, uFogC: 0, uFd: 0, uZ: 0, uG: 0, uFog: 0, uFp: 0, uFl: 0, uAl: 0, uAdd: 0, uMip: 0, uOst: 0, uMn: 0,
+        uNa: 0, uMb: 0, uDr: 0, uOp: 0, uFw: 0, uDa: 0, uOs: 0, uLook: 0
+    }
+}
+
+fn SceneProgram.make(vertex: str, fragment: str) -> SceneProgram needs { bleed.gl.Gl } {
+    let id = program_of(vertex, fragment, "aP aU aL aA aB aM")
     SceneProgram {
         id, uVP: place_of(id, "uVP"), uM: place_of(id, "uM"), uKA: place_of(id, "uKA"), uKB: place_of(id, "uKB"), uEye: place_of(id, "uEye"),
         uKM: place_of(id, "uKM"), uAff: place_of(id, "uAff"), uRoz: place_of(id, "uRoz"), uGas: place_of(id, "uGas"), uGl: place_of(id, "uGl"),
@@ -75,11 +89,11 @@ fn SceneProgram.make() -> SceneProgram needs { krew.gl.Gl } {
         uZ: place_of(id, "uZ"), uG: place_of(id, "uG"), uFog: place_of(id, "uFog"), uFp: place_of(id, "uFp"), uFl: place_of(id, "uFl"),
         uAl: place_of(id, "uAl"), uAdd: place_of(id, "uAdd"), uMip: place_of(id, "uMip"), uOst: place_of(id, "uOst"), uMn: place_of(id, "uMn"),
         uNa: place_of(id, "uNa"), uMb: place_of(id, "uMb"), uDr: place_of(id, "uDr"), uOp: place_of(id, "uOp"), uFw: place_of(id, "uFw"),
-        uDa: place_of(id, "uDa"), uOs: place_of(id, "uOs")
+        uDa: place_of(id, "uDa"), uOs: place_of(id, "uOs"), uLook: place_of(id, "uLook")
     }
 }
 
-fn SkyProgram.make() -> SkyProgram needs { krew.gl.Gl } {
+fn SkyProgram.make() -> SkyProgram needs { bleed.gl.Gl } {
     let id = program_of(SKY_VERTEX, SKY_FRAGMENT, "")
     SkyProgram {
         id, uR: place_of(id, "uR"), uU: place_of(id, "uU"), uF: place_of(id, "uF"), uH: place_of(id, "uH"), uZ: place_of(id, "uZ"), uG: place_of(id, "uG"),
@@ -87,12 +101,12 @@ fn SkyProgram.make() -> SkyProgram needs { krew.gl.Gl } {
     }
 }
 
-fn SnowProgram.make() -> SnowProgram needs { krew.gl.Gl } {
+fn SnowProgram.make() -> SnowProgram needs { bleed.gl.Gl } {
     let id = program_of(SNOW_VERTEX, SNOW_FRAGMENT, "aP")
     SnowProgram { id, uVP: place_of(id, "uVP"), uEye: place_of(id, "uEye"), uTm: place_of(id, "uTm"), uC: place_of(id, "uC") }
 }
 
-fn PictureProgram.make() -> PictureProgram needs { krew.gl.Gl } {
+fn PictureProgram.make() -> PictureProgram needs { bleed.gl.Gl } {
     let id = program_of(PICTURE_VERTEX, PICTURE_FRAGMENT, "")
     PictureProgram {
         id, uS: place_of(id, "uS"), uFade: place_of(id, "uFade"), uTm: place_of(id, "uTm"), uNz: place_of(id, "uNz"), uGr: place_of(id, "uGr"),
@@ -122,13 +136,10 @@ pub fn next_random(mut state: u32) -> f64 {
 
 /// A renderer that draws nothing yet, for a page that has no canvas so far.
 pub fn Renderer.empty() -> Renderer {
-    let camera = Camera { at: krew.space.Vec3.new(0.0, 1.0, 0.0) }
+    let camera = Camera { at: bleed.space.Vec3.new(0.0, 1.0, 0.0) }
     Renderer {
-        scene: SceneProgram {
-            id: 0, uVP: 0, uM: 0, uKA: 0, uKB: 0, uEye: 0, uKM: 0, uAff: 0, uRoz: 0, uGas: 0, uGl: 0, uWi: 0, uFa: 0, uPk: 0, uKt: 0, uT: 0,
-            uT2: 0, uT3: 0, uT4: 0, uFogC: 0, uFd: 0, uZ: 0, uG: 0, uFog: 0, uFp: 0, uFl: 0, uAl: 0, uAdd: 0, uMip: 0, uOst: 0, uMn: 0,
-            uNa: 0, uMb: 0, uDr: 0, uOp: 0, uFw: 0, uDa: 0, uOs: 0
-        }
+        scene: SceneProgram.none(),
+        look: .Usual, wires: false, inspecting: .None, usual: SceneProgram.none(),
         sky: SkyProgram { id: 0, uR: 0, uU: 0, uF: 0, uH: 0, uZ: 0, uG: 0, uTan: 0, uSt: 0, uTm: 0, uNb: 0, uKs: 0, uKo: 0 }
         flakes_program: SnowProgram { id: 0, uVP: 0, uEye: 0, uTm: 0, uC: 0 }
         picture: PictureProgram { id: 0, uS: 0, uFade: 0, uTm: 0, uNz: 0, uGr: 0, uCia: 0, uSz: 0 }
@@ -137,80 +148,95 @@ pub fn Renderer.empty() -> Renderer {
 }
 
 /// Compiles the programs. Call once for a page.
-pub fn Renderer.new() -> Renderer needs { krew.gl.Gl } {
-    let flakes = krew.gl.Gl.simple_mesh(3)
-    krew.gl.Gl.fill_simple_mesh(flakes, flake_places())
-    let camera = Camera { at: krew.space.Vec3.new(0.0, 1.0, 0.0) }
+pub fn Renderer.new() -> Renderer needs { bleed.gl.Gl } {
+    let flakes = bleed.gl.Gl.simple_mesh(3)
+    bleed.gl.Gl.fill_simple_mesh(flakes, flake_places())
+    let camera = Camera { at: bleed.space.Vec3.new(0.0, 1.0, 0.0) }
+    let usual = SceneProgram.make(SCENE_VERTEX, SCENE_FRAGMENT)
     Renderer {
-        scene: SceneProgram.make(), sky: SkyProgram.make(), flakes_program: SnowProgram.make(), picture: PictureProgram.make(),
+        scene: usual, usual, inspecting: .None, look: .Usual, wires: false, sky: SkyProgram.make(), flakes_program: SnowProgram.make(), picture: PictureProgram.make(),
         stacks: [], flakes, target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, snow_time: 0.0, placed: .None
     }
 }
 
 /// The size of the picture in its big, visible points.
-pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { krew.gl.Gl } {
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { bleed.gl.Gl } {
     if r.width == width && r.height == height { return }
-    krew.gl.Gl.drop_target(r.target)
-    r.target = krew.gl.Gl.target(width, height)
+    bleed.gl.Gl.drop_target(r.target)
+    r.target = bleed.gl.Gl.target(width, height)
     r.width = width
     r.height = height
 }
 
 /// Makes room for `count` square textures, `side` points wide.
-pub fn Renderer.make_textures(mut r: Renderer, count: u32, side: u32) needs { krew.gl.Gl } {
+pub fn Renderer.make_textures(mut r: Renderer, count: u32, side: u32) needs { bleed.gl.Gl } {
     r.stacks = []
     for i in 0..STACKS.to_u32() {
         let left = count.saturating_sub(i * LAYERS_IN_STACK)
-        r.stacks.push(krew.gl.Gl.texture_stack(side, if left == 0 { 1 } else if left > LAYERS_IN_STACK { LAYERS_IN_STACK } else { left }))
+        r.stacks.push(bleed.gl.Gl.texture_stack(side, if left == 0 { 1 } else if left > LAYERS_IN_STACK { LAYERS_IN_STACK } else { left }))
     }
 }
 
 /// Puts a picture kept by the page on the layer; call `textures_ready` after the last one.
-pub fn Renderer.set_texture(r: Renderer, layer: u32, picture: u32) needs { krew.gl.Gl } {
-    krew.gl.Gl.put_picture(r.stacks[(layer / LAYERS_IN_STACK).to_u64()], layer % LAYERS_IN_STACK, picture)
+pub fn Renderer.set_texture(r: Renderer, layer: u32, picture: u32) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.put_picture(r.stacks[(layer / LAYERS_IN_STACK).to_u64()], layer % LAYERS_IN_STACK, picture)
 }
 
 /// Changes a picture that is already in use, with its smaller copies.
-pub fn Renderer.change_texture(r: Renderer, layer: u32, picture: u32) needs { krew.gl.Gl } {
-    krew.gl.Gl.change_picture(r.stacks[(layer / LAYERS_IN_STACK).to_u64()], layer % LAYERS_IN_STACK, picture)
+pub fn Renderer.change_texture(r: Renderer, layer: u32, picture: u32) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.change_picture(r.stacks[(layer / LAYERS_IN_STACK).to_u64()], layer % LAYERS_IN_STACK, picture)
 }
 
-pub fn Renderer.textures_ready(r: Renderer) needs { krew.gl.Gl } { for s in r.stacks { krew.gl.Gl.make_smaller(s) } }
+pub fn Renderer.textures_ready(r: Renderer) needs { bleed.gl.Gl } { for s in r.stacks { bleed.gl.Gl.make_smaller(s) } }
 
 // ---- a frame ----
 
-fn set_1(place: u32, x: f64) needs { krew.gl.Gl } { krew.gl.Gl.uniform_1(place, x.to_f32()) }
+fn set_1(place: u32, x: f64) needs { bleed.gl.Gl } { bleed.gl.Gl.uniform_1(place, x.to_f32()) }
 
-fn set_2(place: u32, v: [f64; 2]) needs { krew.gl.Gl } { krew.gl.Gl.uniform_2(place, v[0].to_f32(), v[1].to_f32()) }
+fn set_2(place: u32, v: [f64; 2]) needs { bleed.gl.Gl } { bleed.gl.Gl.uniform_2(place, v[0].to_f32(), v[1].to_f32()) }
 
-fn set_3(place: u32, v: [f64; 3]) needs { krew.gl.Gl } { krew.gl.Gl.uniform_3(place, v[0].to_f32(), v[1].to_f32(), v[2].to_f32()) }
+fn set_3(place: u32, v: [f64; 3]) needs { bleed.gl.Gl } { bleed.gl.Gl.uniform_3(place, v[0].to_f32(), v[1].to_f32(), v[2].to_f32()) }
 
-fn set_point(place: u32, p: krew.space.Vec3) needs { krew.gl.Gl } { krew.gl.Gl.uniform_3(place, p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+fn set_point(place: u32, p: bleed.space.Vec3) needs { bleed.gl.Gl } { bleed.gl.Gl.uniform_3(place, p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
 
-fn set_4(place: u32, v: [f64; 4]) needs { krew.gl.Gl } {
-    krew.gl.Gl.uniform_4(place, v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32())
+fn set_4(place: u32, v: [f64; 4]) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.uniform_4(place, v[0].to_f32(), v[1].to_f32(), v[2].to_f32(), v[3].to_f32())
 }
 
-fn set_matrix(place: u32, m: krew.space.Matrix) needs { krew.gl.Gl } { krew.gl.Gl.uniform_matrix(place, m.numbers()) }
+fn set_matrix(place: u32, m: bleed.space.Matrix) needs { bleed.gl.Gl } { bleed.gl.Gl.uniform_matrix(place, m.numbers()) }
+
+/// What the next frames show; see `Look`.
+pub fn Renderer.look_at(mut r: Renderer, look: Look, wires: bool) needs { bleed.gl.Gl } {
+    r.look = look
+    r.wires = wires
+    r.placed = .None
+    if look == Look.Usual && !wires { r.scene = r.usual; return }
+    if r.inspecting is .None { r.inspecting = .Some(SceneProgram.make(with_looks(SCENE_VERTEX), with_looks(SCENE_FRAGMENT))) }
+    r.scene = r.inspecting ?? r.usual
+}
 
 /// Starts a frame: sets the camera, paints the sky and gets the program of the scene ready.
-pub fn Renderer.begin(mut r: Renderer, camera: Camera, around: Surroundings, time: f64) needs { krew.gl.Gl } {
+pub fn Renderer.begin(mut r: Renderer, camera: Camera, around: Surroundings, time: f64) needs { bleed.gl.Gl } {
     r.view = camera.view(r.width, r.height)
     r.time = time
-    krew.gl.Gl.use_target(r.target)
-    krew.gl.Gl.viewport(r.width, r.height)
-    krew.gl.Gl.blend(0)
-    krew.gl.Gl.depth(true, true)
-    krew.gl.Gl.clear()
+    bleed.gl.Gl.use_target(r.target)
+    bleed.gl.Gl.viewport(r.width, r.height)
+    bleed.gl.Gl.blend(0)
+    bleed.gl.Gl.depth(true, true)
+    bleed.gl.Gl.clear()
     r.paint_sky(around)
     r.prepare_scene(around)
 }
 
-fn Renderer.paint_sky(r: Renderer, around: Surroundings) needs { krew.gl.Gl } {
+fn Renderer.paint_sky(r: Renderer, around: Surroundings) needs { bleed.gl.Gl } {
+    if r.look.has_weather() { r.paint_sky_of(around) } else { r.paint_sky_of(plain_background()) }
+}
+
+fn Renderer.paint_sky_of(r: Renderer, around: Surroundings) needs { bleed.gl.Gl } {
     let p = r.sky
-    krew.gl.Gl.depth(false, false)
-    krew.gl.Gl.use_program(p.id)
-    krew.gl.Gl.bind_mesh(0)
+    bleed.gl.Gl.depth(false, false)
+    bleed.gl.Gl.use_program(p.id)
+    bleed.gl.Gl.bind_mesh(0)
     set_point(p.uR, r.view.right)
     set_point(p.uU, r.view.up)
     set_point(p.uF, r.view.ahead)
@@ -223,13 +249,13 @@ fn Renderer.paint_sky(r: Renderer, around: Surroundings) needs { krew.gl.Gl } {
     set_4(p.uNb, around.clouds)
     set_4(p.uKs, around.moon)
     set_3(p.uKo, around.sun_side)
-    krew.gl.Gl.draw(4, 0, 3)
+    bleed.gl.Gl.draw(4, 0, 3)
 }
 
-fn Renderer.prepare_scene(r: Renderer, around: Surroundings) needs { krew.gl.Gl } {
+fn Renderer.prepare_scene(r: Renderer, around: Surroundings) needs { bleed.gl.Gl } {
     let p = r.scene
-    krew.gl.Gl.depth(true, true)
-    krew.gl.Gl.use_program(p.id)
+    bleed.gl.Gl.depth(true, true)
+    bleed.gl.Gl.use_program(p.id)
     r.bind_textures()
     set_matrix(p.uVP, r.view.whole)
     set_point(p.uEye, r.view.eye)
@@ -244,24 +270,31 @@ fn Renderer.prepare_scene(r: Renderer, around: Surroundings) needs { krew.gl.Gl 
     set_4(p.uPk, around.squeeze)
     set_4(p.uKt, [0.0; 4])
     set_4(p.uGl, around.tree_layers)
+    r.tell_look(false)
     set_1(p.uAl, 1.0)
     set_1(p.uAdd, 0.0)
     set_1(p.uMip, 1.0)
     let lamps: [f32; 48] = [0.0; 48]
     for i in 0..48 { lamps[i] = around.blinking[i].to_f32() }
-    krew.gl.Gl.uniform_list(p.uKM, 3, lamps)
+    bleed.gl.Gl.uniform_list(p.uKM, 3, lamps)
     r.blown_snow(around, true)
 }
 
+/// The program of the looks has to know which one it is.
+fn Renderer.tell_look(r: Renderer, see_through: bool) needs { bleed.gl.Gl } {
+    if r.scene.uLook == 0 { return }
+    set_4(r.scene.uLook, [r.look.number(), if r.wires { 1.0 } else { 0.0 }, if see_through { 1.0 } else { 0.0 }, 0.0])
+}
+
 /// Colours of the fog and the sky in it, how thick it is, the torch and the fear that stretches the space.
-pub fn Renderer.air(r: Renderer, around: Surroundings) needs { krew.gl.Gl } {
+pub fn Renderer.air(r: Renderer, around: Surroundings) needs { bleed.gl.Gl } {
     let p = r.scene
     set_3(p.uFogC, around.fog_tint)
     set_3(p.uZ, around.sky_tint)
     set_3(p.uG, around.glow)
     set_2(p.uFog, around.fog)
     set_1(p.uFp, around.fog_power)
-    set_point(p.uFd, r.view.ahead)
+    set_point(p.uFd, r.view.ahead.times(r.view.deep))
     set_1(p.uFl, around.torch)
     set_1(p.uFw, around.torch_yellow)
     set_1(p.uOst, around.outlines)
@@ -278,35 +311,35 @@ fn Renderer.low_fog(r: Renderer, around: Surroundings) -> [f64; 4] {
 }
 
 /// Snow that the wind left on trees and walls.
-pub fn Renderer.blown_snow(r: Renderer, around: Surroundings, on: bool) needs { krew.gl.Gl } {
+pub fn Renderer.blown_snow(r: Renderer, around: Surroundings, on: bool) needs { bleed.gl.Gl } {
     set_4(r.scene.uNa, if on { around.blown_snow } else { [0.0; 4] })
 }
 
 /// Where a roof keeps the snow away: a map of heights over `area` (x, z of its corner and 1/size in x and z). The
 /// texture on `skipped` never gets snow.
-pub fn Renderer.roofs(r: Renderer, map: u32, area: [f64; 4], skipped: f64) needs { krew.gl.Gl } {
-    if map != 0 { krew.gl.Gl.set_texture(r.scene.uDa, 5, map) }
+pub fn Renderer.roofs(r: Renderer, map: u32, area: [f64; 4], skipped: f64) needs { bleed.gl.Gl } {
+    if map != 0 { bleed.gl.Gl.set_texture(r.scene.uDa, 5, map) }
     set_4(r.scene.uDr, if map != 0 { area } else { [0.0; 4] })
     set_1(r.scene.uOp, skipped)
 }
 
-fn Renderer.bind_textures(r: Renderer) needs { krew.gl.Gl } {
+fn Renderer.bind_textures(r: Renderer) needs { bleed.gl.Gl } {
     if r.stacks.len() < STACKS { return }
     let p = r.scene
     // Slot 1 is for the finished picture and 5 for the map of roofs.
-    krew.gl.Gl.bind_texture(2, r.stacks[1])
-    krew.gl.Gl.bind_texture(3, r.stacks[2])
-    krew.gl.Gl.bind_texture(4, r.stacks[3])
-    krew.gl.Gl.bind_texture(0, r.stacks[0])
-    krew.gl.Gl.uniform_int(p.uT, 0)
-    krew.gl.Gl.uniform_int(p.uT2, 2)
-    krew.gl.Gl.uniform_int(p.uT3, 3)
-    krew.gl.Gl.uniform_int(p.uT4, 4)
-    krew.gl.Gl.uniform_int(p.uDa, 5)
+    bleed.gl.Gl.bind_texture(2, r.stacks[1])
+    bleed.gl.Gl.bind_texture(3, r.stacks[2])
+    bleed.gl.Gl.bind_texture(4, r.stacks[3])
+    bleed.gl.Gl.bind_texture(0, r.stacks[0])
+    bleed.gl.Gl.uniform_int(p.uT, 0)
+    bleed.gl.Gl.uniform_int(p.uT2, 2)
+    bleed.gl.Gl.uniform_int(p.uT3, 3)
+    bleed.gl.Gl.uniform_int(p.uT4, 4)
+    bleed.gl.Gl.uniform_int(p.uDa, 5)
 }
 
 /// Fog, blown snow and full torch, or none of them for things that have to be seen anyway.
-pub fn Renderer.fog(r: Renderer, around: Surroundings, on: bool) needs { krew.gl.Gl } {
+pub fn Renderer.fog(r: Renderer, around: Surroundings, on: bool) needs { bleed.gl.Gl } {
     let p = r.scene
     set_2(p.uFog, if on { around.fog } else { [900.0, 1000.0] })
     set_4(p.uMn, if on { r.low_fog(around) } else { [0.0; 4] })
@@ -315,78 +348,78 @@ pub fn Renderer.fog(r: Renderer, around: Surroundings, on: bool) needs { krew.gl
 }
 
 /// Where the fog begins and where nothing more is seen, for what is drawn next.
-pub fn Renderer.fog_range(r: Renderer, from: f64, to: f64) needs { krew.gl.Gl } { set_2(r.scene.uFog, [from, to]) }
+pub fn Renderer.fog_range(r: Renderer, from: f64, to: f64) needs { bleed.gl.Gl } { set_2(r.scene.uFog, [from, to]) }
 
 /// How much of what is behind the next meshes they cover, 0 to 1.
-pub fn Renderer.cover(r: Renderer, cover: f64) needs { krew.gl.Gl } { set_1(r.scene.uAl, cover) }
+pub fn Renderer.cover(r: Renderer, cover: f64) needs { bleed.gl.Gl } { set_1(r.scene.uAl, cover) }
 
 /// The strength of the torch for what is drawn next.
-pub fn Renderer.torch(r: Renderer, power: f64) needs { krew.gl.Gl } { set_1(r.scene.uFl, power) }
+pub fn Renderer.torch(r: Renderer, power: f64) needs { bleed.gl.Gl } { set_1(r.scene.uFl, power) }
 
 /// How much snow lies on hats and shoulders, on all that looks up.
-pub fn Renderer.snow_on_top(r: Renderer, amount: f64) needs { krew.gl.Gl } { set_1(r.scene.uOs, amount) }
+pub fn Renderer.snow_on_top(r: Renderer, amount: f64) needs { bleed.gl.Gl } { set_1(r.scene.uOs, amount) }
 
 /// When a room narrows in fear, what is drawn next moves in one piece with this point; the last number switches it on.
-pub fn Renderer.anchor(r: Renderer, at: [f64; 4]) needs { krew.gl.Gl } { set_4(r.scene.uKt, at) }
+pub fn Renderer.anchor(r: Renderer, at: [f64; 4]) needs { bleed.gl.Gl } { set_4(r.scene.uKt, at) }
 
 /// A far background: always behind everything and with sharp textures.
-pub fn Renderer.background(r: Renderer, on: bool) needs { krew.gl.Gl } {
-    krew.gl.Gl.depth(true, !on)
+pub fn Renderer.background(r: Renderer, on: bool) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.depth(true, !on)
     set_1(r.scene.uMip, if on { 0.0 } else { 1.0 })
 }
 
 /// Things drawn next stand in front of all that is there already.
-pub fn Renderer.in_front(r: Renderer) needs { krew.gl.Gl } { krew.gl.Gl.clear_depth() }
+pub fn Renderer.in_front(r: Renderer) needs { bleed.gl.Gl } { bleed.gl.Gl.clear_depth() }
 
 /// The two passes of a thing that is see-through as a whole: first only its depth, then its colour. `Done` goes back.
-pub fn Renderer.ghost(r: Renderer, pass: GhostPass, cover: f64) needs { krew.gl.Gl } {
+pub fn Renderer.ghost(r: Renderer, pass: GhostPass, cover: f64) needs { bleed.gl.Gl } {
     match pass {
         .Depth => {
-            krew.gl.Gl.color_write(false)
-            krew.gl.Gl.depth(true, true)
+            bleed.gl.Gl.color_write(false)
+            bleed.gl.Gl.depth(true, true)
             r.cover(1.0)
         }
         .Colour => {
-            krew.gl.Gl.color_write(true)
-            krew.gl.Gl.depth(true, false)
-            krew.gl.Gl.depth_equal(true)
+            bleed.gl.Gl.color_write(true)
+            bleed.gl.Gl.depth(true, false)
+            bleed.gl.Gl.depth_equal(true)
             r.cover(cover)
         }
-        .Done => krew.gl.Gl.depth_equal(false)
+        .Done => bleed.gl.Gl.depth_equal(false)
     }
 }
 
 /// What is drawn next only darkens the picture, and every point once at most, by `power`. `stack` holds the textures of
 /// the first 256 numbers meanwhile, 0 = the usual ones.
-pub fn Renderer.dim_once(r: Renderer, power: f64) needs { krew.gl.Gl } {
-    krew.gl.Gl.dim_once(power.to_f32())
-    krew.gl.Gl.depth(true, false)
+pub fn Renderer.dim_once(r: Renderer, power: f64) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.dim_once(power.to_f32())
+    bleed.gl.Gl.depth(true, false)
     set_1(r.scene.uAdd, 0.0)
     set_1(r.scene.uAl, 1.0)
     set_1(r.scene.uMip, 0.0)
 }
 
 /// Other textures in place of the first 256; 0 = the usual ones.
-pub fn Renderer.first_stack(r: Renderer, stack: u32) needs { krew.gl.Gl } {
-    krew.gl.Gl.bind_texture(0, if stack != 0 { stack } else { r.stacks[0] })
+pub fn Renderer.first_stack(r: Renderer, stack: u32) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.bind_texture(0, if stack != 0 { stack } else { r.stacks[0] })
 }
 
 /// The target of the scene and its program again, after something else was drawn.
-pub fn Renderer.back_to_scene(r: Renderer) needs { krew.gl.Gl } {
-    krew.gl.Gl.use_target(r.target)
-    krew.gl.Gl.viewport(r.width, r.height)
-    krew.gl.Gl.use_program(r.scene.id)
-    krew.gl.Gl.blend(0)
-    krew.gl.Gl.depth(true, true)
+pub fn Renderer.back_to_scene(r: Renderer) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.use_target(r.target)
+    bleed.gl.Gl.viewport(r.width, r.height)
+    bleed.gl.Gl.use_program(r.scene.id)
+    bleed.gl.Gl.blend(0)
+    bleed.gl.Gl.depth(true, true)
 }
 
 /// Draws a mesh. `lit` multiplies the light that is always on, `electric` the light of lamps.
-pub fn Renderer.draw(mut r: Renderer, mesh: Drawable, matrix: krew.space.Matrix, lit: [f64; 3], electric: [f64; 3]) needs { krew.gl.Gl } {
+pub fn Renderer.draw(mut r: Renderer, mesh: Drawable, matrix: bleed.space.Matrix, lit: [f64; 3], electric: [f64; 3]) needs { bleed.gl.Gl } {
     r.draw_part(mesh, 0, mesh.count, matrix, lit, electric)
 }
 
 /// Draws the vertices of a mesh from number `from` up to `to`.
-pub fn Renderer.draw_part(mut r: Renderer, mesh: Drawable, from: u32, to: u32, matrix: krew.space.Matrix, lit: [f64; 3], electric: [f64; 3]) needs { krew.gl.Gl } {
+pub fn Renderer.draw_part(mut r: Renderer, mesh: Drawable, from: u32, to: u32, matrix: bleed.space.Matrix, lit: [f64; 3], electric: [f64; 3]) needs { bleed.gl.Gl } {
     if from >= to { return }
     let p = r.scene
     let last = r.placed
@@ -400,87 +433,94 @@ pub fn Renderer.draw_part(mut r: Renderer, mesh: Drawable, from: u32, to: u32, m
         set_3(p.uKB, electric)
     }
     r.placed = .Some(Placed { matrix: matrix.m, lit, electric })
-    krew.gl.Gl.bind_mesh(mesh.gl)
-    krew.gl.Gl.draw(4, from, to - from)
+    bleed.gl.Gl.bind_mesh(mesh.gl)
+    bleed.gl.Gl.draw(4, from, to - from)
 }
 
 /// How the next meshes mix with the picture; `cover` 1 hides everything behind, 0 is invisible.
-pub fn Renderer.mix(r: Renderer, mix: Mix, cover: f64) needs { krew.gl.Gl } {
+pub fn Renderer.mix(r: Renderer, mix: Mix, cover: f64) needs { bleed.gl.Gl } {
     let p = r.scene
     let solid = mix == Mix.Solid
-    krew.gl.Gl.blend(match mix { .Solid => 0, .SeeThrough => 1, .AddLight => 2 })
-    krew.gl.Gl.depth(true, solid)
+    bleed.gl.Gl.blend(match mix { .Solid => 0, .SeeThrough => 1, .AddLight => 2 })
+    bleed.gl.Gl.depth(true, solid)
     set_1(p.uAdd, if mix == Mix.AddLight { 1.0 } else { 0.0 })
     set_1(p.uAl, if solid { 1.0 } else { cover })
     set_1(p.uMip, if solid { 1.0 } else { 0.0 })
+    r.tell_look(!solid)
 }
 
 /// Snowflakes; `thickness` from 0 to 1, `speed` 1 is usual and 0 stops them in the air.
-pub fn Renderer.snow(mut r: Renderer, tint: [f64; 3], thickness: f64, speed: f64, passed: f64) needs { krew.gl.Gl } {
+pub fn Renderer.snow(mut r: Renderer, tint: [f64; 3], thickness: f64, speed: f64, passed: f64) needs { bleed.gl.Gl } {
     let p = r.flakes_program
     r.snow_time += passed * speed
-    krew.gl.Gl.use_program(p.id)
-    krew.gl.Gl.blend(1)
-    krew.gl.Gl.depth(true, false)
+    if !r.look.has_weather() { return }
+    bleed.gl.Gl.use_program(p.id)
+    bleed.gl.Gl.blend(1)
+    bleed.gl.Gl.depth(true, false)
     set_matrix(p.uVP, r.view.whole)
     set_point(p.uEye, r.view.eye)
     set_1(p.uTm, r.snow_time)
     set_3(p.uC, tint)
-    krew.gl.Gl.bind_mesh(r.flakes)
-    krew.gl.Gl.draw(0, 0, (FLAKES.to_f64() * thickness.clamp(0.0, 1.0)).to_u32())
-    krew.gl.Gl.depth(true, true)
-    krew.gl.Gl.blend(0)
-    krew.gl.Gl.use_program(r.scene.id)
+    bleed.gl.Gl.bind_mesh(r.flakes)
+    bleed.gl.Gl.draw(0, 0, (FLAKES.to_f64() * thickness.clamp(0.0, 1.0)).to_u32())
+    bleed.gl.Gl.depth(true, true)
+    bleed.gl.Gl.blend(0)
+    bleed.gl.Gl.use_program(r.scene.id)
 }
 
 /// The colour the picture has now where this point of the world is, or at the nearest edge.
-pub fn Renderer.colour_at(r: Renderer, at: krew.space.Vec3) -> [f64; 3] needs { krew.gl.Gl } {
+pub fn Renderer.colour_at(r: Renderer, at: bleed.space.Vec3) -> [f64; 3] needs { bleed.gl.Gl } {
     let m = r.view.whole.m
     let row: [f64; 4] = [0.0; 4]
     for i in 0..4 { row[i] = m[i] * at.x + m[4 + i] * at.y + m[8 + i] * at.z + m[12 + i] }
     let depth = if row[3] > 0.1 { row[3] } else { 0.1 }
     let across = (row[0] / depth * 0.5 + 0.5) * r.width.to_f64()
     let up = (row[1] / depth * 0.5 + 0.5) * r.height.to_f64()
-    let colour = krew.gl.Gl.colour(across.clamp(0.0, r.width.to_f64() - 1.0).to_u32(), up.clamp(0.0, r.height.to_f64() - 1.0).to_u32())
+    let colour = bleed.gl.Gl.colour(across.clamp(0.0, r.width.to_f64() - 1.0).to_u32(), up.clamp(0.0, r.height.to_f64() - 1.0).to_u32())
     [(colour % 256).to_f64() / 255.0, (colour / 256 % 256).to_f64() / 255.0, (colour / 65536).to_f64() / 255.0]
 }
 
 /// Starts a second, small picture in the lower left corner of the frame, seen by another camera. Draw the scene again
 /// and call `end_corner`.
-pub fn Renderer.begin_corner(mut r: Renderer, camera: Camera, around: Surroundings, time: f64, width: u32, height: u32) needs { krew.gl.Gl } {
+pub fn Renderer.begin_corner(mut r: Renderer, camera: Camera, around: Surroundings, time: f64, width: u32, height: u32) needs { bleed.gl.Gl } {
     r.view = camera.view(width, height)
     r.time = time
-    krew.gl.Gl.viewport_at(0, 0, width, height)
-    krew.gl.Gl.scissor(0, 0, width, height)
-    krew.gl.Gl.blend(0)
-    krew.gl.Gl.depth(true, true)
-    krew.gl.Gl.clear()
+    bleed.gl.Gl.viewport_at(0, 0, width, height)
+    bleed.gl.Gl.scissor(0, 0, width, height)
+    bleed.gl.Gl.blend(0)
+    bleed.gl.Gl.depth(true, true)
+    bleed.gl.Gl.clear()
     r.paint_sky(around)
     r.prepare_scene(around)
 }
 
 /// The small picture is done: drawing covers the whole frame again.
-pub fn Renderer.end_corner(r: Renderer) needs { krew.gl.Gl } {
-    krew.gl.Gl.scissor(0, 0, 0, 0)
-    krew.gl.Gl.viewport(r.width, r.height)
+pub fn Renderer.end_corner(r: Renderer) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.scissor(0, 0, 0, 0)
+    bleed.gl.Gl.viewport(r.width, r.height)
 }
 
 /// Ends a frame: the finished picture goes to the screen.
-pub fn Renderer.end(r: Renderer, finish: Finish) needs { krew.gl.Gl } {
+pub fn Renderer.end(r: Renderer, finish: Finish) needs { bleed.gl.Gl } {
+    // Fear, frost and grain would only blur what is looked at.
+    if r.look == Look.Usual { r.show(finish) } else { r.show(Finish { brightness: finish.brightness, grain: 0.0 }) }
+}
+
+fn Renderer.show(r: Renderer, finish: Finish) needs { bleed.gl.Gl } {
     let p = r.picture
-    krew.gl.Gl.use_target(0)
-    krew.gl.Gl.viewport(r.width, r.height)
-    krew.gl.Gl.depth(false, false)
-    krew.gl.Gl.blend(0)
-    krew.gl.Gl.use_program(p.id)
-    krew.gl.Gl.bind_mesh(0)
-    krew.gl.Gl.bind_texture(1, r.target)
-    krew.gl.Gl.uniform_int(p.uS, 1)
+    bleed.gl.Gl.use_target(0)
+    bleed.gl.Gl.viewport(r.width, r.height)
+    bleed.gl.Gl.depth(false, false)
+    bleed.gl.Gl.blend(0)
+    bleed.gl.Gl.use_program(p.id)
+    bleed.gl.Gl.bind_mesh(0)
+    bleed.gl.Gl.bind_texture(1, r.target)
+    bleed.gl.Gl.uniform_int(p.uS, 1)
     set_1(p.uFade, finish.brightness)
     set_1(p.uTm, r.time)
     set_1(p.uNz, finish.grain)
     set_3(p.uGr, finish.tint)
     set_4(p.uCia, finish.body)
     set_2(p.uSz, finish.rime)
-    krew.gl.Gl.draw(4, 0, 3)
+    bleed.gl.Gl.draw(4, 0, 3)
 }

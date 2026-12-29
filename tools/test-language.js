@@ -1,14 +1,14 @@
 /*
- * Tests of what scripts may rely on: small Krew programs run in the built engine (web/krew.wasm), without a browser.
+ * Tests of what scripts may rely on: small Bleed programs run in the built engine (web/bleed.wasm), without a browser.
  * Each one records what happens with `log(…)`, and the record is compared with what the language promises.
  *
- *   node test-language.js [krew.wasm]
+ *   node test-language.js [bleed.wasm]
  */
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
-const Krew = require('../web/host.js');
+const Bleed = require('../web/host.js');
 
 const TESTS = {
     'a value sent with next() is what yield gives': {
@@ -300,6 +300,25 @@ const TESTS = {
             log([round(around.lampBrightnesses[4]) == round(scene.flickeringLamps[0].brightness / 2), round(around.lampBrightnesses[6])])`,
         expect: [true, 0.4, [true, 0.2]],
     },
+    'the engine sees fields that come and go': {
+        code: `class Lamp { function constructor() { self.x = 1 } }
+            let lamp = new Lamp()
+            let plain = { x: 1 }
+            let seen = () => Draw.present([lamp, plain], []).length
+            let counts = [seen(), seen()]
+            plain.condition = () => false
+            counts.push(seen())
+            delete plain.condition
+            counts.push(seen())
+            Lamp.prototype.condition = () => false
+            counts.push(seen())
+            lamp.condition = () => true
+            counts.push(seen())
+            plain.condition = () => false
+            counts.push(seen())
+            log(counts)`,
+        expect: [[2, 2, 1, 2, 1, 2, 1]],
+    },
     'remembered places survive the collecting of garbage': {
         code: `let read = (o) => o.f55
             let sum = 0
@@ -318,13 +337,13 @@ const TESTS = {
 
 /** Runs one program and gives what it logged. A fresh machine for each, so they can't disturb one another. */
 function run(module, code) {
-    const machine = new Krew.Machine(module);
+    const machine = new Bleed.Machine(module);
     const logged = [];
-    machine.run('test.krew', `const __record = []\nfunction log(x) { __record.push(x) }\n${code}`);
+    machine.run('test.bleed', `const __record = []\nfunction log(x) { __record.push(x) }\n${code}`);
     const say = console.log;
     console.log = (value) => logged.push(value);
     try {
-        machine.run('read.krew', 'for x in __record { console.log(x) }');
+        machine.run('read.bleed', 'for x in __record { console.log(x) }');
     } finally {
         console.log = say;
     }
@@ -332,7 +351,7 @@ function run(module, code) {
 }
 
 async function main() {
-    const wasm = process.argv[2] || path.join(__dirname, '../web/krew.wasm');
+    const wasm = process.argv[2] || path.join(__dirname, '../web/bleed.wasm');
     const module = await WebAssembly.compile(fs.readFileSync(wasm));
     let failed = 0;
     for (const [name, test] of Object.entries(TESTS)) {

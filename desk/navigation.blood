@@ -1,0 +1,207 @@
+namespace desk
+
+// The corner of the view that gets around it, as in Blender: the axes to turn by, and round buttons to zoom, to
+// slide, to see with the player's eyes and to take the perspective away.
+
+/// Which part of the corner the mouse holds or is over: nothing, the disc of the axes (7), an end of an axis (1 to 6,
+/// for +X, -X, +Y, -Y, +Z, -Z) or a button.
+pub const NAV_NONE: u32 = 0
+pub const NAV_AXES: u32 = 7
+pub const NAV_ZOOM: u32 = 10
+pub const NAV_PAN: u32 = 11
+pub const NAV_EYES: u32 = 12
+pub const NAV_FLAT: u32 = 13
+
+const GIZMO: f32 = 88.0
+const REACH: f32 = 32.0
+const END: f32 = 8.5
+const BUTTON: f32 = 30.0
+pub const NAV_WIDE: f32 = 100.0
+
+const AXIS_COLOURS: [u32; 3] = [0xFF3352, 0x8BDC00, 0x2890FF]
+const AXIS_DARK: [u32; 3] = [0x6E2A35, 0x45601B, 0x1F4568]
+
+/// One end of an axis where the gizmo shows it.
+@derive(Copy)
+struct AxisEnd { axis: u32, at_x: f32, at_y: f32, near: f64 }
+
+/// The six ends, the farthest first.
+fn axis_ends(axes: [bleed.space.Vec3; 3]) -> Vec<AxisEnd> {
+    let out: Vec<AxisEnd> = []
+    for i in 0..6u32 {
+        let way = axes[(i / 2u32).to_u64()]
+        let sign: f64 = if i % 2u32 == 0u32 { 1.0 } else { -1.0 }
+        out.push(AxisEnd { axis: i, at_x: GIZMO / 2.0 + (way.x * sign).to_f32() * REACH, at_y: GIZMO / 2.0 - (way.y * sign).to_f32() * REACH, near: way.z * sign })
+    }
+    out.sort_by_key { e => (e.near * 1000.0).round().to_i64() }
+    out
+}
+
+/// What of the gizmo is at the place: the nearest end there, or the disc.
+fn App.gizmo_at(s: App, x: f32, y: f32) -> u32 {
+    let found = NAV_AXES
+    for e in axis_ends(s.studio.screen_axes()) {
+        if (x - e.at_x) * (x - e.at_x) + (y - e.at_y) * (y - e.at_y) <= (END + 2.0) * (END + 2.0) { found = e.axis + 1u32 }
+    }
+    found
+}
+
+/// A button of the corner went down at `x`, `y` of its own box.
+pub fn App.nav_down(mut s: App, what: u32, x: f32, y: f32) {
+    s.nav_held = if what == NAV_AXES { s.gizmo_at(x, y) } else { what }
+    s.nav_x = x
+    s.nav_y = y
+    s.nav_moved = 0.0
+}
+
+/// The mouse moves over the corner, holding something or not.
+pub fn App.nav_move(mut s: App, what: u32, x: f32, y: f32) {
+    s.nav_over = if what == NAV_AXES { s.gizmo_at(x, y) } else { what }
+    if s.nav_held == NAV_NONE { return }
+    let dx = x - s.nav_x
+    let dy = y - s.nav_y
+    s.nav_x = x
+    s.nav_y = y
+    s.nav_moved += dx.abs() + dy.abs()
+    let high = s.view_high().max(100.0)
+    if s.nav_held <= NAV_AXES && s.nav_moved > 3.0 { s.studio.orbit((dx / high * 1.6).to_f64(), (dy / high * 1.6).to_f64()) }
+    if s.nav_held == NAV_ZOOM { s.studio.zoom((-dy / 24.0).to_f64()) }
+    if s.nav_held == NAV_PAN { s.studio.pan((dx / high).to_f64(), (dy / high).to_f64()) }
+    s.view_changed = true
+}
+
+/// The button went up; one that was only clicked does its thing.
+pub fn App.nav_up(mut s: App) {
+    let held = s.nav_held
+    s.nav_held = NAV_NONE
+    if s.nav_moved > 3.0 { return }
+    if held >= 1u32 && held <= 6u32 { s.studio.face(held - 1u32) }
+    if held == NAV_EYES { s.look_with_eyes() }
+    if held == NAV_FLAT { s.studio.toggle_flat() }
+    s.view_changed = true
+}
+
+/// The view of the player where the chosen place is, else where the view looks; again goes back.
+pub fn App.look_with_eyes(mut s: App) {
+    s.studio.toggle_eyes(s.studio.chosen_spot())
+    s.view_changed = true
+}
+
+/// What the keys of the number pad do, as in Blender: 1 front, 3 right, 7 top (with Ctrl the other side), 5 the
+/// projection, 0 the eyes, the dot frames the chosen thing.
+pub fn App.view_key(mut s: App, digit: u32, other: bool) {
+    let back: u32 = if other { 1u32 } else { 0u32 }
+    match digit {
+        1u32 => s.studio.face(4u32 + back)
+        3u32 => s.studio.face(back)
+        7u32 => s.studio.face(2u32 + back)
+        5u32 => s.studio.toggle_flat()
+        0u32 => s.look_with_eyes()
+        _ => s.studio.look_at_chosen()
+    }
+    s.view_changed = true
+}
+
+fn nav_name(what: u32) -> str {
+    match what {
+        1u32 => "Patrz wzdłuż X (3 na klawiaturze numerycznej)"
+        2u32 => "Patrz z przeciwnej strony X (Ctrl+3)"
+        3u32 => "Patrz z góry (7)"
+        4u32 => "Patrz od dołu (Ctrl+7)"
+        5u32 => "Patrz wzdłuż Z (1)"
+        6u32 => "Patrz z przeciwnej strony Z (Ctrl+1)"
+        7u32 => "Przeciągnij, żeby obracać"
+        10u32 => "Przybliżanie: przeciągnij (kółko)"
+        11u32 => "Przesuwanie: przeciągnij (Shift+środkowy)"
+        12u32 => "Oczami gracza (0)"
+        13u32 => "Z perspektywą / bez (5)"
+        _ => ""
+    }
+}
+
+/// The corner itself, over the view.
+pub fn navigation(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    v.row("nav", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, justify: ui.Justify.End }) { mut v =>
+        v.col("nav-things", ui.Box { w: ui.Sizing.Fixed { pt: NAV_WIDE }, h: ui.Sizing.Hug, gap: 5.0, align: ui.Align.Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+            gizmo(s, mut v)
+            round_button(s, mut v, "zoom", NAV_ZOOM, false)
+            round_button(s, mut v, "pan", NAV_PAN, false)
+            round_button(s, mut v, "eyes", NAV_EYES, s.studio.through_eyes())
+            round_button(s, mut v, "flat", NAV_FLAT, false)
+        }
+    }
+    if s.nav_over != NAV_NONE && s.nav_held == NAV_NONE {
+        let label = nav_name(s.nav_over)
+        v.row("nav-hint", ui.Box { w: ui.Sizing.Fixed { pt: width - NAV_WIDE }, h: ui.Sizing.Hug, justify: ui.Justify.End, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+            let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BACK, 0.92)), color: .Some(rgb(INK)), font: face(12.0, false), radius: 4.0, text_align: .Some(.Center) })
+            v.text_box("name", label, ui.Sizing.Fixed { pt: wide(label) + 14.0 }, ui.Sizing.Fixed { pt: 20.0 }, style)
+        }
+    }
+}
+
+fn gizmo(s: App, mut v: ui.View<Msg>) {
+    v.stack("gizmo", ui.Box { w: ui.Sizing.Fixed { pt: GIZMO }, h: ui.Sizing.Fixed { pt: GIZMO } }) { mut v =>
+        let over = s.nav_over >= 1u32 && s.nav_over <= NAV_AXES || s.nav_held >= 1u32 && s.nav_held <= NAV_AXES
+        if over { box_mark(mut v, 1.0, 1.0, GIZMO - 2.0, GIZMO - 2.0, ui.Color.from_rgb(0xFFFFFF, 0.1), GIZMO / 2.0) }
+        let ends = axis_ends(s.studio.screen_axes())
+        for i in 0..ends.len() { axis_end(mut v, i, ends[i], s.nav_over == ends[i].axis + 1u32) }
+    }
+    corner_input(s, mut v, NAV_AXES)
+}
+
+fn axis_end(mut v: ui.View<Msg>, i: u64, e: AxisEnd, lit: bool) {
+    let colour = AXIS_COLOURS[(e.axis / 2u32).to_u64()]
+    let positive = e.axis % 2u32 == 0u32
+    v.stack_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: GIZMO }, h: ui.Sizing.Fixed { pt: GIZMO } }) { mut v =>
+        if positive {
+            v.canvas("line", ui.Size.new(GIZMO, GIZMO)) { mut c, t =>
+                c.line(ui.canvas.Pt.new(GIZMO / 2.0, GIZMO / 2.0), ui.canvas.Pt.new(e.at_x, e.at_y), ui.canvas.StrokeStyle { width: 2.5, ink: rgb(colour) })
+            }
+        }
+        // Marks lie under the children of their box, so the disc has a box of its own above the line.
+        v.stack("disc", ui.Box { w: ui.Sizing.Fixed { pt: GIZMO }, h: ui.Sizing.Fixed { pt: GIZMO } }) { mut v =>
+            let fill = if positive { rgb(colour) } else { rgb(AXIS_DARK[(e.axis / 2u32).to_u64()]) }
+            line_mark(mut v, e.at_x - END, e.at_y - END, END * 2.0, END * 2.0, fill, END, if lit { rgb(0xFFFFFF) } else { rgb(colour) }, 1.5)
+            if positive || lit {
+                let letter = match e.axis / 2u32 { 0u32 => "X", 1u32 => "Y", _ => "Z" }
+                words(mut v, if positive { letter } else { "-$letter" }, e.at_x - END, e.at_y - 7.0, END * 2.0, 11.0, rgb(if lit { 0xFFFFFF } else { 0x101215 }), .Center, true)
+            }
+        }
+    }
+}
+
+fn round_button(s: App, mut v: ui.View<Msg>, key: str, what: u32, on: bool) {
+    let lit = s.nav_over == what || s.nav_held == what
+    let flat = s.studio.is_flat()
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: BUTTON }, h: ui.Sizing.Fixed { pt: BUTTON } }) { mut v =>
+        let back = if on { rgb(0x4772B3) } else if lit { ui.Color.from_rgb(0x5A5A5A, 0.95) } else { ui.Color.from_rgb(0x303030, 0.8) }
+        box_mark(mut v, 0.0, 0.0, BUTTON, BUTTON, back, BUTTON / 2.0)
+        v.canvas("icon", ui.Size.new(BUTTON, BUTTON)) { mut c, t => draw_icon(mut c, nav_icon(what, flat), 15.0, 15.0, rgb(0xE6E6E6)) }
+    }
+    corner_input(s, mut v, what)
+}
+
+fn nav_icon(what: u32, flat: bool) -> Icon {
+    match what {
+        10u32 => Icon.Zoom
+        11u32 => Icon.Hand
+        12u32 => Icon.Camera
+        _ => if flat { Icon.Grid } else { Icon.Perspective }
+    }
+}
+
+/// The mouse over the gizmo or one of the buttons.
+fn corner_input(s: App, mut v: ui.View<Msg>, what: u32) {
+    let held = s.nav_held != NAV_NONE
+    let over = s.nav_over != NAV_NONE
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.NavDown(what, ev.x, ev.y))
+            .Move => .Send(Msg.NavMove(what, ev.x, ev.y))
+            .Up { button } => .Send(Msg.NavUp)
+            .Cancel => .Send(Msg.NavUp)
+            .Leave => if over && !held { .Send(Msg.NavLeave) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}

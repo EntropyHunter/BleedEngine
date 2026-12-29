@@ -6,23 +6,40 @@ const NODE_BACK: u32 = 0x1E2227
 const BOARD_BACK: u32 = 0x15171A
 const WIRES_A_CANVAS: u64 = 24
 
-/// The middle of the window when a script is shown.
-pub fn graph_area(s: App, mut v: ui.View<Msg>, width: f32) {
+/// Where a graph area looks: the middle of the live one follows the hand, the others keep their own.
+@derive(Copy)
+pub struct Eye { pub x: f64, pub y: f64, pub zoom: f64 }
+
+fn Eye.to_view(e: Eye, x: f64, y: f64) -> (f32, f32) { (((x - e.x) * e.zoom).to_f32(), ((y - e.y) * e.zoom).to_f32()) }
+
+fn App.eye(s: App) -> Eye { Eye { x: s.canvas.x, y: s.canvas.y, zoom: s.canvas.zoom } }
+
+fn App.eye_of(s: App, node: u64) -> Eye {
+    if node != s.live_graph && (try s.board_seen.get(s.area_key(node))) is .Ok(seen) { return Eye { x: seen[0], y: seen[1], zoom: seen[2] } }
+    s.eye()
+}
+
+/// A graph area: the toolbar and the board. Wires are pulled, values typed and the small map shown in the live one.
+pub fn graph_area(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
+    let live = node == s.live_graph
+    let eye = s.eye_of(node)
     graph_bar(s, mut v, width)
-    let height = s.board_height()
+    let height = (height - s.graph_bar_high()).max(0.0)
     let style = v.style(ui.Style { bg: .Some(rgb(BOARD_BACK)), clip_children: true })
     // A field waits for the value of a pin; it is out of sight until one is chosen.
     let field: ui.Id = ui.Id.none()
     v.stack("board", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
-        board_frames(s, mut v, width, height)
-        board_wires(s, mut v, width, height)
+        board_frames(s, mut v, eye, width, height)
+        board_wires(s, mut v, eye, width, height)
         v.stack("nodes", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
-            board_nodes(s, mut v, width, height)
+            board_nodes(s, mut v, eye, width, height)
         }
-        board_hand(s, mut v, width, height)
-        field = pin_field(s, mut v, width, height)
-        mini_map(s, mut v, width, height)
-        values_layer(s, mut v, width, height)
+        if live {
+            board_hand(s, mut v, width, height)
+            field = pin_field(s, mut v, width, height)
+            mini_map(s, mut v, width, height)
+            values_layer(s, mut v, width, height)
+        }
     }
     board_input(s, mut v, field)
 }
@@ -91,12 +108,12 @@ pub fn words(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, size: f32, 
     let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y, w, size + 5.0), color: colour, font })
 }
 
-fn board_frames(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
-    let z = s.canvas.zoom.to_f32()
+fn board_frames(s: App, mut v: ui.View<Msg>, eye: Eye, width: f32, height: f32) {
+    let z = eye.zoom.to_f32()
     for k in 0..s.boards[0].graph.frames.items.len() {
         let f = s.boards[0].graph.frames.items[k].clone()
         let (fx, fy, fw, fh) = frame_rect(f)
-        let (x, y) = s.to_view(fx, fy)
+        let (x, y) = eye.to_view(fx, fy)
         let w = fw.to_f32() * z
         let h = fh.to_f32() * z
         if !seen(x, y, w, h, width, height) { continue }
@@ -107,10 +124,10 @@ fn board_frames(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
 }
 
 /// Where a pin is, in the view.
-fn App.pin_place(s: App, node: u64, name: str, is_out: bool) -> (f32, f32) {
+fn App.pin_place(s: App, eye: Eye, node: u64, name: str, is_out: bool) -> (f32, f32) {
     let at = s.boards[0].looks[node].pin_at(name, is_out)
     let (dx, dy) = if at is .Some(p) { p } else { (if is_out { s.boards[0].looks[node].wide } else { 0.0f64 }, 13.0f64) }
-    s.to_view(s.boards[0].graph.nodes[node].x + dx, s.boards[0].graph.nodes[node].y + dy)
+    eye.to_view(s.boards[0].graph.nodes[node].x + dx, s.boards[0].graph.nodes[node].y + dy)
 }
 
 /// A wire ready to be drawn: its ends in the view, its colour and width.
@@ -153,10 +170,10 @@ fn draw_back(mut c: ui.canvas.Ctx, l: Line, zoom: f32, style: ui.canvas.StrokeSt
 }
 
 /// Where the level piece of a wire back runs: just above the lower of its two nodes, else under both.
-fn App.lane_of(s: App, a: u64, b: u64) -> f32 {
-    let z = s.canvas.zoom.to_f32()
-    let (_, ay) = s.to_view(s.boards[0].graph.nodes[a].x, s.boards[0].graph.nodes[a].y)
-    let (_, by) = s.to_view(s.boards[0].graph.nodes[b].x, s.boards[0].graph.nodes[b].y)
+fn App.lane_of(s: App, eye: Eye, a: u64, b: u64) -> f32 {
+    let z = eye.zoom.to_f32()
+    let (_, ay) = eye.to_view(s.boards[0].graph.nodes[a].x, s.boards[0].graph.nodes[a].y)
+    let (_, by) = eye.to_view(s.boards[0].graph.nodes[b].x, s.boards[0].graph.nodes[b].y)
     let a_end = ay + s.boards[0].looks[a].high.to_f32() * z
     let b_end = by + s.boards[0].looks[b].high.to_f32() * z
     if by > a_end + 12.0 * z { return (by - 26.0 * z).max(a_end + 6.0 * z) }
@@ -164,19 +181,19 @@ fn App.lane_of(s: App, a: u64, b: u64) -> f32 {
     a_end.max(b_end) + 24.0 * z
 }
 
-fn visible_wires(s: App, width: f32, height: f32) -> Vec<Line> {
+fn visible_wires(s: App, eye: Eye, width: f32, height: f32) -> Vec<Line> {
     let numbers: Map<str, u64> = Map.new()
     for i in 0..s.boards[0].graph.nodes.len() { let _ = numbers.insert(s.boards[0].graph.nodes[i].id.clone(), i) }
     let out: Vec<Line> = []
     for w in s.boards[0].graph.wires {
         let .Some(a) = (try numbers.get(w.from)).ok() else { continue }
         let .Some(b) = (try numbers.get(w.to)).ok() else { continue }
-        let (x0, y0) = s.pin_place(a, w.out, true)
-        let (x1, y1) = s.pin_place(b, w.pin, false)
+        let (x0, y0) = s.pin_place(eye, a, w.out, true)
+        let (x1, y1) = s.pin_place(eye, b, w.pin, false)
         let flow = w.pin == "in"
         let back = flow && x1 < x0 - 4.0
-        let lane = if back { s.lane_of(a, b) } else { y0 }
-        let spread: f32 = 170.0 * s.canvas.zoom.to_f32()
+        let lane = if back { s.lane_of(eye, a, b) } else { y0 }
+        let spread: f32 = 170.0 * eye.zoom.to_f32()
         let top = y0.min(y1).min(lane)
         if !seen(x0.min(x1) - spread, top, (x1 - x0).abs() + 2.0 * spread, y0.max(y1).max(lane) - top, width, height) { continue }
         let lit = s.trial_shown() && has_text(s.trial.play[0].trail, "${w.from}:${w.out}") || s.playing && has_text(s.play.lit_wires, "${w.from}:${w.out}")
@@ -185,9 +202,9 @@ fn visible_wires(s: App, width: f32, height: f32) -> Vec<Line> {
     out
 }
 
-fn board_wires(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
-    let lines = visible_wires(s, width, height)
-    let zoom = s.canvas.zoom.to_f32()
+fn board_wires(s: App, mut v: ui.View<Msg>, eye: Eye, width: f32, height: f32) {
+    let lines = visible_wires(s, eye, width, height)
+    let zoom = eye.zoom.to_f32()
     let parts = (lines.len() + WIRES_A_CANVAS - 1) / WIRES_A_CANVAS
     for p in 0..parts {
         v.col_ix(p, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
@@ -203,7 +220,7 @@ fn board_wires(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
 
 /// The values at the step looked at, under its node.
 fn step_values(s: App, mut v: ui.View<Msg>, x: f32, y: f32, z: f32) {
-    let values = s.play.steps[s.play.step].find("values") ?? krew.data.record()
+    let values = s.play.steps[s.play.step].find("values") ?? bleed.data.record()
     let count = if values.names.len() > 6 { 6 } else { values.names.len() }
     if count == 0 { return }
     line_mark(mut v, x, y, 280.0 * z, (count.to_f32() * 15.0 + 8.0) * z, rgb(0x2A2314), 5.0 * z, rgb(AMBER), 1.0)
@@ -222,12 +239,12 @@ fn values_layer(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     v.stack("values", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => step_values(s, mut v, x, under, z) }
 }
 
-fn board_nodes(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
-    let z = s.canvas.zoom.to_f32()
+fn board_nodes(s: App, mut v: ui.View<Msg>, eye: Eye, width: f32, height: f32) {
+    let z = eye.zoom.to_f32()
     let problems: Map<str, str> = Map.new()
     for p in s.boards[0].problems { let _ = problems.insert(p.node.clone(), p.message.clone()) }
     for i in 0..s.boards[0].graph.nodes.len() {
-        let (x, y) = s.to_view(s.boards[0].graph.nodes[i].x, s.boards[0].graph.nodes[i].y)
+        let (x, y) = eye.to_view(s.boards[0].graph.nodes[i].x, s.boards[0].graph.nodes[i].y)
         let w = s.boards[0].looks[i].wide.to_f32() * z
         let h = s.boards[0].looks[i].high.to_f32() * z
         if !seen(x, y - 50.0 * z, w.max(300.0 * z), h + 50.0 * z, width, height) { continue }
@@ -264,16 +281,16 @@ fn board_nodes(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
         if s.boards[0].looks[i].subtitle.len() > 0 {
             words(mut v, s.boards[0].looks[i].subtitle, x + 8.0 * z, y + 22.0 * z, w - 12.0 * z, 10.5 * z, ui.Color.from_rgb(0xFFFFFF, 0.75), .Left, false)
         }
-        node_pins(s, mut v, i, x, y, w, z)
+        node_pins(s, mut v, eye, i, x, y, w, z)
     }
 }
 
 /// What a pin shows of its value; the whole text is seen while typing and in the right panel.
-pub fn shown_text(p: krew.graph.Pin) -> str { if p.opens is .Some(_) { "funkcja ›" } else { krew.graph.cut_text(p.text) } }
+pub fn shown_text(p: bleed.graph.Pin) -> str { if p.opens is .Some(_) { "funkcja ›" } else { bleed.graph.cut_text(p.text) } }
 
-fn node_pins(s: App, mut v: ui.View<Msg>, i: u64, x: f32, y: f32, w: f32, z: f32) {
+fn node_pins(s: App, mut v: ui.View<Msg>, eye: Eye, i: u64, x: f32, y: f32, w: f32, z: f32) {
     let top = y + s.boards[0].looks[i].top().to_f32() * z
-    let row = krew.graph.ROW_HIGH.to_f32() * z
+    let row = bleed.graph.ROW_HIGH.to_f32() * z
     let size = 12.0 * z
     for k in 0..s.boards[0].looks[i].ins.len() {
         let p = s.boards[0].looks[i].ins[k].clone()
@@ -283,12 +300,12 @@ fn node_pins(s: App, mut v: ui.View<Msg>, i: u64, x: f32, y: f32, w: f32, z: f32
             .Value => dot(mut v, x, middle, p.wired, z)
             _ => ()
         }
-        if p.use_as == krew.graph.Use.More {
+        if p.use_as == bleed.graph.Use.More {
             words(mut v, "+ dodaj", x + 12.0 * z, middle - 8.0 * z, 60.0 * z, size, rgb(DIM), .Left, false)
             continue
         }
         words(mut v, p.label, x + 14.0 * z, middle - 8.0 * z, value_left(p.label).to_f32() * z, size, rgb(0xC3C9D0), .Left, false)
-        if p.use_as == krew.graph.Use.Field || p.use_as == krew.graph.Use.Value && !p.wired {
+        if p.use_as == bleed.graph.Use.Field || p.use_as == bleed.graph.Use.Value && !p.wired {
             let left = x + value_left(p.label).to_f32() * z
             let long = value_wide(shown_text(p)).to_f32() * z
             line_mark(mut v, left, middle - 9.0 * z, long, 18.0 * z, rgb(FIELD), 3.0 * z, rgb(if p.opens is .Some(_) { AMBER } else { 0x3A4048 }), 1.0)
@@ -299,7 +316,7 @@ fn node_pins(s: App, mut v: ui.View<Msg>, i: u64, x: f32, y: f32, w: f32, z: f32
     for k in 0..s.boards[0].looks[i].outs.len() {
         let p = s.boards[0].looks[i].outs[k].clone()
         let middle = top + (k.to_f32() + 0.5) * row
-        if p.use_as == krew.graph.Use.Flow {
+        if p.use_as == bleed.graph.Use.Flow {
             words(mut v, if p.wired { "▶" } else { "▷" }, x + w - 12.0 * z, middle - 8.0 * z, 14.0 * z, 11.0 * z, rgb(0xFFFFFF), .Left, false)
         } else {
             dot(mut v, x + w, middle, p.wired, z)
@@ -329,7 +346,7 @@ fn board_hand(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
         return
     }
     let .Some(n) = s.boards[0].graph.number_of(s.canvas.wire.node) else { return }
-    let (px, py) = s.pin_place(n, s.canvas.wire.pin, s.canvas.wire.is_out)
+    let (px, py) = s.pin_place(s.eye(), n, s.canvas.wire.pin, s.canvas.wire.is_out)
     let flow = s.canvas.wire.pin == "in" || pin_is_flow(s, n, s.canvas.wire.pin, s.canvas.wire.is_out)
     let line = if s.canvas.wire.is_out { Line { x0: px, y0: py, x1, y1, flow, back: false, lane: 0.0, lit: false } } else { Line { x0: x1, y0: y1, x1: px, y1: py, flow, back: false, lane: 0.0, lit: false } }
     let zoom = s.canvas.zoom.to_f32()
@@ -338,7 +355,7 @@ fn board_hand(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
 
 fn pin_is_flow(s: App, node: u64, name: str, is_out: bool) -> bool {
     let list = if is_out { s.boards[0].looks[node].outs.clone() } else { s.boards[0].looks[node].ins.clone() }
-    for p in list { if p.name == name { return p.use_as == krew.graph.Use.Flow } }
+    for p in list { if p.name == name { return p.use_as == bleed.graph.Use.Flow } }
     false
 }
 
@@ -353,7 +370,7 @@ fn pin_field(s: App, mut v: ui.View<Msg>, width: f32, height: f32) -> ui.Id {
         let ins = s.boards[0].looks[n].ins.clone()
         for k in 0..ins.len() {
             if ins[k].name != s.canvas.pin_name { continue }
-            let (vx, vy) = s.to_view(s.boards[0].graph.nodes[n].x + value_left(ins[k].label), s.boards[0].graph.nodes[n].y + s.boards[0].looks[n].top() + k.to_f64() * krew.graph.ROW_HIGH)
+            let (vx, vy) = s.to_view(s.boards[0].graph.nodes[n].x + value_left(ins[k].label), s.boards[0].graph.nodes[n].y + s.boards[0].looks[n].top() + k.to_f64() * bleed.graph.ROW_HIGH)
             x = vx.min(width - 200.0).max(0.0)
             y = vy.min(height - 24.0).max(0.0)
             long = (value_wide(s.canvas.pin_text).to_f32() + 30.0).max(160.0)

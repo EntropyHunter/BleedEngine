@@ -1,0 +1,140 @@
+namespace bleed.vm
+
+// Outlines over the running scene that show what the game counts with but does not draw: what stops a walker, what stops
+// light, floors, places where something can be done, people. Only the editor asks for them.
+
+/// How far from the eye things get outlines, in metres.
+const MARKED_NEAR: f64 = 35.0
+
+const OBSTACLE_MARK: u32 = 0xff8a3c
+const WALL_MARK: u32 = 0xb07cff
+const FLOOR_MARK: u32 = 0x4ccf6a
+const PLACE_MARK: u32 = 0xffe14a
+/// A place that does nothing now.
+const IDLE_MARK: u32 = 0x8a8460
+const PERSON_MARK: u32 = 0x4aa8ff
+
+/// Names of the fields read here.
+@derive(Copy)
+struct MarkNames { obstacles: u32 = 0, items: u32 = 0, floors: u32 = 0, places: u32 = 0, people: u32 = 0, walls: u32 = 0 }
+
+fn Vm.make_marks(mut vm: Vm) {
+    vm.mark_names = MarkNames {
+        obstacles: vm.st.word("obstacles"), items: vm.st.word("items"), floors: vm.st.word("floors"), places: vm.st.word("places"),
+        people: vm.st.word("people"), walls: vm.st.word("walls"),
+    }
+}
+
+/// Gathers the outlines of a scene for the next picture; `which` has a true field for every kind that is wanted.
+fn Vm.mark_scene(mut vm: Vm, scene: u64, which: u64) needs { Page } fails { Thrown } {
+    if !vm.draw.marks.is_ready() { vm.draw.marks = bleed.draw.Lines.new() }
+    let n = vm.mark_names
+    let builder = vm.bf(scene, vm.bind.builder)?
+    if vm.bt(which, n.floors)? { vm.mark_floors(vm.bf(builder, n.floors)?)? }
+    if vm.bt(which, n.walls)? { vm.mark_boxes(vm.bf(builder, vm.bind.occluders)?, WALL_MARK)? }
+    if vm.bt(which, n.obstacles)? { vm.mark_blocks(vm.bf(builder, n.obstacles)?)? }
+    if vm.bt(which, n.places)? { vm.mark_places(vm.bf(scene, n.items)?)? }
+    if vm.bt(which, n.people)? { vm.mark_people(vm.bf(scene, vm.cast.characters)?)? }
+}
+
+fn Vm.mark_line(mut vm: Vm, a: [f64; 3], b: [f64; 3], colour: u32) {
+    vm.draw.marks.add(bleed.space.Vec3.new(a[0], a[1], a[2]), bleed.space.Vec3.new(b[0], b[1], b[2]), colour)
+}
+
+fn Vm.mark_ring(mut vm: Vm, at: [f64; 3], radius: f64, colour: u32) {
+    vm.draw.marks.add_circle(bleed.space.Vec3.new(at[0], at[1], at[2]), bleed.space.Vec3.new(0.0, 1.0, 0.0), radius, colour)
+}
+
+/// Whether an upright box (x0, z0, x1, z1) is close enough to the eye.
+fn Vm.is_marked_near(vm: Vm, area: [f64; 4]) -> bool {
+    let eye = vm.draw.renderer.view.eye
+    std.f64.hypot(gap(area[0], eye.x, area[2]), gap(area[1], eye.z, area[3])) < MARKED_NEAR
+}
+
+fn Vm.mark_box(mut vm: Vm, box: [f64; 6], colour: u32) {
+    if !vm.is_marked_near([box[0], box[2], box[3], box[5]]) { return }
+    let bounds = bleed.space.Bounds { low: bleed.space.Vec3.new(box[0], box[1], box[2]), high: bleed.space.Vec3.new(box[3], box[4], box[5]) }
+    vm.draw.marks.add_box(bounds, bleed.space.Matrix.identity(), colour)
+}
+
+fn Vm.mark_boxes(mut vm: Vm, list: u64, colour: u32) needs { Page } fails { Thrown } {
+    if !vm.truthy(list) { return }
+    for i in 0..vm.list_length(list)? {
+        let one = vm.bat(list, i)?
+        let box = vm.box_of(one)?
+        vm.mark_box(box, colour)
+    }
+}
+
+/// Obstacles of a walker reach from far below to far above; only the part a person can meet is outlined.
+fn Vm.mark_blocks(mut vm: Vm, list: u64) needs { Page } fails { Thrown } {
+    if !vm.truthy(list) { return }
+    let n = vm.around
+    let feet = vm.draw.renderer.view.eye.y - 1.22
+    for i in 0..vm.list_length(list)? {
+        let one = vm.bat(list, i)?
+        let low = vm.bn(one, n.y0)?.max(feet - 6.0)
+        let high = vm.bn(one, n.y1)?.min(feet + 6.0)
+        if low >= high { continue }
+        vm.mark_box([vm.bn(one, n.x0)?, low, vm.bn(one, n.z0)?, vm.bn(one, n.x1)?, high, vm.bn(one, n.z1)?], OBSTACLE_MARK)
+    }
+}
+
+/// The edges of a floor and its diagonal; a slope is drawn as steep as it is.
+fn Vm.mark_floors(mut vm: Vm, list: u64) needs { Page } fails { Thrown } {
+    if !vm.truthy(list) { return }
+    let n = vm.around
+    for i in 0..vm.list_length(list)? {
+        let one = vm.bat(list, i)?
+        let area = [vm.bn(one, n.x0)?, vm.bn(one, n.z0)?, vm.bn(one, n.x1)?, vm.bn(one, n.z1)?]
+        if !vm.is_marked_near(area) { continue }
+        let low = vm.bn(one, vm.bind.y)? + 0.02
+        let high = vm.bn(one, n.y2)? + 0.02
+        let along_z = vm.along_z(vm.bf(one, n.axis)?)
+        let right = if along_z { low } else { high }
+        let left = if along_z { high } else { low }
+        let corners: [[f64; 3]; 4] = [[area[0], low, area[1]], [area[2], right, area[1]], [area[2], high, area[3]], [area[0], left, area[3]]]
+        for k in 0..4 { vm.mark_line(corners[k], corners[(k + 1) % 4], FLOOR_MARK) }
+        vm.mark_line(corners[0], corners[2], FLOOR_MARK)
+    }
+}
+
+/// Places where something can be done: a cross and a small ring. The reach of all of them would cover the picture.
+fn Vm.mark_places(mut vm: Vm, list: u64) needs { Page } fails { Thrown } {
+    if !vm.truthy(list) { return }
+    for i in 0..vm.list_length(list)? {
+        let one = vm.bat(list, i)?
+        let at = vm.coords(one)?
+        if !vm.is_marked_near([at[0], at[2], at[0], at[2]]) { continue }
+        let colour = if vm.allows(one)? { PLACE_MARK } else { IDLE_MARK }
+        for k in 0..3 {
+            let a = at
+            let b = at
+            a[k] -= 0.12
+            b[k] += 0.12
+            vm.mark_line(a, b, colour)
+        }
+        vm.mark_ring(at, 0.2, colour)
+    }
+}
+
+/// The room a person takes, that nobody walks into.
+fn Vm.mark_people(mut vm: Vm, list: u64) needs { Page } fails { Thrown } {
+    if !vm.truthy(list) { return }
+    for i in 0..vm.list_length(list)? {
+        let one = vm.bat(list, i)?
+        if !vm.allows(one)? { continue }
+        let at = vm.coords(one)?
+        if !vm.is_marked_near([at[0], at[2], at[0], at[2]]) { continue }
+        vm.mark_ring([at[0], at[1] + 0.03, at[2]], bleed.world.PERSON_ROOM, PERSON_MARK)
+        vm.mark_line([at[0], at[1], at[2]], [at[0], at[1] + 2.0, at[2]], PERSON_MARK)
+    }
+}
+
+/// Draws the outlines into the picture, once, and gets the scene ready again.
+fn Vm.draw_marks(mut vm: Vm) needs { Page } {
+    if vm.draw.marks.is_empty() { return }
+    vm.draw.marks.draw(vm.draw.renderer.view, 0.3)
+    vm.draw.marks.empty()
+    vm.draw.renderer.back_to_scene()
+}

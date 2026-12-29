@@ -1,4 +1,4 @@
-namespace krew.draw
+namespace bleed.draw
 
 // The eye: where it stands, where it looks and what fits in the picture.
 
@@ -6,50 +6,65 @@ namespace krew.draw
 /// height of the picture as an angle.
 @derive(Copy)
 pub struct Camera {
-    pub at: krew.space.Vec3,
+    pub at: bleed.space.Vec3,
     pub turn: f64 = 0.0,
     pub tilt: f64 = 0.0,
     pub lean: f64 = 0.0,
-    pub angle: f64 = 1.15
+    pub angle: f64 = 1.15,
+    /// Above 0 the picture has no perspective: what stands this far ahead is drawn as `angle` would show it, and
+    /// everything nearer and farther in the same size. The eye is then far behind what is looked at.
+    pub flat: f64 = 0.0
 }
 
 /// What a frame needs to know about its camera, worked out once.
 @derive(Copy)
 pub struct View {
-    pub eye: krew.space.Vec3,
-    pub ahead: krew.space.Vec3,
-    pub right: krew.space.Vec3,
-    pub up: krew.space.Vec3,
+    pub eye: bleed.space.Vec3,
+    pub ahead: bleed.space.Vec3,
+    pub right: bleed.space.Vec3,
+    pub up: bleed.space.Vec3,
     /// From the world to the eye.
-    pub body: krew.space.Matrix,
+    pub body: bleed.space.Matrix,
     /// From the world to the picture.
-    pub whole: krew.space.Matrix,
+    pub whole: bleed.space.Matrix,
     /// Half of the picture at 1 m from the eye: to the side and up.
     pub half_width: f64,
-    pub half_height: f64
+    pub half_height: f64,
+    /// What a distance ahead is multiplied by before it becomes a depth: below 1 for a picture without perspective,
+    /// whose eye stands farther than the depths of the game's shaders reach.
+    pub deep: f64
 }
 
-pub fn Camera.ahead(c: Camera) -> krew.space.Vec3 {
-    krew.space.Vec3.new(std.f64.sin(c.turn) * std.f64.cos(c.tilt), std.f64.sin(c.tilt), -std.f64.cos(c.turn) * std.f64.cos(c.tilt))
+pub fn Camera.ahead(c: Camera) -> bleed.space.Vec3 {
+    bleed.space.Vec3.new(std.f64.sin(c.turn) * std.f64.cos(c.tilt), std.f64.sin(c.tilt), -std.f64.cos(c.turn) * std.f64.cos(c.tilt))
 }
 
 pub fn Camera.view(c: Camera, width: u32, height: u32) -> View {
     let ahead = c.ahead()
-    let right = krew.space.Vec3.new(std.f64.cos(c.turn), 0.0, std.f64.sin(c.turn))
-    let up = krew.space.Vec3.new(-std.f64.sin(c.turn) * std.f64.sin(c.tilt), std.f64.cos(c.tilt), std.f64.cos(c.turn) * std.f64.sin(c.tilt))
-    let body = krew.space.Matrix {
+    let right = bleed.space.Vec3.new(std.f64.cos(c.turn), 0.0, std.f64.sin(c.turn))
+    let up = bleed.space.Vec3.new(-std.f64.sin(c.turn) * std.f64.sin(c.tilt), std.f64.cos(c.tilt), std.f64.cos(c.turn) * std.f64.sin(c.tilt))
+    let body = bleed.space.Matrix {
         m: [right.x, up.x, -ahead.x, 0.0, right.y, up.y, -ahead.y, 0.0, right.z, up.z, -ahead.z, 0.0, -right.dot(c.at), -up.dot(c.at), ahead.dot(c.at), 1.0]
     }
-    if c.lean != 0.0 { body = krew.space.Matrix.turn_z(c.lean).times(body) }
+    if c.lean != 0.0 { body = bleed.space.Matrix.turn_z(c.lean).times(body) }
     let shape = width.to_f64() / height.to_f64()
     // A picture taller than wide (a phone held upright) sees more from top to bottom.
     let angle = c.angle * (if shape < 1.0 { 1.25 } else { 1.0 })
     let half = std.f64.tan(angle / 2.0)
-    View { eye: c.at, ahead, right, up, body, whole: krew.space.Matrix.lens(angle, shape, 0.06, 420.0).times(body), half_width: half * shape, half_height: half }
+    let onto = if c.flat > 0.0 { flat_lens(half * shape * c.flat, half * c.flat, 1.0, c.flat * 2.0) } else { bleed.space.Matrix.lens(angle, shape, 0.06, 420.0) }
+    View { eye: c.at, ahead, right, up, body, whole: onto.times(body), half_width: half * shape, half_height: half, deep: if c.flat > 0.0 { FLAT_DEEP } else { 1.0 } }
+}
+
+/// The depths of the shaders reach 420 m, and the eye of a picture without perspective stands about 2 km back.
+const FLAT_DEEP: f64 = 0.1
+
+/// A lens without perspective: a box `half_width` to each side and `half_height` up and down, from `near` to `far`.
+fn flat_lens(half_width: f64, half_height: f64, near: f64, far: f64) -> bleed.space.Matrix {
+    bleed.space.Matrix { m: [1.0 / half_width, 0.0, 0.0, 0.0, 0.0, 1.0 / half_height, 0.0, 0.0, 0.0, 0.0, 2.0 / (near - far), 0.0, 0.0, 0.0, (far + near) / (near - far), 1.0] }
 }
 
 /// Whether any part of the box may be in the picture.
-pub fn View.sees(v: View, b: krew.space.Bounds) -> bool {
+pub fn View.sees(v: View, b: bleed.space.Bounds) -> bool {
     let m = v.whole.m
     let right: u32 = 0
     let left: u32 = 0
@@ -71,14 +86,14 @@ pub fn View.sees(v: View, b: krew.space.Bounds) -> bool {
 }
 
 /// The direction from the eye through a place in the picture: x and y from -1 (left, bottom) to 1.
-pub fn View.ray(v: View, x: f64, y: f64) -> krew.space.Vec3 {
+pub fn View.ray(v: View, x: f64, y: f64) -> bleed.space.Vec3 {
     v.ahead.plus(v.right.times(x * v.half_width)).plus(v.up.times(y * v.half_height)).unit()
 }
 
 /// Where a point lands in the picture: x and y from -1 to 1 and the distance ahead of the eye (below 0 = behind).
-pub fn View.place(v: View, p: krew.space.Vec3) -> krew.space.Vec3 {
+pub fn View.place(v: View, p: bleed.space.Vec3) -> bleed.space.Vec3 {
     let m = v.whole.m
     let w = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
     let k = if w.abs() > 1.0e-9 { 1.0 / w } else { 1.0e9 }
-    krew.space.Vec3.new((m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12]) * k, (m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13]) * k, w)
+    bleed.space.Vec3.new((m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12]) * k, (m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13]) * k, w)
 }

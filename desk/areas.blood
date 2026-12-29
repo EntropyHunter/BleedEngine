@@ -1,0 +1,253 @@
+namespace desk
+
+// The window as a tree of areas: its shape, the workspaces that keep different shapes, and changing them.
+
+/// What an area shows.
+@derive(Copy, Eq)
+pub enum AreaKind { View, Graph, Tree, Graphs, Data, Models, Textures, Sounds, Properties, Timeline, Problems, Uses, History, Rehearsal, Looks, Map }
+
+pub const KINDS: u64 = 16
+
+pub fn all_kinds() -> [AreaKind; 16] {
+    [AreaKind.View, AreaKind.Graph, AreaKind.Tree, AreaKind.Graphs, AreaKind.Data, AreaKind.Models, AreaKind.Textures, AreaKind.Sounds,
+        AreaKind.Properties, AreaKind.Timeline, AreaKind.Problems, AreaKind.Uses, AreaKind.History, AreaKind.Rehearsal, AreaKind.Looks, AreaKind.Map]
+}
+
+fn kind_word(k: AreaKind) -> str {
+    match k {
+        .View => "view", .Graph => "graph", .Tree => "tree", .Graphs => "graphs", .Data => "data", .Models => "models", .Textures => "textures",
+        .Sounds => "sounds", .Properties => "properties", .Timeline => "timeline", .Problems => "problems", .Uses => "uses",
+        .History => "history", .Rehearsal => "rehearsal", .Looks => "looks", .Map => "map"
+    }
+}
+
+fn word_kind(word: str) -> AreaKind {
+    for k in all_kinds() { if kind_word(k) == word { return k } }
+    AreaKind.View
+}
+
+/// The name of a kind of area, as its header and the list of kinds say it.
+pub fn kind_name(k: AreaKind) -> str {
+    match k {
+        .View => "Widok 3D", .Graph => "Graf", .Tree => "Drzewo sceny", .Graphs => "Grafy", .Data => "Dane", .Models => "Modele",
+        .Textures => "Tekstury", .Sounds => "Dźwięki", .Properties => "Właściwości", .Timeline => "Oś czasu", .Problems => "Problemy",
+        .Uses => "Gdzie użyte", .History => "Historia", .Rehearsal => "Próba rozmowy", .Looks => "Przekrój i pora", .Map => "Mapa fabuły"
+    }
+}
+
+/// The lists on the left side, as areas of their own.
+pub fn list_tab(k: AreaKind) -> Option<Tab> {
+    match k { .Tree => .Some(Tab.Scene), .Graphs => .Some(Tab.Graphs), .Data => .Some(Tab.Data), .Models => .Some(Tab.Models), .Textures => .Some(Tab.Textures), .Sounds => .Some(Tab.Sounds), _ => .None }
+}
+
+pub fn tab_kind(t: Tab) -> AreaKind {
+    match t { .Scene => .Tree, .Graphs => .Graphs, .Data => .Data, .Models => .Models, .Textures => .Textures, .Sounds => .Sounds }
+}
+
+pub fn tab_number(t: Tab) -> u64 { match t { .Scene => 0, .Graphs => 1, .Data => 2, .Models => 3, .Textures => 4, .Sounds => 5 } }
+
+/// The kinds that open below the main area when asked for.
+fn is_lower(k: AreaKind) -> bool {
+    match k { .Timeline | .Problems | .Uses | .History | .Rehearsal | .Looks => true, _ => false }
+}
+
+/// Views and graphs may be open twice; every other kind once in a workspace.
+fn may_repeat(k: AreaKind) -> bool { k == AreaKind.View || k == AreaKind.Graph }
+
+/// One piece of the window: two pieces side by side or one over the other, or an area that shows something.
+pub struct Node {
+    pub split: bool,
+    /// A split with its halves side by side.
+    pub across: bool,
+    /// How much of the split the first half takes.
+    pub ratio: f32,
+    pub first: u64,
+    pub second: u64,
+    pub kind: AreaKind,
+    /// Opened by asking for it, so asking again closes it.
+    pub popped: bool,
+    /// What the area showed before the map took it over.
+    pub back: Option<AreaKind>
+}
+
+fn leaf(kind: AreaKind) -> Node { Node { split: false, across: false, ratio: 0.5, first: 0, second: 0, kind, popped: false, back: .None } }
+
+pub struct Workspace { pub name: str, pub nodes: Vec<Node>, pub root: u64 }
+
+fn Workspace.add(mut w: Workspace, kind: AreaKind) -> u64 { w.nodes.push(leaf(kind)); w.nodes.len() - 1 }
+
+fn Workspace.join_two(mut w: Workspace, across: bool, ratio: f32, first: u64, second: u64) -> u64 {
+    w.nodes.push(Node { split: true, across, ratio, first, second, kind: AreaKind.View, popped: false, back: .None })
+    w.nodes.len() - 1
+}
+
+/// The areas of a workspace in the order they stand in it.
+pub fn Workspace.leaves(w: Workspace) -> Vec<u64> {
+    let out: Vec<u64> = []
+    w.gather(w.root, mut out)
+    out
+}
+
+fn Workspace.gather(w: Workspace, node: u64, mut out: Vec<u64>) {
+    if !w.nodes[node].split { out.push(node); return }
+    w.gather(w.nodes[node].first, mut out)
+    w.gather(w.nodes[node].second, mut out)
+}
+
+/// The first area of a kind.
+pub fn Workspace.find(w: Workspace, kind: AreaKind) -> Option<u64> {
+    for n in w.leaves() { if w.nodes[n].kind == kind { return .Some(n) } }
+    .None
+}
+
+/// The split that a node is a half of.
+fn Workspace.parent(w: Workspace, node: u64) -> Option<u64> { w.holder(w.root, node) }
+
+fn Workspace.holder(w: Workspace, at: u64, node: u64) -> Option<u64> {
+    if !w.nodes[at].split { return .None }
+    if w.nodes[at].first == node || w.nodes[at].second == node { return .Some(at) }
+    if w.holder(w.nodes[at].first, node) is .Some(found) { return .Some(found) }
+    w.holder(w.nodes[at].second, node)
+}
+
+/// Cuts an area in two; the new half shows `kind`. `new_first` puts the new one left or above. Returns the new area.
+pub fn Workspace.cut(mut w: Workspace, node: u64, across: bool, ratio: f32, kind: AreaKind, new_first: bool) -> u64 {
+    let old = w.nodes[node].kind
+    let popped = w.nodes[node].popped
+    let kept = w.add(old)
+    w.nodes[kept].popped = popped
+    w.nodes[kept].back = w.nodes[node].back
+    let new = w.add(kind)
+    w.nodes[node].split = true
+    w.nodes[node].across = across
+    w.nodes[node].ratio = ratio
+    w.nodes[node].first = if new_first { new } else { kept }
+    w.nodes[node].second = if new_first { kept } else { new }
+    new
+}
+
+/// Takes an area away; the other half of its split gets the room. False when it is the only area.
+pub fn Workspace.close(mut w: Workspace, node: u64) -> bool {
+    let .Some(above) = w.parent(node) else { return false }
+    let other = if w.nodes[above].first == node { w.nodes[above].second } else { w.nodes[above].first }
+    if w.parent(above) is .Some(top) {
+        if w.nodes[top].first == above { w.nodes[top].first = other } else { w.nodes[top].second = other }
+    } else { w.root = other }
+    true
+}
+
+/// The area that shares a split with this one, when it is an area and not a further split.
+pub fn Workspace.neighbour(w: Workspace, node: u64) -> Option<u64> {
+    let .Some(above) = w.parent(node) else { return .None }
+    let other = if w.nodes[above].first == node { w.nodes[above].second } else { w.nodes[above].first }
+    if w.nodes[other].split { .None } else { .Some(other) }
+}
+
+/// Exchanges what two areas show.
+pub fn Workspace.swap(mut w: Workspace, one: u64, two: u64) {
+    let kind = w.nodes[one].kind
+    w.nodes[one].kind = w.nodes[two].kind
+    w.nodes[two].kind = kind
+}
+
+/// Changes what an area shows. A kind that is open only once and stands elsewhere changes places with this one.
+pub fn Workspace.show(mut w: Workspace, node: u64, kind: AreaKind) {
+    w.nodes[node].popped = false
+    w.nodes[node].back = .None
+    if !may_repeat(kind) && w.find(kind) is .Some(other) { w.swap(node, other); return }
+    w.nodes[node].kind = kind
+}
+
+// ---- where the areas are ----
+
+/// Where an area stands in the window; a split has its border here.
+@derive(Copy)
+pub struct Place { pub node: u64, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub const GAP: f32 = 4.0
+const LEAST_WIDE: f32 = 140.0
+const LEAST_HIGH: f32 = 90.0
+
+/// How long the first half of a split of this length is.
+pub fn first_length(node_ratio: f32, length: f32, across: bool) -> f32 {
+    let least = if across { LEAST_WIDE } else { LEAST_HIGH }
+    let room = length - GAP
+    let most = (room - least).max(room / 2.0)
+    (room * node_ratio).max(least.min(room / 2.0)).min(most).floor()
+}
+
+/// The places of all areas and splits in a rectangle.
+pub fn Workspace.places(w: Workspace, at: Place) -> Vec<Place> {
+    let out: Vec<Place> = []
+    w.place(at, mut out)
+    out
+}
+
+fn Workspace.place(w: Workspace, p: Place, mut out: Vec<Place>) {
+    out.push(p)
+    if !w.nodes[p.node].split { return }
+    let across = w.nodes[p.node].across
+    let first = first_length(w.nodes[p.node].ratio, if across { p.w } else { p.h }, across)
+    w.place(Place { node: w.nodes[p.node].first, x: p.x, y: p.y, w: if across { first } else { p.w }, h: if across { p.h } else { first } }, mut out)
+    w.place(Place { node: w.nodes[p.node].second, x: if across { p.x + first + GAP } else { p.x }, y: if across { p.y } else { p.y + first + GAP },
+        w: if across { p.w - first - GAP } else { p.w }, h: if across { p.h } else { p.h - first - GAP } }, mut out)
+}
+
+// ---- the workspaces there are at the start ----
+
+pub fn space_names() -> [str; 7] { ["Układ", "Skrypty", "Rozmowy", "Animacja", "Dźwięk", "Tekstury", "Graj"] }
+
+/// The workspace of this name as it comes; an unknown name gives the plain one.
+pub fn standard_space(name: str) -> Workspace {
+    let w = Workspace { name: name.clone(), nodes: [], root: 0 }
+    let list = match name { "Skrypty" | "Rozmowy" => AreaKind.Graphs, "Dźwięk" => AreaKind.Sounds, "Tekstury" => AreaKind.Textures, _ => AreaKind.Tree }
+    let middle = match name {
+        "Skrypty" => w.add(AreaKind.Graph)
+        "Rozmowy" => { let a = w.add(AreaKind.Graph); let b = w.add(AreaKind.Rehearsal); w.join_two(false, 0.68, a, b) }
+        "Animacja" => { let a = w.add(AreaKind.View); let b = w.add(AreaKind.Timeline); w.join_two(false, 0.62, a, b) }
+        _ => w.add(AreaKind.View)
+    }
+    let props = w.add(AreaKind.Properties)
+    let right = w.join_two(true, 0.73, middle, props)
+    if name == "Graj" { w.root = right; return w }
+    let left = w.add(list)
+    w.root = w.join_two(true, if name == "Dźwięk" || name == "Tekstury" { 0.24 } else { 0.19 }, left, right)
+    w
+}
+
+// ---- writing them down ----
+
+fn Workspace.write_node(w: Workspace, node: u64) -> bleed.data.Value {
+    if !w.nodes[node].split { return bleed.data.record().with("kind", bleed.data.text(kind_word(w.nodes[node].kind))) }
+    bleed.data.record().with("across", bleed.data.truth(w.nodes[node].across)).with("at", bleed.data.number(w.nodes[node].ratio.to_f64()))
+        .with("first", w.write_node(w.nodes[node].first)).with("second", w.write_node(w.nodes[node].second))
+}
+
+fn Workspace.read_node(mut w: Workspace, v: bleed.data.Value, depth: u32) -> u64 {
+    if !v.has("first") || !v.has("second") || depth > 12u32 { return w.add(word_kind(v.text_or("kind", "view"))) }
+    let first = w.read_node(v.find("first") ?? bleed.data.record(), depth + 1u32)
+    let second = w.read_node(v.find("second") ?? bleed.data.record(), depth + 1u32)
+    w.join_two(v.truth_or("across", true), v.number_or("at", 0.5).to_f32(), first, second)
+}
+
+/// All workspaces and which one is shown, as text.
+pub fn write_spaces(spaces: [Workspace], shown: u64) -> str {
+    let all: Vec<bleed.data.Value> = []
+    for i in 0..spaces.len() { all.push(bleed.data.record().with("name", bleed.data.text(spaces[i].name.clone())).with("tree", spaces[i].write_node(spaces[i].root))) }
+    bleed.data.record().with("shown", bleed.data.number(shown.to_f64())).with("workspaces", bleed.data.list(move all)).write_short()
+}
+
+/// The workspaces written down in the text, or nothing when it holds none.
+pub fn read_spaces(text: str) -> Option<(Vec<Workspace>, u64)> {
+    let .Ok(v) = (try bleed.data.parse(std.bytes.of_str(text))) else { return .None }
+    let out: Vec<Workspace> = []
+    for one in (v.find("workspaces") ?? bleed.data.nothing()).items {
+        let w = Workspace { name: one.text_or("name", "Układ"), nodes: [], root: 0 }
+        w.root = w.read_node(one.find("tree") ?? bleed.data.record(), 0u32)
+        out.push(move w)
+    }
+    if out.len() == 0 { return .None }
+    let shown = v.number_or("shown", 0.0).to_u64()
+    let shown = if shown < out.len() { shown } else { 0 }
+    .Some((out, shown))
+}

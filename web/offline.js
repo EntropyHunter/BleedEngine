@@ -10,7 +10,7 @@
 'use strict';
 
 const Offline = (() => {
-  const CACHE = 'krew-offline';
+  const CACHE = 'bleed-offline';
   const LIST = 'offline.json';
   /** How many files are fetched at once in the background. */
   const AT_ONCE = 3;
@@ -49,11 +49,11 @@ const Offline = (() => {
   /** The kept copy from an earlier visit, when the list says it is still the same file. */
   async function fromCache(address, sum) {
     const found = await (await cache())?.match(address);
-    return found && found.headers.get('x-krew-sum') === sum ? found.blob() : null;
+    return found && found.headers.get('x-bleed-sum') === sum ? found.blob() : null;
   }
 
   async function intoCache(address, blob, sum) {
-    const headers = { 'content-type': blob.type, 'x-krew-sum': sum };
+    const headers = { 'content-type': blob.type, 'x-bleed-sum': sum };
     await (await cache())?.put(address, new Response(blob, { headers })).catch(() => {});
   }
 
@@ -123,7 +123,7 @@ const Offline = (() => {
 
   function show() {
     if (around || !document.body) return;
-    if (!missing.size) {
+    if (!missing.size || left() < 1e5) {
       note?.remove();
       return;
     }

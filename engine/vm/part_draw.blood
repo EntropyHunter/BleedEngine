@@ -1,4 +1,4 @@
-namespace krew.vm
+namespace bleed.vm
 
 // The global object `Draw` of scripts: everything that is drawn goes through here. Scripts and nodes say what to draw and
 // how it mixes with the picture; the graphics card is known only to `engine/draw/` and `engine/gl/`.
@@ -45,8 +45,6 @@ pub enum DrawFun {
     Glows
     /// glow(how, surroundings, x, y, z, size, tint, clear, isSmoke): One glow that always faces the viewer.
     Glow
-    /// record(list, onlyRecord): From now on every drawn mesh is put on the list as [mesh, matrix]; without a list it stops.
-    Record
     /// blend(mode, cover): How next meshes mix with the picture: 0 cover it, 1 see-through, 2 add light.
     Blend
     /// ghost(cover, paint): Draws what the function draws as one see-through thing.
@@ -89,6 +87,10 @@ pub enum DrawFun {
     IsNear
     /// colourAt(point): The colour the picture has now where this point of the world is, from 0 to 1.
     ColourAt
+    /// look(name, wires): What next frames show: "" the game, "unlit", "light", "shadows", "facing", "distance" or "wire"; `wires` adds edges of triangles.
+    Look
+    /// marks(scene, which): Outlines in the next picture of what is not drawn: `which` has true fields obstacles, walls, floors, places, people.
+    Marks
     /// program(vertexCode, pixelCode, inputs): A program of one's own for `paint`, in the language of graphics cards.
     Program
     /// layout(numbers, sizes): Data for things drawn many times at once: how many numbers go to each input.
@@ -101,20 +103,16 @@ pub enum DrawFun {
     DropTexture
     /// paint(program, values, options): Draws with one's own program; options: count, copies, layout, points, addsLight.
     Paint
-    /// shadows(shadows, scene, pairs, view, frame): Paints the shadows of the pairs of things and lamps on the picture.
-    Shadows
-    /// leaveTile(pair): A pair that has no shadow any more gives its place back.
-    LeaveTile
 }
 
 /// What the engine remembers for drawing.
 pub struct Drawing {
-    renderer: krew.draw.Renderer
-    around: krew.draw.Surroundings
-    shadows: krew.draw.Shadows
+    renderer: bleed.draw.Renderer
+    around: bleed.draw.Surroundings
+    shadows: bleed.draw.Shadows
     programs: Vec<OwnProgram>
     names: DrawNames
-    /// Whether drawn meshes are put on a list, and whether they are drawn too.
+    /// Whether drawn meshes are remembered for the shadow of someone, and whether they are not drawn at all.
     recording: bool = false
     hidden: bool = false
     snow_at: f64 = -1.0
@@ -122,13 +120,15 @@ pub struct Drawing {
     pairs: u32 = 0
     lamps: u32 = 0
     numbers: Vec<f32> = []
+    /// Outlines of what is not drawn, for the editor.
+    marks: bleed.draw.Lines
 }
 
 /// A program of a script and the places of its values by name.
 struct OwnProgram { id: u32, places: Map<u32, u32> }
 
 fn Drawing.new() -> Drawing {
-    Drawing { renderer: krew.draw.Renderer.empty(), around: krew.draw.Surroundings {}, shadows: krew.draw.Shadows.new(), programs: [], names: DrawNames {} }
+    Drawing { renderer: bleed.draw.Renderer.empty(), around: bleed.draw.Surroundings {}, shadows: bleed.draw.Shadows.new(), programs: [], names: DrawNames {}, marks: bleed.draw.Lines.none() }
 }
 
 /// Names of fields that only drawing reads.
@@ -175,20 +175,12 @@ struct DrawNames {
     copies: u32 = 0
     points: u32 = 0
     adds_light: u32 = 0
-    // Pairs of shadows.
-    pair: u32 = 0
-    tile: u32 = 0
-    version: u32 = 0
-    moved: u32 = 0
     meshes: u32 = 0
-    lamp_number: u32 = 0
     size: u32 = 0
-    torch_lamp: u32 = 0
-    background: u32 = 0
-    drawn: u32 = 0
 }
 
 fn Vm.make_draw(mut vm: Vm) {
+    vm.make_marks()
     let n = DrawNames {}
     n.mesh = vm.st.word("meshNumber")
     n.count = vm.st.word("vertexCount")
@@ -228,16 +220,8 @@ fn Vm.make_draw(mut vm: Vm) {
     n.copies = vm.st.word("copies")
     n.points = vm.st.word("points")
     n.adds_light = vm.st.word("addsLight")
-    n.pair = vm.st.word("pairNumber")
-    n.tile = vm.st.word("tileNumber")
-    n.version = vm.st.word("version")
-    n.moved = vm.st.word("move")
     n.meshes = vm.st.word("meshes")
-    n.lamp_number = vm.st.word("shadowNumber")
     n.size = vm.st.word("magnitude")
-    n.torch_lamp = vm.st.word("torch")
-    n.background = vm.st.word("backgroundBrightness")
-    n.drawn = vm.st.word("drawn meshes")
     vm.draw.names = n
     vm.engine_part("Draw", DrawFun.descriptions(), [Fun.Draw { f } for f in DrawFun.functions()])
 }
@@ -248,7 +232,7 @@ fn Vm.native_draw(mut vm: Vm, f: DrawFun, at: u64, n: u64) -> u64 needs { Page }
     let c = vm.arg(at, n, 2)
     let d = vm.arg(at, n, 3)
     match f {
-        .Start => vm.draw.renderer = krew.draw.Renderer.new()
+        .Start => vm.draw.renderer = bleed.draw.Renderer.new()
         .Resize => {
             let width = vm.number_of(a)?.to_u32()
             let height = vm.number_of(b)?.to_u32()
@@ -260,7 +244,7 @@ fn Vm.native_draw(mut vm: Vm, f: DrawFun, at: u64, n: u64) -> u64 needs { Page }
         .Squares => return vm.square_meshes(a, vm.number_of(b)?)?
         .DropMesh => {
             if !vm.truthy(a) { return UNDEF }
-            krew.gl.Gl.drop_mesh(vm.whole(a, vm.draw.names.mesh)?)
+            bleed.gl.Gl.drop_mesh(vm.whole(a, vm.draw.names.mesh)?)
             vm.bset(a, vm.draw.names.mesh, 0.0)?
             vm.bset(a, vm.draw.names.count, 0.0)?
         }
@@ -280,11 +264,6 @@ fn Vm.native_draw(mut vm: Vm, f: DrawFun, at: u64, n: u64) -> u64 needs { Page }
             let look = vm.glow_look(a, b)?
             let place: [f64; 3] = [vm.num_arg(at, n, 2)?, vm.num_arg(at, n, 3)?, vm.num_arg(at, n, 4)?]
             vm.draw_glow(look, place, vm.num_arg(at, n, 5)?, vm.triple(vm.arg(at, n, 6))?, vm.truthy(vm.arg(at, n, 7)), vm.truthy(vm.arg(at, n, 8)))?
-        }
-        .Record => {
-            vm.draw.recording = vm.truthy(a)
-            vm.draw.hidden = vm.draw.recording && vm.truthy(b)
-            vm.keep("drawn meshes", if vm.draw.recording { a } else { UNDEF })
         }
         .Blend => {
             let mode = vm.number_of(a)?
@@ -307,7 +286,7 @@ fn Vm.native_draw(mut vm: Vm, f: DrawFun, at: u64, n: u64) -> u64 needs { Page }
             vm.draw.renderer.roofs(map, vm.four_of(b, [0.0; 4])?, vm.number_of(c)?)
         }
         .Air => {
-            let around = krew.draw.Surroundings {}
+            let around = bleed.draw.Surroundings {}
             vm.read_air(a, mut around)?
             vm.draw.renderer.air(around)
         }
@@ -316,8 +295,8 @@ fn Vm.native_draw(mut vm: Vm, f: DrawFun, at: u64, n: u64) -> u64 needs { Page }
         .SnowOnTop => vm.draw.renderer.snow_on_top(vm.number_of(a)?)
         .Anchor => vm.draw.renderer.anchor(if vm.truthy(a) { let p = vm.triple(a)?; [p[0], p[1], p[2], 1.0] } else { [0.0; 4] })
         .Background => vm.draw.renderer.background(vm.truthy(a))
-        .InFront => vm.draw.renderer.in_front()
-        .DepthRange => krew.gl.Gl.depth_range(vm.number_of(a)?.to_f32(), vm.number_of(b)?.to_f32())
+        .InFront => { vm.draw_marks(); vm.draw.renderer.in_front() }
+        .DepthRange => bleed.gl.Gl.depth_range(vm.number_of(a)?.to_f32(), vm.number_of(b)?.to_f32())
         .DimOnce => vm.draw.renderer.dim_once(vm.number_of(a)?)
         .FirstTextures => vm.draw.renderer.first_stack(if vm.truthy(a) { vm.whole(a, vm.draw.names.texture)? } else { 0 })
         .Snow => {
@@ -328,38 +307,39 @@ fn Vm.native_draw(mut vm: Vm, f: DrawFun, at: u64, n: u64) -> u64 needs { Page }
         .End => {
             let tint: [f64; 3] = if vm.truthy(b) { vm.triple(b)? } else { [1.0; 3] }
             let rime: [f64; 2] = if vm.truthy(d) { [vm.batn(d, 0)?, vm.batn(d, 1)?] } else { [0.0; 2] }
-            vm.draw.renderer.end(krew.draw.Finish { brightness: vm.number_of(a)?, tint, body: vm.four_of(c, [0.0; 4])?, rime })
+            vm.draw_marks()
+            vm.draw.renderer.end(bleed.draw.Finish { brightness: vm.number_of(a)?, tint, body: vm.four_of(c, [0.0; 4])?, rime })
         }
         .Sees => return boolean(vm.draw.renderer.view.sees(vm.bounds_value(a)?))
         .IsNear => return boolean(vm.is_near(a, vm.number_of(b)?)?)
         .ColourAt => {
             let at = vm.triple(a)?
-            return vm.blist(vm.draw.renderer.colour_at(krew.space.Vec3.new(at[0], at[1], at[2])))
+            return vm.blist(vm.draw.renderer.colour_at(bleed.space.Vec3.new(at[0], at[1], at[2])))
         }
+        .Look => vm.draw.renderer.look_at(bleed.draw.Look.named(vm.name_of(a)), vm.truthy(b))
+        .Marks => vm.mark_scene(a, b)?
         .Program => return vm.own_program(a, b, c)?
         .Layout => {
             let sizes: Vec<u32> = []
             for x in vm.floats(b)? { sizes.push(x.to_u32()) }
             let numbers = vm.floats32_of(a)?
-            return vm.numbered(vm.draw.names.mesh, krew.gl.Gl.layout(numbers, sizes))
+            return vm.numbered(vm.draw.names.mesh, bleed.gl.Gl.layout(numbers, sizes))
         }
         .Map => {
             let numbers = vm.floats32_of(a)?
             let width = vm.number_of(b)?.to_u32()
             let height = vm.number_of(c)?.to_u32()
             if numbers.len() != width.to_u64() * height.to_u64() * 4 { fail vm.error("Mapa musi mieć po cztery liczby w każdym punkcie") }
-            let map = krew.gl.Gl.map(width, height, true)
-            krew.gl.Gl.fill_map(map, height, numbers)
+            let map = bleed.gl.Gl.map(width, height, true)
+            bleed.gl.Gl.fill_map(map, height, numbers)
             return vm.numbered(vm.draw.names.texture, map)
         }
         .Pictures => return vm.byte_pictures(a, vm.number_of(b)?.to_u32())?
         .DropTexture => if vm.truthy(a) {
-            krew.gl.Gl.drop_texture(vm.whole(a, vm.draw.names.texture)?)
+            bleed.gl.Gl.drop_texture(vm.whole(a, vm.draw.names.texture)?)
             vm.bset(a, vm.draw.names.texture, 0.0)?
         }
         .Paint => vm.paint_own(a, b, c)?
-        .Shadows => vm.paint_shadows(a, b, c, vm.number_of(vm.arg(at, n, 4))?)?
-        .LeaveTile => vm.leave_tile(a)?
     }
     UNDEF
 }
@@ -386,14 +366,14 @@ fn Vm.four_in(mut vm: Vm, v: u64, atom: u32, otherwise: [f64; 4]) -> [f64; 4] ne
     vm.four_of(x, otherwise)?
 }
 
-fn Vm.bounds_value(mut vm: Vm, v: u64) -> krew.space.Bounds needs { Page } fails { Thrown } {
+fn Vm.bounds_value(mut vm: Vm, v: u64) -> bleed.space.Bounds needs { Page } fails { Thrown } {
     let b = vm.box_of(v)?
-    krew.space.Bounds { low: krew.space.Vec3.new(b[0], b[1], b[2]), high: krew.space.Vec3.new(b[3], b[4], b[5]) }
+    bleed.space.Bounds { low: bleed.space.Vec3.new(b[0], b[1], b[2]), high: bleed.space.Vec3.new(b[3], b[4], b[5]) }
 }
 
-fn Vm.space_matrix(mut vm: Vm, v: u64) -> krew.space.Matrix needs { Page } fails { Thrown } {
-    if !vm.truthy(v) { return krew.space.Matrix.identity() }
-    krew.space.Matrix { m: vm.matrix_of(v)?.m }
+fn Vm.space_matrix(mut vm: Vm, v: u64) -> bleed.space.Matrix needs { Page } fails { Thrown } {
+    if !vm.truthy(v) { return bleed.space.Matrix.identity() }
+    bleed.space.Matrix { m: vm.matrix_of(v)?.m }
 }
 
 /// The number under which the page keeps a thing, for example a canvas.
@@ -423,12 +403,12 @@ fn Vm.give_textures(mut vm: Vm, pictures: u64, side: u32) needs { Page } fails {
 
 fn Vm.byte_pictures(mut vm: Vm, list: u64, side: u32) -> u64 needs { Page } fails { Thrown } {
     let count = vm.list_length(list)?
-    let stack = krew.gl.Gl.byte_stack(side, count.to_u32())
+    let stack = bleed.gl.Gl.byte_stack(side, count.to_u32())
     for i in 0..count {
         let picture = vm.bat(list, i)?
         let (buf, from, to) = vm.byte_range(picture)
         if to - from != side.to_u64() * side.to_u64() * 4 { fail vm.error("Obrazek ma zły rozmiar") }
-        krew.gl.Gl.put_bytes(stack, i.to_u32(), vm.bufs[buf].bytes[from..to])
+        bleed.gl.Gl.put_bytes(stack, i.to_u32(), vm.bufs[buf].bytes[from..to])
     }
     vm.numbered(vm.draw.names.texture, stack)
 }
@@ -437,11 +417,11 @@ fn Vm.byte_pictures(mut vm: Vm, list: u64, side: u32) -> u64 needs { Page } fail
 fn Vm.mesh_of(mut vm: Vm, lit: u64) -> u64 needs { Page } fails { Thrown } {
     let data = vm.floats32_of(lit)?
     if data.len() == 0 { return NULL }
-    vm.new_mesh(data, vm.byte_field(lit, vm.geo.blink)?, vm.byte_field(lit, vm.geo.shade)?, krew.geo.bounds(data))
+    vm.new_mesh(data, vm.byte_field(lit, vm.geo.blink)?, vm.byte_field(lit, vm.geo.shade)?, bleed.geo.bounds(data))
 }
 
 fn Vm.new_mesh(mut vm: Vm, data: [f32], blink: [u8], shade: [u8], bounds: [f64]) -> u64 needs { Page } {
-    let number = krew.gl.Gl.mesh(krew.geo.pack_vertices(data, blink, shade))
+    let number = bleed.gl.Gl.mesh(bleed.geo.pack_vertices(data, blink, shade))
     let mesh = vm.numbered(vm.draw.names.mesh, number)
     vm.put_own(id_of(mesh), vm.draw.names.count, num((data.len() / 12).to_f64()))
     let box = vm.numbers_value(bounds)
@@ -451,7 +431,7 @@ fn Vm.new_mesh(mut vm: Vm, data: [f32], blink: [u8], shade: [u8], bounds: [f64])
 
 /// Number `i` of a lit triangle and the same number of its other two corners, together.
 fn Vm.sum_of_corners(vm: Vm, o: u32, i: u64) -> f64 {
-    as_num(vm.typed_get(o, i)) + as_num(vm.typed_get(o, i + krew.geo.LIT)) + as_num(vm.typed_get(o, i + 2 * krew.geo.LIT))
+    as_num(vm.typed_get(o, i)) + as_num(vm.typed_get(o, i + bleed.geo.LIT)) + as_num(vm.typed_get(o, i + 2 * bleed.geo.LIT))
 }
 
 /// Reads the triangles straight from the bytes of the array, one square at a time: a copy of a big scene would take
@@ -461,8 +441,8 @@ fn Vm.square_meshes(mut vm: Vm, lit: u64, side: f64) -> u64 needs { Page } fails
     let blink = vm.byte_field(lit, vm.geo.blink)?
     let shade = vm.byte_field(lit, vm.geo.shade)?
     let o = id_of(lit)
-    let per_triangle = 3 * krew.geo.LIT
-    let plan = krew.geo.SquarePlan.new(side)
+    let per_triangle = 3 * bleed.geo.LIT
+    let plan = bleed.geo.SquarePlan.new(side)
     for t in 0..vm.objs[o.to_u64()].len.to_u64() / per_triangle {
         let i = t * per_triangle
         plan.add(vm.sum_of_corners(o, i), vm.sum_of_corners(o, i + 2))
@@ -478,7 +458,7 @@ fn Vm.square_meshes(mut vm: Vm, lit: u64, side: f64) -> u64 needs { Page } fails
             if blink.len() != 0 { for k in t * 6..t * 6 + 6 { own_blink.push(blink[k]) } }
             if shade.len() != 0 { for k in t * 3..t * 3 + 3 { own_shade.push(shade[k]) } }
         }
-        let mesh = vm.new_mesh(data, own_blink, own_shade, krew.geo.bounds(data))
+        let mesh = vm.new_mesh(data, own_blink, own_shade, bleed.geo.bounds(data))
         let record = vm.plain()
         vm.put_own(record, vm.bind.mesh_obj, mesh)
         vm.put_own(record, vm.bind.bounds, vm.get(mesh, vm.bind.bounds)?)
@@ -490,30 +470,31 @@ fn Vm.square_meshes(mut vm: Vm, lit: u64, side: f64) -> u64 needs { Page } fails
 fn Vm.draw_mesh(mut vm: Vm, mesh: u64, matrix: u64, light: u64, lamp_light: u64) needs { Page } fails { Thrown } {
     if !vm.truthy(mesh) { return }
     if vm.draw.recording {
-        let list = vm.get(obj_value(vm.shelf.home), vm.draw.names.drawn)?
-        let place = if vm.truthy(matrix) { matrix } else { vm.matrix_value(krew.people.Mat { m: krew.space.Matrix.identity().m }) }
-        let entry = vm.array([mesh, place])
-        vm.set_index(list, int(vm.list_length(list)?), entry)?
+        let place = if vm.truthy(matrix) { vm.matrix_of(matrix)?.m } else { bleed.space.Matrix.identity().m }
+        let part = vm.drawn_mesh(mesh, place)?
+        vm.casting.drawing.push(part)
         if vm.draw.hidden { return }
     }
     let gl = vm.whole(mesh, vm.draw.names.mesh)?
     let count = vm.whole(mesh, vm.draw.names.count)?
     if count == 0 { return }
     let place = vm.space_matrix(matrix)?
-    vm.draw.renderer.draw(krew.draw.Drawable { gl, count, bounds: krew.space.Bounds.nothing() }, place, vm.triple(light)?, vm.triple(lamp_light)?)
+    vm.draw.renderer.draw(bleed.draw.Drawable { gl, count, bounds: bleed.space.Bounds.nothing() }, place, vm.triple(light)?, vm.triple(lamp_light)?)
 }
 
 // ---------- a frame ----------
 
 fn Vm.begin_frame(mut vm: Vm, camera: u64, around: u64, time: f64, view: u64) needs { Page } fails { Thrown } {
+    vm.tables.frame += 1
+    vm.casting.seen.clear()
     let position = vm.bf(camera, vm.draw.names.position)?
     let at = vm.triple(position)?
-    let eye = krew.draw.Camera {
-        at: krew.space.Vec3.new(at[0], at[1], at[2]), turn: vm.bn(camera, vm.bind.yaw)?, tilt: vm.bn(camera, vm.draw.names.pitch)?,
+    let eye = bleed.draw.Camera {
+        at: bleed.space.Vec3.new(at[0], at[1], at[2]), turn: vm.bn(camera, vm.bind.yaw)?, tilt: vm.bn(camera, vm.draw.names.pitch)?,
         lean: vm.bor(camera, vm.draw.names.roll, 0.0)?, angle: vm.bn(camera, vm.draw.names.fov)?
     }
     // The textures of trees stay from the last frame that told them.
-    let read = krew.draw.Surroundings { tree_layers: vm.draw.around.tree_layers }
+    let read = bleed.draw.Surroundings { tree_layers: vm.draw.around.tree_layers }
     vm.read_air(around, mut read)?
     vm.read_sky(around, mut read)?
     vm.draw.around = read
@@ -526,14 +507,14 @@ fn Vm.begin_frame(mut vm: Vm, camera: u64, around: u64, time: f64, view: u64) ne
     }
     let tangents = vm.blist([v.half_width, v.half_height])
     vm.set(view, vm.draw.names.tangents, tangents)?
-    let whole = vm.matrix_value(krew.people.Mat { m: v.whole.m })
+    let whole = vm.matrix_value(bleed.people.Mat { m: v.whole.m })
     vm.set(view, vm.bind.view_matrix, whole)?
-    let body = vm.matrix_value(krew.people.Mat { m: v.body.m })
+    let body = vm.matrix_value(bleed.people.Mat { m: v.body.m })
     vm.set(view, vm.draw.names.camera_matrix, body)?
 }
 
 /// Fog, its colours, the torch and the fear that stretches the space.
-fn Vm.read_air(mut vm: Vm, s: u64, mut a: krew.draw.Surroundings) needs { Page } fails { Thrown } {
+fn Vm.read_air(mut vm: Vm, s: u64, mut a: bleed.draw.Surroundings) needs { Page } fails { Thrown } {
     let n = vm.draw.names
     a.fog_tint = vm.field_point(s, n.fog_tint, [0.0; 3])?
     a.sky_tint = vm.field_point(s, n.sky_tint, a.fog_tint)?
@@ -551,7 +532,7 @@ fn Vm.read_air(mut vm: Vm, s: u64, mut a: krew.draw.Surroundings) needs { Page }
 }
 
 /// The sky, the wind and all that moves the world.
-fn Vm.read_sky(mut vm: Vm, s: u64, mut a: krew.draw.Surroundings) needs { Page } fails { Thrown } {
+fn Vm.read_sky(mut vm: Vm, s: u64, mut a: bleed.draw.Surroundings) needs { Page } fails { Thrown } {
     let n = vm.draw.names
     a.stars = vm.bor(s, n.stars, 0.0)?
     a.clouds = vm.four_in(s, n.clouds, [-1.0, 0.0, 0.0, 0.0])?
@@ -578,7 +559,7 @@ fn Vm.own_program(mut vm: Vm, vertex: u64, pixel: u64, inputs: u64) -> u64 needs
     let head = "#version 300 es\nprecision highp float;\n"
     let first = "${head}${vm.string_text(vertex)}"
     let second = "${head}precision highp sampler2DArray;\n${vm.string_text(pixel)}"
-    let id = krew.gl.Gl.program(std.bytes.of_str(first), std.bytes.of_str(second), std.bytes.of_str(names))
+    let id = bleed.gl.Gl.program(std.bytes.of_str(first), std.bytes.of_str(second), std.bytes.of_str(names))
     if id == 0 { fail vm.error("Program rysujący ma błąd; szczegóły są w konsoli przeglądarki") }
     vm.draw.programs.push(OwnProgram { id, places: Map.new() })
     vm.numbered(vm.draw.names.program, vm.draw.programs.len().to_u32())
@@ -589,7 +570,8 @@ fn Vm.paint_own(mut vm: Vm, program: u64, values: u64, options: u64) needs { Pag
     let n = vm.draw.names
     let which = vm.whole(program, n.program)?.to_u64()
     if which == 0 || which > vm.draw.programs.len() { fail vm.error("Draw.paint potrzebuje programu z Draw.program") }
-    krew.gl.Gl.use_program(vm.draw.programs[which - 1].id)
+    if !vm.draw.renderer.look.has_weather() { return }
+    bleed.gl.Gl.use_program(vm.draw.programs[which - 1].id)
     // Slots up to 5 belong to the scene.
     let slot: u32 = 6
     for atom in vm.bkeys(values) {
@@ -597,36 +579,36 @@ fn Vm.paint_own(mut vm: Vm, program: u64, values: u64, options: u64) needs { Pag
         if place == 0 { continue }
         let v = vm.get(values, atom)?
         if is_num(v) {
-            krew.gl.Gl.set(place, [as_num(v).to_f32()])
+            bleed.gl.Gl.set(place, [as_num(v).to_f32()])
             continue
         }
         if vm.kind_of(v) == Kind.Plain {
-            krew.gl.Gl.set_texture(place, slot, vm.whole(v, n.texture)?)
+            bleed.gl.Gl.set_texture(place, slot, vm.whole(v, n.texture)?)
             slot += 1
             continue
         }
         vm.draw.numbers.clear()
         for i in 0..vm.list_length(v)? { vm.draw.numbers.push(vm.batn(v, i)?.to_f32()) }
-        krew.gl.Gl.set(place, vm.draw.numbers)
+        bleed.gl.Gl.set(place, vm.draw.numbers)
     }
-    krew.gl.Gl.depth(true, false)
-    krew.gl.Gl.blend(if vm.bt(options, n.adds_light)? { 2 } else { 1 })
+    bleed.gl.Gl.depth(true, false)
+    bleed.gl.Gl.blend(if vm.bt(options, n.adds_light)? { 2 } else { 1 })
     let layout = vm.of(options, n.layout)?
-    krew.gl.Gl.bind_mesh(if vm.truthy(layout) { vm.whole(layout, n.mesh)? } else { 0 })
+    bleed.gl.Gl.bind_mesh(if vm.truthy(layout) { vm.whole(layout, n.mesh)? } else { 0 })
     let mode: u32 = if vm.bt(options, n.points)? { 0 } else { 4 }
     let count = vm.whole(options, vm.st.word("count"))?
     let copies = vm.of(options, n.copies)?
-    if copies == UNDEF { krew.gl.Gl.draw(mode, 0, count) } else { krew.gl.Gl.draw_many(mode, count, vm.number_of(copies)?.to_u32()) }
-    for s in 6..slot { krew.gl.Gl.free_slot(s) }
-    krew.gl.Gl.blend(0)
-    krew.gl.Gl.depth(true, true)
-    krew.gl.Gl.use_program(vm.draw.renderer.scene.id)
+    if copies == UNDEF { bleed.gl.Gl.draw(mode, 0, count) } else { bleed.gl.Gl.draw_many(mode, count, vm.number_of(copies)?.to_u32()) }
+    for s in 6..slot { bleed.gl.Gl.free_slot(s) }
+    bleed.gl.Gl.blend(0)
+    bleed.gl.Gl.depth(true, true)
+    bleed.gl.Gl.use_program(vm.draw.renderer.scene.id)
 }
 
 /// The place of a value of a program; asked once.
 fn Vm.place_in(mut vm: Vm, program: u64, atom: u32) -> u32 needs { Page } {
     if vm.draw.programs[program].places.get_cloned(atom) is .Some(place) { return place }
-    let place = krew.gl.Gl.uniform(vm.draw.programs[program].id, std.bytes.of_str(vm.atom_text(atom)))
+    let place = bleed.gl.Gl.uniform(vm.draw.programs[program].id, std.bytes.of_str(vm.atom_text(atom)))
     vm.draw.programs[program].places.insert(atom, place)
     place
 }

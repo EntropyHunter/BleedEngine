@@ -1,7 +1,7 @@
 #!/bin/sh
 # Every function of every script has to come back the same after a trip to its board and back to text.
 #
-#   check-boards.sh <folder with .krew scripts>
+#   check-boards.sh <folder with .bleed scripts>
 set -e
 [ $# -eq 1 ] || { echo "Użycie: check-boards.sh <katalog skryptów>" >&2; exit 2; }
 engine=$(cd "$(dirname "$0")/../engine" && pwd)
@@ -16,7 +16,7 @@ cp -r "$engine/graph" "$engine/data" "$engine/space" "$work/package/"
 rm "$work"/package/graph/*tests*.blood
 for file in ast lexer parser strings shapes value check; do cp "$engine/vm/$file.blood" "$work/package/vm/"; done
 cp "$tools/check-boards.blood" "$work/package/main.blood"
-echo 'Package { name: "krew", entry: "krew.main" }' > "$work/package/package.blood"
+echo 'Package { name: "bleed", entry: "bleed.main" }' > "$work/package/package.blood"
 (cd "$work/package" && blood build . -o "$work/round" > "$work/build.log" 2>&1) || { cat "$work/build.log"; exit 1; }
-(cd "$scripts" && find . -name '*.krew' | sort > "$work/list" && "$work/round" < "$work/list" | tee "$work/result")
+(cd "$scripts" && find . -name '*.bleed' | sort > "$work/list" && "$work/round" < "$work/list" | tee "$work/result")
 tail -1 "$work/result" | grep -q 'różnych: 0$'
