@@ -1,0 +1,123 @@
+namespace bleed.ride
+
+// A sled going down a hill: the slope, friction, drag and steering, and the flight off a bump. And the eyes of the one who
+// sits on it. The numbers are data (data/sled_run.json); the ground is asked for by the caller.
+
+/// How a sled slides.
+@derive(Copy)
+pub struct Slide {
+    friction: f64 = 0.34
+    /// Before `flop_before` and after `flop_after` along z the run flattens out and brakes.
+    flop_friction: f64 = 1.15
+    flop_before: f64 = 24.0
+    flop_after: f64 = 88.0
+    gravity: f64 = 9.4
+    drag: f64 = 0.0105
+    steer_drag: f64 = 0.2
+    steering: f64 = 1.05
+    side_slope: f64 = 0.75
+    side_slope_limit: f64 = 0.5
+    side_slope_full_speed: f64 = 3.0
+    fall: f64 = 9.8
+}
+
+/// A sled on its way. `angle` 0 looks towards -z.
+@derive(Copy)
+pub struct Slider {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    speed: f64 = 0.0
+    /// The speed upwards.
+    vy: f64 = 0.0
+    angle: f64 = 0.0
+}
+
+/// One step along the ground: `forward` and `side` are how steeply it falls ahead and to the right, `under` its height
+/// where the sled is now. Moves x and z; `land` finishes the step.
+pub fn Slider.go(mut s: Slider, how: Slide, dt: f64, steer: f64, rubbing: f64, under: f64, forward: f64, side: f64) {
+    let dx = std.f64.sin(s.angle)
+    let dz = -std.f64.cos(s.angle)
+    if !s.airborne(under) {
+        let flop = s.z < how.flop_before || s.z > how.flop_after
+        let friction = (if flop { how.flop_friction } else { how.friction }) * rubbing
+        s.speed += ((how.gravity * forward) / (1.0 + forward * forward).sqrt() -
+            (if s.speed > 0.02 { friction } else { 0.0 }) - how.drag * s.speed * s.speed -
+            steer.abs() * s.speed * how.steer_drag) * dt
+        s.angle += (steer * how.steering + bleed.people.clamp(side * how.side_slope, -how.side_slope_limit, how.side_slope_limit) *
+            bleed.people.smaller(1.0, s.speed / how.side_slope_full_speed)) * dt
+    }
+    if s.speed < 0.0 { s.speed = 0.0 }
+    let level = std.f64.cos(std.f64.atan(forward))
+    s.x = s.x + dx * s.speed * level * dt
+    s.z = s.z + dz * s.speed * level * dt
+}
+
+pub fn Slider.airborne(s: Slider, under: f64) -> bool { s.y > under + 0.06 }
+
+/// Up or down after the step: `before` and `after` are the heights of the ground under the old and the new place. Gives back
+/// how hard the sled came down (0 when it did not).
+pub fn Slider.land(mut s: Slider, how: Slide, dt: f64, flew: bool, before: f64, after: f64) -> f64 {
+    let along_ground = (after - before) / dt
+    let in_air = s.vy - how.fall * dt
+    let height = s.y + in_air * dt
+    if height <= after + 0.004 {
+        s.y = after
+        s.vy = along_ground
+        if flew { return bleed.people.larger(0.0, along_ground - in_air) }
+    } else {
+        s.y = height
+        s.vy = in_air
+    }
+    0.0
+}
+
+/// How the eyes of the rider are tied to the sled.
+@derive(Copy)
+pub struct Eyes {
+    slope_rate: f64 = 7.0
+    full_speed: f64 = 9.0
+    seat_ahead: f64 = 0.12
+    back: f64 = 0.4
+    up: f64 = 0.82
+    jolt_drop: f64 = 0.16
+    shake: f64 = 0.008
+    height_rate: f64 = 24.0
+    pitch_of_slope: f64 = 0.72
+    pitch: f64 = -0.13
+    pitch_rate: f64 = 7.0
+    fov: f64 = 1.12
+    fov_at_speed: f64 = 0.16
+}
+
+/// Where the eyes are and look.
+@derive(Copy)
+pub struct Gaze {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    yaw: f64 = 0.0
+    pitch: f64 = 0.0
+    fov: f64 = 0.0
+}
+
+/// The eyes one moment later. `tilt` is the smoothed slope under the sled (kept by the caller), `slope` the slope itself and
+/// `raise` how much the snow lifts the sled.
+pub fn Gaze.follow(mut g: Gaze, how: Eyes, dt: f64, s: Slider, tilt: f64, raise: f64, slope: f64, jolt: f64, time: f64) -> f64 {
+    let rate = bleed.people.smaller(1.0, s.speed / how.full_speed)
+    let leaning = tilt + (slope - tilt) * bleed.people.smaller(1.0, dt * how.slope_rate)
+    let cosine = std.f64.cos(leaning)
+    let sine = std.f64.sin(leaning)
+    // The eyes relative to the middle of the sled, turned together with the boards.
+    let forward = -how.back * cosine - how.up * sine
+    let upward = -how.back * sine + how.up * cosine
+    g.x = s.x + std.f64.sin(s.angle) * (how.seat_ahead + forward)
+    g.z = s.z - std.f64.cos(s.angle) * (how.seat_ahead + forward)
+    let height = s.y + 0.02 + raise + upward - jolt * how.jolt_drop +
+        (std.f64.sin(time * 47.0) * how.shake + std.f64.sin(time * 31.0) * how.shake) * rate
+    g.y += (height - g.y) * bleed.people.smaller(1.0, dt * how.height_rate)
+    g.yaw = s.angle
+    g.pitch += (slope * how.pitch_of_slope + how.pitch - g.pitch) * bleed.people.smaller(1.0, dt * how.pitch_rate)
+    g.fov = how.fov + rate * how.fov_at_speed
+    leaning
+}

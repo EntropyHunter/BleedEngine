@@ -1,0 +1,264 @@
+namespace bleed.ride
+
+// A sled on a string: it has its own momentum, moves only when the string goes taut, slides down slopes, its runners hold
+// crosswise, and somebody sitting on it pushes it off with the legs.
+
+/// The string from the mitten to the front of the runners, in metres.
+pub const STRING_LENGTH: f64 = 1.42
+
+/// Where a pulled sled is and how it moves.
+@derive(Copy)
+pub struct Towed {
+    x: f64 = 0.0
+    z: f64 = 0.0
+    /// Which way the prow points.
+    turn: f64 = 0.0
+    vx: f64 = 0.0
+    vz: f64 = 0.0
+    turn_speed: f64 = 0.0
+}
+
+/// What acts on a sled in one frame: the one who pulls it, the ground and the load.
+@derive(Copy)
+pub struct Tow {
+    dt: f64 = 0.0
+    /// The string is in the hand.
+    held: bool = false
+    /// Where the puller stands and how fast they walk.
+    puller: [f64; 2] = [0.0, 0.0]
+    pace: [f64; 2] = [0.0, 0.0]
+    /// The puller has been moved somewhere else at once, which jerks nothing.
+    jumped: bool = false
+    /// Rise of the ground in x and z.
+    slope: [f64; 2] = [0.0, 0.0]
+    /// 1 on snow, less on ice, more on bare ground.
+    friction: f64 = 1.0
+    mass: f64 = 1.0
+    /// The player cannot move now.
+    locked: bool = false
+}
+
+/// The part of a frame before and after the runners have moved.
+@derive(Copy)
+pub struct Tugged {
+    /// How hard the string pulled and how much too far the sled is.
+    force: f64 = 0.0
+    tautness: f64 = 0.0
+    /// How fast the sled ran into the puller's heels; None when it didn't reach them.
+    heels: Option<f64> = Option.None
+}
+
+fn hypot(a: f64, b: f64) -> f64 { std.f64.hypot(a, b) }
+
+/// The turn from angle `from` to angle `to`, the shorter way: from -PI to PI.
+pub fn angle_gap(to: f64, from: f64) -> f64 { ((((to - from + PI * 5.0) % (PI * 2.0)) + PI * 2.0) % (PI * 2.0)) - PI }
+
+pub fn Towed.speed(s: Towed) -> f64 { hypot(s.vx, s.vz) }
+
+/// One frame of the sled: the slope, the string, the runners, and then the string again, which stretches no further.
+pub fn Towed.pull(mut s: Towed, w: Tow) -> Tugged {
+    let steep = hypot(w.slope[0], w.slope[1])
+    let started = s.speed()
+    let out = Tugged {}
+    if steep > 0.13 || started > 0.05 {
+        s.vx -= ((w.slope[0] * 9.4) / (1.0 + steep * steep)) * w.dt
+        s.vz -= ((w.slope[1] * 9.4) / (1.0 + steep * steep)) * w.dt
+    }
+    let (dx, dz, away) = s.toward(w.puller)
+    // The string is a bit springy: the sled moves only when it goes taut, and takes over the pace with a delay.
+    if w.held && away > STRING_LENGTH && !w.jumped {
+        let sled_pace = (s.vx * dx + s.vz * dz) / away
+        let puller_pace = (w.pace[0] * dx + w.pace[1] * dz) / away
+        out.force = bleed.people.larger(0.0, (away - STRING_LENGTH) * 75.0 + (puller_pace - sled_pace) * 7.0) / w.mass
+        let gain = bleed.people.smaller(out.force * w.dt,
+            bleed.people.larger(0.0, puller_pace + (away - STRING_LENGTH) * 1.6 - sled_pace))
+        s.vx += (dx / away) * gain
+        s.vz += (dz / away) * gain
+    }
+    s.brake(w, steep)
+    s.x += s.vx * w.dt
+    s.z += s.vz * w.dt
+    if !w.held {
+        s.turn_speed = 0.0
+        return out
+    }
+    s.hold(w, started, mut out)
+    if steep > 0.15 && started > 0.8 {
+        s.turn += angle_gap(std.f64.atan2(s.vx, s.vz), s.turn) * bleed.people.smaller(1.0, w.dt * 3.0)
+    }
+    if out.tautness <= 0.0 { s.turn_speed = s.turn_speed * std.f64.exp(-w.dt * 5.0) }
+    s.turn += bleed.people.clamp(s.turn_speed, -5.0, 5.0) * w.dt
+    out
+}
+
+/// Where the puller is from the sled, and how far; 1 when on top of each other.
+fn Towed.toward(s: Towed, puller: [f64; 2]) -> (f64, f64, f64) {
+    let dx = puller[0] - s.x
+    let dz = puller[1] - s.z
+    let away = hypot(dx, dz)
+    (dx, dz, if away == 0.0 { 1.0 } else { away })
+}
+
+/// What a held string does when the sled is too far, and the heels when it is too near.
+fn Towed.hold(mut s: Towed, w: Tow, started: f64, mut out: Tugged) {
+    let (dx, dz, away) = s.toward(w.puller)
+    if away > STRING_LENGTH {
+        let excess = away - STRING_LENGTH - 0.2
+        if excess > 0.0 {
+            s.x += (dx / away) * excess
+            s.z += (dz / away) * excess
+            // The sled takes over the pace of walking away from it.
+            let sled_pace = (s.vx * dx + s.vz * dz) / away
+            let puller_pace = bleed.people.smaller(4.6, bleed.people.larger(0.0, (w.pace[0] * dx + w.pace[1] * dz) / away))
+            if sled_pace < puller_pace && !w.jumped {
+                s.vx += (dx / away) * (puller_pace - sled_pace) * 0.6
+                s.vz += (dz / away) * (puller_pace - sled_pace) * 0.6
+            }
+        }
+        out.tautness = away - STRING_LENGTH
+        let steer = angle_gap(std.f64.atan2(dx, dz), s.turn)
+        s.turn_speed = s.turn_speed + (steer * 7.0 * bleed.people.smaller(1.0, started / 0.6) - s.turn_speed) *
+            bleed.people.smaller(1.0, w.dt * 9.0)
+    } else if away < 0.72 && !w.locked {
+        // It doesn't ride into the heels, only nudges.
+        let approach = -((s.vx * -dx) / away + (s.vz * -dz) / away)
+        s.x -= (dx / away) * (0.72 - away)
+        s.z -= (dz / away) * (0.72 - away)
+        out.heels = Option.Some(approach)
+        if approach > 0.0 {
+            s.vx *= 0.2
+            s.vz *= 0.2
+        }
+    }
+}
+
+/// Runners ride easily along and hold crosswise, so on a bend the back swings out, but not endlessly.
+fn Towed.brake(mut s: Towed, w: Tow, steep: f64) {
+    let front_x = std.f64.sin(s.turn)
+    let front_z = std.f64.cos(s.turn)
+    let along = s.vx * front_x + s.vz * front_z
+    let crosswise = s.vx * front_z - s.vz * front_x
+    crosswise *= std.f64.exp(-w.dt * (if w.friction < 1.0 { 1.3 } else if w.friction > 1.0 { 7.0 } else { 3.1 }))
+    let resistance = (if w.locked { 5.0 } else if steep > 0.1 { 0.5 } else if w.held { 5.2 * w.friction }
+        else { 1.1 * w.friction }) * w.dt
+    along = if along.abs() < resistance { 0.0 } else { along - (if along > 0.0 { resistance } else { -resistance }) }
+    if along == 0.0 && crosswise.abs() < 0.03 { crosswise = 0.0 }
+    s.vx = along * front_x + crosswise * front_z
+    s.vz = along * front_z - crosswise * front_x
+    let speed = s.speed()
+    if speed > 7.0 {
+        s.vx *= 7.0 / speed
+        s.vz *= 7.0 / speed
+    }
+}
+
+/// A released sled on a slope turns with its prow down.
+pub fn Towed.turn_downhill(mut s: Towed, slope: [f64; 2], started: f64, dt: f64) {
+    if started > 0.3 && hypot(slope[0], slope[1]) > 0.1 {
+        s.turn += angle_gap(std.f64.atan2(-slope[0], -slope[1]), s.turn) * bleed.people.smaller(1.0, dt * 1.6)
+    }
+}
+
+// ---------- sitting on it ----------
+
+/// What a sled slides on.
+@derive(Copy, Eq)
+pub enum Ground { Snow, Ice, Bare }
+
+/// Somebody sitting on a sled and pushing it with their legs.
+@derive(Copy)
+pub struct Sitter {
+    speed: f64 = 0.0
+    /// Which way the prow points (like the yaw of a body) and which way the sled still glides.
+    prow: f64 = 0.0
+    course: Option<f64> = Option.None
+    turn_speed: f64 = 0.0
+    time: f64 = 0.0
+    until_push_ends: f64 = 0.0
+    /// 1 or 0: the leg that pushes.
+    leg: f64 = 0.0
+    /// The leg has not touched the ground yet in this push.
+    bracing: bool = false
+    /// How far the head is forward with the push, and how hard the heels brake: 0 to 1.
+    nod: f64 = 0.0
+    braking: f64 = 0.0
+    halted: f64 = 0.0
+    fishtailing: f64 = 0.0
+}
+
+/// What happened in a frame of pushing.
+@derive(Copy)
+pub struct Pushed {
+    /// The leg has just braced against the ground.
+    braced: bool = false
+    /// The sled has skidded far enough to be heard.
+    skidded: bool = false
+    /// They have braked to a halt and get up.
+    stands: bool = false
+    /// The ground falls away: from here it is a ride downhill.
+    downhill: bool = false
+}
+
+/// One frame of riding on the flat: `ahead` (-1 to 1) pushes or brakes, `look` is where the rider looks, `drop` is how
+/// steeply the ground falls in front of the prow.
+pub fn Sitter.push(mut s: Sitter, how: Push, dt: f64, ahead: f64, look: f64, ground: Ground, drop: f64) -> Pushed {
+    let out = Pushed {}
+    let snow = ground != .Bare
+    let ice = ground == .Ice
+    let twist = angle_gap(look, s.prow)
+    s.time += dt
+    s.until_push_ends -= dt
+    if drop > 0.11 && s.time > 0.5 && (ahead > 0.2 || s.speed > 0.4) {
+        out.downhill = true
+        return out
+    }
+    // The leg reaches forward, braces and only then the sled moves; next time the other one.
+    if ahead > 0.3 && s.until_push_ends < 0.0 && s.speed < 1.7 {
+        s.until_push_ends = how.time
+        s.leg = 1.0 - s.leg
+        s.bracing = true
+    }
+    let phase = push_phase(how, s.until_push_ends)
+    s.nod += ((if phase > 0.2 && phase < 0.72 { 1.0 } else { 0.0 }) - s.nod) * bleed.people.smaller(1.0, dt * 9.0)
+    s.braking += ((if ahead < -0.3 && s.speed > 0.06 { 1.0 } else { 0.0 }) - s.braking) * bleed.people.smaller(1.0, dt * 10.0)
+    if s.bracing && phase > how.drives_from {
+        s.bracing = false
+        out.braced = true
+    }
+    // A sled with a boy is heavy: it gathers speed through the whole push, glides long and doesn't stop at once.
+    if phase > how.drives_from && phase < how.drives_to {
+        s.speed += ((if snow { how.on_snow } else { how.on_bare }) * dt) / (how.time * (how.drives_to - how.drives_from))
+    }
+    if ahead < -0.3 {
+        s.speed = bleed.people.larger(0.0, s.speed - dt * (if ice { 0.8 } else if snow { 1.7 } else { 3.4 }))
+        if s.speed < 0.1 {
+            s.halted += dt
+            if s.halted > 0.25 {
+                out.stands = true
+                return out
+            }
+        }
+    } else { s.halted = 0.0 }
+    s.speed = bleed.people.larger(0.0, s.speed - dt * ((if ice { 0.16 } else if snow { 0.34 } else { 2.2 }) +
+        s.speed * s.speed * 0.05) + (if drop > 0.0 { drop * 7.0 * dt } else { 0.0 }))
+    out.skidded = s.steer(dt, twist, ice, snow)
+    out
+}
+
+/// The prow turns with a delay, and the sled glides the old way for a moment. Gives back whether it is heard.
+fn Sitter.steer(mut s: Sitter, dt: f64, twist: f64, ice: bool, snow: bool) -> bool {
+    if s.course is .None { s.turn_speed = 0.0 }
+    let course = s.course ?? s.prow
+    let wanted = if twist.abs() < 1.9 { bleed.people.clamp(twist * 2.6, -1.7, 1.7) * bleed.people.smaller(1.0, s.speed / 1.1) }
+        else { 0.0 }
+    s.turn_speed += (wanted - s.turn_speed) * bleed.people.smaller(1.0, dt * 4.0)
+    s.prow += s.turn_speed * dt
+    let slip = angle_gap(s.prow, course)
+    s.course = Option.Some(course + slip * bleed.people.smaller(1.0, dt * (if ice { 1.1 } else if snow { 2.6 } else { 7.0 })))
+    if slip.abs() <= 0.1 { return false }
+    s.speed = bleed.people.larger(0.0, s.speed - slip.abs() * s.speed * dt * 0.9)
+    s.fishtailing += slip.abs() * s.speed * dt
+    if s.fishtailing <= 0.22 { return false }
+    s.fishtailing = 0.0
+    true
+}

@@ -1,0 +1,111 @@
+namespace bleed.ride
+
+fn close(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-9 }
+
+fn yard_loop() -> Route {
+    route_through([[-14.0, 49.7], [-48.8, 49.7], [-48.8, 102.9], [43.2, 102.9], [43.2, 49.7]], 4.6)
+}
+
+test "a route goes round its corners and starts again" {
+    let route = yard_loop()
+    assert(close(route.length, 282.4820218680311))
+    let bend = route.pose(35.0, 0.5)
+    assert(close(bend.x, -48.60843573561394) && close(bend.z, 51.73742672832606) && close(bend.direction, -2.6152045896365146))
+    assert(close(route.curvature(35.0), -0.21743242894104675))
+    assert(close(route.pose(-10.0, 0.5).x, -4.000000000000021))
+    assert(close(route.pose(100.0, 0.5).x, -32.84101093401559))
+    assert(route.curvature(100.0) == 0.0)
+}
+
+test "the car drives and the steered sled swings out" {
+    let route = yard_loop()
+    let how = Driving {
+        bend_speed: 4.5, straight_speed: 5.4, open_speed: 6.6, straight_from: 53.0, straight_to: 99.0, speeding_up: 1.7,
+        slowing_down: 4.0, stopping: 11.0, snake_from: 138.0, snake_to: 188.0,
+    }
+    let riding = Riding {}
+    for _ in 0..600 {
+        riding.time += 0.02
+        drive(route, how, [3.3, 5.7, 8.1, 10.5, 13.0], mut riding, 0.02, 0.6, 1.0, false)
+    }
+    assert(close(riding.travelled, 55.847280000000545) && close(riding.speed, 5.4))
+    assert(close(riding.sway, 0.4126942314307302) && close(riding.sway_speed, -0.9326622516351613))
+    assert(close(riding.tilt, 0.13996104424178502))
+}
+
+test "the foot goes from the runner to the snow and back" {
+    let push = push_data()
+    let rest = foot_shape(push, -1.0, false, 0.5, 0.0, 0.0)
+    assert(close(rest[0], -0.135) && close(rest[1], 0.3) && close(rest[2], 0.25))
+    let braced = foot_shape(push, 1.0, true, push_phase(push, push.time * 0.72), 0.0, 0.0)
+    assert(close(braced[0], 0.34) && close(braced[1], 0.08) && close(braced[2], 0.24))
+    assert(close(foot_shape(push, 1.0, false, 1.0, 1.0, 0.0)[1], 0.075))
+}
+
+test "a taut string does not sag and a smoothed one keeps its ends" {
+    assert(droop(2.0, 0.0) == 0.0)
+    assert(droop(0.0, 1.0) < droop(0.0, 0.0))
+    let track: Vec<[f64; 3]> = [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0]]
+    smooth(mut track)
+    assert(track[0][1] == 0.0 && track[2][1] == 0.0 && track[1][1] < 0.1)
+}
+
+test "a pulled sled moves only when the string is taut and stays on it" {
+    let sled = Towed { x: 0.0, z: 0.0 }
+    let slack = sled.pull(Tow { dt: 0.02, held: true, puller: [0.0, 1.2] })
+    assert(sled.z == 0.0 && slack.tautness == 0.0)
+    for _ in 0..200 { let _ = sled.pull(Tow { dt: 0.02, held: true, puller: [0.0, 4.0] }) }
+    assert(sled.z > 0.0 && 4.0 - sled.z <= STRING_LENGTH + 0.21)
+}
+
+test "a released sled runs down a slope" {
+    let sled = Towed {}
+    for _ in 0..100 { let _ = sled.pull(Tow { dt: 0.02, slope: [0.0, 0.3] }) }
+    assert(sled.z < -0.5 && sled.vz < 0.0)
+}
+
+test "a push gathers speed and braking gets them up" {
+    let sitter = Sitter {}
+    for _ in 0..50 { let _ = sitter.push(push_data(), 0.02, 1.0, 0.0, .Snow, 0.0) }
+    assert(sitter.speed > 0.5 && sitter.speed < 2.0)
+    let stood = false
+    for _ in 0..200 { if sitter.push(push_data(), 0.02, -1.0, 0.0, .Snow, 0.0).stands { stood = true } }
+    assert(stood)
+}
+
+fn push_data() -> Push {
+    Push { foot: [[0.0, 0.135, 0.3, 0.25], [0.14, 0.37, 0.29, 0.27], [0.28, 0.34, 0.08, 0.24], [0.52, 0.32, 0.075, 0.02],
+        [0.7, 0.33, 0.1, -0.18], [0.84, 0.3, 0.25, 0.0], [1.0, 0.135, 0.3, 0.25]] }
+}
+
+test "a sled gathers speed downhill and a bump throws it up" {
+    let s = Slider { x: 5.0, y: 2.0, z: 50.0, speed: 2.0 }
+    s.go(Slide {}, 0.1, 0.0, 1.0, 2.0, 0.3, 0.0)
+    assert(s.speed > 2.0 && s.z < 50.0)
+    assert(s.land(Slide {}, 0.1, false, 2.0, 1.9) == 0.0 && s.y < 2.0)
+    let up = Slider { y: 1.0, vy: 3.0 }
+    assert(up.land(Slide {}, 0.1, true, 0.0, 0.0) == 0.0 && up.y > 1.0)
+    assert(up.land(Slide {}, 1.0, true, 0.0, 0.0) > 0.0 && up.y == 0.0)
+}
+
+test "running on ice splays the legs, first a skid and then a fall" {
+    let legs = Legs {}
+    let skids: u64 = 0
+    let fell = false
+    for _ in 0..400 {
+        match legs.run(Balance {}, 0.05, 4.0, true, 0.0, 1.0, 100.0) {
+            .Slips => skids += 1,
+            .Falls => { fell = true; break }
+            .Steady => {}
+        }
+    }
+    assert(skids == 1 && fell)
+    for _ in 0..40 { let _ = legs.run(Balance {}, 0.05, 1.0, true, 0.0, 0.0, 100.0) }
+    assert(legs.splay == 0.0 && !legs.slipped)
+}
+
+test "a fall takes the eyes down and lets them up again" {
+    let down = falling(Course {}, 1.0, 0.02, true, 1.0, 0.0, false)
+    assert(down.lowering > 0.89 && down.pitch < -0.4 && down.kept < 1.0)
+    assert(falling(Course {}, 2.7, 0.02, true, 1.0, 0.1, false).lowering == 0.0)
+}

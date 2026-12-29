@@ -1,0 +1,172 @@
+namespace bleed.vm
+
+// What the programs that draw the snow are told every frame: which street lamps light the flakes and how brightly, the
+// colour of snow, the wind and how much drifts along the ground.
+
+@derive(Copy)
+struct SnowNames {
+    lamp_flicker: u32 = 0
+    lamp_brightnesses: u32 = 0
+    flickering: u32 = 0
+    nearest: u32 = 0
+    distances: u32 = 0
+    counter: u32 = 0
+    selection_map: u32 = 0
+    lamps: u32 = 0
+    lamp_positions: u32 = 0
+    lamp_colors: u32 = 0
+    lamp_index: u32 = 0
+    tint: u32 = 0
+    electricity: u32 = 0
+    surroundings: u32 = 0
+    fading: u32 = 0
+    eye: u32 = 0
+    forward: u32 = 0
+    view_matrix: u32 = 0
+    height: u32 = 0
+    night: u32 = 0
+    flash: u32 = 0
+    snow_color: u32 = 0
+    gpu_state: u32 = 0
+    sight_range: u32 = 0
+    pixels_per_metre: u32 = 0
+    flurry: u32 = 0
+    brightness: u32 = 0
+    freeze: u32 = 0
+}
+
+fn Vm.make_snow_names(mut vm: Vm) {
+    vm.snow_names = SnowNames {
+        lamp_flicker: vm.st.word("lampFlicker"), lamp_brightnesses: vm.st.word("lampBrightnesses"),
+        flickering: vm.st.word("flickeringLamps"), nearest: vm.st.word("nearestLamps"), distances: vm.st.word("lampDistances"),
+        counter: vm.st.word("selectionCounter"), selection_map: vm.st.word("selectionMap"), lamps: vm.st.word("lamps"),
+        lamp_positions: vm.st.word("lampPositions"), lamp_colors: vm.st.word("lampColors"), lamp_index: vm.st.word("lampIndex"),
+        tint: vm.st.word("tint"), electricity: vm.st.word("electricity"), surroundings: vm.st.word("surroundings"),
+        fading: vm.st.word("fading"), eye: vm.st.word("eye"), forward: vm.st.word("forward"),
+        view_matrix: vm.st.word("viewMatrix"), height: vm.st.word("height"), night: vm.st.word("night"),
+        flash: vm.st.word("flash"), snow_color: vm.st.word("snowColor"), gpu_state: vm.st.word("gpuState"),
+        sight_range: vm.st.word("sightRange"), pixels_per_metre: vm.st.word("pixelsPerMetre"), flurry: vm.st.word("flurry"),
+        brightness: vm.st.word("brightness"), freeze: vm.st.word("freeze"),
+    }
+}
+
+/// Gets the numbers of this frame's snow ready and gives back how much the ice sparkles. `graphics` is `Graphics`, which
+/// knows the camera; `town` the weather map of the scene.
+fn Vm.prepare_snow(mut vm: Vm, weather: u64, graphics: u64, scene: u64, town: u64, game: u64, stage: f64) -> f64 needs { Page } fails { Thrown } {
+    let n = vm.snow_names
+    let w = vm.winter.names
+    let surroundings = vm.bf(graphics, n.surroundings)?
+    vm.flicker_lamps(weather, scene, surroundings)?
+    vm.choose_lamps(weather, graphics, town)?
+    vm.light_lamps(weather, game, surroundings)?
+    let night = vm.bn(game, n.night)?
+    let flash = vm.bor(weather, n.flash, 0.0)?
+    let by_day: [f64; 3] = [0.8, 0.84, 0.92]
+    let by_night: [f64; 3] = [0.36, 0.41, 0.54]
+    let color = vm.bf(weather, n.snow_color)?
+    for i in 0..3u64 {
+        vm.bset_at(color, i, bleed.people.mix(by_day[i], by_night[i], night) * (if stage == 4.0 { 0.8 } else { 1.0 }) + flash)?
+    }
+    let situation = vm.bf(weather, w.situation)?
+    let wind = vm.bn(weather, w.wind_power)?
+    let state = vm.bf(weather, n.gpu_state)?
+    vm.bset_at(state, 0, vm.bn(situation, vm.air_names.large)?)?
+    vm.bset_at(state, 1, wind)?
+    vm.bset_at(state, 2, vm.bn(weather, w.moment)?)?
+    vm.bset_at(state, 3, vm.bor(weather, n.sight_range, 40.0)?)?
+    let view = vm.bf(graphics, n.view_matrix)?
+    let a = vm.batn(view, 1)?
+    let b = vm.batn(view, 5)?
+    let c = vm.batn(view, 9)?
+    // Summed as `Math.hypot` of three numbers does it.
+    let up = (a * a + b * b + c * c).sqrt()
+    vm.bset(weather, n.pixels_per_metre, vm.bn(graphics, n.height)? / 2.0 * up)?
+    vm.bset(weather, n.flurry, bleed.weather.flurry(wind))?
+    bleed.weather.sparkle(vm.bn(situation, n.freeze)?, wind, vm.bn(situation, w.snowfall)?)
+}
+
+/// Every lamp's flicker of this frame; the first one of the list never flickers.
+fn Vm.flicker_lamps(mut vm: Vm, weather: u64, scene: u64, surroundings: u64) needs { Page } fails { Thrown } {
+    let n = vm.snow_names
+    let flicker = vm.bf(weather, n.lamp_flicker)?
+    let brightnesses = vm.bf(surroundings, n.lamp_brightnesses)?
+    let lamps = vm.bf(scene, n.flickering)?
+    for i in 1..16u64 {
+        let brightness: f64 = 1.0
+        if vm.truthy(brightnesses) && vm.truthy(lamps) {
+            let lamp = vm.bat(lamps, i - 1)?
+            if vm.truthy(lamp) { brightness = vm.bn(lamp, n.brightness)? }
+        }
+        vm.bset_at(flicker, i, brightness)?
+    }
+}
+
+/// The eight street lamps nearest to what one looks at, chosen every few frames.
+fn Vm.choose_lamps(mut vm: Vm, weather: u64, graphics: u64, town: u64) needs { Page } fails { Thrown } {
+    let n = vm.snow_names
+    let counter = vm.bor(weather, n.counter, 0.0)? + 1.0
+    vm.bset(weather, n.counter, counter)?
+    if !(counter % 6.0 == 1.0 || !vm.same(vm.bf(weather, n.selection_map)?, town)) { return }
+    vm.set(weather, n.selection_map, town)?
+    let nearest = vm.bf(weather, n.nearest)?
+    let distances = vm.bf(weather, n.distances)?
+    for i in 0..8u64 {
+        vm.bset_at(distances, i, 1.0e9)?
+        vm.set_index(nearest, int(i), NULL)?
+    }
+    let eye = vm.bf(graphics, n.eye)?
+    let forward = vm.bf(graphics, n.forward)?
+    let from_x = vm.batn(eye, 0)? + vm.batn(forward, 0)? * 6.0
+    let from_z = vm.batn(eye, 2)? + vm.batn(forward, 2)? * 6.0
+    let lamps = vm.bf(town, n.lamps)?
+    for k in 0..vm.list_length(lamps)? {
+        let lamp = vm.bat(lamps, k)?
+        let distance = std.f64.hypot(vm.bn(lamp, vm.bind.x)? - from_x, vm.bn(lamp, vm.bind.z)? - from_z)
+        let kept: [f64; 8] = [0.0; 8]
+        for i in 0..8u64 { kept[i] = vm.batn(distances, i)? }
+        if bleed.weather.place_among(kept, distance, 60.0) is .Some(place) {
+            let i: u64 = 7
+            while i > place {
+                vm.bset_at(distances, i, kept[i - 1])?
+                let other = vm.bat(nearest, i - 1)?
+                vm.set_index(nearest, int(i), other)?
+                i -= 1
+            }
+            vm.bset_at(distances, place, distance)?
+            vm.set_index(nearest, int(place), lamp)?
+        }
+    }
+}
+
+/// Where the chosen lamps are, their colour and how strongly they shine now.
+fn Vm.light_lamps(mut vm: Vm, weather: u64, game: u64, surroundings: u64) needs { Page } fails { Thrown } {
+    let n = vm.snow_names
+    let nearest = vm.bf(weather, n.nearest)?
+    let distances = vm.bf(weather, n.distances)?
+    let positions = vm.bf(weather, n.lamp_positions)?
+    let colors = vm.bf(weather, n.lamp_colors)?
+    let flicker = vm.bf(weather, n.lamp_flicker)?
+    let electricity = vm.bn(game, n.electricity)?
+    let fading = vm.bf(surroundings, n.fading)?
+    for i in 0..8u64 {
+        let lamp = vm.bat(nearest, i)?
+        if !vm.truthy(lamp) {
+            vm.bset_at(positions, i * 4 + 3, 0.0)?
+            continue
+        }
+        let x = vm.bn(lamp, vm.bind.x)?
+        let z = vm.bn(lamp, vm.bind.z)?
+        let brightness = electricity * vm.batn(flicker, vm.bn(lamp, n.lamp_index)?.to_u64())?
+        if vm.truthy(fading) {
+            let across = x * vm.batn(fading, 0)? + z * vm.batn(fading, 1)? - vm.batn(fading, 2)?
+            brightness *= bleed.people.clamp(0.5 - across / vm.batn(fading, 3)?, 0.0, 1.0)
+        }
+        vm.bset_at(positions, i * 4, x)?
+        vm.bset_at(positions, i * 4 + 1, vm.bn(lamp, vm.bind.y)?)?
+        vm.bset_at(positions, i * 4 + 2, z)?
+        let dimmed = 1.0 - 0.4 * bleed.people.clamp((vm.batn(distances, i)? - 40.0) / 20.0, 0.0, 1.0)
+        vm.bset_at(positions, i * 4 + 3, brightness * 2.6 * dimmed)?
+        let tint = vm.triple(vm.bf(lamp, n.tint)?)?
+        for k in 0..3u64 { vm.bset_at(colors, i * 3 + k, tint[k])? }
+    }
+}

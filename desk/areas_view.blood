@@ -25,6 +25,12 @@ fn space_tab(s: App, mut v: ui.View<Msg>, i: u64) {
     v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
         v.button_box("space", name, ui.Sizing.Fixed { pt: wide(name) + 22.0 }, ui.Sizing.Fixed { pt: 22.0 }, style, Msg.Space(i))
     }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => if button == .Right { .Send(Msg.SpaceMenu(i)) } else if clicks >= 2u32 { .Send(Msg.SpaceOp(1u32)) } else { .Pass }
+            _ => .Pass
+        }
+    })
 }
 
 /// A piece of the tree of areas in a box of this size.
@@ -85,26 +91,30 @@ fn area(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
         let head = s.head_high(node, width)
         area_header(s, mut v, node, width)
         if head > HEADER && node == s.main_area && holds_files(kind) { files_row(s, mut v, width) }
-        if kind == AreaKind.View && head >= HEADER * 2.0 && width < 400.0 { view_header(s, mut v, width, node) }
         area_content(s, mut v, node, width, (height - head).max(0.0))
     }
 }
 
-/// The kind of the area with the list of kinds, the buttons of the view, and the menu of the area; its ends are the
-/// corners that are dragged to cut and join.
+/// The header of an area: its kind, its menus, the settings of the middle and the switches at the right; the ends are
+/// the corners that are dragged to cut and join.
 fn area_header(s: App, mut v: ui.View<Msg>, node: u64, width: f32) {
     let kind = s.kind_at(node)
-    let on = node == s.active
     let style = v.style(ui.Style { bg: .Some(rgb(HEAD)), clip_children: true })
     v.row("head", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: HEADER }, gap: 3.0, align: ui.Align.Center }) { mut v =>
         grip(s, mut v, "grip-a", node)
-        kind_button(mut v, node, kind, on)
+        kind_button(s, mut v, node, kind)
+        let shaping = kind == AreaKind.View && s.studio.modal is .Some(_)
+        if shaping {
+            let said = s.studio.modal_words()
+            let room = (width - 260.0).max(80.0)
+            v.stack("modal", ui.Box { w: ui.Sizing.Fixed { pt: room }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v => words(mut v, said, 4.0, 3.0, room, 12.0, rgb(INK), .Left, false) }
+        } else { area_menus(s, mut v, node, kind, width) }
         v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
-        if kind == AreaKind.View && width >= 600.0 && !s.playing { snap_steps(s, mut v) }
+        if kind == AreaKind.View && width >= 760.0 && !s.playing && !shaping { snap_steps(s, mut v) }
+        if list_tab(kind) is .Some(tab) { tree_header(s, mut v, node, tab, width) }
         v.spacer("grow-more", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
         if kind == AreaKind.Properties && s.has_prop_tabs() { properties_head(s, mut v, width) }
-        if kind == AreaKind.View && width >= 400.0 { area_view_icons(s, mut v, node) }
-        more_button(mut v, node)
+        if kind == AreaKind.View { area_view_icons(s, mut v, node, width) }
         grip(s, mut v, "grip-b", node)
     }
     v.on_input({ move ev =>
@@ -115,26 +125,65 @@ fn area_header(s: App, mut v: ui.View<Msg>, node: u64, width: f32) {
     })
 }
 
+/// The words of the menus of an area of this kind.
+pub fn area_words(kind: AreaKind) -> Vec<(str, Menu)> {
+    match kind {
+        .View => [("View", Menu.View), ("Select", Menu.Select), ("Add", Menu.Add), ("Object", Menu.Context)]
+        .Graph => [("View", Menu.GraphView), ("Select", Menu.GraphSelect), ("Add", Menu.Palette), ("Node", Menu.Node)]
+        _ => []
+    }
+}
+
+/// The menus of an area as plain words; a narrow header folds them into one button.
+fn area_menus(s: App, mut v: ui.View<Msg>, node: u64, kind: AreaKind, width: f32) {
+    let words = area_words(kind)
+    if words.len() == 0 { return }
+    if width < 600.0 {
+        header_button(mut v, "fold", Icon.Lines, "Menus", s.menu == Menu.AreaWords && s.menu_area == node, 24.0, node, 3u32)
+        return
+    }
+    v.row("words", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: HEADER }, align: ui.Align.Center, gap: 1.0 }) { mut v =>
+        for i in 0..words.len() {
+            let (name, menu) = area_words(s.kind_at(node))[i]
+            let open = s.menu == menu && s.menu_area == node
+            let style = v.style(ui.Style {
+                radius: 4.0, font: face(12.0, false), text_align: .Some(.Center), color: .Some(rgb(INK)), pad: ui.Insets.xy(0.0, 3.0),
+                bg: .Some(rgb(if open { BLUE } else { HEAD })), hover_bg: .Some(rgb(if open { BLUE } else { 0x454545 }))
+            })
+            v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+                v.button_box("word", name, ui.Sizing.Fixed { pt: wide(name) + 12.0 }, ui.Sizing.Fixed { pt: 22.0 }, style, Msg.AreaWord(node, i.to_u32()))
+            }
+        }
+    }
+}
+
+/// A square button of a header that opens a list under itself.
+fn header_button(mut v: ui.View<Msg>, key: str, icon: Icon, tip: str, open: bool, width: f32, node: u64, which: u32) {
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 22.0 } }) { mut v =>
+        box_mark(mut v, 0.0, 0.0, width, 22.0, rgb(if open { BLUE } else { 0x454545 }), 4.0)
+        if width > 30.0 { words(mut v, "▾", width - 14.0, 5.0, 12.0, 11.0, rgb(DIM), .Center, false) }
+        v.canvas("icon", ui.Size.new(width, 22.0)) { mut c, t => draw_icon(mut c, icon, if width > 30.0 { 13.0 } else { width / 2.0 }, 11.0, rgb(0xE6E6E6)) }
+    }
+    let said = tip.clone()
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.AreaMenu(node, which, ev.rect.x, ev.rect.y + ev.rect.h + 3.0))
+            .Move => .Send(Msg.Tip(said.clone(), ev.rect.x, ev.rect.y + ev.rect.h + 3.0))
+            .Leave => .Send(Msg.TipOff)
+            _ => .Pass
+        }
+    })
+}
+
+fn kind_button(s: App, mut v: ui.View<Msg>, node: u64, kind: AreaKind) {
+    header_button(mut v, "kind", kind_icon(kind), kind_name(kind), s.menu == Menu.Kinds && s.menu_area == node, 40.0, node, 0u32)
+}
+
 /// Search in the properties and the pin that keeps the thing shown.
 fn properties_head(s: App, mut v: ui.View<Msg>, width: f32) {
     let style = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(6.0, 2.0) })
     v.field("find", "Search", s.prop_search, ui.FieldSpec { w: ui.Sizing.Fixed { pt: (width - 190.0).max(60.0) }, h: ui.Sizing.Fixed { pt: 22.0 }, style }, { move t => Msg.PropSearch(t.clone()) })
     icon_button(mut v, "pin", Icon.Pin, s.pinned.len() > 0, 24.0, "Keep showing this object", Msg.Pin)
-}
-
-fn kind_button(mut v: ui.View<Msg>, node: u64, kind: AreaKind, on: bool) {
-    let name = kind_name(kind)
-    let style = v.style(ui.Style {
-        radius: 4.0, font: face(12.5, false), text_align: .Some(.Center), color: .Some(rgb(if on { 0xFFFFFF } else { INK })),
-        bg: .Some(rgb(0x454545)), hover_bg: .Some(rgb(0x565656))
-    })
-    let label = "$name ▾"
-    v.button_box("kind", label, ui.Sizing.Fixed { pt: wide(label) + 14.0 }, ui.Sizing.Fixed { pt: 22.0 }, style, Msg.AreaMenu(node, 0u32, 0.0, 0.0))
-}
-
-fn more_button(mut v: ui.View<Msg>, node: u64) {
-    let style = v.style(ui.Style { radius: 4.0, font: face(12.5, false), text_align: .Some(.Center), color: .Some(rgb(DIM)), hover_bg: .Some(rgb(0x565656)) })
-    v.button_box("more", "≡", ui.Sizing.Fixed { pt: 20.0 }, ui.Sizing.Fixed { pt: 22.0 }, style, Msg.AreaMenu(node, 3u32, 0.0, 0.0))
 }
 
 /// A corner of an area.
@@ -170,7 +219,7 @@ fn area_content(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32)
     if list_tab(kind) is .Some(tab) { left_panel(s, mut v, tab, width, height); return }
     match kind {
         .View => view_area(s, mut v, node, width, height)
-        .Graph => if s.boards.len() > 0 { graph_area(s, mut v, node, width, height) } else { nothing_here(mut v, width, "Otwórz graf z listy „Grafy”.") }
+        .Graph => if s.boards.len() > 0 { graph_area(s, mut v, node, width, height) } else { nothing_here(mut v, width, "Open a graph from the “Graphs” list.") }
         .Properties => properties_area(s, mut v, height)
         .Map => map_area(s, mut v, width, height)
         _ => panel_area(s, mut v, kind, width, height)

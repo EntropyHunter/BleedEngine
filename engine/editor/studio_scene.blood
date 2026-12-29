@@ -146,7 +146,8 @@ fn drawable(b: bleed.geo.Baked) -> bleed.draw.Drawable needs { bleed.gl.Gl } {
 
 fn Studio.show_light(mut s: Studio, move lit: bleed.geo.Baked) needs { bleed.gl.Gl } {
     bleed.gl.Gl.drop_mesh(s.solid.gl)
-    let shown = if s.shown.shade == 2u32 { bare(s.built.mesh.vertices) } else if s.shown.even { bleed.geo.bake_model(s.built.mesh.vertices) } else { lit.clone() }
+    let shown = if s.shown.shade == 1u32 || s.shown.shade == 2u32 { bare(s.built.mesh.vertices) } else if s.shown.even { bleed.geo.bake_model(s.built.mesh.vertices) } else { lit.clone() }
+    s.blank_hidden(mut shown)
     s.keep_wires()
     bleed.gl.Gl.drop_mesh(s.whole.gl)
     s.whole = if s.shown.cut == 0.0 { no_mesh() } else { drawable(shown.clone()) }
@@ -191,7 +192,7 @@ fn corner_at(vertices: [f64], i: u64) -> bleed.space.Vec3 {
     bleed.space.Vec3.new(vertices[k], vertices[k + 1], vertices[k + 2])
 }
 
-/// Changes how things are shaded: 0 the light of the game, 1 even light, 2 bare textures, 3 wires.
+/// Changes how things are shaded; the numbers are those of `Shown.shade`.
 pub fn Studio.set_shade(mut s: Studio, shade: u32) {
     if s.shown.shade == shade { return }
     s.shown.shade = shade
@@ -369,6 +370,7 @@ pub fn Studio.draw(mut s: Studio, passed: f64) needs { bleed.gl.Gl } {
     if !s.shown.fog || s.shown.even { around.fog = [900.0, 1000.0] }
     // Without perspective the eye stands kilometres back, and no fog may lie between.
     if s.viewer.flat { around.fog = [90000.0, 100000.0] }
+    s.choose_look()
     s.renderer.begin(s.viewer.lens(), around, s.time)
     // A mannequin without a person to stand in for has an empty floor around it.
     let alone = s.posing.open && s.posing.person.len() == 0
@@ -385,7 +387,8 @@ pub fn Studio.draw(mut s: Studio, passed: f64) needs { bleed.gl.Gl } {
     if paths { s.add_path(s.renderer.view) }
     s.lines.draw(s.renderer.view, 0.25)
     s.lines.empty()
-    if s.posing.open { s.add_knobs() } else if s.shown.gizmos {
+    s.add_modal_axis()
+    if s.posing.open { s.add_knobs() } else if s.shown.gizmos && s.modal is .None {
         s.handles.draw(s.renderer.view, mut s.lines)
         s.path.eye.draw(s.renderer.view, mut s.lines)
         s.path.look.draw(s.renderer.view, mut s.lines)
@@ -394,6 +397,15 @@ pub fn Studio.draw(mut s: Studio, passed: f64) needs { bleed.gl.Gl } {
     s.lines.draw(s.renderer.view, 1.0)
     if !s.posing.open { s.draw_inset(around, [1.0, 1.0, 1.0]) }
     s.renderer.end(bleed.draw.Finish { grain: 0.0 })
+}
+
+/// The usual picture shows the light of the game; the rest has the grey background and the light of a studio.
+fn Studio.choose_look(mut s: Studio) needs { bleed.gl.Gl } {
+    if s.shown.shade == 0u32 { s.renderer.look_at(bleed.draw.Look.Usual, false); return }
+    let solid = s.shown.solid
+    if s.shown.shade != 1u32 { solid.colour = bleed.draw.SolidColour.Texture }
+    if s.shown.shade == 3u32 { solid.wires = 0.0 }
+    s.renderer.look_solid(solid)
 }
 
 /// Turns the view of the light on or off: without it things get only the shading of their own shape.
@@ -414,7 +426,7 @@ fn Studio.draw_scene(mut s: Studio, white: [f64; 3], uncut: bool) needs { bleed.
     }
     let still = bleed.space.Matrix.identity()
     let everything = uncut && s.shown.cut != 0.0
-    if s.shown.see_through { s.renderer.mix(bleed.draw.Mix.SeeThrough, 0.35) }
+    if s.shown.see_through { s.renderer.mix(bleed.draw.Mix.SeeThrough, s.shown.x_ray) }
     match s.drag {
         .None => s.renderer.draw(if everything { s.whole } else { s.solid }, still, white, s.lamps())
         .Some(_) => s.draw_dragged()
@@ -522,6 +534,7 @@ fn Studio.add_marks(mut s: Studio) {
         if s.posing.open && s.posing.person == s.marks[i].path { continue }
         let chosen = s.chosen.contains(s.marks[i].path)
         let colour = if chosen { CHOSEN_COLOUR } else { s.marks[i].colour }
+        if s.inside_of(s.hidden, s.marks[i].path) { continue }
         // Only the one under the mouse and the chosen ones are drawn in full; the rest are dots.
         if !chosen && s.hover_mark != s.marks[i].path { s.add_dot(at, colour); continue }
         if s.marks[i].is_lamp {

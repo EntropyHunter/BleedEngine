@@ -1,0 +1,115 @@
+namespace desk
+
+// The header of the tree and the lists: which one is shown, the search, the filter and what can be added.
+
+/// The name of a list, as the drop-down of the header says it.
+pub fn list_name(tab: Tab) -> str {
+    match tab { .Scene => "Scene", .Graphs => "Graphs", .Data => "Data", .Models => "Models", .Textures => "Textures", .Sounds => "Sounds" }
+}
+
+pub fn tree_header(s: App, mut v: ui.View<Msg>, node: u64, tab: Tab, width: f32) {
+    let extra: f32 = if tab == Tab.Scene { 56.0 } else if tab == Tab.Graphs || tab == Tab.Textures { 28.0 } else { 0.0 }
+    v.row("list-kind", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+        drop_field(mut v, "mode", list_name(tab), 74.0, .None, Msg.AreaMenu(node, 4u32, 0.0, 0.0))
+    }
+    let style = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(6.0, 2.0) })
+    let room = (width - 40.0 - 74.0 - extra - 30.0).max(50.0)
+    v.field("search", "Search", s.search_of(tab), ui.FieldSpec { w: ui.Sizing.Fixed { pt: room }, h: ui.Sizing.Fixed { pt: 22.0 }, style }, { move t => Msg.Search(t.clone()) })
+    if tab == Tab.Scene {
+        icon_button(mut v, "filter", Icon.Filter, s.only_chosen, 24.0, "Filter", Msg.AreaMenu(node, 5u32, 0.0, 0.0))
+        icon_button(mut v, "group", Icon.Plus, false, 24.0, "Group the chosen things (Ctrl+G)", Msg.Group)
+    }
+    if tab == Tab.Graphs { icon_button(mut v, "new", Icon.Plus, false, 24.0, "New graph", Msg.NewScript) }
+    if tab == Tab.Textures { icon_button(mut v, "import", Icon.Plus, false, 24.0, "Import a picture", Msg.Import) }
+}
+
+/// The switches at the right end of a row of the tree: the eye and whether a click in the view takes the thing.
+pub const SWITCHES_WIDE: f32 = 36.0
+
+pub fn row_switches(mut v: ui.View<Msg>, path: str, hidden: bool, locked: bool) {
+    v.stack("switches", ui.Box { w: ui.Sizing.Fixed { pt: SWITCHES_WIDE }, h: ui.Sizing.Fixed { pt: ROW } }) { mut v =>
+        let eye = rgb(if hidden { 0x6E6E6E } else { 0xB0B0B0 })
+        let pointer = rgb(if locked { 0x6E6E6E } else { 0xB0B0B0 })
+        v.canvas("icons", ui.Size.new(SWITCHES_WIDE, ROW)) { mut c, t =>
+            draw_icon(mut c, if locked { Icon.Lock } else { Icon.Pointer }, 8.0, ROW / 2.0, pointer)
+            draw_icon(mut c, if hidden { Icon.EyeOff } else { Icon.Eye }, 27.0, ROW / 2.0, eye)
+        }
+    }
+    let own = path.clone()
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.SwitchDown(own.clone(), if ev.x < 18.0 { 1u32 } else { 0u32 }))
+            // With the button held the same switch is set in every row the mouse passes.
+            .Move => .Send(Msg.SwitchOver(own.clone(), ev.rect.y + ev.y))
+            .Up { button } => .Send(Msg.SwitchUp)
+            .Cancel => .Send(Msg.SwitchUp)
+            _ => .Pass
+        }
+    })
+}
+
+/// A column of switches being dragged over: 0 the eye, 1 the pointer, and what they are set to.
+pub struct SwitchDrag { pub column: u32, pub on: bool }
+
+fn App.switch_down(mut s: App, path: str, column: u32) {
+    let on = !(if column == 0u32 { s.studio.is_hidden(path) } else { s.studio.is_locked(path) })
+    s.switching = .Some(SwitchDrag { column, on })
+    s.switch_set(path)
+}
+
+fn App.switch_set(mut s: App, path: str) {
+    let .Some(d) = s.switching else { return }
+    if d.column == 0u32 { s.studio.set_hidden(path, d.on) } else { s.studio.set_locked(path, d.on) }
+    s.view_changed = true
+}
+
+/// The mouse moved with a switch held: the row under it gets the same.
+fn App.switch_over(mut s: App, y: f32) {
+    if s.switching is .None { return }
+    if s.row_at(y) is .Some(i) { s.switch_set(s.rows[i].path.clone()) }
+}
+
+/// Opens a row and everything under it.
+fn App.open_all(mut s: App, path: str) {
+    let waiting: Vec<str> = [path.clone()]
+    let k: u64 = 0
+    while k < waiting.len() && waiting.len() < 2000 {
+        let at = waiting[k].clone()
+        k += 1
+        if !has_text(s.open, at) { s.open.push(at.clone()) }
+        let rows = s.studio.tree_rows(s.file, s.open)
+        for r in rows { if r.size > 0 && r.path.starts_with("$at/") && !has_text(waiting, r.path) { waiting.push(r.path.clone()) } }
+    }
+}
+
+/// Up and down choose the row beside, right opens it and left closes it.
+fn App.tree_step(mut s: App, down: bool) {
+    if s.rows.len() == 0 { return }
+    let chosen = s.chosen()
+    let at: u64 = 0
+    let found = false
+    if chosen.len() > 0 && s.row_number(chosen[chosen.len() - 1]) is .Some(i) { at = i; found = true }
+    let next = if !found { 0 } else if down { if at + 1 < s.rows.len() { at + 1 } else { at } } else if at > 0 { at - 1 } else { 0 }
+    s.pick_paths([s.rows[next].path.clone()])
+    let top = next.to_f32() * ROW
+    if top < s.scroll[0] { s.scroll[0] = top }
+    if top + ROW > s.scroll[0] + s.left_room() { s.scroll[0] = top + ROW - s.left_room() }
+}
+
+fn App.tree_open(mut s: App, open: bool) {
+    let chosen = s.chosen()
+    if chosen.len() == 0 { return }
+    let path = chosen[chosen.len() - 1].clone()
+    if has_text(s.open, path) != open { s.fold(path) }
+}
+
+/// Chooses every top thing of the scene, or nothing.
+fn App.select_all(mut s: App, all: bool) {
+    if !s.in_scene() { return }
+    let out: Vec<str> = []
+    if all {
+        let count = s.studio.value_at(s.file, "actors").size()
+        for i in 0..count { out.push("actors/$i") }
+    }
+    s.studio.choose(out)
+}

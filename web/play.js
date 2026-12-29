@@ -407,15 +407,15 @@ const Play = (() => {
       const since = performance.now();
       let finished = false;
       const step = () => {
-        if (machine !== mine) return fail(new Error('Przerwano start'));
+        if (machine !== mine) return fail(new Error('Start aborted'));
         if (finished) return done();
         if (script.failure) {
           const failure = script.failure;
           script.failure = null;
           return fail(failure);
         }
-        if (script.failed) return fail(new Error('Błąd w skryptach albo w plikach gry'));
-        if (performance.now() - since > 180000) return fail(new Error(`Gra nie skończyła: ${what}`));
+        if (script.failed) return fail(new Error('Error in the scripts or game files'));
+        if (performance.now() - since > 180000) return fail(new Error(`The game did not finish: ${what}`));
         clock.pass(clock.now + 250);
         setTimeout(step, 4);
       };
@@ -444,13 +444,13 @@ const Play = (() => {
         } catch (error) {
           report(error);
         }
-      }, 'wczytywanie skryptów');
+      }, 'loading scripts');
       mark('loaded');
       send({ type: 'progress', re: message.id, part: 'scene' });
       await hurry((done) => {
         script.placed = done;
         script.api.place(message);
-      }, 'ustawianie sceny');
+      }, 'placing the scene');
       mark('placed');
       script.started = true;
       send({ type: 'started', re: message.id, restart, ms: Math.round(performance.now() - began), stages });
@@ -488,7 +488,7 @@ const Play = (() => {
       await hurry((done) => {
         script.placed = done;
         script.api.setState(message.state);
-      }, 'zmiana stanu');
+      }, 'changing state');
       if (clock.held) script.api.stand(true);
       send({ type: 'state', re: message.id, state: script.api.readState() });
     },
@@ -530,8 +530,8 @@ const Play = (() => {
     queue = queue.then(async () => {
       try {
         if (message.type === 'start') return await start(message);
-        if (!Object.hasOwn(ORDERS, message.type)) return send({ type: 'refused', re: message.id, text: `Nieznane polecenie „${message.type}”` });
-        if (!script?.started) return send({ type: 'refused', re: message.id, text: 'Gra jeszcze nie wystartowała' });
+        if (!Object.hasOwn(ORDERS, message.type)) return send({ type: 'refused', re: message.id, text: `Unknown command “${message.type}”` });
+        if (!script?.started) return send({ type: 'refused', re: message.id, text: 'The game has not started yet' });
         await ORDERS[message.type](message);
       } catch (error) {
         report(error);

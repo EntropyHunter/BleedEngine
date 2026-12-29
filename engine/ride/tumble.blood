@@ -1,0 +1,100 @@
+namespace bleed.ride
+
+// Losing one's balance on ice or downhill, and the fall that follows. The numbers are data (data/tumble.json).
+
+@derive(Copy)
+pub struct Balance {
+    /// Slower than this nobody falls.
+    slowest: f64 = 3.4
+    recover_slow: f64 = 0.8
+    recover_firm: f64 = 0.35
+    /// A drop gentler than this is as good as flat.
+    gentle: f64 = 0.09
+    on_ice: f64 = 0.15
+    slope_from: f64 = 0.08
+    slope_on_ice: f64 = 2.6
+    slope: f64 = 1.5
+    steep: f64 = 0.12
+    turning: f64 = 0.11
+    hardest_turn: f64 = 4.0
+    after_slip: f64 = 1.35
+    after_fall: f64 = 0.4
+    wary: f64 = 60.0
+    /// Below this the next skid warns again; above `slip_at` one warns; at 1 one falls.
+    steady: f64 = 0.25
+    slip_at: f64 = 0.52
+}
+
+@derive(Copy, Eq)
+pub enum Stumble { Steady, Slips, Falls }
+
+@derive(Copy)
+pub struct Legs {
+    /// How much the legs splay, 0 to 1.
+    splay: f64 = 0.0
+    slipped: bool = false
+}
+
+/// One frame of running: `turned` is how fast the runner turns (radians a second), `drop` how steeply it goes down and
+/// `since_fall` the seconds since the last fall.
+pub fn Legs.run(mut l: Legs, how: Balance, dt: f64, speed: f64, slippery: bool, drop: f64, turned: f64, since_fall: f64) -> Stumble {
+    let steer = bleed.people.smaller(how.hardest_turn, turned)
+    let more: f64 = 0.0
+    if speed < how.slowest || (!slippery && drop < how.gentle) {
+        more = if speed < how.slowest { -how.recover_slow } else { -how.recover_firm }
+    } else {
+        more = (if slippery { how.on_ice } else { 0.0 }) +
+            bleed.people.larger(0.0, drop - how.slope_from) * (if slippery { how.slope_on_ice } else { how.slope }) +
+            (if slippery || drop > how.steep { 1.0 } else { 0.0 }) * steer * how.turning
+        if l.slipped { more *= how.after_slip }
+        if since_fall < how.wary { more *= how.after_fall }
+    }
+    l.splay = bleed.people.clamp(l.splay + more * dt, 0.0, 1.0)
+    if l.splay < how.steady { l.slipped = false }
+    if l.splay > how.slip_at && !l.slipped {
+        l.slipped = true
+        return .Slips
+    }
+    if l.splay >= 1.0 { return .Falls }
+    .Steady
+}
+
+@derive(Copy)
+pub struct Course {
+    down: f64 = 0.36
+    rising_from: f64 = 1.45
+    rising: f64 = 1.15
+    lowering: f64 = 0.9
+    slide_in_air: f64 = 0.4
+    slide_on_ice: f64 = 2.1
+    slide: f64 = 3.2
+}
+
+/// How a falling runner sees the world at a moment of the fall.
+@derive(Copy)
+pub struct Falling {
+    /// How much lower the eyes are.
+    lowering: f64 = 0.0
+    tilt: f64 = 0.0
+    pitch: f64 = 0.0
+    /// What is left of the momentum after `dt` more.
+    kept: f64 = 1.0
+}
+
+pub fn falling(how: Course, moment: f64, dt: f64, forward: bool, side: f64, leant: f64, slippery: bool) -> Falling {
+    let part = bleed.people.clamp(moment / how.down, 0.0, 1.0)
+    let going = part * part
+    let t = bleed.people.clamp((moment - how.rising_from) / how.rising, 0.0, 1.0)
+    let up = t * t * (3.0 - 2.0 * t)
+    let lying = going * (1.0 - up)
+    let shake = if moment > how.down && moment < 0.8 { std.f64.sin((moment - how.down) * 26.0) * 0.03 * (0.8 - moment) }
+        else { 0.0 }
+    let down_pitch = if forward { -0.42 } else { 0.62 }
+    Falling {
+        lowering: how.lowering * lying,
+        tilt: side * ((if forward { 0.2 } else { 0.3 }) * lying + shake),
+        pitch: leant + (down_pitch - leant) * lying +
+            (if moment > how.rising_from { -0.3 * std.f64.sin(up * PI) } else { 0.0 }),
+        kept: std.f64.exp(-dt * (if moment < how.down { how.slide_in_air } else if slippery { how.slide_on_ice } else { how.slide })),
+    }
+}

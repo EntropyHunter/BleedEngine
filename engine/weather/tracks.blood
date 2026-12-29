@@ -1,0 +1,266 @@
+namespace bleed.weather
+
+// Tracks in the snow. Prints lie in parcels; every flock of parcels has its own limit and its own time of fading. A place
+// that already has a few prints gets no more: whoever walks in circles treads a path.
+
+/// What one kind of print looks like.
+@derive(Copy)
+pub struct PrintKind {
+    /// Its spot on the atlas: u0, u1, v0, v1 in the top row.
+    atlas: [f64; 4]
+    half_width: f64
+    half_length: f64
+    /// How many prints of this kind one place takes; 0 means as many as come.
+    per_place: u64 = 3
+    /// Also on ground that is not snow.
+    any_ground: bool = false
+    /// Takes the lower row of the atlas on trodden snow.
+    packed_row: bool = true
+    /// Wider in deep snow.
+    widens: bool = true
+    /// How far from the middle of the way a foot or paw goes.
+    aside: f64 = 0.095
+    /// Lies flat over the floor under its middle and follows only the drifts, not the steps of the ground.
+    lies_on_middle: bool = false
+    /// How high above the ground.
+    lift: f64 = 0.042
+    /// How far around its middle a print counts for checking what is in the picture, and between which heights a new parcel
+    /// is seen.
+    around: f64 = 0.5
+    low: f64 = 0.0
+    high: f64 = 9.0
+}
+
+/// A kind of parcels: how many a scene keeps and how they vanish.
+@derive(Copy)
+pub struct FlockRules {
+    /// 0 means no limit.
+    most: u64 = 0
+    /// Seconds after the last print until the parcel starts to fade, and how long the fading takes.
+    fade_after: f64 = 300.0
+    fade_over: f64 = 420.0
+    /// A blizzard buries these.
+    snowed_over: bool = false
+    /// Prints can be swept away later, so the vertices stay.
+    editable: bool = false
+}
+
+/// Numbers in a vertex: place, place on the atlas, texture, steady light, lamp light.
+pub const VERTEX: u64 = 12
+const CORNERS: u64 = 6
+
+/// One print, ready to lie in a parcel.
+pub struct Print {
+    /// Middle and direction, as the walker's yaw: 0 is towards -z.
+    x: f64
+    z: f64
+    angle: f64
+    half_width: f64
+    half_length: f64
+    /// Height of the floor under the middle, and of the ends.
+    floor: f64
+    front: f64
+    rear: f64
+    /// 0, or half the atlas for trodden snow.
+    row: f64
+    texture: f64
+    steady: [f64; 3]
+    lamps: [f64; 3]
+}
+
+pub struct Parcel {
+    /// Tells this parcel from all others of the scene.
+    serial: u64
+    count: u64 = 0
+    vertices: Vec<f32>
+    /// When the last print came.
+    time: f64
+    places: Vec<u64>
+    /// x0, y0, z0, x1, y1, z1.
+    bounds: [f64; 6]
+    changed: bool = false
+    /// The mesh on the graphics card, 0 when there is none, and how many vertices it has.
+    mesh: u32 = 0
+    mesh_count: u32 = 0
+}
+
+pub struct Flock {
+    name: u32
+    rules: FlockRules
+    parcels: Vec<Parcel>
+}
+
+/// All tracks of one scene.
+pub struct SceneTracks {
+    flocks: Vec<Flock>
+    /// How many prints lie at each place.
+    places: Map<u64, u64>
+    next_serial: u64 = 1
+    /// Meshes of parcels that are gone and wait to be freed.
+    dropped: Vec<u32>
+}
+
+pub fn SceneTracks.new() -> SceneTracks { SceneTracks { flocks: [], places: Map.new(), dropped: [] } }
+
+/// The place of a flock on the list; a new flock goes to the end.
+pub fn SceneTracks.flock(mut s: SceneTracks, name: u32, rules: FlockRules) -> u64 {
+    for i in 0..s.flocks.len() { if s.flocks[i].name == name { return i } }
+    s.flocks.push(Flock { name, rules, parcels: [] })
+    s.flocks.len() - 1
+}
+
+pub fn SceneTracks.has_flock(s: SceneTracks, name: u32) -> bool {
+    for i in 0..s.flocks.len() { if s.flocks[i].name == name { return true } }
+    false
+}
+
+/// The square of 22 centimetres a print of this kind falls into.
+pub fn place_of(kind: u32, x: f64, z: f64) -> u64 {
+    let column = (std.f64.floor(x / 0.22 + 0.5) + 8_000_000.0).to_u64()
+    let row = (std.f64.floor(z / 0.22 + 0.5) + 8_000_000.0).to_u64()
+    (kind.to_u64() << 48) | (column << 24) | row
+}
+
+/// Whether the place takes one more print.
+pub fn SceneTracks.has_room(s: SceneTracks, place: u64, most: u64) -> bool {
+    most == 0 || (match s.places.lookup(place) { .Some(n) => n < most, .None => true })
+}
+
+/// Puts a print into the newest parcel of the flock and gives back its number, for sweeping it later. `place` is 0 for a
+/// print that doesn't take room.
+pub fn SceneTracks.add(mut s: SceneTracks, flock: u64, print: Print, kind: PrintKind, place: u64, per_parcel: u64, time: f64) -> u64 {
+    if place != 0 {
+        let here: u64 = match s.places.lookup(place) { .Some(n) => n, .None => 0 }
+        s.places.insert(place, here + 1)
+    }
+    let length = s.flocks[flock].parcels.len()
+    if length == 0 || s.flocks[flock].parcels[length - 1].count >= per_parcel {
+        let serial = s.next_serial
+        s.next_serial += 1
+        s.flocks[flock].parcels.push(Parcel {
+            serial, vertices: Vec.with_capacity(per_parcel * CORNERS * VERTEX), time, places: [],
+            bounds: [1.0e9, kind.low, 1.0e9, -1.0e9, kind.high, -1.0e9],
+        })
+        let most = s.flocks[flock].rules.most
+        if most != 0 && s.flocks[flock].parcels.len() > most { s.forget_oldest(flock) }
+    }
+    let last = s.flocks[flock].parcels.len() - 1
+    add_to_parcel(mut s.flocks[flock].parcels, last, print, kind, time)
+    if place != 0 { s.flocks[flock].parcels[last].places.push(place) }
+    s.flocks[flock].parcels[last].serial * per_parcel + s.flocks[flock].parcels[last].count - 1
+}
+
+fn add_to_parcel(mut parcels: Vec<Parcel>, at: u64, p: Print, kind: PrintKind, time: f64) {
+    let corners = p.corners(kind)
+    for c in 0..CORNERS {
+        let corner = corners[c]
+        for k in 0..5 { parcels[at].vertices.push(corner[k].to_f32()) }
+        parcels[at].vertices.push(p.texture.to_f32())
+        for k in 0..3 { parcels[at].vertices.push(p.steady[k].to_f32()) }
+        for k in 0..3 { parcels[at].vertices.push(p.lamps[k].to_f32()) }
+    }
+    parcels[at].count += 1
+    parcels[at].changed = true
+    parcels[at].time = time
+    let b = parcels[at].bounds
+    let around = kind.around
+    let low = if kind.lies_on_middle { b[1] } else { bleed.people.smaller(b[1], p.floor - 0.2) }
+    let high = if kind.lies_on_middle { b[4] } else { bleed.people.larger(b[4], p.floor + 1.0) }
+    parcels[at].bounds = [
+        bleed.people.smaller(b[0], p.x - around), low, bleed.people.smaller(b[2], p.z - around),
+        bleed.people.larger(b[3], p.x + around), high, bleed.people.larger(b[5], p.z + around),
+    ]
+}
+
+/// The two triangles of a print: rear left, rear right, front right; rear left, front right, front left.
+/// Each corner is x, y, z, u, v.
+pub fn Print.corners(p: Print, kind: PrintKind) -> [[f64; 5]; 6] {
+    let dx = std.f64.sin(p.angle)
+    let dz = -std.f64.cos(p.angle)
+    let a = kind.atlas
+    let rear_left = corner(p, dx, dz, -p.half_length, -p.half_width, p.rear, a[0], a[3])
+    let rear_right = corner(p, dx, dz, -p.half_length, p.half_width, p.rear, a[1], a[3])
+    let front_right = corner(p, dx, dz, p.half_length, p.half_width, p.front, a[1], a[2])
+    let front_left = corner(p, dx, dz, p.half_length, -p.half_width, p.front, a[0], a[2])
+    [rear_left, rear_right, front_right, rear_left, front_right, front_left]
+}
+
+fn corner(p: Print, dx: f64, dz: f64, along: f64, crosswise: f64, y: f64, u: f64, v: f64) -> [f64; 5] {
+    [p.x + dx * along - dz * crosswise, y, p.z + dz * along + dx * crosswise, u, v + p.row]
+}
+
+/// The oldest parcel of a flock vanishes and its places take prints again.
+fn SceneTracks.forget_oldest(mut s: SceneTracks, flock: u64) {
+    if (try s.flocks[flock].parcels.remove(0)).ok() is .Some(gone) {
+        for i in 0..gone.places.len() {
+            let place = gone.places[i]
+            let left: u64 = match s.places.lookup(place) { .Some(n) => n, .None => 0 }
+            if left > 1 { s.places.insert(place, left - 1) } else { let _ = s.places.remove(place) }
+        }
+        if gone.mesh != 0 { s.dropped.push(gone.mesh) }
+    }
+}
+
+/// Collapses one print to a point: it is not seen any more.
+pub fn SceneTracks.sweep(mut s: SceneTracks, flock: u64, number: u64, per_parcel: u64) {
+    let serial = number / per_parcel
+    let at = number % per_parcel
+    for i in 0..s.flocks[flock].parcels.len() {
+        if s.flocks[flock].parcels[i].serial != serial { continue }
+        let start = at * CORNERS * VERTEX
+        if start + CORNERS * VERTEX > s.flocks[flock].parcels[i].vertices.len() { return }
+        for v in 1..CORNERS {
+            for k in 0..3u64 {
+                let first = s.flocks[flock].parcels[i].vertices[start + k]
+                s.flocks[flock].parcels[i].vertices[start + v * VERTEX + k] = first
+            }
+        }
+        s.flocks[flock].parcels[i].changed = true
+    }
+}
+
+/// Removes all parcels of a flock. Their places stay taken.
+pub fn SceneTracks.clear(mut s: SceneTracks, flock: u64) {
+    while s.flocks[flock].parcels.len() > 0 {
+        if s.flocks[flock].parcels.try_pop() is .Some(gone) && gone.mesh != 0 { s.dropped.push(gone.mesh) }
+    }
+}
+
+/// Fresh snow falls on the tracks: they grow older by `seconds`.
+pub fn SceneTracks.snow_over(mut s: SceneTracks, seconds: f64) {
+    for f in 0..s.flocks.len() {
+        if !s.flocks[f].rules.snowed_over { continue }
+        for i in 0..s.flocks[f].parcels.len() { s.flocks[f].parcels[i].time -= seconds }
+    }
+}
+
+/// How well a parcel is still seen, from 1 to 0.
+pub fn coverage(age: f64, fade_after: f64, fade_over: f64) -> f64 {
+    bleed.people.clamp(1.0 - (age - fade_after) / fade_over, 0.0, 1.0)
+}
+
+/// A walker has come far enough for the next print: which way they went, and whether it was a step rather than a jump to
+/// another place.
+@derive(Copy)
+pub struct Stride { angle: f64, walked: bool }
+
+/// `from` is where the last print was left. None until the walker is `every` metres from there.
+pub fn stride(from: [f64; 2], to: [f64; 2], every: f64, jump: f64) -> Option<Stride> {
+    let dx = to[0] - from[0]
+    let dz = to[1] - from[1]
+    let covered = std.f64.hypot(dx, dz)
+    if covered < every { return .None }
+    .Some(Stride { angle: std.f64.atan2(dx, -dz), walked: !(covered > jump) })
+}
+
+/// Where a foot lands: aside of the way, on the side `side` (1 or -1), a little turned out.
+@derive(Copy)
+pub struct Footfall { x: f64, z: f64, angle: f64 }
+
+pub fn footfall(x: f64, z: f64, angle: f64, side: f64, aside: f64, turned: f64) -> Footfall {
+    let sideways = side * aside
+    Footfall { x: x + std.f64.cos(angle) * sideways, z: z + std.f64.sin(angle) * sideways, angle: angle + side * turned }
+}
+
+/// How much wider a print is in snow this deep.
+pub fn widening(depth: f64) -> f64 { 1.0 + bleed.people.clamp(depth * 1.1 - 0.1, 0.0, 0.4) }

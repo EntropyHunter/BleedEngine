@@ -1,0 +1,100 @@
+namespace bleed.ride
+
+// A closed route on the ground, such as the loop of a sleigh ride: straights between corners and rounded bends. A place on
+// it is told in metres travelled from the first corner.
+
+/// A straight piece of a route. `covered` is how many metres lie before it.
+@derive(Copy)
+pub struct Stretch { covered: f64, length: f64, from: [f64; 2], to: [f64; 2] }
+
+/// A closed route: its straight pieces one after another.
+pub struct Route { stretches: Vec<Stretch>, length: f64 }
+
+/// A place on a route: where it is on the ground and which way the route goes there (like the yaw of a camera).
+@derive(Copy)
+pub struct Pose { x: f64 = 0.0, z: f64 = 0.0, direction: f64 = 0.0 }
+
+pub const PI: f64 = 3.141592653589793
+
+/// The pieces of every bend.
+const ARC_STEPS: u64 = 12
+
+/// The loop through the corners, each rounded with a bend of this radius. It starts and ends at the first corner.
+pub fn route_through(move corners: Vec<[f64; 2]>, radius: f64) -> Route {
+    let count = corners.len()
+    let points: Vec<[f64; 2]> = []
+    if count == 0 { return Route { stretches: [], length: 0.0 } }
+    points.push(corners[0])
+    for i in 1..count { round_corner(mut points, corners[i - 1], corners[i], corners[(i + 1) % count], radius) }
+    points.push(corners[0])
+    pieces(move points)
+}
+
+/// Adds the bend that replaces the corner between the straights from `previous` and to `following`.
+fn round_corner(mut points: Vec<[f64; 2]>, previous: [f64; 2], corner: [f64; 2], following: [f64; 2], radius: f64) {
+    let start = toward(corner, previous, radius)
+    let end = toward(corner, following, radius)
+    let center = [start[0] + end[0] - corner[0], start[1] + end[1] - corner[1]]
+    for step in 0..ARC_STEPS + 1 {
+        let angle = ((step.to_f64() / ARC_STEPS.to_f64()) * PI) / 2.0
+        let cosine = std.f64.cos(angle)
+        let sine = std.f64.sin(angle)
+        points.push([
+            center[0] + (start[0] - center[0]) * cosine + (end[0] - center[0]) * sine,
+            center[1] + (start[1] - center[1]) * cosine + (end[1] - center[1]) * sine,
+        ])
+    }
+}
+
+/// The straight pieces between points that follow one another.
+fn pieces(move points: Vec<[f64; 2]>) -> Route {
+    let stretches: Vec<Stretch> = []
+    let covered: f64 = 0.0
+    for i in 1..points.len() {
+        let start = points[i - 1]
+        let end = points[i]
+        let length = std.f64.hypot(end[0] - start[0], end[1] - start[1])
+        if length < 1.0e-4 { continue }
+        stretches.push(Stretch { covered, length, from: start, to: end })
+        covered += length
+    }
+    Route { stretches, length: covered }
+}
+
+/// The point that many metres from `from` towards `to`.
+fn toward(from: [f64; 2], to: [f64; 2], metres: f64) -> [f64; 2] {
+    let away = std.f64.hypot(to[0] - from[0], to[1] - from[1])
+    [from[0] + (to[0] - from[0]) / away * metres, from[1] + (to[1] - from[1]) / away * metres]
+}
+
+/// The point on the route after that many metres; before the start and past the end it goes round again.
+pub fn Route.point(r: Route, metre: f64) -> [f64; 2] {
+    if r.stretches.len() == 0 { return [0.0, 0.0] }
+    let at = ((metre % r.length) + r.length) % r.length
+    let first: u64 = 0
+    let last = r.stretches.len() - 1
+    while first < last {
+        let middle = (first + last + 1) / 2
+        if r.stretches[middle].covered <= at { first = middle } else { last = middle - 1 }
+    }
+    let s = r.stretches[first]
+    let ratio = (at - s.covered) / s.length
+    [s.from[0] + (s.to[0] - s.from[0]) * ratio, s.from[1] + (s.to[1] - s.from[1]) * ratio]
+}
+
+/// The place after that many metres, `sideways` metres to the right of the middle. The direction is averaged over the length
+/// of a sled.
+pub fn Route.pose(r: Route, metre: f64, sideways: f64) -> Pose {
+    let at = r.point(metre)
+    let forward = r.point(metre + 0.6)
+    let back = r.point(metre - 0.6)
+    let direction = std.f64.atan2(forward[0] - back[0], back[1] - forward[1])
+    Pose { x: at[0] + std.f64.cos(direction) * sideways, z: at[1] + std.f64.sin(direction) * sideways, direction }
+}
+
+/// How sharply the route turns here; the sign says which way.
+pub fn Route.curvature(r: Route, metre: f64) -> f64 {
+    let before = r.pose(metre - 0.8, 0.0).direction
+    let after = r.pose(metre + 0.8, 0.0).direction
+    (((after - before + PI * 5.0) % (PI * 2.0)) - PI) / 1.6
+}

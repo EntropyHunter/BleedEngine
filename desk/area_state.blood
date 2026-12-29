@@ -41,7 +41,7 @@ pub fn App.place_of(s: App, node: u64) -> Place {
 pub fn App.head_high(s: App, node: u64, width: f32) -> f32 {
     let kind = s.kind_at(node)
     let files = if node == s.main_area && holds_files(kind) { s.tabs_high_in(width) } else { 0.0 }
-    HEADER + files + if kind == AreaKind.View && width < VIEW_HEAD_WIDE { HEADER } else { 0.0 }
+    HEADER + files
 }
 
 /// The place under the head of an area.
@@ -202,7 +202,7 @@ pub fn App.hide_kind(mut s: App, kind: AreaKind) {
 }
 
 pub fn App.close_area(mut s: App, node: u64) {
-    if !s.spaces[s.space].close(node) { s.say("To jedyny obszar okna.", false) }
+    if !s.spaces[s.space].close(node) { s.say("This is the only area in the window.", false) }
     s.full = .None
     s.lay_out()
 }
@@ -236,8 +236,8 @@ pub fn App.area_op(mut s: App, op: u32) {
     match op {
         0u32 => { let _ = s.spaces[s.space].cut(node, true, 0.5, s.kind_for_copy(node), false) }
         1u32 => { let _ = s.spaces[s.space].cut(node, false, 0.5, s.kind_for_copy(node), false) }
-        2u32 => if other is .Some(o) { s.close_area(o) } else { s.say("Obok nie ma pojedynczego obszaru, z którym można połączyć.", false) }
-        3u32 => if other is .Some(o) { s.spaces[s.space].swap(node, o) } else { s.say("Obok nie ma pojedynczego obszaru do zamiany.", false) }
+        2u32 => if other is .Some(o) { s.close_area(o) } else { s.say("There is no single area next to this one to join with.", false) }
+        3u32 => if other is .Some(o) { s.spaces[s.space].swap(node, o) } else { s.say("There is no single area next to this one to swap with.", false) }
         4u32 => s.close_area(node)
         _ => s.full = .Some(node)
     }
@@ -337,8 +337,8 @@ pub fn App.go_space(mut s: App, to: u64) needs { bleed.gl.Gl } {
 /// A workspace with a board opens the first talk or script; the ones for talks and for scripts when the other sort is open.
 fn App.open_first_graph(mut s: App) needs { bleed.gl.Gl } {
     let name = s.spaces[s.space].name.clone()
-    let talks = name == "Rozmowy"
-    if s.boards.len() > 0 && (!talks && name != "Skrypty" || s.boards[0].is_talk() == talks) { return }
+    let talks = name == "Talks"
+    if s.boards.len() > 0 && (!talks && name != "Scripts" || s.boards[0].is_talk() == talks) { return }
     let was = s.tab
     let items = s.list_of(Tab.Graphs, "")
     // Talks for the workspace of talks, scripts for the others.
@@ -367,7 +367,7 @@ pub fn App.space_op(mut s: App, op: u32) needs { bleed.gl.Gl } {
         }
         1u32 => { s.ask(Question.SpaceName); s.answer = s.spaces[here].name.clone() }
         2u32 => {
-            if s.spaces.len() < 2 { s.say("Musi zostać choć jeden układ.", false); return }
+            if s.spaces.len() < 2 { s.say("At least one workspace must remain.", false); return }
             let left: Vec<Workspace> = []
             for i in 0..s.spaces.len() { if i != here { left.push(s.spaces[i].clone()) } }
             s.spaces = move left
@@ -441,9 +441,11 @@ pub fn App.take_layout(mut s: App, text: str) {
 pub fn App.open_area_menu(mut s: App, node: u64, which: u32, x: f32, y: f32) {
     let p = s.place_of(node)
     s.menu_area = node
-    s.menu = match which { 0u32 => Menu.Kinds, 1u32 => Menu.BorderOps, _ => Menu.AreaOps }
-    s.menu_x = if which == 0u32 { p.x + 8.0 } else if which == 3u32 { p.x + p.w - 260.0 } else { x }
-    s.menu_y = if which == 0u32 || which == 3u32 { p.y + HEADER } else { y }
+    s.menu = match which { 0u32 => Menu.Kinds, 1u32 => Menu.BorderOps, 3u32 => Menu.AreaWords, 4u32 => Menu.TreeMode, 5u32 => Menu.TreeFilter, _ => Menu.AreaOps }
+    // What belongs to the header opens under it, what was asked for with the mouse opens where it is.
+    let under = which != 1u32 && which != 2u32
+    s.menu_x = if which == 0u32 || which == 3u32 { p.x + 8.0 } else if which == 4u32 { p.x + 44.0 } else if which == 5u32 { p.x + p.w - 150.0 } else { x }
+    s.menu_y = if under { p.y + HEADER } else { y }
 }
 
 pub fn App.set_kind(mut s: App, kind: AreaKind) needs { bleed.gl.Gl } {
@@ -511,19 +513,25 @@ pub fn App.toggle_side(mut s: App) {
 /// Whether the properties of a scene, with their tabs, are what stands in the properties area.
 pub fn App.has_prop_tabs(s: App) -> bool { !s.graph_shown() && !s.playing && !s.paint.open && s.in_scene() }
 
-/// What the mouse and keys do in the area last used.
-pub fn App.hint(s: App) -> str {
-    if s.playing { return "Click the picture: take control · Esc: release the mouse · F5: restart" }
+/// What the mouse and keys do in the area last used: the kind of the drawing (0 a key, 1 2 3 a button), the key and
+/// what it does.
+pub fn App.hints(s: App) -> Vec<(u32, str, str)> {
+    if s.playing { return [(1u32, "", "Take control"), (0u32, "Esc", "Release the mouse"), (0u32, "F5", "Restart")] }
+    if s.studio.modal is .Some(_) {
+        // A narrow window has room only for what has to be known.
+        if s.width < 1200.0 { return [(1u32, "", "Accept"), (3u32, "", "Cancel"), (0u32, "X Y Z", "Axis"), (0u32, "0-9", "Amount")] }
+        return [(1u32, "", "Accept"), (3u32, "", "Cancel"), (0u32, "X Y Z", "Axis"), (0u32, "Shift+X", "Without that axis"), (0u32, "0-9", "Exact amount"), (0u32, "Shift", "Finer"), (0u32, "Ctrl", "Snap")]
+    }
     let kind = if s.has_leaf(s.active) { s.kind_at(s.active) } else if s.has_leaf(s.main_area) { s.kind_at(s.main_area) } else { AreaKind.View }
     match kind {
         .View => match s.studio.handles.tool {
-            .Walls => "LMB: wall of a solid, drag to move it · RMB: look around · Wheel: zoom"
-            .Choose => "LMB: select · RMB: look around · MMB: orbit · Wheel: zoom · F: frame selected"
-            _ => "LMB: select, drag a handle · RMB: look around · MMB: orbit · Q W E R: tools"
+            .Walls => [(1u32, "", "Wall of a solid"), (3u32, "", "Look around"), (2u32, "", "Orbit")]
+            .Choose => [(1u32, "", "Select"), (3u32, "", "Look around"), (2u32, "", "Orbit"), (0u32, "G R S", "Move, rotate, scale")]
+            _ => [(1u32, "", "Select, drag a handle"), (3u32, "", "Look around"), (2u32, "", "Orbit"), (0u32, "G R S", "Move, rotate, scale")]
         }
-        .Graph => "LMB: select and drag · RMB: new node, drag to pan · Wheel: zoom"
-        .Tree => "LMB: select · Double click: enter · RMB: menu · Drag: move"
-        .Properties => "Numbers: drag sideways, or click and type · RMB on a name: remove the field"
-        _ => "RMB on a header or a gap: split and join · Ctrl+Space: maximize"
+        .Graph => [(1u32, "", "Select, drag"), (3u32, "", "New node, pan"), (0u32, "F", "Fit")]
+        .Tree => [(1u32, "", "Select"), (3u32, "", "Menu"), (0u32, "↑↓", "Walk"), (0u32, "←→", "Open")]
+        .Properties => [(1u32, "", "Drag or type"), (3u32, "", "Field menu"), (0u32, "-", "Negate")]
+        _ => [(3u32, "", "Area menu"), (0u32, "Ctrl+Space", "Maximize")]
     }
 }

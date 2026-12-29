@@ -5,7 +5,7 @@ const KEY_UP = 18;
 /** Keys that are not letters, in the codes of the window. */
 const KEYS = {
   Tab: 9, Enter: 13, Escape: 27, Backspace: 127, ' ': 32, ArrowUp: 63232, ArrowDown: 63233, ArrowLeft: 63234,
-  ArrowRight: 63235, F1: 63236, F2: 63237, F5: 63240, Insert: 63271, Delete: 63272, Home: 63273, End: 63275,
+  ArrowRight: 63235, F1: 63236, F2: 63237, F3: 63238, F5: 63240, Insert: 63271, Delete: 63272, Home: 63273, End: 63275,
   PageUp: 63276, PageDown: 63277,
 };
 /** Buttons of the browser (left, middle, right) as the window counts them. */
@@ -74,12 +74,12 @@ export function listen(surface, send) {
     const command = e.ctrlKey || e.metaKey;
     const always = e.key === 'F5' || (command && (e.code === 'KeyS' || e.code === 'KeyP'));
     // Up and down move through what was found.
-    const through = e.target.getAttribute?.('aria-label') === 'Szukaj wszędzie' && (e.key === 'ArrowUp' || e.key === 'ArrowDown');
+    const through = e.target.getAttribute?.('aria-label') === 'Search everywhere' && (e.key === 'ArrowUp' || e.key === 'ArrowDown');
     // A field keeps its keys, but the end of typing is for the window.
     // In the large field Enter makes a new line.
     const ends = e.key === 'Escape' || (e.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement));
     // Tab goes from a typed number to the next field.
-    const next = e.target.getAttribute?.('aria-label') === 'liczba' && e.key === 'Tab';
+    const next = e.target.getAttribute?.('aria-label') === 'number' && e.key === 'Tab';
     if (isInput(e.target) && !always && !ends && !through && !next) return;
     if (ends && isInput(e.target)) surface.focus({ preventScroll: true });
     const code = keyCode(e);

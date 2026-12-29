@@ -7,7 +7,7 @@ export class Editor {
   /** `pictures` are the images of the textures, by their number. */
   static async load(address) {
     const answer = await fetch(address);
-    if (!answer.ok) throw new Error(`Nie ma edytora ${address} (${answer.status})`);
+    if (!answer.ok) throw new Error(`Editor not found: ${address} (${answer.status})`);
     return WebAssembly.compile(await answer.arrayBuffer());
   }
 

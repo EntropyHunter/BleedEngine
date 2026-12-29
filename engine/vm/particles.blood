@@ -1,0 +1,188 @@
+namespace bleed.vm
+
+// Particles (props of a scene from its pool) and puffs of smoke (glows of a scene), moved every frame; and the glints on
+// things to take.
+
+@derive(Copy)
+struct ParticleNames {
+    pool: u32 = 0
+    puffs: u32 = 0
+    visible: u32 = 0
+    life_count: u32 = 0
+    lying: u32 = 0
+    vx: u32 = 0
+    vy: u32 = 0
+    vz: u32 = 0
+    gravity: u32 = 0
+    spinning: u32 = 0
+    floor_height: u32 = 0
+    floor_y: u32 = 0
+    rest_time: u32 = 0
+    lifetime: u32 = 0
+    scaling: u32 = 0
+    size_at_start: u32 = 0
+    time: u32 = 0
+    momentum: u32 = 0
+    sizing: u32 = 0
+    initial_size: u32 = 0
+    increment: u32 = 0
+    brightness: u32 = 0
+    color: u32 = 0
+    initial_color: u32 = 0
+    highlight: u32 = 0
+    rx: u32 = 0
+    rz: u32 = 0
+}
+
+fn Vm.make_particle_names(mut vm: Vm) {
+    vm.particle_names = ParticleNames {
+        pool: vm.st.word("particlePool"), puffs: vm.st.word("puffs"), visible: vm.st.word("visible"),
+        life_count: vm.st.word("lifeCount"), lying: vm.st.word("isLying"), vx: vm.st.word("vx"), vy: vm.st.word("vy"),
+        vz: vm.st.word("vz"), gravity: vm.st.word("gravity"), spinning: vm.st.word("spinning"),
+        floor_height: vm.st.word("floorHeight"), floor_y: vm.st.word("floorY"), rest_time: vm.st.word("restTime"),
+        lifetime: vm.st.word("lifetime"), scaling: vm.st.word("scaling"), size_at_start: vm.st.word("sizeAtStart"),
+        time: vm.st.word("time"), momentum: vm.st.word("momentum"), sizing: vm.st.word("sizing"),
+        initial_size: vm.st.word("initialSize"), increment: vm.st.word("increment"), brightness: vm.st.word("brightness"),
+        color: vm.st.word("color"), initial_color: vm.st.word("initialColor"), highlight: vm.st.word("highlight"),
+        rx: vm.st.word("rx"), rz: vm.st.word("rz"),
+    }
+}
+
+/// Moves the particles (they fall, bounce, lie) and the puffs of smoke of a scene.
+fn Vm.move_particles(mut vm: Vm, scene: u64, electricity: f64, dt: f64) needs { Page } fails { Thrown } {
+    let n = vm.particle_names
+    let pool = vm.bf(scene, n.pool)?
+    if vm.truthy(pool) {
+        for i in 0..vm.list_length(pool)? {
+            let particle = vm.bat(pool, i)?
+            if vm.bt(particle, n.visible)? { vm.move_particle(scene, particle, dt)? }
+        }
+    }
+    let puffs = vm.bf(scene, n.puffs)?
+    if !vm.truthy(puffs) { return }
+    let outside = vm.bt(scene, vm.bind.is_outdoors)?
+    for i in 0..vm.list_length(puffs)? {
+        let puff = vm.bat(puffs, i)?
+        if vm.bt(puff, n.visible)? { vm.move_puff(puff, outside, electricity, dt)? }
+    }
+}
+
+fn Vm.move_particle(mut vm: Vm, scene: u64, particle: u64, dt: f64) needs { Page } fails { Thrown } {
+    let n = vm.particle_names
+    let b = vm.bind
+    let age = vm.bn(particle, n.life_count)? + dt
+    vm.bset(particle, n.life_count, age)?
+    let lying = vm.bf(particle, n.lying)?
+    if vm.truthy(lying) {
+        if age > vm.number_of(lying)? {
+            vm.bset(particle, n.visible, 0.0)?
+            vm.bset(particle, n.lying, 0.0)?
+        }
+        return
+    }
+    let p = bleed.weather.Particle {
+        at: vm.coords(particle)?, speed: [vm.bn(particle, n.vx)?, vm.bn(particle, n.vy)?, vm.bn(particle, n.vz)?],
+        turn: [vm.bn(particle, n.rx)?, vm.bn(particle, n.rz)?], spinning: vm.bn(particle, n.spinning)?,
+        gravity: vm.bn(particle, n.gravity)?, age
+    }
+    p.fly(dt)
+    // The floor is asked for now and then; in between the last answer stands.
+    let known = vm.bf(particle, n.floor_height)?
+    let height = known
+    if p.speed[1] < 0.0 && (is_nullish(known) || age % 0.1 < dt) {
+        let floor = vm.bmethod(scene, n.floor_y, [num(p.at[0]), num(p.at[2]), num(p.at[1] + 0.4)])?
+        if vm.truthy(floor) { height = vm.bf(floor, b.y)? }
+    }
+    vm.set(particle, n.floor_height, height)?
+    let resting = vm.bf(particle, n.rest_time)?
+    let rests = vm.truthy(resting)
+    if !is_nullish(height) && p.speed[1] < 0.0 && p.at[1] < vm.number_of(height)? + 0.02 {
+        match p.land(vm.number_of(height)?, rests) {
+            .Lies => {
+                vm.set(particle, n.lying, resting)?
+                p.age = 0.0
+                vm.bset(particle, n.life_count, 0.0)?
+                vm.set(particle, n.floor_height, UNDEF)?
+            }
+            .Vanishes => {
+                vm.bset(particle, n.visible, 0.0)?
+                vm.set(particle, n.floor_height, UNDEF)?
+            }
+            .Bounces => {}
+        }
+    }
+    vm.bset(particle, b.x, p.at[0])?
+    vm.bset(particle, b.y, p.at[1])?
+    vm.bset(particle, b.z, p.at[2])?
+    vm.bset(particle, n.vx, p.speed[0])?
+    vm.bset(particle, n.vy, p.speed[1])?
+    vm.bset(particle, n.vz, p.speed[2])?
+    vm.bset(particle, n.rx, p.turn[0])?
+    vm.bset(particle, n.rz, p.turn[1])?
+    if rests { return }
+    let lifetime = vm.bn(particle, n.lifetime)?
+    if p.age > lifetime {
+        vm.bset(particle, n.visible, 0.0)?
+        vm.set(particle, n.floor_height, UNDEF)?
+    } else {
+        vm.bset(particle, n.scaling, bleed.weather.shrunk(vm.bn(particle, n.size_at_start)?, p.age, lifetime))?
+    }
+}
+
+fn Vm.move_puff(mut vm: Vm, puff: u64, outside: bool, electricity: f64, dt: f64) needs { Page } fails { Thrown } {
+    let n = vm.particle_names
+    let b = vm.bind
+    let time = vm.bn(puff, n.time)? + dt
+    vm.bset(puff, n.time, time)?
+    let progress = time / vm.bn(puff, n.lifetime)?
+    if progress >= 1.0 {
+        vm.bset(puff, n.visible, 0.0)?
+        return
+    }
+    let momentum = vm.bf(puff, n.momentum)?
+    vm.bset(puff, b.x, vm.bn(puff, b.x)? + vm.batn(momentum, 0)? * dt)?
+    vm.bset(puff, b.y, vm.bn(puff, b.y)? + vm.batn(momentum, 1)? * dt)?
+    vm.bset(puff, b.z, vm.bn(puff, b.z)? + vm.batn(momentum, 2)? * dt)?
+    vm.bset(puff, n.sizing, vm.bn(puff, n.initial_size)? + vm.bn(puff, n.increment)? * progress)?
+    let brightness = bleed.weather.puff_brightness(vm.bn(puff, n.brightness)?, progress) * (if outside { 0.5 + 0.5 * electricity } else { 1.0 })
+    let from = vm.bf(puff, n.initial_color)?
+    let tint = vm.triple(from)?
+    let color = vm.blist([tint[0] * brightness, tint[1] * brightness, tint[2] * brightness])
+    vm.set(puff, n.color, color)?
+}
+
+// ---------- glints and the first star ----------
+
+/// Glints on things to take, the glow of a hallucinated cigarette and the first star. `about` says `things` (what is shown),
+/// `game`, `ember` (a hallucination or nothing) and `star` (which way the star stands, or nothing).
+fn Vm.draw_glints(mut vm: Vm, how: u64, surroundings: u64, about: u64) needs { Page } fails { Thrown } {
+    let look = vm.glow_look(how, surroundings)?
+    let n = vm.particle_names
+    let things = vm.field(about, "things")?
+    let game = vm.field(about, "game")?
+    let time = vm.bn(game, n.time)?
+    let locked = vm.truthy(vm.field(game, "lock")?)
+    for i in 0..vm.list_length(things)? {
+        let thing = vm.bat(things, i)?
+        let highlight = vm.bf(thing, n.highlight)?
+        if locked || !vm.truthy(highlight) { continue }
+        let at = vm.coords(thing)?
+        let pulse = 0.5 + 0.5 * std.f64.sin(time * 4.0 + at[0] * 3.0)
+        let size = vm.number_of(highlight)? * (0.5 + pulse * 0.5)
+        vm.draw_glow(look, [at[0], at[1] + 0.05, at[2]], size, [0.3 * pulse, 0.28 * pulse, 0.16 * pulse], false, false)?
+    }
+    let glimpse = vm.field(about, "ember")?
+    if vm.truthy(glimpse) && vm.same(vm.field(glimpse, "id")?, vm.word_value("ember")) {
+        let ember = 0.5 + 0.5 * std.f64.sin(vm.bn(glimpse, n.time)? * 2.8)
+        vm.draw_glow(look, vm.coords(glimpse)?, 0.1 + ember * 0.05, [0.7 * ember, 0.2 * ember, 0.04], true, false)?
+    }
+    let direction = vm.field(about, "star")?
+    if vm.truthy(direction) {
+        let eye = vm.draw.renderer.view.eye
+        let way = vm.triple(direction)?
+        let at: [f64; 3] = [eye.x + way[0] * 200.0, eye.y + way[1] * 200.0, eye.z + way[2] * 200.0]
+        let pulse = 0.8 + 0.2 * std.f64.sin(time * 5.0)
+        vm.draw_glow(look, at, 15.0 * pulse, [1.0, 0.98, 0.85], true, false)?
+        vm.draw_glow(look, at, 5.0, [1.0, 1.0, 1.0], true, false)?
+    }
+}

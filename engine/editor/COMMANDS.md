@@ -1,6 +1,6 @@
 # Requests to the editor (`Studio.command`)
 
-The page (or the window in `desk/`) sends JSON with the deed in `do`; the answer has `ok`, and `error` in Polish when it
+The page (or the window in `desk/`) sends JSON with the deed in `do`; the answer has `ok`, and `error` in English when it
 failed. `x` and `y` are parts of the view from its top left corner (0 to 1). Every change is one step to undo.
 
 ## Placing and order

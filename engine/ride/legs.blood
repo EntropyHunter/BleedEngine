@@ -1,0 +1,102 @@
+namespace bleed.ride
+
+// The legs of somebody sitting on a sled, in the frame of the sled: x to the side, y up, z forward. They push off the
+// ground in turn and dig their heels into the snow to brake.
+
+/// How a push with the leg goes (data/sled_run.json).
+@derive(Copy)
+pub struct Push {
+    /// How many seconds one push lasts.
+    time: f64 = 0.74
+    /// Between these moments of it (0 to 1) the sled gathers speed.
+    drives_from: f64 = 0.28
+    drives_to: f64 = 0.68
+    on_snow: f64 = 1.15
+    on_bare: f64 = 0.75
+    /// The foot of the pushing leg: the moment of the push, then sideways, height and forward. The first is the foot on the
+    /// runner, and so is the last.
+    foot: [[f64; 4]; 7] = [[0.0; 4]; 7]
+}
+
+/// How far the push-off is: 0 at the start, 1 when the leg is back on the runner.
+pub fn push_phase(push: Push, until_push_ends: f64) -> f64 {
+    if until_push_ends > 0.0 { 1.0 - until_push_ends / push.time } else { 1.0 }
+}
+
+/// Where the foot on this side (1 or -1) is in a push of this phase, braking this hard. `jitter` (0 to 1) shakes the heel
+/// that scrapes the snow.
+pub fn foot_shape(push: Push, side: f64, pushing: bool, phase: f64, braking: f64, jitter: f64) -> [f64; 3] {
+    let steps = push.foot
+    let spot = [steps[0][1], steps[0][2], steps[0][3]]
+    if pushing && phase < 1.0 {
+        let which: u64 = 0
+        while which < 5 && phase > steps[which + 1][0] { which += 1 }
+        let progress = (phase - steps[which][0]) / (steps[which + 1][0] - steps[which][0])
+        progress = progress * progress * (3.0 - 2.0 * progress)
+        for k in 0..3u64 { spot[k] = steps[which][k + 1] + (steps[which + 1][k + 1] - steps[which][k + 1]) * progress }
+    }
+    if braking > 0.01 {
+        spot = [mix(spot[0], 0.32, braking), mix(spot[1], 0.075 + jitter * 0.012 * braking, braking), mix(spot[2], 0.26, braking)]
+    }
+    [side * spot[0], spot[1], spot[2]]
+}
+
+fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// The joints of one leg.
+@derive(Copy)
+pub struct Leg { hip: [f64; 3], knee: [f64; 3], foot: [f64; 3] }
+
+const THIGH: f64 = 0.32
+const SHIN: f64 = 0.308
+
+/// The leg on this side bent so that the foot lands at `foot`; `sway` is how far the body leans into the push.
+pub fn leg(side: f64, foot: [f64; 3], sway: f64) -> Leg {
+    let hip = [side * 0.085, 0.31, -0.3 + sway * 0.5]
+    let to_foot = [foot[0] - hip[0], foot[1] - hip[1], foot[2] - hip[2]]
+    let far = length3(to_foot)
+    let reach = bleed.people.smaller(0.625, far)
+    let way = scaled(to_foot, 1.0 / (if far == 0.0 { 1.0 } else { far }))
+    let along = (THIGH * THIGH - SHIN * SHIN + reach * reach) / (2.0 * reach)
+    let out = bleed.people.larger(0.0, THIGH * THIGH - along * along).sqrt()
+    let upward = [side * 0.35, 1.0, 0.1]
+    let bend = across_of(upward, way)
+    let bent = length3(bend)
+    let knee_way = scaled(bend, 1.0 / (if bent == 0.0 { 1.0 } else { bent }))
+    let knee: [f64; 3] = [0.0; 3]
+    let end: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        knee[k] = hip[k] + way[k] * along + knee_way[k] * out
+        end[k] = hip[k] + way[k] * reach
+    }
+    Leg { hip, knee, foot: end }
+}
+
+/// Places a solid of a limb along the bone from `from` to `to`, its front facing `front`.
+pub fn bone(from: [f64; 3], to: [f64; 3], front: [f64; 3], thickness: f64) -> bleed.people.Mat {
+    let y = [from[0] - to[0], from[1] - to[1], from[2] - to[2]]
+    y = unit(y)
+    let z = unit(across_of(front, y))
+    let x = [y[1] * z[2] - y[2] * z[1], y[2] * z[0] - y[0] * z[2], y[0] * z[1] - y[1] * z[0]]
+    let t = thickness
+    bleed.people.Mat {
+        m: [x[0] * t, x[1] * t, x[2] * t, 0.0, y[0] * t, y[1] * t, y[2] * t, 0.0, z[0] * t, z[1] * t, z[2] * t, 0.0,
+            from[0], from[1], from[2], 1.0]
+    }
+}
+
+fn length3(v: [f64; 3]) -> f64 { bleed.geo.length3(v[0], v[1], v[2]) }
+
+fn scaled(v: [f64; 3], by: f64) -> [f64; 3] { [v[0] * by, v[1] * by, v[2] * by] }
+
+/// The vector of length 1 the same way, or the vector itself when it has no length.
+fn unit(v: [f64; 3]) -> [f64; 3] {
+    let long = length3(v)
+    if long == 0.0 { v } else { scaled(v, 1.0 / long) }
+}
+
+/// The part of `v` across the direction `way`.
+fn across_of(v: [f64; 3], way: [f64; 3]) -> [f64; 3] {
+    let toss = v[0] * way[0] + v[1] * way[1] + v[2] * way[2]
+    [v[0] - toss * way[0], v[1] - toss * way[1], v[2] - toss * way[2]]
+}

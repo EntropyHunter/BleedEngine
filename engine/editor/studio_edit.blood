@@ -16,14 +16,15 @@ fn Studio.end_drag(mut s: Studio) {
 
 /// Moves, turns or resizes everything that is chosen.
 pub fn Studio.apply(mut s: Studio, pull: Pull) {
-    let title = match pull { .By { .. } => "Przesunięcie", .Around { .. } => "Obrót", .Times { .. } => "Zmiana wielkości" }
+    let title = match pull { .By { .. } => "Move", .Around { .. } => "Rotate", .Times { .. } => "Scale" }
     let nothing_done = match pull {
         .By { way } => way.length() < 1.0e-6
         .Around { degrees } => degrees.abs() < 1.0e-6
         .Times { by } => by.minus(bleed.space.Vec3.new(1.0, 1.0, 1.0)).length() < 1.0e-6
     }
-    if nothing_done { return }
     let .Some(i) = s.number_of(s.scene) else { return }
+    // A change by nothing is remembered too: it can be adjusted, and there is no step to take back first.
+    if nothing_done { s.last = .Some(Last { pull, version: s.documents[i].version, done: false }); return }
     s.documents[i].start(title, false)
     for p in s.chosen_roots() {
         let .Some(node) = s.node(p) else { continue }
@@ -36,6 +37,7 @@ pub fn Studio.apply(mut s: Studio, pull: Pull) {
     }
     s.documents[i].finish()
     s.after_change(i)
+    s.last = .Some(Last { pull, version: s.documents[i].version, done: true })
 }
 
 /// A group turns and grows around its own `at`, which need not be where it is seen: the `at` of the changed group is
@@ -111,7 +113,7 @@ fn compare_paths(a: str, b: str) -> Ordering {
 
 pub fn Studio.take(mut s: Studio, file: str, paths: Vec<str>) -> bool {
     let .Some(i) = s.number_of(file) else { return false }
-    s.documents[i].start("Usunięcie", false)
+    s.documents[i].start("Delete", false)
     let some = false
     for p in from_the_end(paths) { if s.documents[i].take(p) is .Some(_) { some = true } }
     s.documents[i].finish()
@@ -129,7 +131,7 @@ pub fn Studio.take_chosen(mut s: Studio) -> bool {
 /// A copy of each chosen thing next to it in the file; the copies become chosen.
 pub fn Studio.duplicate(mut s: Studio) {
     let .Some(i) = s.number_of(s.scene) else { return }
-    s.documents[i].start("Powielenie", false)
+    s.documents[i].start("Duplicate", false)
     let copies: Vec<str> = []
     for p in from_the_end(s.chosen_roots()) {
         let .Some(node) = s.node(p) else { continue }
@@ -163,11 +165,11 @@ pub fn Studio.group(mut s: Studio) -> bool {
     let box = bleed.space.Bounds.nothing()
     for p in roots { if s.node(p) is .Some(n) && place_of(n) is .Some(at) { box.add(at) } }
     let middle = bleed.space.Vec3.new(box.middle().x, box.low.y, box.middle().z)
-    s.documents[i].start("Grupa", false)
+    s.documents[i].start("Group", false)
     let inside: Vec<bleed.data.Value> = []
     for p in roots { if s.documents[i].take(p) is .Some(n) { inside.push(shifted(n, middle.times(-1.0))) } }
     inside.reverse()
-    let new = bleed.data.record().with("name", bleed.data.text("grupa")).with("at", tidy_point(middle)).with("parts", bleed.data.list(move inside))
+    let new = bleed.data.record().with("name", bleed.data.text("group")).with("at", tidy_point(middle)).with("parts", bleed.data.list(move inside))
     let path = roots[roots.len() - 1].clone()
     let _ = s.documents[i].insert(path, move new)
     s.documents[i].finish()
@@ -188,7 +190,7 @@ pub fn Studio.ungroup(mut s: Studio) -> bool {
     let scale = group.number_or("scale", 1.0)
     let parent = bleed.data.parent_path(path)
     let first = bleed.data.index_of(bleed.data.last_step(path)).unwrap_or(0)
-    s.documents[i].start("Rozbicie grupy", false)
+    s.documents[i].start("Ungroup", false)
     let _ = s.documents[i].take(path)
     let chosen: Vec<str> = []
     for k in 0..parts.items.len() {
@@ -214,7 +216,7 @@ fn freed(node: bleed.data.Value, at: bleed.space.Vec3, turn: f64, scale: f64) ->
 /// Puts the chosen things on the floor or on whatever is right below them.
 pub fn Studio.drop_down(mut s: Studio) {
     let .Some(i) = s.number_of(s.scene) else { return }
-    s.documents[i].start("Postawienie", false)
+    s.documents[i].start("Drop to floor", false)
     for p in s.chosen_roots() {
         let .Some(node) = s.node(p) else { continue }
         let low = bleed.space.Bounds.nothing()
@@ -245,11 +247,10 @@ pub fn Studio.make_model(mut s: Studio, name: str) -> bool {
     let place = bleed.data.record().with("name", bleed.data.text(title_of(node))).with("model", bleed.data.text(name.clone())).with("at", tidy_point(at))
     let inside: bleed.data.Value = if node.find("parts") is .Some(parts) && node.has("at") { parts } else { bleed.data.list([shifted(node, at.times(-1.0))]) }
     for f in ["turn", "scale"] { if node.has("at") && node.find(f) is .Some(x) { place = (move place).with(f, x) } }
-    s.names.push(file.clone())
-    s.documents.push(Document.new(bleed.data.record().with("parts", inside)))
+    s.add_document(file.clone(), Document.new(bleed.data.record().with("parts", inside)))
     let last = s.documents.len() - 1
     s.documents[last].saved = -1
-    s.documents[i].start("Nowy model", false)
+    s.documents[i].start("New model", false)
     let _ = s.documents[i].put(path, place)
     s.documents[i].finish()
     s.tell_changed(file)
@@ -270,7 +271,7 @@ pub fn Studio.add(mut s: Studio, list: str, name: str, move node: bleed.data.Val
     // The place of a new thing is its middle; `old.y` is how high that is above its foot.
     let high = at.y + old.y
     let new = if step > 0.0 { bleed.space.Vec3.new((at.x / step).round() * step, high, (at.z / step).round() * step) } else { bleed.space.Vec3.new(at.x, high, at.z) }
-    s.documents[i].start("Nowa rzecz", false)
+    s.documents[i].start("New object", false)
     if !s.documents[i].value.has(list) { let _ = s.documents[i].put(list, if name.len() > 0 { bleed.data.record() } else { bleed.data.list([]) }) }
     let all = s.documents[i].value.find(list).unwrap_or(bleed.data.nothing())
     let path = bleed.data.join(list, if name.len() > 0 { free_name(all, name) } else { "${all.size()}" })
@@ -288,7 +289,7 @@ pub fn Studio.move_in_tree(mut s: Studio, from: str, to: str) -> bool {
     let .Some(node) = s.node(from) else { return false }
     let place = s.world_place(from)
     let home = s.placement_of_list(bleed.data.parent_path(to))
-    s.documents[i].start("Przeniesienie w drzewie", false)
+    s.documents[i].start("Move in outliner", false)
     if place is .Some(at) && bleed.data.parent_path(from) != bleed.data.parent_path(to) {
         let inside = way_inside(home, at.minus(bleed.space.Vec3.new(home.x, home.y, home.z)))
         node = shifted(node, inside.minus(place_of(node).unwrap_or(inside)))

@@ -10,10 +10,13 @@ pub struct Shown {
     pub overlays: bool = true,
     /// The arrows, rings and boxes a chosen thing is held by.
     pub gizmos: bool = true,
-    /// Things are seen through.
+    /// Things are seen through, and how much of them stays: 0 nothing, 1 all.
     pub see_through: bool = false,
-    /// How things are shaded: 0 the light of the game, 1 even light, 2 bare textures, 3 wires.
+    pub x_ray: f64 = 0.35,
+    /// How things are shaded: 0 the light of the game, 1 plain shapes, 2 textures in the same light, 3 wires.
     pub shade: u32 = 0,
+    /// The light and the colours of plain shapes; with textures (shade 2) only the light and the rest of it.
+    pub solid: bleed.draw.SolidLook = bleed.draw.SolidLook {},
     /// What a click in the view may choose.
     pub pick_things: bool = true,
     pub pick_lamps: bool = true,
@@ -50,6 +53,9 @@ pub struct Studio {
     lines: bleed.draw.Lines,
     /// The mark under the mouse, drawn in full.
     hover_mark: str,
+    /// Things hidden from the view and things a click passes by, by the names on the way to them.
+    hidden: Vec<str>,
+    locked: Vec<str>,
     pub viewer: Viewer,
     /// The view left to look with the player's eyes, to go back to.
     left_view: Option<Viewer>,
@@ -60,6 +66,8 @@ pub struct Studio {
     around: bleed.draw.Surroundings,
 
     names: Vec<str>,
+    /// The number of every open file by its name: a yard of files is too long to read through for each question.
+    places: Map<str, u64>,
     documents: Vec<Document>,
     /// The file with the scene in the view, "" when there is none.
     pub scene: str,
@@ -89,6 +97,9 @@ pub struct Studio {
 
     pub chosen: Vec<str>,
     drag: Option<Drag>,
+    /// A move, turn or resizing by keys that is going on, and the last one that was accepted.
+    pub modal: Option<Modal>,
+    pub last: Option<Last>,
     hold: Hold,
     mouse: [f64; 2],
     moved: f64,
@@ -124,9 +135,9 @@ fn no_mesh() -> bleed.draw.Drawable { bleed.draw.Drawable { bounds: bleed.space.
 
 pub fn Studio.new() -> Studio needs { bleed.gl.Gl } {
     Studio {
-        renderer: bleed.draw.Renderer.new(), lines: bleed.draw.Lines.new(), viewer: Viewer.new(), left_view: .None, wires: bleed.draw.Lines.new(), handles: Handles.new(), shown: Shown {}, hover_mark: "",
-        around: bleed.draw.Surroundings {}, names: [], documents: [], scene: "", textures: Map.new(), density: [], built: nothing_built(), marks: [],
-        solid: no_mesh(), glass: no_mesh(), whole: no_mesh(), whole_glass: no_mesh(), through: false, lit: no_light(), relight: .None, light_in: -1.0, stale: [], stale_all: true, light_words: "", slice: 1500, scene_version: 0, chosen: [], drag: .None,
+        renderer: bleed.draw.Renderer.new(), lines: bleed.draw.Lines.new(), viewer: Viewer.new(), left_view: .None, wires: bleed.draw.Lines.new(), handles: Handles.new(), shown: Shown {}, hover_mark: "", hidden: [], locked: [],
+        around: bleed.draw.Surroundings {}, names: [], places: Map.new(), documents: [], scene: "", textures: Map.new(), density: [], built: nothing_built(), marks: [],
+        solid: no_mesh(), glass: no_mesh(), whole: no_mesh(), whole_glass: no_mesh(), through: false, lit: no_light(), relight: .None, light_in: -1.0, stale: [], stale_all: true, light_words: "", slice: 1500, scene_version: 0, chosen: [], drag: .None, modal: .None, last: .None,
         hold: Hold.Nothing, mouse: [0.0, 0.0], moved: 0.0, flight: [0.0; 3], news: bleed.data.record(), measure: [], wall: .None, moment: Moment {}, follow_moment: false, cover: Cover.None, cover_mesh: no_mesh(), cover_of: "", dark_light: .None, pulled: 0.0, path: CameraPath.new(), time: 0.0, posing: Posing.none(), mannequin: Mannequin { bone: no_mesh(), ball: no_mesh() }
     }
 }
@@ -137,8 +148,14 @@ pub fn Studio.new() -> Studio needs { bleed.gl.Gl } {
 const LARGE_FILE: u64 = 1_000_000
 
 fn Studio.number_of(s: Studio, file: str) -> Option<u64> {
-    for i in 0..s.names.len() { if s.names[i] == file { return .Some(i) } }
-    .None
+    (try s.places.get(file)).ok()
+}
+
+/// A file that was not open yet goes to the end.
+fn Studio.add_document(mut s: Studio, move file: str, move document: Document) {
+    s.places.insert(file.clone(), s.names.len())
+    s.names.push(move file)
+    s.documents.push(move document)
 }
 
 /// Opens a file or replaces the text of an open one. Returns what is wrong with it, "" when nothing.
@@ -148,10 +165,7 @@ pub fn Studio.open(mut s: Studio, file: str, source: [u8]) -> str {
         .Ok(value) => {
             let document = Document.new(move value)
             document.large = source.len() > LARGE_FILE
-            if s.number_of(file) is .Some(i) { s.documents[i] = move document } else {
-                s.names.push(file.clone())
-                s.documents.push(move document)
-            }
+            if s.number_of(file) is .Some(i) { s.documents[i] = move document } else { s.add_document(file.clone(), move document) }
             s.scene_version = 0
             ""
         }
@@ -163,13 +177,16 @@ fn place_in_text(source: [u8], at: u64) -> str {
     let from: u64 = 0
     let end = if at < source.len() { at } else { source.len() }
     for i in 0..end { if source[i] == '\n' { line += 1; from = i + 1 } }
-    "wiersz $line, znak ${end - from + 1}"
+    "line $line, column ${end - from + 1}"
 }
 
 pub fn Studio.close(mut s: Studio, file: str) {
     let .Some(i) = s.number_of(file) else { return }
     let _ = (try s.names.remove(i)).ok()
     let _ = (try s.documents.remove(i)).ok()
+    // The files after it moved up.
+    s.places = Map.new()
+    for k in 0..s.names.len() { s.places.insert(s.names[k].clone(), k) }
     if s.scene == file { s.scene = ""; s.chosen = []; s.scene_version = 0 }
 }
 

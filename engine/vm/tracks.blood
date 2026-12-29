@@ -1,0 +1,595 @@
+namespace bleed.vm
+
+// Tracks in the snow: everyone who walks leaves prints, sleds and cars furrows. The maths are in `bleed.weather`; here the
+// walkers of a scene are read and the parcels are drawn.
+//
+// The settings (`data/tracks.json`) say what each kind of print looks like (`prints`), how many parcels each flock keeps and
+// how it fades (`flocks`, painted in that order) and how often walkers step (`walkers`). `scene.tracks` is
+// `{ number, walkers }`: the place of the scene's prints in the engine, and where each walker stepped last.
+
+struct KindEntry { name: u32, texture: u32, kind: bleed.weather.PrintKind }
+
+/// How often a walker leaves a print (metres), and from which distance it is no walking but a jump to another place.
+@derive(Copy)
+struct Gait { every: f64 = 0.0, jump: f64 = 0.0 }
+
+struct TrackRules {
+    kinds: Vec<KindEntry>
+    flocks: Vec<(u32, bleed.weather.FlockRules)>
+    per_parcel: u64 = 48
+    /// Tomek's prints and the heavier step of running.
+    tomek: Gait
+    running: f64 = 0.58
+    person: Gait
+    animal: Gait
+    sled: Gait
+    car: Gait
+    /// Half the distance between the wheels of a car.
+    axle: f64 = 0.58
+    /// People smaller than this leave a child's prints.
+    child: f64 = 0.82
+    /// How far from Tomek walkers are watched, and how far prints are drawn.
+    watched: f64 = 46.0
+    drawn: f64 = 34.0
+}
+
+fn TrackRules.new() -> TrackRules { TrackRules { kinds: [], flocks: [], tomek: Gait {}, person: Gait {}, animal: Gait {}, sled: Gait {}, car: Gait {} } }
+
+/// The tracks of one scene and the object that stands for them in scripts.
+struct SceneStore { owner: u32, tracks: bleed.weather.SceneTracks }
+
+struct TrackState {
+    rules: TrackRules
+    stores: Vec<SceneStore>
+    free: Vec<u64>
+    names: TrackNames
+}
+
+fn TrackState.new() -> TrackState { TrackState { rules: TrackRules.new(), stores: [], free: [], names: TrackNames {} } }
+
+@derive(Copy)
+struct TrackNames {
+    tracks: u32 = 0
+    number: u32 = 0
+    walkers: u32 = 0
+    floor_y: u32 = 0
+    surface: u32 = 0
+    scaling: u32 = 0
+    length: u32 = 0
+    always: u32 = 0
+    px: u32 = 0
+    pz: u32 = 0
+    angle: u32 = 0
+    which_side: u32 = 0
+    spectre: u32 = 0
+    visible: u32 = 0
+    drives: u32 = 0
+    pose: u32 = 0
+    furrowing: u32 = 0
+    runners: u32 = 0
+    wheels: u32 = 0
+    rx: u32 = 0
+    player: u32 = 0
+    descent: u32 = 0
+    camera: u32 = 0
+    time: u32 = 0
+    running: u32 = 0
+    on_step: u32 = 0
+    people: u32 = 0
+    human: u32 = 0
+}
+
+fn Vm.make_tracks(mut vm: Vm) {
+    vm.track_state.names = TrackNames {
+        tracks: vm.st.word("tracks"), number: vm.st.word("number"), walkers: vm.st.word("walkers"), floor_y: vm.st.word("floorY"),
+        surface: vm.st.word("surface"), scaling: vm.st.word("scaling"), length: vm.st.word("length"), always: vm.st.word("always"),
+        px: vm.st.word("px"), pz: vm.st.word("pz"), angle: vm.st.word("angle"), which_side: vm.st.word("whichSide"),
+        spectre: vm.st.word("spectreWithShadow"), visible: vm.st.word("visible"), drives: vm.st.word("drives"),
+        pose: vm.st.word("pose"), furrowing: vm.st.word("furrowingThings"), runners: vm.st.word("runners"),
+        wheels: vm.st.word("wheels"), rx: vm.st.word("rx"), player: vm.st.word("player"), descent: vm.st.word("descent"),
+        camera: vm.st.word("camera"), time: vm.st.word("time"), running: vm.st.word("running"), on_step: vm.st.word("onStep"),
+        people: vm.st.word("people"), human: vm.st.word("human"),
+    }
+}
+
+// ---------- settings ----------
+
+/// Reads `data/tracks.json`. `textures` is `TEXTURE_INDEX`, `game` the object whose `time` the prints are dated with.
+fn Vm.read_track_rules(mut vm: Vm, settings: u64, textures: u64, game: u64) needs { Page } fails { Thrown } {
+    let rules = TrackRules.new()
+    let prints = vm.field(settings, "prints")?
+    for name in vm.bkeys(prints) {
+        let entry = vm.bf(prints, name)?
+        let atlas = vm.field(entry, "atlas")?
+        let kind = bleed.weather.PrintKind {
+            atlas: [vm.batn(atlas, 0)?, vm.batn(atlas, 1)?, vm.batn(atlas, 2)?, vm.batn(atlas, 3)?],
+            half_width: vm.setting(entry, "halfWidth", 0.0)?, half_length: vm.setting(entry, "halfLength", 0.0)?,
+            per_place: vm.setting(entry, "perPlace", 3.0)?.to_u64(), any_ground: vm.switch_of(entry, "anyGround", false)?,
+            packed_row: vm.switch_of(entry, "packedRow", true)?, widens: vm.switch_of(entry, "widens", true)?,
+            aside: vm.setting(entry, "aside", 0.095)?, lies_on_middle: vm.switch_of(entry, "liesOnMiddle", false)?,
+            lift: vm.setting(entry, "lift", 0.042)?, around: vm.setting(entry, "around", 0.5)?,
+            low: vm.setting(entry, "low", 0.0)?, high: vm.setting(entry, "high", 9.0)?,
+        }
+        let texture = vm.field(entry, "texture")?
+        rules.kinds.push(KindEntry { name, texture: vm.batom(texture), kind })
+    }
+    let flocks = vm.field(settings, "flocks")?
+    for i in 0..vm.list_length(flocks)? {
+        let entry = vm.bat(flocks, i)?
+        let name = vm.field(entry, "name")?
+        rules.flocks.push((vm.batom(name), bleed.weather.FlockRules {
+            most: vm.setting(entry, "parcels", 0.0)?.to_u64(), fade_after: vm.setting(entry, "fadeAfter", 300.0)?,
+            fade_over: vm.setting(entry, "fadeOver", 420.0)?, snowed_over: vm.switch_of(entry, "snowedOver", false)?,
+            editable: vm.switch_of(entry, "editable", false)?,
+        }))
+    }
+    let walkers = vm.field(settings, "walkers")?
+    let tomek = vm.field(walkers, "tomek")?
+    rules.tomek = vm.gait(tomek)?
+    rules.running = vm.setting(tomek, "running", 0.58)?
+    let person = vm.field(walkers, "person")?
+    rules.person = vm.gait(person)?
+    let animal = vm.field(walkers, "animal")?
+    rules.animal = vm.gait(animal)?
+    let sled = vm.field(walkers, "sled")?
+    rules.sled = vm.gait(sled)?
+    let car = vm.field(walkers, "car")?
+    rules.car = vm.gait(car)?
+    rules.axle = vm.setting(car, "axle", 0.58)?
+    rules.per_parcel = vm.setting(settings, "parcel", 48.0)?.to_u64()
+    rules.child = vm.setting(settings, "childStature", 0.82)?
+    rules.watched = vm.setting(settings, "watched", 46.0)?
+    rules.drawn = vm.setting(settings, "drawn", 34.0)?
+    vm.track_state.rules = move rules
+    vm.keep("track textures", textures)
+    vm.keep("track game", game)
+}
+
+fn Vm.gait(mut vm: Vm, entry: u64) -> Gait needs { Page } fails { Thrown } {
+    Gait { every: vm.setting(entry, "every", 0.5)?, jump: vm.setting(entry, "jump", 2.0)? }
+}
+
+/// A number of a settings object, or `otherwise` when it isn't given.
+fn Vm.setting(mut vm: Vm, entry: u64, name: str, otherwise: f64) -> f64 needs { Page } fails { Thrown } {
+    let v = vm.field(entry, name)?
+    if v == UNDEF { otherwise } else { vm.number_of(v)? }
+}
+
+fn Vm.switch_of(mut vm: Vm, entry: u64, name: str, otherwise: bool) -> bool needs { Page } fails { Thrown } {
+    let v = vm.field(entry, name)?
+    if v == UNDEF { otherwise } else { vm.truthy(v) }
+}
+
+fn Vm.kind_entry(mut vm: Vm, name: u32) -> (bleed.weather.PrintKind, u32) needs { Page } fails { Thrown } {
+    for i in 0..vm.track_state.rules.kinds.len() {
+        if vm.track_state.rules.kinds[i].name == name { return (vm.track_state.rules.kinds[i].kind, vm.track_state.rules.kinds[i].texture) }
+    }
+    fail vm.error("No such track in data/tracks.json")
+}
+
+fn Vm.flock_rules(mut vm: Vm, name: u32) -> bleed.weather.FlockRules needs { Page } fails { Thrown } {
+    for i in 0..vm.track_state.rules.flocks.len() {
+        if vm.track_state.rules.flocks[i].0 == name { return vm.track_state.rules.flocks[i].1 }
+    }
+    fail vm.error("No such group of tracks in data/tracks.json")
+}
+
+// ---------- the store of a scene ----------
+
+/// The place of the scene's tracks in `stores`, and the object that stands for them. They are made when there are none.
+fn Vm.scene_store(mut vm: Vm, scene: u64) -> (u64, u64) needs { Page } fails { Thrown } {
+    let n = vm.track_state.names
+    let holder = vm.bf(scene, n.tracks)?
+    if vm.truthy(holder) {
+        let number = vm.bn(holder, n.number)?.to_u64()
+        if number < vm.track_state.stores.len() && vm.track_state.stores[number].owner == id_of(holder) { return (number, holder) }
+    }
+    holder = obj_value(vm.plain())
+    let store = SceneStore { owner: id_of(holder), tracks: bleed.weather.SceneTracks.new() }
+    let number: u64 = vm.track_state.stores.len()
+    if vm.track_state.free.try_pop() is .Some(free) {
+        number = free
+        vm.track_state.stores[free] = move store
+    } else {
+        vm.track_state.stores.push(move store)
+    }
+    vm.bset(holder, n.number, number.to_f64())?
+    let walkers = obj_value(vm.new_map(Kind.WeakMap))
+    vm.set(holder, n.walkers, walkers)?
+    vm.set(scene, n.tracks, holder)?
+    (number, holder)
+}
+
+/// The store of the scene when it has one.
+fn Vm.existing_store(mut vm: Vm, scene: u64) -> Option<u64> needs { Page } fails { Thrown } {
+    let n = vm.track_state.names
+    let holder = vm.bf(scene, n.tracks)?
+    if !vm.truthy(holder) { return .None }
+    let number = vm.bn(holder, n.number)?.to_u64()
+    if number < vm.track_state.stores.len() && vm.track_state.stores[number].owner == id_of(holder) { .Some(number) } else { .None }
+}
+
+/// New game: fresh snow.
+fn Vm.forget_tracks(mut vm: Vm, scene: u64) needs { Page } fails { Thrown } {
+    if vm.existing_store(scene)? is .Some(number) {
+        vm.empty_store(number)
+        vm.set(scene, vm.track_state.names.tracks, NULL)?
+    }
+}
+
+fn Vm.empty_store(mut vm: Vm, number: u64) needs { Page } {
+    for f in 0..vm.track_state.stores[number].tracks.flocks.len() { vm.track_state.stores[number].tracks.clear(f) }
+    vm.drop_track_meshes(number)
+    vm.track_state.stores[number] = SceneStore { owner: 0, tracks: bleed.weather.SceneTracks.new() }
+    vm.track_state.free.push(number)
+}
+
+fn Vm.drop_track_meshes(mut vm: Vm, number: u64) needs { Page } {
+    while vm.track_state.stores[number].tracks.dropped.try_pop() is .Some(mesh) { bleed.gl.Gl.drop_mesh(mesh) }
+}
+
+/// Called while cleaning up: tracks of a scene that is gone go with it.
+fn Vm.forget_dead_tracks(mut vm: Vm) needs { Page } {
+    for i in 0..vm.track_state.stores.len() {
+        let owner = vm.track_state.stores[i].owner.to_u64()
+        if owner != 0 && vm.objs[owner].mark == 0 { vm.empty_store(i) }
+    }
+}
+
+// ---------- laying ----------
+
+/// What a print is asked with, besides its place and direction.
+@derive(Copy)
+struct Laying {
+    /// Height the walker stands at.
+    y: f64 = 0.0
+    scaling: f64 = 0.0
+    /// Half the length of a piece of a furrow; 0 is the length of the kind.
+    length: f64 = 0.0
+    always: bool = false
+}
+
+fn Vm.floor_of(mut vm: Vm, scene: u64, x: f64, z: f64, y: f64) -> u64 needs { Page } fails { Thrown } {
+    vm.bmethod(scene, vm.track_state.names.floor_y, [num(x), num(z), num(y)])?
+}
+
+/// Lays one print of `kind` with its middle at (x, z) and gives back its number, or 0 when it wasn't made.
+fn Vm.lay_print(mut vm: Vm, scene: u64, flock: u32, kind_name: u32, x: f64, z: f64, angle: f64, how: Laying) -> u64 needs { Page } fails { Thrown } {
+    let n = vm.track_state.names
+    let (kind, texture_name) = vm.kind_entry(kind_name)?
+    let floor = vm.floor_of(scene, x, z, how.y + 0.25)?
+    if !vm.truthy(floor) { return 0 }
+    let surface = vm.bf(floor, n.surface)?
+    let packed = vm.same(surface, vm.word_value("packed"))
+    if !kind.any_ground && !packed && !vm.same(surface, vm.word_value("snow")) { return 0 }
+    let (number, _) = vm.scene_store(scene)?
+    let rules = vm.flock_rules(flock)?
+    let place: u64 = if kind.per_place == 0 { 0 } else { bleed.weather.place_of(kind_name, x, z) }
+    if place != 0 && !how.always && !vm.track_state.stores[number].tracks.has_room(place, kind.per_place) { return 0 }
+    let deep_value = vm.bf(scene, vm.looped.deep_snow)?
+    let deep = vm.truthy(deep_value)
+    let half_length = if how.length != 0.0 { how.length } else { kind.half_length }
+    let widening: f64 = if kind.widens && deep { bleed.weather.widening(vm.snow_depth(scene, x, z)?) } else { 1.0 }
+    let half_width = kind.half_width * (if how.scaling != 0.0 { how.scaling } else { 1.0 }) * widening
+    let floor_y = vm.bn(floor, vm.bind.y)?
+    let dx = std.f64.sin(angle)
+    let dz = -std.f64.cos(angle)
+    let ends: [f64; 2] = [0.0; 2]
+    for e in 0..2u64 {
+        let along = if e == 0 { half_length } else { -half_length }
+        let at_x = x + dx * along
+        let at_z = z + dz * along
+        let height: f64 = 0.0
+        if kind.lies_on_middle {
+            height = floor_y + vm.snow_depth(scene, at_x, at_z)?
+        } else {
+            let ground = vm.floor_of(scene, at_x, at_z, floor_y + 0.3)?
+            height = floor_y
+            if vm.truthy(ground) {
+                let there = vm.bn(ground, vm.bind.y)?
+                if (there - floor_y).abs() < half_length * 1.6 { height = there }
+            }
+            height += if deep { vm.snow_depth(scene, at_x, at_z)? } else { 0.0 }
+        }
+        ends[e] = height + kind.lift
+    }
+    let textures = vm.kept("track textures")?
+    let texture_number = vm.bf(textures, texture_name)?
+    let texture = vm.number_of(texture_number)?
+    let lit: [f64; 3] = [x, floor_y + 0.3, z]
+    let print = bleed.weather.Print {
+        x, z, angle, half_width, half_length, floor: floor_y, front: ends[0], rear: ends[1],
+        row: if packed && kind.packed_row { 0.5 } else { 0.0 }, texture,
+        steady: vm.light_at_point(scene, lit, [1.0; 3], [0.0; 3])?,
+        lamps: vm.light_at_point(scene, lit, [0.0; 3], [1.0; 3])?,
+    }
+    let game = vm.kept("track game")?
+    let time = vm.bn(game, n.time)?
+    let per_parcel = vm.track_state.rules.per_parcel
+    let index = vm.track_state.stores[number].tracks.flock(flock, rules)
+    let made = vm.track_state.stores[number].tracks.add(index, print, kind, place, per_parcel, time)
+    vm.drop_track_meshes(number)
+    made
+}
+
+/// A step of a person: left and right in turn, the foot slightly outward. `feet` remembers the side.
+fn Vm.lay_foot(mut vm: Vm, scene: u64, flock: u32, feet: u64, x: f64, z: f64, angle: f64, y: f64, kind_name: u32, scaling: f64, turned: f64) -> u64 needs { Page } fails { Thrown } {
+    let n = vm.track_state.names
+    let (kind, _) = vm.kind_entry(kind_name)?
+    let side = -vm.bor(feet, n.which_side, 1.0)?
+    vm.bset(feet, n.which_side, side)?
+    let at = bleed.weather.footfall(x, z, angle, side, kind.aside * (if scaling != 0.0 { scaling } else { 1.0 }), turned)
+    vm.lay_print(scene, flock, kind_name, at.x, at.z, at.angle, Laying { y, scaling })?
+}
+
+// ---------- who walked ----------
+
+/// What one frame of walking needs to know.
+struct Walk {
+    scene: u64
+    walkers: u32
+    around: u64
+    /// Where Tomek is.
+    near: [f64; 2]
+}
+
+/// The record of a walker who has come far enough for the next print and didn't jump there.
+fn Vm.strode(mut vm: Vm, walk: Walk, who: u64, x: f64, z: f64, gait: Gait) -> Option<(u64, f64)> needs { Page } fails { Thrown } {
+    let n = vm.track_state.names
+    let found = vm.map_find(walk.walkers, who)
+    if found == 0 {
+        let record = obj_value(vm.plain())
+        vm.bset(record, vm.bind.x, x)?
+        vm.bset(record, vm.bind.z, z)?
+        vm.map_put(walk.walkers, who, record)
+        return .None
+    }
+    let record = vm.maps[vm.objs[walk.walkers.to_u64()].x.to_u64()].vals[found - 1]
+    let from: [f64; 2] = [vm.bn(record, vm.bind.x)?, vm.bn(record, vm.bind.z)?]
+    if bleed.weather.stride(from, [x, z], gait.every, gait.jump) is .Some(s) {
+        vm.bset(record, n.angle, s.angle)?
+        vm.bset(record, n.px, from[0])?
+        vm.bset(record, n.pz, from[1])?
+        vm.bset(record, vm.bind.x, x)?
+        vm.bset(record, vm.bind.z, z)?
+        if s.walked { return .Some((record, s.angle)) }
+    }
+    .None
+}
+
+fn Vm.is_watched(mut vm: Vm, walk: Walk, who: u64) -> bool needs { Page } fails { Thrown } {
+    let range = vm.track_state.rules.watched
+    (vm.bn(who, vm.bind.x)? - walk.near[0]).abs() < range && (vm.bn(who, vm.bind.z)? - walk.near[1]).abs() < range
+}
+
+/// A boot step of Tomek or of another person. A script that listens (`onStep`) may take it over (returns true) or turn it
+/// (returns the new direction).
+fn Vm.boot_step(mut vm: Vm, walk: Walk, flock: str, feet: u64, x: f64, z: f64, move angle: f64, y: f64, kind: str, scaling: u64) needs { Page } fails { Thrown } {
+    let flock_name = vm.st.word(flock)
+    let kind_name = vm.st.word(kind)
+    let listener = vm.bf(walk.around, vm.track_state.names.on_step)?
+    if vm.truthy(listener) {
+        let answer = vm.call(listener, UNDEF, [walk.scene, vm.word_value(flock), feet, num(x), num(z), num(angle), num(y), vm.word_value(kind), scaling])?
+        if answer == TRUE { return }
+        if is_num(answer) { angle = as_num(answer) }
+    }
+    let size: f64 = if scaling == UNDEF { 0.0 } else { vm.number_of(scaling)? }
+    let _ = vm.lay_foot(walk.scene, flock_name, feet, x, z, angle, y, kind_name, size, 0.12)?
+}
+
+/// One frame of walking: Tomek, people and animals near him, sleds and cars. `around` says `game` things the step needs:
+/// `player`, `running`, `onStep`, `people` (their looks by name) and `human` (the class of people).
+fn Vm.walk_tracks(mut vm: Vm, scene: u64, around: u64) needs { Page } fails { Thrown } {
+    let n = vm.track_state.names
+    let (_, holder) = vm.scene_store(scene)?
+    let game = vm.kept("track game")?
+    let player = vm.bf(around, n.player)?
+    let walkers = vm.bf(holder, n.walkers)?
+    let walk = Walk { scene, walkers: id_of(walkers), around, near: [vm.bn(player, vm.bind.x)?, vm.bn(player, vm.bind.z)?] }
+    if !vm.bt(game, n.descent)? && !vm.bt(game, n.camera)? {
+        let gait = vm.track_state.rules.tomek
+        if vm.bt(around, n.running)? { gait.every = vm.track_state.rules.running }
+        if vm.strode(walk, player, walk.near[0], walk.near[1], gait)? is .Some(step) {
+            let y = vm.bn(player, vm.bind.y)?
+            vm.boot_step(walk, "me", step.0, vm.bn(player, vm.bind.x)?, vm.bn(player, vm.bind.z)?, step.1, y, "small", UNDEF)?
+        }
+    }
+    vm.walk_characters(walk)?
+    vm.walk_furrows(walk)?
+}
+
+fn Vm.walk_characters(mut vm: Vm, walk: Walk) needs { Page } fails { Thrown } {
+    let n = vm.track_state.names
+    let characters = vm.bf(walk.scene, vm.st.word("characters"))?
+    let people = vm.bf(walk.around, n.people)?
+    let human = vm.bf(walk.around, n.human)?
+    let sits = vm.word_value("sits")
+    let flies = vm.word_value("isFlying")
+    for i in 0..vm.list_length(characters)? {
+        let person = vm.bat(characters, i)?
+        let visible = vm.bf(person, n.visible)?
+        if vm.bt(person, n.spectre)? || !vm.allows(person)? || (is_num(visible) && as_num(visible) == 0.0) || !vm.is_watched(walk, person)? {
+            let _ = vm.map_delete(walk.walkers, person)
+            continue
+        }
+        let is_human = vm.is_kind(person, human)?
+        let pose = vm.bf(person, n.pose)?
+        if is_human { if vm.same(pose, sits) || vm.bt(person, n.drives)? { continue } }
+        else if vm.same(pose, flies) { continue }
+        let x = vm.bn(person, vm.bind.x)?
+        let z = vm.bn(person, vm.bind.z)?
+        if is_human {
+            let who = vm.bf(person, vm.bind.id)?
+            let looks = vm.get_index(people, who)?
+            let stature = vm.bor(looks, vm.bind.stature, 1.0)?
+            let gait = vm.track_state.rules.person
+            gait.every *= stature
+            if vm.strode(walk, person, x, z, gait)? is .Some(step) {
+                let child = stature < vm.track_state.rules.child
+                let y = vm.bn(person, vm.bind.y)?
+                let size = num(if child { 1.0 } else { stature })
+                vm.boot_step(walk, "others", step.0, x, z, step.1, y, if child { "small" } else { "bootShape" }, size)?
+            }
+        } else {
+            let gait = vm.track_state.rules.animal
+            if vm.strode(walk, person, x, z, gait)? is .Some(step) {
+                let paw = vm.st.word("paw")
+                let flock = vm.st.word("others")
+                let y = vm.bn(person, vm.bind.y)?
+                let _ = vm.lay_foot(walk.scene, flock, step.0, x, z, step.1, y, paw, 0.0, 0.0)?
+            }
+        }
+    }
+}
+
+/// Things of the scene that leave furrows: those with `runners` or `wheels`. The list is made once.
+fn Vm.furrowing(mut vm: Vm, scene: u64) -> u64 needs { Page } fails { Thrown } {
+    let n = vm.track_state.names
+    let list = vm.bf(scene, n.furrowing)?
+    if vm.truthy(list) { return list }
+    let props = vm.bf(scene, vm.st.word("props"))?
+    let found: Vec<u64> = []
+    for i in 0..vm.list_length(props)? {
+        let thing = vm.bat(props, i)?
+        if vm.bt(thing, n.runners)? || vm.bt(thing, n.wheels)? { found.push(thing) }
+    }
+    list = vm.array(move found)
+    vm.set(scene, n.furrowing, list)?
+    list
+}
+
+/// Furrows from sleds and cars: a piece from the previous place to the present one.
+fn Vm.walk_furrows(mut vm: Vm, walk: Walk) needs { Page } fails { Thrown } {
+    let n = vm.track_state.names
+    let things = vm.furrowing(walk.scene)?
+    for i in 0..vm.list_length(things)? {
+        let thing = vm.bat(things, i)?
+        if !vm.allows(thing)? || !vm.is_watched(walk, thing)? || vm.bn(thing, vm.bind.y)? < -5.0 || vm.bor(thing, n.rx, 0.0)?.abs() > 0.9 {
+            let _ = vm.map_delete(walk.walkers, thing)
+            continue
+        }
+        let wheels = vm.bt(thing, n.wheels)?
+        let gait = if wheels { vm.track_state.rules.car } else { vm.track_state.rules.sled }
+        if vm.strode(walk, thing, vm.bn(thing, vm.bind.x)?, vm.bn(thing, vm.bind.z)?, gait)? is .Some(step) {
+            let record = step.0
+            let x = vm.bn(record, vm.bind.x)?
+            let z = vm.bn(record, vm.bind.z)?
+            let px = vm.bn(record, n.px)?
+            let pz = vm.bn(record, n.pz)?
+            let middle_x = (x + px) / 2.0
+            let middle_z = (z + pz) / 2.0
+            let how = Laying { y: vm.bn(thing, vm.bind.y)?, length: std.f64.hypot(x - px, z - pz) / 2.0 + 0.02 }
+            let flock = vm.st.word("runners")
+            if vm.bt(thing, n.runners)? {
+                let kind = vm.st.word("sled")
+                let _ = vm.lay_print(walk.scene, flock, kind, middle_x, middle_z, step.1, how)?
+            } else {
+                let kind = vm.st.word("circleBuffer")
+                let axle = vm.track_state.rules.axle
+                for w in 0..2u64 {
+                    let sideways = if w == 0 { -axle } else { axle }
+                    let _ = vm.lay_print(walk.scene, flock, kind, middle_x + std.f64.cos(step.1) * sideways, middle_z + std.f64.sin(step.1) * sideways, step.1, how)?
+                }
+            }
+        }
+    }
+}
+
+// ---------- the picture ----------
+
+/// Draws the parcels of a scene that are near, older ones fainter. `range` is how far the frame sees.
+fn Vm.paint_tracks(mut vm: Vm, scene: u64, steady: u64, lamps: u64, range: f64) needs { Page } fails { Thrown } {
+    if !vm.bt(scene, vm.bind.is_outdoors)? || !vm.draw.renderer.look.has_weather() { return }
+    let number: u64 = 0
+    if vm.existing_store(scene)? is .Some(found) { number = found } else { return }
+    let game = vm.kept("track game")?
+    let time = vm.bn(game, vm.track_state.names.time)?
+    let light = vm.triple(steady)?
+    let lamp_light = vm.triple(lamps)?
+    let eye = vm.draw.renderer.view.eye
+    let reach = bleed.people.smaller(range, vm.track_state.rules.drawn)
+    let full = vm.track_state.rules.per_parcel
+    vm.draw.renderer.mix(.SeeThrough, 1.0)
+    for r in 0..vm.track_state.rules.flocks.len() {
+        let name = vm.track_state.rules.flocks[r].0
+        for f in 0..vm.track_state.stores[number].tracks.flocks.len() {
+            if vm.track_state.stores[number].tracks.flocks[f].name != name { continue }
+            let rules = vm.track_state.stores[number].tracks.flocks[f].rules
+            for p in 0..vm.track_state.stores[number].tracks.flocks[f].parcels.len() {
+                let age = time - vm.track_state.stores[number].tracks.flocks[f].parcels[p].time
+                let cover = bleed.weather.coverage(age, rules.fade_after, rules.fade_over)
+                if cover < 0.05 { continue }
+                let b = vm.track_state.stores[number].tracks.flocks[f].parcels[p].bounds
+                let box = bleed.space.Bounds { low: bleed.space.Vec3.new(b[0], b[1], b[2]), high: bleed.space.Vec3.new(b[3], b[4], b[5]) }
+                let away = bleed.space.Vec3.new(gap(box.low.x, eye.x, box.high.x), gap(box.low.y, eye.y, box.high.y), gap(box.low.z, eye.z, box.high.z))
+                if !(away.length() < reach) || !vm.draw.renderer.view.sees(box) { continue }
+                if vm.track_state.stores[number].tracks.flocks[f].parcels[p].changed {
+                    let old = vm.track_state.stores[number].tracks.flocks[f].parcels[p].mesh
+                    if old != 0 { bleed.gl.Gl.drop_mesh(old) }
+                    let mesh = bleed.gl.Gl.mesh(bleed.geo.pack_vertices(vm.track_state.stores[number].tracks.flocks[f].parcels[p].vertices, [], []))
+                    let count = (vm.track_state.stores[number].tracks.flocks[f].parcels[p].vertices.len() / bleed.weather.VERTEX).to_u32()
+                    vm.track_state.stores[number].tracks.flocks[f].parcels[p].mesh = mesh
+                    vm.track_state.stores[number].tracks.flocks[f].parcels[p].mesh_count = count
+                    vm.track_state.stores[number].tracks.flocks[f].parcels[p].changed = false
+                    // A full parcel gets no more prints.
+                    if !rules.editable && vm.track_state.stores[number].tracks.flocks[f].parcels[p].count >= full {
+                        vm.track_state.stores[number].tracks.flocks[f].parcels[p].vertices = []
+                    }
+                }
+                let mesh = vm.track_state.stores[number].tracks.flocks[f].parcels[p].mesh
+                let count = vm.track_state.stores[number].tracks.flocks[f].parcels[p].mesh_count
+                vm.draw.renderer.cover(cover)
+                vm.draw.renderer.draw(bleed.draw.Drawable { gl: mesh, count, bounds: bleed.space.Bounds.nothing() }, bleed.space.Matrix.identity(), light, lamp_light)
+            }
+        }
+    }
+}
+
+// ---------- what scripts change ----------
+
+fn Vm.sweep_print(mut vm: Vm, scene: u64, flock: u32, made: u64) needs { Page } fails { Thrown } {
+    if vm.existing_store(scene)? is .Some(number) {
+        let rules = vm.flock_rules(flock)?
+        let index = vm.track_state.stores[number].tracks.flock(flock, rules)
+        let per_parcel = vm.track_state.rules.per_parcel
+        vm.track_state.stores[number].tracks.sweep(index, made, per_parcel)
+    }
+}
+
+fn Vm.clear_tracks(mut vm: Vm, scene: u64, flock: u32) needs { Page } fails { Thrown } {
+    let (number, _) = vm.scene_store(scene)?
+    let rules = vm.flock_rules(flock)?
+    let index = vm.track_state.stores[number].tracks.flock(flock, rules)
+    vm.track_state.stores[number].tracks.clear(index)
+    vm.drop_track_meshes(number)
+}
+
+fn Vm.has_tracks(mut vm: Vm, scene: u64, flock: u32) -> bool needs { Page } fails { Thrown } {
+    if vm.existing_store(scene)? is .Some(number) { vm.track_state.stores[number].tracks.has_flock(flock) } else { false }
+}
+
+fn Vm.snow_over_tracks(mut vm: Vm, scene: u64, seconds: f64) needs { Page } fails { Thrown } {
+    if vm.existing_store(scene)? is .Some(number) { vm.track_state.stores[number].tracks.snow_over(seconds) }
+}
+
+/// The parcels of a flock: serial, number of prints, when the last one came and the vertices, for checks and tools.
+fn Vm.track_parcels(mut vm: Vm, scene: u64, flock: u32) -> u64 needs { Page } fails { Thrown } {
+    let out: Vec<u64> = []
+    if vm.existing_store(scene)? is .Some(number) {
+        for f in 0..vm.track_state.stores[number].tracks.flocks.len() {
+            if vm.track_state.stores[number].tracks.flocks[f].name != flock { continue }
+            for p in 0..vm.track_state.stores[number].tracks.flocks[f].parcels.len() {
+                let values: Vec<u64> = []
+                let count = vm.track_state.stores[number].tracks.flocks[f].parcels[p].count
+                let time = vm.track_state.stores[number].tracks.flocks[f].parcels[p].time
+                values.push(num(count.to_f64()))
+                values.push(num(time))
+                for k in 0..vm.track_state.stores[number].tracks.flocks[f].parcels[p].vertices.len() {
+                    values.push(num(vm.track_state.stores[number].tracks.flocks[f].parcels[p].vertices[k].to_f64()))
+                }
+                out.push(vm.array(move values))
+            }
+        }
+    }
+    vm.array(move out)
+}

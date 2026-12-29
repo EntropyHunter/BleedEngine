@@ -1,0 +1,277 @@
+namespace bleed.vm
+
+// The weather itself: every frame its traits come closer to what the chapter asks for, gusts blow, the wind turns, and
+// where Tomek stands is looked at. The numbers it aims for are in `data/weather.json`; the state stays on the `Weather`
+// object of scripts, where the rest of the game reads it.
+
+@derive(Copy)
+struct AirNames {
+    stage: u32 = 0
+    night: u32 = 0
+    menu: u32 = 0
+    player: u32 = 0
+    goals: u32 = 0
+    stages: u32 = 0
+    waves: u32 = 0
+    mixes: u32 = 0
+    pace: u32 = 0
+    buildup: u32 = 0
+    wandering: u32 = 0
+    phases: u32 = 0
+    requests: u32 = 0
+    forced: u32 = 0
+    first_frame: u32 = 0
+    previous_stage: u32 = 0
+    was_menu: u32 = 0
+    current_stage: u32 = 0
+    time_in_stage: u32 = 0
+    blizzard_wave: u32 = 0
+    time: u32 = 0
+    ongoing: u32 = 0
+    strength: u32 = 0
+    gust: u32 = 0
+    gust_clock: u32 = 0
+    goal: u32 = 0
+    blowing: u32 = 0
+    gusts: u32 = 0
+    wind: u32 = 0
+    large: u32 = 0
+    main_direction: u32 = 0
+    snow_speed: u32 = 0
+    offset: u32 = 0
+    street: u32 = 0
+    gap: u32 = 0
+    interior: u32 = 0
+    time_now: u32 = 0
+    fog: u32 = 0
+}
+
+fn Vm.make_air_names(mut vm: Vm) {
+    vm.air_names = AirNames {
+        stage: vm.st.word("stage"), night: vm.st.word("night"), menu: vm.st.word("menu"), player: vm.st.word("player"),
+        goals: vm.st.word("GOALS"), stages: vm.st.word("STAGE_GOALS"), waves: vm.st.word("WAVE_GOALS"), mixes: vm.st.word("MIXED_GOALS"),
+        pace: vm.st.word("PACE"), buildup: vm.st.word("BUILDUP"), wandering: vm.st.word("WANDERING"), phases: vm.st.word("phases"),
+        requests: vm.st.word("requests"), forced: vm.st.word("isForced"), first_frame: vm.st.word("firstFrame"),
+        previous_stage: vm.st.word("previousStage"), was_menu: vm.st.word("wasMenu"), current_stage: vm.st.word("currentStage"),
+        time_in_stage: vm.st.word("timeInStage"), blizzard_wave: vm.st.word("blizzardWave"), time: vm.st.word("time"),
+        ongoing: vm.st.word("isOngoing"), strength: vm.st.word("strength"), gust: vm.st.word("gust"),
+        gust_clock: vm.st.word("gustClock"), goal: vm.st.word("goal"), blowing: vm.st.word("isBlowing"), gusts: vm.st.word("gusts"),
+        wind: vm.st.word("wind"), large: vm.st.word("large"), main_direction: vm.st.word("mainDirection"),
+        snow_speed: vm.st.word("snowSpeed"), offset: vm.st.word("offset"), street: vm.st.word("blockOfFlats"),
+        gap: vm.st.word("prze"), interior: vm.st.word("interior"), time_now: vm.st.word("timeNow"), fog: vm.st.word("fog"),
+    }
+}
+
+/// What a frame of weather is told besides the `Weather` object.
+@derive(Copy)
+struct Breeze {
+    dt: f64
+    stage: f64
+    stage_value: u64
+    menu: u64
+    night: f64
+    /// Slows or stops the flakes (`Graphics.snowTempo`).
+    tempo: f64
+}
+
+/// One frame of the weather: the blizzard's waves, the goal of the chapter, the traits, gusts and wind.
+fn Vm.blow(mut vm: Vm, weather: u64, game: u64, now: Breeze) needs { Page } fails { Thrown } {
+    let n = vm.air_names
+    vm.blizzard_wave(weather, now)?
+    if vm.bn(weather, n.current_stage)? != now.stage {
+        vm.set(weather, n.current_stage, now.stage_value)?
+        vm.bset(weather, n.time_in_stage, 0.0)?
+    }
+    vm.bset(weather, n.time_in_stage, vm.bn(weather, n.time_in_stage)? + now.dt)?
+    vm.approach_goal(weather, game, now)?
+    vm.bset(weather, n.first_frame, 0.0)?
+    vm.gust_and_wind(weather, now)?
+}
+
+fn Vm.blizzard_wave(mut vm: Vm, weather: u64, now: Breeze) needs { Page } fails { Thrown } {
+    let n = vm.air_names
+    let state = vm.bf(weather, n.blizzard_wave)?
+    if now.stage != 2.5 {
+        vm.bset(state, n.time, 14.0)?
+        vm.bset(state, n.ongoing, 0.0)?
+        return
+    }
+    let wave = bleed.weather.Wave {
+        time: vm.bn(state, n.time)?, ongoing: vm.bt(state, n.ongoing)?, strength: vm.bor(state, n.strength, 0.0)?
+    }
+    let dice = bleed.people.Rng { seed: vm.seed }
+    wave.step(now.dt, mut dice)
+    vm.seed = dice.seed
+    vm.bset(state, n.time, wave.time)?
+    vm.bset(state, n.ongoing, if wave.ongoing { 1.0 } else { 0.0 })?
+    if wave.strength != 0.0 { vm.bset(state, n.strength, wave.strength)? }
+}
+
+/// What the weather aims for: a goal of `GOALS`, and in the afternoon a second one with how far it has moved there.
+fn Vm.weather_goal(mut vm: Vm, weather: u64, now: Breeze) -> (u64, u64, f64) needs { Page } fails { Thrown } {
+    let n = vm.air_names
+    let goals = vm.bf(weather, n.goals)?
+    if vm.truthy(now.menu) { return (vm.field(goals, "menu")?, UNDEF, 0.0) }
+    let forced = vm.bf(weather, n.forced)?
+    if vm.truthy(forced) { return (vm.get_index(goals, forced)?, UNDEF, 0.0) }
+    let waves = vm.bf(weather, n.waves)?
+    let wave = vm.get_index(waves, now.stage_value)?
+    if vm.truthy(wave) {
+        let state = vm.bf(weather, n.blizzard_wave)?
+        let name = vm.bat(wave, if vm.bt(state, n.ongoing)? { 0 } else { 1 })?
+        return (vm.get_index(goals, name)?, UNDEF, 0.0)
+    }
+    // [stage from, stage below, goal, second goal, night at the start, how much night it takes]
+    let mixes = vm.bf(weather, n.mixes)?
+    for i in 0..vm.list_length(mixes)? {
+        let mix = vm.bat(mixes, i)?
+        if now.stage < vm.batn(mix, 0)? || !(now.stage < vm.batn(mix, 1)?) { continue }
+        let progress = bleed.people.clamp((now.night - vm.batn(mix, 4)?) / vm.batn(mix, 5)?, 0.0, 1.0)
+        let from = vm.bat(mix, 2)?
+        let to = vm.bat(mix, 3)?
+        return (vm.get_index(goals, from)?, vm.get_index(goals, to)?, progress)
+    }
+    let stages = vm.bf(weather, n.stages)?
+    let name = vm.get_index(stages, now.stage_value)?
+    let goal = if vm.truthy(name) { vm.get_index(goals, name)? } else { vm.field(goals, "day")? }
+    (goal, UNDEF, 0.0)
+}
+
+/// Moves each trait of the weather towards its goal; after the start and after leaving the menu sets it at once.
+fn Vm.approach_goal(mut vm: Vm, weather: u64, game: u64, now: Breeze) needs { Page } fails { Thrown } {
+    let n = vm.air_names
+    let (goal, second, progress) = vm.weather_goal(weather, now)?
+    let situation = vm.bf(weather, vm.winter.names.situation)?
+    let previous = vm.bf(weather, n.previous_stage)?
+    let jump = vm.bt(weather, n.first_frame)? || (previous != UNDEF && !vm.same(vm.bf(weather, n.was_menu)?, now.menu))
+    vm.set(weather, n.previous_stage, now.stage_value)?
+    vm.set(weather, n.was_menu, now.menu)?
+    let moment = vm.bn(weather, vm.winter.names.moment)?
+    let requests = vm.bf(weather, n.requests)?
+    let paces = vm.bf(weather, n.pace)?
+    let wander = vm.bf(weather, n.wandering)?
+    let phases = vm.bf(weather, n.phases)?
+    let forced = vm.bt(weather, n.forced)?
+    let build: u64 = UNDEF
+    if !vm.truthy(now.menu) && !forced {
+        let all = vm.bf(weather, n.buildup)?
+        build = vm.get_index(all, now.stage_value)?
+    }
+    let in_stage = vm.bn(weather, n.time_in_stage)?
+    let number: u64 = 0
+    for title in vm.bkeys(situation) {
+        let value = vm.bn(goal, title)?
+        if second != UNDEF { value = bleed.people.mix(value, vm.bn(second, title)?, progress) }
+        let tempo = vm.bn(paces, title)?
+        if vm.truthy(build) {
+            let change = vm.bf(build, title)?
+            if vm.truthy(change) {
+                value *= bleed.people.mix(vm.batn(change, 0)?, vm.batn(change, 1)?, bleed.people.smaller(1.0, in_stage / vm.batn(change, 2)?))
+            }
+        }
+        if now.stage != 2.5 {
+            value *= 1.0 + vm.bn(wander, title)? * bleed.weather.wandering(moment, number.to_f64(), vm.batn(phases, number)?)
+        } else {
+            let state = vm.bf(weather, n.blizzard_wave)?
+            if vm.bt(state, n.ongoing)? && (title == n.fog || title == vm.winter.names.snowfall || title == n.wind) {
+                value *= vm.bor(state, n.strength, 1.0)?
+            }
+        }
+        number += 1
+        value = bleed.people.clamp(value, 0.0, 1.0)
+        let plea = vm.bf(requests, title)?
+        if vm.truthy(plea) {
+            if moment > vm.batn(plea, 1)? {
+                vm.set(requests, title, NULL)?
+            } else {
+                value = vm.batn(plea, 0)?
+                tempo *= 0.4
+            }
+        }
+        vm.bset(situation, title, if jump { value } else { bleed.weather.approached(vm.bn(situation, title)?, value, now.dt, tempo) })?
+    }
+}
+
+fn Vm.gust_and_wind(mut vm: Vm, weather: u64, now: Breeze) needs { Page } fails { Thrown } {
+    let n = vm.air_names
+    let w = vm.winter.names
+    let situation = vm.bf(weather, w.situation)?
+    let clock = vm.bf(weather, n.gust_clock)?
+    let gusts = bleed.weather.Gusts {
+        gust: vm.bn(weather, n.gust)?, time: vm.bn(clock, n.time)?, goal: vm.bn(clock, n.goal)?, blowing: vm.bt(clock, n.blowing)?
+    }
+    let dice = bleed.people.Rng { seed: vm.seed }
+    gusts.step(now.dt, vm.bn(situation, n.gusts)?, mut dice)
+    vm.seed = dice.seed
+    vm.bset(weather, n.gust, gusts.gust)?
+    vm.bset(clock, n.time, gusts.time)?
+    vm.bset(clock, n.goal, gusts.goal)?
+    vm.bset(clock, n.blowing, if gusts.blowing { 1.0 } else { 0.0 })?
+    let moment = vm.bn(weather, w.moment)?
+    let power = bleed.weather.wind_power(vm.bn(situation, n.wind)?, gusts.gust, moment)
+    vm.bset(weather, w.wind_power, power)?
+    let main = vm.bf(weather, n.main_direction)?
+    let way = bleed.weather.wind_direction([vm.bn(main, vm.bind.x)?, vm.bn(main, vm.bind.z)?], moment)
+    let direction = vm.bf(weather, w.wind_direction)?
+    vm.bset(direction, vm.bind.x, way[0])?
+    vm.bset(direction, vm.bind.z, way[1])?
+    // The speed and the way flown are single precision on the graphics card, and are counted as they are kept.
+    let speed = vm.bf(weather, n.snow_speed)?
+    let offset = vm.bf(weather, n.offset)?
+    let flow = power * 7.2
+    vm.bset_at(speed, 0, way[0] * flow)?
+    vm.bset_at(speed, 2, way[1] * flow)?
+    vm.bset_at(speed, 1, bleed.weather.fall_speed(vm.bn(situation, n.large)?, gusts.gust))?
+    for i in 0..3u64 { vm.bset_at(offset, i, vm.batn(offset, i)? + vm.batn(speed, i)? * now.dt * now.tempo)? }
+    for i in 0..3u64 { vm.bset_at(speed, i, vm.batn(speed, i)? * now.tempo)? }
+}
+
+/// Looks where Tomek stands: in the wind, around a corner, between blocks, in a passage.
+fn Vm.probe_spot(mut vm: Vm, weather: u64, scene: u64, player: u64, quiet: bool, dt: f64) needs { Page } fails { Thrown } {
+    let n = vm.air_names
+    let w = vm.winter.names
+    let cover = vm.bf(weather, w.cover)?
+    let running = vm.bt(weather, w.running)?
+    let map: Option<SceneMap> = if running { vm.scene_map(weather, scene)? } else { .None }
+    let smoothing = 1.0 - std.f64.exp(-dt * 3.2)
+    let opening = 1.0
+    let under_roof: f64 = 0.0
+    let street: f64 = 0.0
+    let in_gap: f64 = 0.0
+    if map is .Some(_) {
+        let x = vm.bn(player, vm.bind.x)?
+        let z = vm.bn(player, vm.bind.z)?
+        opening = vm.opening_at(map, x, z)?
+        let roof = vm.roof_height(map, x, z)?
+        under_roof = if roof > vm.bn(player, vm.bind.y)? + 1.6 { 1.0 } else { 0.0 }
+        let main = vm.bf(weather, n.main_direction)?
+        let from_left: f64 = 0.0
+        let from_right: f64 = 0.0
+        for i in 2..9u64 {
+            let away = i.to_f64() * 2.0
+            if vm.roof_height(map, x + vm.bn(main, vm.bind.z)? * away, z - vm.bn(main, vm.bind.x)? * away)? > 9.0 {
+                from_left = bleed.people.larger(from_left, 1.0 - (away - 4.0) / 14.0)
+            }
+            if vm.roof_height(map, x - vm.bn(main, vm.bind.z)? * away, z + vm.bn(main, vm.bind.x)? * away)? > 9.0 {
+                from_right = bleed.people.larger(from_right, 1.0 - (away - 4.0) / 14.0)
+            }
+        }
+        street = bleed.people.larger(bleed.people.smaller(from_left, from_right), bleed.people.larger(from_left, from_right) * 0.55)
+        if under_roof != 0.0 && roof > 9.0 {
+            in_gap = 1.0
+            opening = bleed.people.larger(opening, 0.5)
+        }
+    }
+    vm.drift(cover, w.opening, opening, smoothing)?
+    vm.drift(cover, w.roof, under_roof, smoothing)?
+    vm.drift(cover, n.street, street, smoothing)?
+    vm.drift(cover, n.gap, in_gap, smoothing)?
+    let outdoors = vm.bt(scene, vm.bind.is_outdoors)?
+    vm.bset(cover, n.interior, if running || quiet || outdoors { 0.0 } else { 1.0 })?
+    vm.bset(cover, n.time_now, opening)?
+}
+
+fn Vm.drift(mut vm: Vm, o: u64, name: u32, goal: f64, part: f64) needs { Page } fails { Thrown } {
+    let now = vm.bn(o, name)?
+    vm.bset(o, name, now + (goal - now) * part)?
+}

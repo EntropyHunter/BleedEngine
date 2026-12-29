@@ -1,0 +1,341 @@
+namespace bleed.vm
+
+// The sled Tomek has: moved by `Ride.pull` when it is on the string or left alone, and by `Ride.push` when he sits on it.
+//
+// `around` says `game`, the function `happened(what, strength)` and, for sitting, `walk(player, scene, x, z)`. What is to be
+// heard or remembered in the story the script does itself when `happened` is called.
+
+/// Names of the fields read here.
+@derive(Copy)
+struct SledNames {
+    vx: u32 = 0
+    vz: u32 = 0
+    turn_speed: u32 = 0
+    yank: u32 = 0
+    winding: u32 = 0
+    hand_visibility: u32 = 0
+    step_slowdown: u32 = 0
+    previous_place: u32 = 0
+    passenger: u32 = 0
+    heavy_for: u32 = 0
+    heel_bump: u32 = 0
+    lonely_path: u32 = 0
+    rode_alone: u32 = 0
+    distance_since_sound: u32 = 0
+    scene_id: u32 = 0
+    id: u32 = 0
+    lock: u32 = 0
+    camera: u32 = 0
+    surface: u32 = 0
+    player: u32 = 0
+    scene: u32 = 0
+    time: u32 = 0
+    paused: u32 = 0
+    happened: u32 = 0
+    game: u32 = 0
+    height: u32 = 0
+    obstacles: u32 = 0
+    y0: u32 = 0
+    y1: u32 = 0
+    action: u32 = 0
+    seat: u32 = 0
+    walk: u32 = 0
+    prow_angle: u32 = 0
+    ride_angle: u32 = 0
+    until_push_ends: u32 = 0
+    which_leg: u32 = 0
+    should_brace: u32 = 0
+    nod: u32 = 0
+    braking: u32 = 0
+    halt_time: u32 = 0
+    fishtailing: u32 = 0
+}
+
+fn Vm.make_sled(mut vm: Vm) {
+    vm.sled_names = SledNames {
+        vx: vm.st.word("vx"), vz: vm.st.word("vz"), turn_speed: vm.st.word("turnSpeed"), yank: vm.st.word("yank"),
+        winding: vm.st.word("winding"), hand_visibility: vm.st.word("handVisibility"),
+        step_slowdown: vm.st.word("stepSlowdown"), previous_place: vm.st.word("previousPlace"),
+        passenger: vm.st.word("passenger"), heavy_for: vm.st.word("heavyFor"), heel_bump: vm.st.word("lastHeelBump"),
+        lonely_path: vm.st.word("pathWithoutTomek"), rode_alone: vm.st.word("didRideAlone"),
+        distance_since_sound: vm.st.word("distanceSinceSound"), scene_id: vm.st.word("sceneId"), id: vm.st.word("id"),
+        lock: vm.st.word("lock"), camera: vm.st.word("camera"), surface: vm.st.word("surface"), player: vm.st.word("player"),
+        scene: vm.st.word("scene"), time: vm.st.word("time"), paused: vm.st.word("paused"), happened: vm.st.word("happened"),
+        game: vm.st.word("game"), height: vm.st.word("height"), obstacles: vm.st.word("obstacles"), y0: vm.st.word("y0"),
+        y1: vm.st.word("y1"), action: vm.st.word("action"), seat: vm.st.word("seat"), walk: vm.st.word("walk"),
+        prow_angle: vm.st.word("prowAngle"), ride_angle: vm.st.word("rideAngle"),
+        until_push_ends: vm.st.word("untilPushEnds"), which_leg: vm.st.word("whichLeg"),
+        should_brace: vm.st.word("shouldBrace"), nod: vm.st.word("nod"), braking: vm.st.word("braking"),
+        halt_time: vm.st.word("haltTime"), fishtailing: vm.st.word("fishtailing"),
+    }
+}
+
+fn Vm.tell(mut vm: Vm, around: u64, what: str, strength: f64) needs { Page } fails { Thrown } {
+    let _ = vm.call(vm.bf(around, vm.sled_names.happened)?, UNDEF, [vm.word_value(what), num(strength)])?
+}
+
+/// The rise of the ground under the sled in x and z, from `height(x, z)`; without it the ground is flat.
+fn Vm.slope_at(mut vm: Vm, height: u64, x: f64, z: f64) -> [f64; 2] needs { Page } fails { Thrown } {
+    if !vm.truthy(height) { return [0.0, 0.0] }
+    let step: f64 = 0.4
+    [(vm.height_at(height, x + step, z)? - vm.height_at(height, x - step, z)?) / (2.0 * step),
+        (vm.height_at(height, x, z + step)? - vm.height_at(height, x, z - step)?) / (2.0 * step)]
+}
+
+fn Vm.height_at(mut vm: Vm, height: u64, x: f64, z: f64) -> f64 needs { Page } fails { Thrown } {
+    let y = vm.call(height, UNDEF, [num(x), num(z)])?
+    vm.number_of(y)?
+}
+
+/// One frame of a sled that nobody sits on. `held`: the string is in Tomek's hand.
+fn Vm.pull_sled(mut vm: Vm, sled: u64, around: u64, held: bool, dt: f64) needs { Page } fails { Thrown } {
+    let n = vm.sled_names
+    let game = vm.bf(around, n.game)?
+    let scene = vm.bf(game, n.scene)?
+    let player = vm.bf(game, n.player)?
+    let model = vm.bf(scene, vm.cord_names.little_sled)?
+    let position = vm.bf(sled, vm.cord_names.position)?
+    let height = vm.bf(around, n.height)?
+    let start = [vm.bn(position, vm.bind.x)?, vm.bn(position, vm.bind.z)?]
+    let puller = [vm.bn(player, vm.bind.x)?, vm.bn(player, vm.bind.z)?]
+    let player_y = vm.bn(player, vm.bind.y)?
+    let previous = vm.bf(sled, n.previous_place)?
+    if !vm.truthy(previous) {
+        previous = obj_value(vm.plain())
+        vm.bset(previous, vm.bind.x, puller[0])?
+        vm.bset(previous, vm.bind.z, puller[1])?
+        vm.set(sled, n.previous_place, previous)?
+    }
+    let pace = [(puller[0] - vm.bn(previous, vm.bind.x)?) / bleed.people.larger(dt, 0.004),
+        (puller[1] - vm.bn(previous, vm.bind.z)?) / bleed.people.larger(dt, 0.004)]
+    vm.bset(previous, vm.bind.x, puller[0])?
+    vm.bset(previous, vm.bind.z, puller[1])?
+    let scene_id = vm.bf(scene, n.id)?
+    let in_tunnel = vm.same(scene_id, vm.word_value("tunnel"))
+    let surface = vm.bf(game, n.surface)?
+    let friction = if !in_tunnel && vm.same(surface, vm.word_value("ice")) { 0.35 }
+        else if !in_tunnel && (!vm.truthy(surface) || vm.same(surface, vm.word_value("snow")) || vm.same(surface, vm.word_value("packed"))) { 1.0 }
+        else { 2.4 }
+    let loaded = vm.bt(sled, n.passenger)?
+    let heavy = vm.bt(sled, n.heavy_for)?
+    let tow = bleed.ride.Tow {
+        dt, held, puller, pace, jumped: std.f64.hypot(pace[0], pace[1]) > 12.0, slope: vm.slope_at(height, start[0], start[1])?,
+        friction, mass: (if loaded { 1.7 } else { 1.0 }) * (if heavy { 1.8 } else { 1.0 }), locked: vm.bt(game, n.lock)?,
+    }
+    let towed = bleed.ride.Towed {
+        x: start[0], z: start[1], turn: vm.bn(position, vm.looped.ry)?, vx: vm.bn(sled, n.vx)?, vz: vm.bn(sled, n.vz)?,
+        turn_speed: vm.bor(sled, n.turn_speed, 0.0)?,
+    }
+    let started = towed.speed()
+    let tugged = towed.pull(tow)
+    vm.save_towed(sled, position, towed)?
+    if tugged.heels is .Some(approach) && approach > 1.25 {
+        let now = vm.bn(game, n.time)?
+        if now - vm.bn(sled, n.heel_bump)? > 14.0 {
+            vm.bset(sled, n.heel_bump, now)?
+            vm.tell(around, "heels", approach)?
+        }
+    }
+    if !held {
+        // Somebody may turn a sled that was left alone: a rule of the story.
+        vm.tell(around, "left", std.f64.hypot(puller[0] - towed.x, puller[1] - towed.z))?
+        towed.turn = vm.bn(position, vm.looped.ry)?
+        vm.stop_at_obstacle(scene, around, mut towed, start, player_y, height, started)?
+        towed.turn_downhill(tow.slope, started, dt)
+        vm.save_towed(sled, position, towed)?
+        vm.follow_released(sled, around, std.f64.hypot(towed.x - start[0], towed.z - start[1]), towed.speed())?
+    }
+    // The sled won't ride out past either end of the hill.
+    if vm.truthy(height) && (towed.z < 1.2 || towed.z > 124.0) {
+        towed.z = bleed.people.clamp(towed.z, 1.2, 124.0)
+        towed.vz = 0.0
+        vm.save_towed(sled, position, towed)?
+    }
+    let covered = std.f64.hypot(towed.x - start[0], towed.z - start[1])
+    let since = vm.bor(position, n.distance_since_sound, 0.0)? + bleed.people.smaller(covered, 0.5)
+    vm.bset(position, n.distance_since_sound, if since > 0.55 { 0.0 } else { since })?
+    if since > 0.55 { vm.tell(around, "runners", if heavy { 1.9 } else if loaded { 1.4 } else { 1.0 })? }
+    vm.lay_sled(sled, scene, model, around, player_y)?
+    vm.string_in_hand(sled, game, around, held, tugged, dt)?
+    let uphill: f64 = 0.0
+    if vm.truthy(height) && held {
+        let dx = puller[0] - towed.x
+        let dz = puller[1] - towed.z
+        let away = std.f64.hypot(dx, dz)
+        uphill = bleed.people.clamp((tow.slope[0] * dx + tow.slope[1] * dz) / (if away == 0.0 { 1.0 } else { away }), 0.0, 0.5)
+    }
+    let slowdown = if held {
+        (1.0 - 0.3 * vm.bn(sled, n.yank)?) * (1.0 - uphill * 0.45 * vm.bn(sled, n.winding)?) *
+            (if vm.bt(sled, n.passenger)? { 0.86 } else { 1.0 }) * (if vm.bt(sled, n.heavy_for)? { 0.74 } else { 1.0 })
+    } else { 1.0 }
+    vm.bset(sled, n.step_slowdown, slowdown)?
+}
+
+fn Vm.save_towed(mut vm: Vm, sled: u64, position: u64, towed: bleed.ride.Towed) needs { Page } fails { Thrown } {
+    let n = vm.sled_names
+    vm.bset(position, vm.bind.x, towed.x)?
+    vm.bset(position, vm.bind.z, towed.z)?
+    vm.bset(position, vm.looped.ry, towed.turn)?
+    vm.bset(sled, n.vx, towed.vx)?
+    vm.bset(sled, n.vz, towed.vz)?
+    vm.bset(sled, n.turn_speed, towed.turn_speed)?
+}
+
+/// A released sled stops at an obstacle: it goes back to where it was and loses all momentum.
+fn Vm.stop_at_obstacle(mut vm: Vm, scene: u64, around: u64, mut towed: bleed.ride.Towed, start: [f64; 2], player_y: f64, height: u64, started: f64) needs { Page } fails { Thrown } {
+    let n = vm.sled_names
+    let obstacles = vm.bf(vm.bf(scene, vm.bind.builder)?, n.obstacles)?
+    for i in 0..vm.list_length(obstacles)? {
+        let one = vm.bat(obstacles, i)?
+        let y = if player_y > -99.0 && vm.truthy(height) { vm.height_at(height, towed.x, towed.z)? } else { player_y }
+        if vm.bn(one, n.y1)? < y + 0.15 || vm.bn(one, n.y0)? > y + 0.8 { continue }
+        let dx = towed.x - bleed.people.clamp(towed.x, vm.bn(one, vm.around.x0)?, vm.bn(one, vm.around.x1)?)
+        let dz = towed.z - bleed.people.clamp(towed.z, vm.bn(one, vm.around.z0)?, vm.bn(one, vm.around.z1)?)
+        if std.f64.hypot(dx, dz) >= 0.28 { continue }
+        if started > 1.0 { vm.tell(around, "knock", y)? }
+        towed.x = start[0]
+        towed.z = start[1]
+        towed.vx = 0.0
+        towed.vz = 0.0
+        break
+    }
+}
+
+/// Watches a sled that rides off by itself: it is noticed once, and where it stops is remembered.
+fn Vm.follow_released(mut vm: Vm, sled: u64, around: u64, covered: f64, speed: f64) needs { Page } fails { Thrown } {
+    let n = vm.sled_names
+    let path = vm.bn(sled, n.lonely_path)? + covered
+    vm.bset(sled, n.lonely_path, path)?
+    if path > 3.0 && !vm.bt(sled, n.rode_alone)? {
+        vm.bset(sled, n.rode_alone, 1.0)?
+        vm.tell(around, "alone", path)?
+    }
+    if speed < 0.05 && (path > 0.3 || vm.bt(sled, n.rode_alone)?) {
+        vm.bset(sled, n.lonely_path, 0.0)?
+        vm.bset(sled, n.rode_alone, 0.0)?
+        vm.tell(around, "stopped", path)?
+    }
+}
+
+/// `scene.floorY(x, z, y)`: a hill has its own.
+fn Vm.scene_floor(mut vm: Vm, scene: u64, x: f64, z: f64, y: f64) -> u64 needs { Page } fails { Thrown } {
+    vm.bmethod(scene, vm.cast.floor_y, [num(x), num(z), num(y)])?
+}
+
+/// Puts the sled on the ground, tilted to match it, and seats the passenger on it.
+fn Vm.lay_sled(mut vm: Vm, sled: u64, scene: u64, model: u64, around: u64, y: f64) needs { Page } fails { Thrown } {
+    let n = vm.sled_names
+    let position = vm.bf(sled, vm.cord_names.position)?
+    let x = vm.bn(position, vm.bind.x)?
+    let z = vm.bn(position, vm.bind.z)?
+    let turn = vm.bn(position, vm.looped.ry)?
+    let half: f64 = 0.4
+    let above = if vm.same(vm.bf(scene, n.id)?, vm.word_value("beyondTracks")) { 99.0 } else { y + 0.6 }
+    let earth = vm.scene_floor(scene, x, z, above)?
+    let middle = if vm.truthy(earth) { vm.bn(earth, vm.bind.y)? } else { y }
+    let to_x = std.f64.sin(turn) * half
+    let to_z = std.f64.cos(turn) * half
+    let ahead = vm.scene_floor(scene, x + to_x, z + to_z, above)?
+    let behind = vm.scene_floor(scene, x - to_x, z - to_z, above)?
+    let front = if vm.truthy(ahead) { vm.bn(ahead, vm.bind.y)? } else { middle }
+    let back = if vm.truthy(behind) { vm.bn(behind, vm.bind.y)? } else { middle }
+    let slope = (front - back) / (2.0 * half)
+    vm.bset(model, vm.bind.x, x)?
+    vm.bset(model, vm.bind.y, middle + 0.02)?
+    vm.bset(model, vm.bind.z, z)?
+    vm.bset(model, vm.looped.ry, turn)?
+    vm.bset(model, vm.looped.rx, -std.f64.atan(bleed.people.clamp(slope, -0.7, 0.7)))?
+    if vm.truthy(around) && vm.bt(sled, n.passenger)? { vm.tell(around, "seat", 0.0)? }
+}
+
+/// The jerk at setting off, how tight the string is wound round the hand and whether the hand is seen.
+fn Vm.string_in_hand(mut vm: Vm, sled: u64, game: u64, around: u64, held: bool, tugged: bleed.ride.Tugged, dt: f64) needs { Page } fails { Thrown } {
+    let n = vm.sled_names
+    let locked = vm.bt(game, n.lock)?
+    let jerk = if tugged.tautness > 0.1 && !locked { bleed.people.clamp((tugged.force - 6.0) / 14.0, 0.0, 1.0) } else { 0.0 }
+    let yank = vm.bor(sled, n.yank, 0.0)?
+    vm.bset(sled, n.yank, yank + (jerk - yank) * bleed.people.smaller(1.0, dt * 10.0))?
+    let tension = if held && tugged.tautness > 0.0 { bleed.people.clamp(0.35 + tugged.force / 5.0, 0.0, 1.0) } else { 0.0 }
+    let winding = vm.bn(sled, n.winding)?
+    vm.bset(sled, n.winding, winding + (tension - winding) * bleed.people.smaller(1.0, dt * (if tension > winding { 11.0 } else { 4.0 })))?
+    let arms = vm.bf(around, vm.cord_names.arms)?
+    let seen = if held && !vm.bt(game, n.camera)? && !vm.bt(arms, n.action)? { 1.0 } else { 0.0 }
+    let visibility = vm.bn(sled, n.hand_visibility)?
+    vm.bset(sled, n.hand_visibility, visibility + (seen - visibility) * bleed.people.smaller(1.0, dt * 7.0))?
+}
+
+// ---------- sitting on it ----------
+
+/// One frame of riding on the flat. `dolly` is how the ride goes; `ahead` pushes or brakes, `drop` is the fall of the
+/// ground in front. Tells the script what happened and moves Tomek on.
+fn Vm.push_sled(mut vm: Vm, dolly: u64, around: u64, dt: f64, ahead: f64, drop: f64) needs { Page } fails { Thrown } {
+    let n = vm.sled_names
+    let game = vm.bf(around, n.game)?
+    let player = vm.bf(game, n.player)?
+    let surface = vm.bf(game, n.surface)?
+    let ground: bleed.ride.Ground = if vm.same(surface, vm.word_value("ice")) { .Ice }
+        else if vm.same(surface, vm.word_value("snow")) || vm.same(surface, vm.word_value("packed")) { .Snow }
+        else { .Bare }
+    let course = vm.bf(dolly, n.ride_angle)?
+    let sitter = bleed.ride.Sitter {
+        speed: vm.bn(dolly, vm.moving_names.speed)?, prow: vm.bn(dolly, n.prow_angle)?,
+        course: if is_nullish(course) { Option.None } else { Option.Some(vm.number_of(course)?) },
+        turn_speed: vm.bor(dolly, n.turn_speed, 0.0)?, time: vm.bn(dolly, n.time)?,
+        until_push_ends: vm.bn(dolly, n.until_push_ends)?, leg: vm.bn(dolly, n.which_leg)?,
+        bracing: vm.bt(dolly, n.should_brace)?, nod: vm.bn(dolly, n.nod)?, braking: vm.bn(dolly, n.braking)?,
+        halted: vm.bn(dolly, n.halt_time)?, fishtailing: vm.bor(dolly, n.fishtailing, 0.0)?,
+    }
+    let snow = if ground == .Bare { 0.0 } else { 1.0 }
+    let pushed = sitter.push(vm.push_of(vm.member(around, "push")?)?, dt, ahead, vm.bn(player, vm.bind.yaw)?, ground, drop)
+    vm.save_sitter(dolly, sitter)?
+    if pushed.downhill { vm.tell(around, "downhill", drop)?; return }
+    if pushed.braced { vm.tell(around, "braced", snow)? }
+    if pushed.stands { vm.tell(around, "stands", 0.0)?; return }
+    if pushed.skidded { vm.tell(around, "skid", snow)? }
+    vm.carry_sitter(dolly, around, game, player, dt, snow)?
+}
+
+fn Vm.save_sitter(mut vm: Vm, dolly: u64, s: bleed.ride.Sitter) needs { Page } fails { Thrown } {
+    let n = vm.sled_names
+    vm.bset(dolly, vm.moving_names.speed, s.speed)?
+    vm.bset(dolly, n.prow_angle, s.prow)?
+    if s.course is .Some(course) {
+        vm.bset(dolly, n.ride_angle, course)?
+        vm.bset(dolly, n.turn_speed, s.turn_speed)?
+    }
+    vm.bset(dolly, n.time, s.time)?
+    vm.bset(dolly, n.until_push_ends, s.until_push_ends)?
+    vm.bset(dolly, n.which_leg, s.leg)?
+    vm.bset(dolly, n.should_brace, if s.bracing { 1.0 } else { 0.0 })?
+    vm.bset(dolly, n.nod, s.nod)?
+    vm.bset(dolly, n.braking, s.braking)?
+    vm.bset(dolly, n.halt_time, s.halted)?
+    vm.bset(dolly, n.fishtailing, s.fishtailing)?
+}
+
+/// Moves the sled with Tomek on it; after hitting an obstacle they bounce and turn. `snow` is 1 when the frame started on
+/// snow or ice, which decides how it is heard.
+fn Vm.carry_sitter(mut vm: Vm, dolly: u64, around: u64, game: u64, player: u64, dt: f64, snow: f64) needs { Page } fails { Thrown } {
+    let n = vm.sled_names
+    let speed = vm.bn(dolly, vm.moving_names.speed)?
+    if !(speed > 0.02) { return }
+    let x = vm.bn(player, vm.bind.x)?
+    let z = vm.bn(player, vm.bind.z)?
+    let course = vm.bn(dolly, n.ride_angle)?
+    let path = speed * dt
+    let scene = vm.bf(game, n.scene)?
+    let _ = vm.call(vm.bf(around, n.walk)?, UNDEF, [player, scene, num(std.f64.sin(course) * path), num(-std.f64.cos(course) * path)])?
+    let covered = std.f64.hypot(vm.bn(player, vm.bind.x)? - x, vm.bn(player, vm.bind.z)? - z)
+    if covered < path * 0.4 {
+        if speed > 0.7 { vm.tell(around, "bump", speed)? }
+        if speed > 0.5 {
+            vm.bset(dolly, n.ride_angle, course + bleed.ride.PI)?
+            vm.bset(dolly, vm.moving_names.speed, speed * 0.28)?
+            let spin = if vm.bt(dolly, n.which_leg)? { 1.0 } else { -1.0 }
+            vm.bset(dolly, n.turn_speed, vm.bn(dolly, n.turn_speed)? + spin * 0.8)?
+        } else { vm.bset(dolly, vm.moving_names.speed, 0.0)? }
+    }
+    let since = vm.bor(dolly, n.distance_since_sound, 0.0)? + covered
+    vm.bset(dolly, n.distance_since_sound, if since > 0.55 { 0.0 } else { since })?
+    if since > 0.55 { vm.tell(around, "glide", snow)? }
+}

@@ -32,7 +32,7 @@ export class Tuner {
     this.before = this.after = null;
     const name = this.find(wanted);
     try {
-      if (!name) throw new Error(`nie ma nagrania „${wanted}”`);
+      if (!name) throw new Error(`there is no recording “${wanted}”`);
       this.source = SoundEdits.record(name)?.source ?? name;
       this.before = await SoundEdits.original(this.source);
       this.hear({ do: 'tuneOpened', file: name, frames: this.before[0].length });
@@ -152,14 +152,14 @@ export class Tuner {
     if (!file) return;
     const decoder = new OfflineAudioContext(1, 1, SoundEdits.RATE);
     const decoded = await decoder.decodeAudioData(await file.arrayBuffer()).catch(() => null);
-    if (!decoded) throw new Error('Nie umiem odczytać tego pliku dźwiękowego.');
+    if (!decoded) throw new Error('Cannot read this sound file.');
     const mono = new Float32Array(decoded.length);
     for (let c = 0; c < decoded.numberOfChannels; c++) {
       const channel = decoded.getChannelData(c);
       for (let i = 0; i < mono.length; i++) mono[i] += channel[i] / decoded.numberOfChannels;
     }
     const plain = file.name.replace(/\.[^.]*$/, '').toLowerCase().replaceAll('ł', 'l').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    const base = plain.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'nagranie';
+    const base = plain.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'recording';
     const taken = new Set(SoundEdits.list('sounds/').map((name) => SoundEdits.info(name)?.sound));
     let title = base;
     for (let n = 2; taken.has(title) || Packs.info(`sounds/effects/own/${title}.wav`); n++) title = `${base}_${n}`;

@@ -1,0 +1,61 @@
+namespace bleed.sound
+
+// How a sound with a place is heard: how loud from that far, how bright through walls and behind the back, from which
+// side. And which of the sources of a scene gets to speak next, so that they don't all talk at once.
+
+/// What somebody hears of one source.
+@derive(Copy)
+pub struct Heard {
+    /// From 0 to 1, from the distance alone.
+    volume: f64 = 0.0
+    /// Where the lowpass filter stands, in hertz.
+    brightness: f64 = 0.0
+    /// From -1 (left) to 1 (right).
+    side: f64 = 0.0
+    /// 1 at the ear, 0 at the end of the range and beyond.
+    proximity: f64 = 0.0
+    distance: f64 = 0.0
+}
+
+/// A source `away` from the ear (x, y, z), that carries `range` metres. `tall` makes height count for more (between
+/// floors), `muffled` is the brightness of a source behind a wall of its own (0 when it has none) and `falloff` how fast
+/// it gets quieter.
+pub fn heard(away: [f64; 3], range: f64, tall: f64, muffled: f64, falloff: f64) -> Heard {
+    let distance = bleed.people.length3(away[0], away[1] * tall, away[2])
+    let proximity = bleed.people.clamp(1.0 - distance / range, 0.0, 1.0)
+    let brightness = if muffled != 0.0 { muffled } else { 1300.0 + (9500.0 - 1300.0) * proximity }
+    Heard { volume: std.f64.pow(proximity, falloff), brightness, proximity, distance }
+}
+
+/// A wall of the room between.
+pub fn Heard.behind_wall(mut h: Heard) {
+    h.volume *= 0.5
+    h.brightness = bleed.people.smaller(h.brightness, 900.0)
+}
+
+/// Where it comes from for somebody looking along `yaw`: a bit darker behind the back.
+pub fn Heard.turned(mut h: Heard, away: [f64; 3], yaw: f64) {
+    let sine = std.f64.sin(yaw)
+    let cosine = std.f64.cos(yaw)
+    if h.distance > 1.0 && away[0] * sine - away[2] * cosine < -0.2 * h.distance { h.brightness *= 0.62 }
+    h.side = bleed.people.clamp((away[0] * cosine + away[2] * sine) / bleed.people.larger(h.distance, 0.9), -1.0, 1.0) * 0.78
+}
+
+/// A source that waits for its turn.
+@derive(Copy)
+pub struct Waiting {
+    volume: f64 = 0.0
+    /// How many seconds past the time it may sound again.
+    late: f64 = 0.0
+    /// It spoke last on this plane.
+    spoke_last: bool = false
+}
+
+/// How much a source deserves to speak now; `chance` is a number from 0.55 to 1.5.
+pub fn Waiting.weight(w: Waiting, chance: f64) -> f64 {
+    w.volume * (1.0 + bleed.people.smaller(w.late, 40.0) / 14.0) * chance * (if w.spoke_last { 0.4 } else { 1.0 })
+}
+
+/// Whether the one picked may cut in while another is still speaking: it has to be much louder, loud enough to be worth
+/// it, and the other far from its end.
+pub fn cuts_in(picked: f64, speaking: f64, left: f64) -> bool { picked > speaking * 2.6 && picked > 0.12 && left > 0.8 }

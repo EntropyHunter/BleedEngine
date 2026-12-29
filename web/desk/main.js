@@ -39,7 +39,7 @@ async function start() {
   const files = new Files();
   const audio = new TimelineAudio(files);
   const gl = view3d.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
-  if (!gl) throw new Error('Ta przeglądarka nie ma WebGL2.');
+  if (!gl) throw new Error('This browser has no WebGL2.');
   const module = await Editor.load('editor.wasm');
   const editor = new Editor(module, gl, files.pictures);
   await files.open(PACKS, module);
@@ -104,8 +104,8 @@ async function start() {
 
   /** The whole project or only the changes, out to a file and back from one. */
   async function project(what) {
-    if (what === 'save') files.offer('projekt.bleed', await Packs.exportProject());
-    else if (what === 'saveChanges') files.offer('zmiany.bleed', await Packs.exportChanges());
+    if (what === 'save') files.offer('project.bleed', await Packs.exportProject());
+    else if (what === 'saveChanges') files.offer('changes.bleed', await Packs.exportChanges());
     else {
       const file = await files.pick('.bleed');
       if (!file) return;
@@ -186,7 +186,7 @@ async function start() {
   /** Blood has no clock of its own: the page says what time it is. */
   const moment = (more) => {
     const now = new Date();
-    const stamp = now.toLocaleString('pl-PL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const stamp = now.toLocaleString('en-GB', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
     return { ...more, do: 'moment', time: now.getTime(), stamp };
   };
   setInterval(() => unsaved && hear(moment({ why: 'auto' })), 60000);
@@ -216,10 +216,10 @@ async function start() {
       );
     } else if (name === 'folder') {
       const count = await files.toFolder();
-      tell(`Zapisane pliki: ${count}`);
+      tell(`Files saved: ${count}`);
     } else if (name === 'download') {
       const count = await files.download();
-      tell(count ? `Pobrane paczki: ${count}` : 'Nie ma jeszcze żadnych zmian do wyniesienia.');
+      tell(count ? `Packs downloaded: ${count}` : 'There are no changes to export yet.');
     } else if (name === 'keep') {
       await files.keep(decoder.decode(editor.raw(order.raw)));
     } else if (name === 'moment') {
@@ -282,7 +282,7 @@ async function start() {
       const texture = await files.importPicture();
       if (texture) {
         hear({ do: 'textures', textures: await files.readTextures(), side: files.side });
-        tell(`Tekstura „${texture}” jest w paczce.`);
+        tell(`Texture “${texture}” is in the pack.`);
       }
     } else if (name === 'play') {
       starting = order;
@@ -345,5 +345,5 @@ async function start() {
 
 start().catch((error) => {
   console.error(error);
-  byId('start-text').textContent = `Edytor nie wystartował: ${error.message}`;
+  byId('start-text').textContent = `The editor did not start: ${error.message}`;
 });

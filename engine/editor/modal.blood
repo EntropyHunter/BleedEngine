@@ -1,0 +1,259 @@
+namespace bleed.editor
+
+// Moving, turning and resizing by keys: it starts under the mouse without a button, an axis can be held, the amount can
+// be typed, and it is accepted or given up.
+
+@derive(Copy, Eq)
+pub enum Shaping { Move, Turn, Resize }
+
+/// Which directions are free: `axis` 0 1 2 for X Y Z and 3 for all; `plane` keeps the two other axes instead;
+/// `local` turns the axes with the thing.
+@derive(Copy, Eq)
+pub struct Lock { pub axis: u32 = 3, pub plane: bool = false, pub local: bool = false }
+
+/// What pressing an axis key does: holds the axis, then its own axis of the thing, then lets everything free.
+pub fn next_lock(lock: Lock, axis: u32, plane: bool) -> Lock {
+    if lock.axis != axis || lock.plane != plane { return Lock { axis, plane, local: false } }
+    if !lock.local { return Lock { axis, plane, local: true } }
+    Lock {}
+}
+
+pub struct Modal {
+    pub change: Shaping,
+    pub lock: Lock,
+    /// The amount typed with the keys; "" while the mouse decides.
+    pub typed: str,
+    /// What the mouse has done so far, without and with what Shift slows down.
+    raw: bleed.space.Vec3,
+    value: bleed.space.Vec3,
+    /// Where the mouse was when it began, and the middle of what is chosen.
+    from: [f64; 2],
+    middle: bleed.space.Vec3,
+    /// Degrees of the thing, for its own axes.
+    yaw: f64,
+    pub snap: bool
+}
+
+const RADIANS: f64 = 0.017453292519943295
+
+fn axis_way(axis: u32, yaw: f64) -> bleed.space.Vec3 {
+    let (sine, cosine) = (std.f64.sin(yaw * RADIANS), std.f64.cos(yaw * RADIANS))
+    match axis {
+        0u32 => bleed.space.Vec3.new(cosine, 0.0, -sine)
+        1u32 => bleed.space.Vec3.new(0.0, 1.0, 0.0)
+        _ => bleed.space.Vec3.new(sine, 0.0, cosine)
+    }
+}
+
+fn rounded(x: f64, step: f64) -> f64 { (x / step).round() * step }
+
+/// The amount typed, when it says a number already.
+fn typed_amount(typed: str) -> Option<f64> { if typed.len() == 0 { .None } else { bleed.editor.sum_of(typed) } }
+
+/// The change that stands for an amount: metres along the held axis, degrees, or a factor.
+pub fn pull_of(change: Shaping, lock: Lock, value: bleed.space.Vec3, yaw: f64) -> Pull {
+    let turn = if lock.local { yaw } else { 0.0 }
+    match change {
+        .Move => {
+            if lock.axis == 3u32 { return Pull.By { way: value } }
+            let along = axis_way(lock.axis, turn)
+            let part = along.times(value.dot(along))
+            Pull.By { way: if lock.plane { value.minus(part) } else { part } }
+        }
+        .Turn => Pull.Around { degrees: value.x }
+        .Resize => {
+            let k = value.x
+            if lock.axis == 3u32 { return Pull.Times { by: bleed.space.Vec3.new(k, k, k) } }
+            let on: [bool; 3] = [(lock.axis == 0u32) != lock.plane, (lock.axis == 1u32) != lock.plane, (lock.axis == 2u32) != lock.plane]
+            Pull.Times { by: bleed.space.Vec3.new(if on[0] { k } else { 1.0 }, if on[1] { k } else { 1.0 }, if on[2] { k } else { 1.0 }) }
+        }
+    }
+}
+
+/// The place of a point in the picture, in halves of its height from the middle.
+fn on_screen(view: bleed.draw.View, at: bleed.space.Vec3) -> [f64; 2] {
+    let way = at.minus(view.eye)
+    let ahead = way.dot(view.ahead).max(0.001)
+    let tall = ahead * view.half_height
+    [way.dot(view.right) / tall, way.dot(view.up) / tall]
+}
+
+fn Studio.mouse_in_picture(s: Studio, place: [f64; 2]) -> [f64; 2] {
+    let shape = s.renderer.width.to_f64() / s.renderer.height.to_f64()
+    [(place[0] * 2.0 - 1.0) * shape, 1.0 - place[1] * 2.0]
+}
+
+/// What the mouse alone says now, counted from where the change began.
+fn Studio.raw_amount(s: Studio, m: Modal) -> bleed.space.Vec3 {
+    let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
+    if m.change == Shaping.Move {
+        let turn = if m.lock.local { m.yaw } else { 0.0 }
+        let way = s.ray(s.mouse[0], s.mouse[1])
+        let first = s.ray(m.from[0], m.from[1])
+        if m.lock.axis != 3u32 && !m.lock.plane {
+            let along = axis_way(m.lock.axis, turn)
+            return along.times(along_line(view.eye, way, m.middle, along) - along_line(view.eye, first, m.middle, along))
+        }
+        // A plane seen nearly edge on would send the thing far away: the mouse moves over the picture instead, and the
+        // held axis is dropped from the result.
+        let across = if m.lock.axis == 3u32 || axis_way(m.lock.axis, turn).dot(view.ahead).abs() < 0.3 { view.ahead } else { axis_way(m.lock.axis, turn) }
+        let now = ray_to_plane(view.eye, way, m.middle, across).unwrap_or(m.middle)
+        return now.minus(ray_to_plane(view.eye, first, m.middle, across).unwrap_or(m.middle))
+    }
+    let middle = on_screen(view, m.middle)
+    let was = s.mouse_in_picture(m.from)
+    let now = s.mouse_in_picture(s.mouse)
+    if m.change == Shaping.Turn {
+        let turned = std.f64.atan2(now[1] - middle[1], now[0] - middle[0]) - std.f64.atan2(was[1] - middle[1], was[0] - middle[0])
+        // Seen from below, round the other way is the same way.
+        let degrees = turned / RADIANS * if view.ahead.y > 0.0 { -1.0 } else { 1.0 }
+        return bleed.space.Vec3.new(degrees - ((degrees / 360.0).round() * 360.0), 0.0, 0.0)
+    }
+    let near = std.f64.sqrt((was[0] - middle[0]) * (was[0] - middle[0]) + (was[1] - middle[1]) * (was[1] - middle[1])).max(0.02)
+    let far = std.f64.sqrt((now[0] - middle[0]) * (now[0] - middle[0]) + (now[1] - middle[1]) * (now[1] - middle[1]))
+    bleed.space.Vec3.new((far / near).max(0.02), 0.0, 0.0)
+}
+
+/// The amount in force: what was typed, or else what the mouse did.
+fn Studio.amount(s: Studio, m: Modal) -> bleed.space.Vec3 {
+    if typed_amount(m.typed) is .Some(x) {
+        if m.change != Shaping.Move { return bleed.space.Vec3.new(x, 0.0, 0.0) }
+        let turn = if m.lock.local { m.yaw } else { 0.0 }
+        // Without a held axis a typed distance goes along X.
+        return axis_way(if m.lock.axis == 3u32 || m.lock.plane { 0u32 } else { m.lock.axis }, turn).times(x)
+    }
+    if !m.snap { return m.value }
+    let v = m.value
+    if m.change == Shaping.Turn { return bleed.space.Vec3.new(rounded(v.x, if s.handles.turn_step > 0.0 { s.handles.turn_step } else { 5.0 }), 0.0, 0.0) }
+    let step = if s.handles.step > 0.0 { s.handles.step } else { 0.1 }
+    bleed.space.Vec3.new(rounded(v.x, step), rounded(v.y, step), rounded(v.z, step))
+}
+
+/// Shows the chosen things changed, without building anything again.
+fn Studio.show_modal(mut s: Studio) {
+    let .Some(m) = s.modal else { return }
+    let pull = pull_of(m.change, m.lock, s.amount(m), m.yaw)
+    if s.drag is .Some(d) { s.drag = .Some(Drag { nodes: d.nodes.clone(), last: pull, copied: false }) }
+}
+
+/// Begins a change of the chosen things. `false`: nothing is chosen that could be changed.
+pub fn Studio.begin_modal(mut s: Studio, change: Shaping) -> bool {
+    if s.modal is .Some(_) || !s.handles.shown || s.chosen_roots().len() == 0 { return false }
+    let first = s.chosen_roots()[0].clone()
+    let node = s.node(first).unwrap_or(bleed.data.nothing())
+    let zero = bleed.space.Vec3.new(0.0, 0.0, 0.0)
+    let start = if change == Shaping.Resize { bleed.space.Vec3.new(1.0, 0.0, 0.0) } else { zero }
+    s.start_drag(false)
+    s.modal = .Some(Modal {
+        change, lock: Lock {}, typed: "", raw: start, value: start, from: s.mouse, middle: s.handles.at,
+        yaw: node.number_or("turn", node.number_or("rotation", 0.0)), snap: false
+    })
+    s.show_modal()
+    true
+}
+
+/// The mouse moved; `fine` slows what it does ten times, `snap` rounds to the steps.
+pub fn Studio.move_modal(mut s: Studio, x: f64, y: f64, fine: bool, snap: bool) {
+    s.mouse = [x, y]
+    let .Some(m) = s.modal.take() else { return }
+    let raw = s.raw_amount(m)
+    let step = raw.minus(m.raw).times(if fine { 0.1 } else { 1.0 })
+    let value = m.value.plus(step)
+    s.modal = .Some(Modal { change: m.change, lock: m.lock, typed: m.typed.clone(), raw, value, from: m.from, middle: m.middle, yaw: m.yaw, snap })
+    s.show_modal()
+}
+
+/// An axis key; turning goes only around the upright axis, so it takes none.
+pub fn Studio.lock_modal(mut s: Studio, axis: u32, plane: bool) {
+    let .Some(m) = s.modal.take() else { return }
+    let lock = if m.change == Shaping.Turn { m.lock } else { next_lock(m.lock, axis, plane) }
+    let again = Modal { change: m.change, lock, typed: m.typed.clone(), raw: m.raw, value: m.value, from: m.from, middle: m.middle, yaw: m.yaw, snap: m.snap }
+    // Counted anew, so that the value is what the held axis makes of the whole way of the mouse.
+    let raw = s.raw_amount(again)
+    again.raw = raw
+    again.value = raw
+    s.modal = .Some(move again)
+    s.show_modal()
+}
+
+/// A key of the typed amount: a digit, a sign, a point or a sum; "<" takes the last one away.
+pub fn Studio.type_modal(mut s: Studio, key: str) {
+    let .Some(m) = s.modal.take() else { return }
+    let typed = if key == "<" { if m.typed.len() > 0 { m.typed[0..m.typed.len() - 1].clone() } else { "" } }
+        else if key == "-" && m.typed.len() > 0 && m.typed.byte(0) == '-' { m.typed[1..m.typed.len()].clone() }
+        else if key == "-" { "-${m.typed}" }
+        else { "${m.typed}$key" }
+    s.modal = .Some(Modal { change: m.change, lock: m.lock, typed, raw: m.raw, value: m.value, from: m.from, middle: m.middle, yaw: m.yaw, snap: m.snap })
+    s.show_modal()
+}
+
+/// Accepts what is shown as one step, or puts everything back.
+pub fn Studio.end_modal(mut s: Studio, accept: bool) {
+    if s.modal.take() is .None { return }
+    if accept { s.end_drag() } else { s.drag = .None }
+}
+
+fn metres(x: f64) -> str { bleed.data.number_text((x * 1000.0).round() / 1000.0) }
+
+/// What is being done, as the header says it.
+pub fn Studio.modal_words(s: Studio) -> str {
+    let .Some(m) = s.modal else { return "" }
+    let names: [str; 4] = ["X", "Y", "Z", ""]
+    let held = if m.lock.axis == 3u32 { "" } else {
+        "  ${if m.lock.plane { "without " } else { "along " }}${if m.lock.local { "own " } else { "" }}${names[m.lock.axis.to_u64()]}"
+    }
+    let typed = if m.typed.len() > 0 { "  [${m.typed}]" } else { "" }
+    match pull_of(m.change, m.lock, s.amount(m), m.yaw) {
+        .By { way } => "Move  X ${metres(way.x)}  Y ${metres(way.y)}  Z ${metres(way.z)} m$held$typed"
+        .Around { degrees } => "Rotate  ${metres(degrees)}°$typed"
+        .Times { by } => "Scale  X ${metres(by.x)}  Y ${metres(by.y)}  Z ${metres(by.z)}$held$typed"
+    }
+}
+
+/// The line of the held axis through what is being changed.
+fn Studio.add_modal_axis(mut s: Studio) {
+    let .Some(m) = s.modal else { return }
+    if m.lock.axis == 3u32 { return }
+    let colours: [u32; 3] = [0xE5484D, 0x5BB98B, 0x4F8FF0]
+    let turn = if m.lock.local { m.yaw } else { 0.0 }
+    for axis in 0u32..3u32 {
+        if (axis == m.lock.axis) == m.lock.plane { continue }
+        let way = axis_way(axis, turn)
+        // In pieces of a metre: a long line with one end behind the eye is not drawn at all.
+        for step in 0..120u64 {
+            let from = step.to_f64() - 60.0
+            s.lines.add(m.middle.plus(way.times(from)), m.middle.plus(way.times(from + 1.0)), colours[axis.to_u64()])
+        }
+    }
+}
+
+// ---- adjusting what was done last ----
+
+/// The last move, turn or resizing and the state of the file right after it.
+pub struct Last { pub pull: Pull, version: u64, done: bool }
+
+/// The last change, as long as nothing else was done since.
+pub fn Studio.last_pull(s: Studio) -> Option<Pull> {
+    let .Some(last) = s.last else { return .None }
+    let .Some(i) = s.number_of(s.scene) else { return .None }
+    if s.documents[i].version == last.version { .Some(last.pull) } else { .None }
+}
+
+/// Does the last change again with another amount, still as one step.
+pub fn Studio.adjust_last(mut s: Studio, pull: Pull) {
+    if s.last_pull() is .None { return }
+    let done = if s.last is .Some(l) { l.done } else { false }
+    if done { let _ = s.undo(s.scene) }
+    s.apply(pull)
+}
+
+/// Holds the axis the mouse has gone along the most.
+pub fn Studio.lock_by_way(mut s: Studio) {
+    let .Some(m) = s.modal.take() else { return }
+    let free = Modal { change: m.change, lock: Lock {}, typed: m.typed.clone(), raw: m.raw, value: m.value, from: m.from, middle: m.middle, yaw: m.yaw, snap: m.snap }
+    let way = s.raw_amount(free)
+    s.modal = .Some(move m)
+    let parts: [f64; 3] = [way.x.abs(), way.y.abs(), way.z.abs()]
+    let most: u32 = if parts[0] >= parts[1] && parts[0] >= parts[2] { 0u32 } else if parts[1] >= parts[2] { 1u32 } else { 2u32 }
+    s.lock_modal(most, false)
+}
