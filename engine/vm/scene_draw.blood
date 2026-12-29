@@ -1,0 +1,264 @@
+namespace krew.vm
+
+// Loops of a frame that go through all things and all glows of a scene.
+
+/// Names of the fields these loops read.
+@derive(Copy)
+struct SceneNames {
+    refresh: u32 = 0
+    see_through: u32 = 0
+    adds: u32 = 0
+    large: u32 = 0
+    glowing: u32 = 0
+    remembered: u32 = 0
+    runners: u32 = 0
+    deep_snow: u32 = 0
+    depths: u32 = 0
+    ry: u32 = 0
+    rx: u32 = 0
+    rz: u32 = 0
+    sx: u32 = 0
+    sy: u32 = 0
+    spinning: u32 = 0
+    scaling: u32 = 0
+    halos: u32 = 0
+    lamps_tint: u32 = 0
+    condition: u32 = 0
+    beam: u32 = 0
+    sizing: u32 = 0
+    always_on: u32 = 0
+    weight: u32 = 0
+    smoke: u32 = 0
+    electricity: u32 = 0
+    // What a script tells about the frame.
+    frame: u32 = 0
+    reach: u32 = 0
+    daylight: u32 = 0
+    lamp_light: u32 = 0
+    whiteness: u32 = 0
+    beside: u32 = 0
+    square: u32 = 0
+    streak: u32 = 0
+    beam_mesh: u32 = 0
+    scene: u32 = 0
+}
+
+fn Vm.make_scene_draw(mut vm: Vm) {
+    vm.looped = SceneNames {
+        refresh: vm.st.word("refresh"), see_through: vm.st.word("transparentOnes"), adds: vm.st.word("add"), large: vm.st.word("large"),
+        glowing: vm.st.word("glowing"), remembered: vm.st.word("rememberedLight"), runners: vm.st.word("runners"),
+        deep_snow: vm.st.word("deepSnow"), depths: vm.st.word("dpt"), ry: vm.st.word("ry"), rx: vm.st.word("rx"), rz: vm.st.word("rz"),
+        sx: vm.st.word("sx"), sy: vm.st.word("hissSy"), spinning: vm.st.word("spinning"), scaling: vm.st.word("scaling"),
+        halos: vm.st.word("halos"), lamps_tint: vm.st.word("lampsTint"), condition: vm.st.word("condition"), beam: vm.st.word("beam"), sizing: vm.st.word("sizing"),
+        always_on: vm.st.word("momentState"), weight: vm.st.word("w"), smoke: vm.st.word("smoke"), electricity: vm.st.word("electricity"),
+        frame: vm.st.word("frame"), reach: vm.st.word("range"), daylight: vm.st.word("daylight"), lamp_light: vm.st.word("lampLight"),
+        whiteness: vm.st.word("whiteness"), beside: vm.st.word("beside"), square: vm.st.word("square"), streak: vm.st.word("streak"),
+        beam_mesh: vm.st.word("beamMesh"), scene: vm.st.word("scene"),
+    }
+}
+
+// ---------- things ----------
+
+/// Draws the things that hide what is behind them, without those too far or behind the back. `how` tells about the frame: scene, frame,
+/// range, daylight, lampLight, whiteness and `beside`, called with every thing when a room narrows in fear.
+fn Vm.draw_things(mut vm: Vm, things: u64, how: u64, game: u64) needs { Page } fails { Thrown } {
+    let n = vm.looped
+    let time = vm.bf(game, vm.bind.time)?
+    let dt = vm.bf(game, vm.cast.dt)?
+    for i in 0..vm.list_length(things)? {
+        let thing = vm.bat(things, i)?
+        let refresh = vm.bf(thing, n.refresh)?
+        if vm.truthy(refresh) { let _ = vm.call(refresh, thing, [thing, time, dt])? }
+    }
+    let scene = vm.bf(how, n.scene)?
+    let reach = vm.bn(how, n.reach)?
+    let frame = vm.bf(how, n.frame)?
+    let white = vm.bf(how, n.whiteness)?
+    let beside = vm.bf(how, n.beside)?
+    let outside = vm.bt(scene, vm.bind.is_outdoors)?
+    for i in 0..vm.list_length(things)? {
+        let thing = vm.bat(things, i)?
+        if vm.bt(thing, n.see_through)? || vm.bt(thing, n.adds)? { continue }
+        if outside && vm.is_behind(thing, reach)? { continue }
+        if vm.truthy(beside) { let _ = vm.call(beside, UNDEF, [thing])? }
+        let matrix = vm.place_of_thing(thing, scene, vm.number_of(time)?, vm.bf(thing, vm.cast.shadow_matrix)?)?
+        vm.set(thing, vm.cast.shadow_matrix, matrix)?
+        let light = vm.light_of_thing(thing, 0.15, how)?
+        let glowing = vm.bf(thing, n.glowing)?
+        let lamps = if vm.truthy(glowing) { vm.call(glowing, thing, [])? } else { white }
+        vm.draw_mesh(vm.bf(thing, vm.bind.mesh_obj)?, matrix, light, lamps)?
+        vm.set(thing, vm.cast.shadow_frame, frame)?
+    }
+}
+
+/// Whether a thing or a person outdoors is too far to be seen or behind the back.
+fn Vm.is_behind(mut vm: Vm, thing: u64, reach: f64) -> bool needs { Page } fails { Thrown } {
+    let eye = vm.draw.renderer.view.eye
+    let dx = vm.bn(thing, vm.bind.x)? - eye.x
+    let dz = vm.bn(thing, vm.bind.z)? - eye.z
+    let ahead = vm.draw.renderer.view.ahead
+    let hidden = std.f64.hypot(dx, dz) > reach || (dx * ahead.x + dz * ahead.z < -7.0 && ahead.y.abs() < 0.7)
+    hidden && !vm.bt(thing, vm.looped.large)?
+}
+
+/// The matrix of a thing: where it stands, how it is turned and stretched. Gives back `last` when nothing has changed.
+fn Vm.place_of_thing(mut vm: Vm, thing: u64, scene: u64, time: f64, last: u64) -> u64 needs { Page } fails { Thrown } {
+    let n = vm.looped
+    let x = vm.bn(thing, vm.bind.x)?
+    let y = vm.bn(thing, vm.bind.y)?
+    let z = vm.bn(thing, vm.bind.z)?
+    let lift: f64 = 0.0
+    if y < 1.0 && vm.bt(thing, n.runners)? { lift = vm.snow_depth(scene, x, z)? * 0.9 }
+    let spinning = vm.bor(thing, n.spinning, 0.0)?
+    let place = krew.people.Mat.translation(x, y + lift, z).times(krew.people.Mat.turn_y(vm.bn(thing, n.ry)? + (if spinning != 0.0 { time * spinning } else { 0.0 })))
+    let rx = vm.bor(thing, n.rx, 0.0)?
+    if rx != 0.0 { place = place.times(krew.people.Mat.turn_x(rx)) }
+    let rz = vm.bor(thing, n.rz, 0.0)?
+    if rz != 0.0 { place = place.times(krew.people.Mat.turn_z(rz)) }
+    let size = vm.bor(thing, n.scaling, 0.0)?
+    if size != 0.0 { place = place.times(krew.people.Mat.scaling(size, size, size)) }
+    let sx = vm.bor(thing, n.sx, 0.0)?
+    if sx != 0.0 { place = place.times(krew.people.Mat.scaling(sx, vm.bor(thing, n.sy, 1.0)?, 1.0)) }
+    if vm.truthy(last) && vm.matrix_of(last)?.m == place.m { return last }
+    vm.matrix_value(place)
+}
+
+/// How deep the snow lies at a point, from the grid of the scene.
+fn Vm.snow_depth(mut vm: Vm, scene: u64, x: f64, z: f64) -> f64 needs { Page } fails { Thrown } {
+    let grid = vm.bf(scene, vm.looped.deep_snow)?
+    if !vm.truthy(grid) { return 0.0 }
+    let across = vm.batn(grid, 2)?
+    let along = vm.batn(grid, 3)?
+    let column = (x - vm.batn(grid, 0)?) / SNOW_CELL
+    let row = (z - vm.batn(grid, 1)?) / SNOW_CELL
+    let i = std.f64.floor(column)
+    let j = std.f64.floor(row)
+    if !(i >= 0.0 && j >= 0.0 && i < across - 1.0 && j < along - 1.0) { return 0.0 }
+    let depths = vm.bf(scene, vm.looped.depths)?
+    let knot = (j * across + i).to_u64()
+    let next = knot + across.to_u64()
+    let fx = column - i
+    let fz = row - j
+    (vm.batn(depths, knot)? * (1.0 - fx) + vm.batn(depths, knot + 1)? * fx) * (1.0 - fz) +
+        (vm.batn(depths, next)? * (1.0 - fx) + vm.batn(depths, next + 1)? * fx) * fz
+}
+
+/// The side of a square in the grid of snow, in metres; the same as `Snowdrifts.GRID_CELL_SIZE`.
+const SNOW_CELL: f64 = 1.2
+
+/// Light at a thing. It is counted anew every six frames, each time for another part of the things.
+fn Vm.light_of_thing(mut vm: Vm, thing: u64, height: f64, how: u64) -> u64 needs { Page } fails { Thrown } {
+    let n = vm.looped
+    let kept = vm.bf(thing, n.remembered)?
+    let x = vm.bn(thing, vm.bind.x)?
+    let turn = vm.bn(how, n.frame)? + trunc(x * 7.0)
+    if vm.truthy(kept) && turn % 6.0 != 0.0 { return kept }
+    let scene = vm.bf(how, n.scene)?
+    let light = vm.light_at_point(scene, [x, vm.bn(thing, vm.bind.y)? + height, vm.bn(thing, vm.bind.z)?], vm.triple(vm.bf(how, n.daylight)?)?, vm.triple(vm.bf(how, n.lamp_light)?)?)?
+    let made = vm.blist(light)
+    vm.set(thing, n.remembered, made)?
+    made
+}
+
+fn trunc(x: f64) -> f64 { if x < 0.0 { std.f64.ceil(x) } else { std.f64.floor(x) } }
+
+// ---------- glows ----------
+
+/// The meshes of glows and what the surroundings do to them.
+struct GlowLook { square: u64, streak: u64, white: [f64; 3], outside: bool, torch: f64, fog_from: f64, reach: f64 }
+
+fn Vm.glow_look(mut vm: Vm, how: u64, surroundings: u64) -> GlowLook needs { Page } fails { Thrown } {
+    let n = vm.looped
+    GlowLook {
+        square: vm.bf(how, n.square)?, streak: vm.bf(how, n.streak)?, white: vm.triple(vm.bf(how, n.whiteness)?)?,
+        outside: vm.bt(vm.bf(how, n.scene)?, vm.bind.is_outdoors)?, torch: vm.bor(surroundings, vm.draw.names.torch, 0.0)?,
+        fog_from: vm.batn(vm.bf(surroundings, vm.draw.names.fog)?, 0)?, reach: vm.bn(how, n.reach)?,
+    }
+}
+
+/// Glows of lamps and windows, smoke and light beams under street lamps.
+fn Vm.draw_glows(mut vm: Vm, how: u64, surroundings: u64, game: u64) needs { Page } fails { Thrown } {
+    let n = vm.looped
+    let look = vm.glow_look(how, surroundings)?
+    let scene = vm.bf(how, n.scene)?
+    let beam_mesh = vm.bf(how, n.beam_mesh)?
+    let lamps = vm.triple(vm.bf(surroundings, n.lamps_tint)?)?
+    let electricity = vm.bn(game, n.electricity)?
+    let fading_value = vm.bf(surroundings, vm.draw.names.fading)?
+    let is_fading = vm.truthy(fading_value)
+    let fading = vm.four_of(fading_value, [0.0, 0.0, 1.0, 1.0])?
+    let halos = vm.bf(scene, n.halos)?
+    let eye = vm.draw.renderer.view.eye
+    for i in 0..vm.list_length(halos)? {
+        let glow = vm.bat(halos, i)?
+        let condition = vm.bf(glow, n.condition)?
+        if vm.truthy(condition) && !vm.truthy(vm.call(condition, glow, [])?) { continue }
+        let at = vm.coords(glow)?
+        let size = vm.bn(glow, n.sizing)?
+        let beam = vm.bor(glow, n.beam, 0.0)?
+        let colour = vm.triple(vm.bf(glow, vm.bind.color)?)?
+        if beam != 0.0 {
+            let distance = std.f64.hypot(eye.x - at[0], eye.z - at[2])
+            let brightness = krew.people.clamp((distance - 0.5) / 1.6, 0.0, 1.0)
+            if brightness <= 0.0 || distance > look.reach { continue }
+            for k in 0..3 { colour[k] *= brightness * lamps[k] }
+            let right = vm.draw.renderer.view.right
+            let place: [f64; 16] = [right.x * size, 0.0, right.z * size, 0.0, 0.0, beam, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, at[0], at[1], at[2], 1.0]
+            vm.draw_placed(beam_mesh, place, look.white, colour)?
+            continue
+        }
+        // The moon and other lights in the sky don't go out with the power and keep away from Tomek.
+        let always_on = vm.bt(glow, n.always_on)?
+        let far = at[1] > 60.0 && !always_on
+        let brightness: f64 = 1.0
+        if is_fading && !always_on && !far {
+            brightness = krew.people.clamp(0.5 - (at[0] * fading[0] + at[2] * fading[1] - fading[2]) / fading[3], 0.0, 1.0)
+        }
+        if look.outside && !far && !vm.bt(glow, n.weight)? { brightness *= electricity }
+        let lamp = vm.bor(glow, vm.bind.lamp_index, 0.0)?
+        if lamp != 0.0 {
+            let blinking = vm.bat(vm.bf(scene, vm.bind.flickering_lamps)?, lamp.to_u64() - 1)?
+            brightness *= vm.bn(blinking, vm.bind.brightness)?
+        }
+        if brightness < 0.03 { continue }
+        for k in 0..3 { colour[k] *= brightness * (if far { 1.0 } else { 0.8 }) }
+        if far {
+            at[0] += eye.x * 0.85
+            at[2] += (eye.z - 25.0) * 0.85
+        }
+        vm.draw_glow(look, at, size, colour, far || always_on, vm.bt(glow, n.smoke)?)?
+    }
+}
+
+/// One glow or puff of smoke, always facing the viewer.
+fn Vm.draw_glow(mut vm: Vm, look: GlowLook, at: [f64; 3], size: f64, colour: [f64; 3], clear: bool, smoke: bool) needs { Page } fails { Thrown } {
+    let view = vm.draw.renderer.view
+    let dx = view.eye.x - at[0]
+    let dy = view.eye.y - at[1]
+    let dz = view.eye.z - at[2]
+    let distance = krew.people.length3(dx, dy, dz)
+    if distance == 0.0 { distance = 1.0 }
+    let nudge = if clear { 0.0 } else { krew.people.smaller(0.4, distance * 0.3) / distance }
+    let place: [f64; 16] = [
+        view.right.x * size, view.right.y * size, view.right.z * size, 0.0, view.up.x * size, view.up.y * size, view.up.z * size, 0.0,
+        -view.ahead.x, -view.ahead.y, -view.ahead.z, 0.0, at[0] + dx * nudge, at[1] + dy * nudge, at[2] + dz * nudge, 1.0,
+    ]
+    if clear { vm.draw.renderer.fog(vm.draw.around, false) }
+    // Breath right in front of the torch burned out half the screen, so smoke hardly catches its light.
+    if look.torch != 0.0 {
+        vm.draw.renderer.torch(if smoke { look.torch * 0.05 * krew.people.clamp((colour[0] + colour[1] + colour[2]) * 9.0, 0.0, 1.0) } else { 0.0 })
+    }
+    vm.draw_placed(if smoke { look.streak } else { look.square }, place, look.white, colour)?
+    if clear {
+        vm.draw.renderer.fog(vm.draw.around, true)
+        if look.outside { vm.draw.renderer.fog_range(look.fog_from, look.reach) }
+    }
+}
+
+/// Draws a mesh of a script with a matrix that no script needs to know.
+fn Vm.draw_placed(mut vm: Vm, mesh: u64, place: [f64; 16], light: [f64; 3], lamp_light: [f64; 3]) needs { Page } fails { Thrown } {
+    let gl = vm.whole(mesh, vm.draw.names.mesh)?
+    let count = vm.whole(mesh, vm.draw.names.count)?
+    if count == 0 { return }
+    vm.draw.renderer.draw(krew.draw.Drawable { gl, count, bounds: krew.space.Bounds.nothing() }, krew.space.Matrix { m: place }, light, lamp_light)
+}

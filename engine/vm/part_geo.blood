@@ -30,6 +30,12 @@ pub enum GeoFun {
     Cross
     /// planes(mesh, axis, side, from, to): Flat surfaces that already lie across an axis (0, 1, 2 = x, y, z) between two places, on the side they face (1 or -1).
     Planes
+    /// lightAt(scene, x, y, z, daylight, lampLight): The light of a scene at one point: red, green and blue.
+    LightAt
+    /// floorUnder(floors, x, z, y): The highest floor one can step onto from this height: { y, surface }, or null.
+    FloorUnder
+    /// lookedAt(items, eyes, gaze, isHidden): The thing Tomek looks at and reaches for, or null.
+    LookedAt
     /// lineBlocked(fromX, fromY, fromZ, toX, toY, toZ, covers): Whether a wall stands between two points.
     LineBlocked
     /// fillVoxels(voxels, vertices, side, outdoors, coverage): Fills small cubes with the walls of a mesh; light is counted on them.
@@ -169,6 +175,7 @@ pub struct GeoNames {
     reach: u32 = 0
     floor_under: u32 = 0
     voxels: u32 = 0
+    lights: u32 = 0
     // Results.
     blink: u32 = 0
     shade: u32 = 0
@@ -275,6 +282,7 @@ fn Vm.name_geo(mut vm: Vm) {
     n.reach = vm.st.word("range")
     n.floor_under = vm.st.word("flr")
     n.voxels = vm.st.word("lightCells")
+    n.lights = vm.st.word("lights")
     n.blink = vm.st.word("lampIndex")
     n.shade = vm.st.word("textureBrightnesses")
     n.data = vm.st.word("data")
@@ -305,6 +313,13 @@ fn Vm.native_geo(mut vm: Vm, f: GeoFun, at: u64, n: u64) -> u64 needs { Page } f
         .Tube => vm.geo_tube(a[0], a[1], a[2], a[3], a[4], a[5])?
         .Cross => vm.geo_cross(a[0], [a[1], a[2], a[3], a[4], a[5]], a[6], a[7])?
         .Planes => vm.geo_planes(a[0], [a[1], a[2], a[3], a[4]])?
+        .LightAt => {
+            let at = [vm.number_of(a[1])?, vm.number_of(a[2])?, vm.number_of(a[3])?]
+            let light = vm.light_at_point(a[0], at, vm.triple(a[4])?, vm.triple(a[5])?)?
+            vm.blist(light)
+        }
+        .FloorUnder => vm.floor_under(a[0], vm.number_of(a[1])?, vm.number_of(a[2])?, vm.number_of(a[3])?)?
+        .LookedAt => vm.looked_at(a[0], vm.triple(a[1])?, vm.triple(a[2])?, a[3])?
         .LineBlocked => vm.geo_blocked([a[0], a[1], a[2]], [a[3], a[4], a[5]], a[6])?
         .FillVoxels => vm.geo_fill(a[0], a[1], a[2], a[3], a[4])?
         .Squeeze => vm.geo_squeeze(a[0])?
@@ -541,16 +556,20 @@ fn Vm.geo_gather(mut vm: Vm, vertices: u64, ranges: u64) -> u64 needs { Page } f
 
 fn Vm.geo_blocked(mut vm: Vm, from: [u64; 3], to: [u64; 3], covers: u64) -> u64 needs { Page } fails { Thrown } {
     let start = [vm.number_of(from[0])?, vm.number_of(from[1])?, vm.number_of(from[2])?]
-    let way = [vm.number_of(to[0])? - start[0], vm.number_of(to[1])? - start[1], vm.number_of(to[2])? - start[2]]
-    if vm.kind_of(covers) != Kind.Array { return FALSE }
+    let end = [vm.number_of(to[0])?, vm.number_of(to[1])?, vm.number_of(to[2])?]
+    boolean(vm.wall_between(start, end, covers)?)
+}
+
+/// Whether any of the boxes of the list stands between two points.
+fn Vm.wall_between(mut vm: Vm, start: [f64; 3], end: [f64; 3], covers: u64) -> bool needs { Page } fails { Thrown } {
+    let way = [end[0] - start[0], end[1] - start[1], end[2] - start[2]]
+    if vm.kind_of(covers) != Kind.Array { return false }
     let n = vm.objs[id_of(covers).to_u64()].list.len()
     for k in 0..n {
         let cover = vm.entry(covers, k)?
-        let box: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        for j in 0..6 { box[j] = vm.number_of(vm.entry(cover, j)?)? }
-        if krew.geo.crosses(start, way, box) { return TRUE }
+        if krew.geo.crosses(start, way, vm.box_of(cover)?) { return true }
     }
-    FALSE
+    false
 }
 
 fn Vm.geo_grid(mut vm: Vm, voxels: u64) -> krew.geo.Grid needs { Page } fails { Thrown } {
@@ -681,13 +700,18 @@ fn Vm.geo_density(mut vm: Vm, voxels: u64, p: [u64; 3]) -> u64 needs { Page } fa
 }
 
 fn Vm.geo_path(mut vm: Vm, voxels: u64, from: [u64; 3], to: [u64; 3], skip_start: u64, skip_end: u64) -> u64 needs { Page } fails { Thrown } {
-    let grid = vm.geo_grid(voxels)?
     let a = [vm.number_of(from[0])?, vm.number_of(from[1])?, vm.number_of(from[2])?]
     let z = [vm.number_of(to[0])?, vm.number_of(to[1])?, vm.number_of(to[2])?]
     let start = vm.number_of(skip_start)?
     let end = vm.number_of(skip_end)?
+    num(vm.way_through(voxels, a, z, start, end)?)
+}
+
+/// How much light gets through what fills the space between two points.
+fn Vm.way_through(mut vm: Vm, voxels: u64, from: [f64; 3], to: [f64; 3], skip_start: f64, skip_end: f64) -> f64 needs { Page } fails { Thrown } {
+    let grid = vm.geo_grid(voxels)?
     let (c, b) = vm.geo_cube_arrays(voxels)?
-    num(krew.geo.light_path(grid, vm.bufs[c.0].bytes[c.1..c.2], vm.bufs[b.0].bytes[b.1..b.2], a, z, start, end))
+    krew.geo.light_path(grid, vm.bufs[c.0].bytes[c.1..c.2], vm.bufs[b.0].bytes[b.1..b.2], from, to, skip_start, skip_end)
 }
 
 fn Vm.geo_openness(mut vm: Vm, voxels: u64, p: [u64; 3], normal: [u64; 3], reach: u64) -> u64 needs { Page } fails { Thrown } {

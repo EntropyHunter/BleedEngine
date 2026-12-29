@@ -5,10 +5,31 @@ namespace krew.vm
 
 /// A list of six numbers.
 fn Vm.box_of(mut vm: Vm, v: u64) -> [f64; 6] needs { Page } fails { Thrown } {
-    [vm.batn(v, 0)?, vm.batn(v, 1)?, vm.batn(v, 2)?, vm.batn(v, 3)?, vm.batn(v, 4)?, vm.batn(v, 5)?]
+    let out: [f64; 6] = [0.0; 6]
+    if vm.numbers_at_once(v, mut out) { return out }
+    for i in 0..6 { out[i] = vm.batn(v, i)? }
+    out
 }
 
-fn Vm.triple(mut vm: Vm, v: u64) -> [f64; 3] needs { Page } fails { Thrown } { [vm.batn(v, 0)?, vm.batn(v, 1)?, vm.batn(v, 2)?] }
+fn Vm.triple(mut vm: Vm, v: u64) -> [f64; 3] needs { Page } fails { Thrown } {
+    let out: [f64; 3] = [0.0; 3]
+    if vm.numbers_at_once(v, mut out) { return out }
+    for i in 0..3 { out[i] = vm.batn(v, i)? }
+    out
+}
+
+/// Reads the first numbers of a plain list; false when it is anything else or holds something that is not a number.
+fn Vm.numbers_at_once(vm: Vm, v: u64, mut out: [f64]) -> bool {
+    if !is_obj(v) { return false }
+    let o = id_of(v).to_u64()
+    if vm.objs[o].kind != Kind.Array || vm.objs[o].list.len() < out.len() { return false }
+    for i in 0..out.len() {
+        let x = vm.objs[o].list[i]
+        if !is_num(x) { return false }
+        out[i] = as_num(x)
+    }
+    true
+}
 
 /// `[v.x, v.y, v.z]`
 fn Vm.coords(mut vm: Vm, v: u64) -> [f64; 3] needs { Page } fails { Thrown } { [vm.bn(v, vm.bind.x)?, vm.bn(v, vm.bind.y)?, vm.bn(v, vm.bind.z)?] }
@@ -62,13 +83,37 @@ fn Vm.add_near(mut vm: Vm, thing: u64, result: u64, eye: u64, ahead: u64, reach:
     UNDEF
 }
 
+/// Where a field lay in the last object it was read from.
+struct Spot { atom: u32, shape: u32 = 0, slot: u32 = 0 }
+
+/// The number in a field, for loops over many objects made in the same way.
+fn Vm.number_in(mut vm: Vm, mut spot: Spot, v: u64) -> f64 needs { Page } fails { Thrown } {
+    if is_obj(v) {
+        let o = id_of(v)
+        let shape = vm.objs[o.to_u64()].shape
+        if shape != 0 && shape != spot.shape {
+            let at = vm.own(o, spot.atom)
+            spot.shape = if at != 0 && (at & SLOT_ACCESSOR) == 0 { shape } else { 0 }
+            if spot.shape != 0 { spot.slot = (at & SLOT_MASK) - 1 }
+        }
+        if shape != 0 && shape == spot.shape {
+            let x = vm.objs[o.to_u64()].slots[spot.slot.to_u64()]
+            return if is_num(x) { as_num(x) } else { vm.number_of(x)? }
+        }
+    }
+    vm.bn(v, spot.atom)?
+}
+
 /// The small things of a scene that are within 44 m, those near enough.
 fn Vm.near_all(mut vm: Vm, things: u64, result: u64, eye: u64, ahead: u64, reach: f64) -> u64 needs { Page } fails { Thrown } {
     let at = vm.triple(eye)?
     let look = vm.triple(ahead)?
+    // There are thousands of things, nearly all made in the same way, so the places of their fields are remembered.
+    let across = Spot { atom: vm.bind.x }
+    let along = Spot { atom: vm.bind.z }
     for i in 0..vm.list_length(things)? {
         let thing = vm.bat(things, i)?
-        if (vm.bn(thing, vm.bind.x)? - at[0]).abs() < 44.0 && (vm.bn(thing, vm.bind.z)? - at[2]).abs() < 44.0 {
+        if (vm.number_in(mut across, thing)? - at[0]).abs() < 44.0 && (vm.number_in(mut along, thing)? - at[2]).abs() < 44.0 {
             vm.near(thing, result, at, look, reach)?
         }
     }
@@ -111,18 +156,27 @@ fn Vm.lamp_power(mut vm: Vm, lit: Lit, lamp: u64) -> f64 needs { Page } fails { 
     (vm.bor(lamp, vm.bind.intensity, 1.0)? / 3.0) * krew.people.dot(colour, tint) * blink
 }
 
-/// How much light a lamp gives at a point: on the floor, or (`air`) on something that stands facing it.
-fn Vm.light_at(mut vm: Vm, lit: Lit, lamp: u64, point: [f64; 3], air: bool) -> f64 needs { Page } fails { Thrown } {
-    if vm.bt(lamp, vm.bind.is_moon)? { return vm.bn(lamp, vm.bind.intensity)? * lit.around * lit.sky * 0.46 }
+/// How much light a lamp gives to a thing: on the floor by it and on its side, half way up, that stands facing the lamp.
+fn Vm.light_on(mut vm: Vm, mut around: Shading, lamp: u64, x: f64, z: f64, bottom: f64, middle: f64) -> (f64, f64) needs { Page } fails { Thrown } {
+    if vm.bt(lamp, vm.bind.is_moon)? {
+        let all = vm.bn(lamp, vm.bind.intensity)? * around.lit.around * around.lit.sky * 0.46
+        return (all, all)
+    }
     let at = vm.coords(lamp)?
-    let dx = at[0] - point[0]
-    let dy = at[1] - point[1]
-    let dz = at[2] - point[2]
-    let distance = krew.people.length3(dx, dy, dz)
     let range = vm.bn(lamp, vm.bind.range)?
-    if distance >= range { return 0.0 }
-    let power = vm.lamp_power(lit, lamp)?
-    power * krew.shade.fade(distance / range) * (if air { 1.0 } else { krew.shade.floor_share(dy, distance) })
+    let to_floor = krew.people.length3(at[0] - x, at[1] - bottom, at[2] - z)
+    let to_side = krew.people.length3(at[0] - x, at[1] - middle, at[2] - z)
+    if to_floor >= range && to_side >= range { return (0.0, 0.0) }
+    // Many things stand by one lamp, so its power is counted once in a frame.
+    let k = lamp & (POWERS - 1)
+    if around.lamps_known[k] != lamp {
+        around.powers[k] = vm.lamp_power(around.lit, lamp)?
+        around.lamps_known[k] = lamp
+    }
+    let power = around.powers[k]
+    let low = if to_floor >= range { 0.0 } else { power * krew.shade.fade(to_floor / range) * krew.shade.floor_share(at[1] - bottom, to_floor) }
+    let high = if to_side >= range { 0.0 } else { power * krew.shade.fade(to_side / range) }
+    (low, high)
 }
 
 /// Is the lamp inside the thing or right at it, like a candle on a table? Then the thing casts no shadow from it.
@@ -208,21 +262,49 @@ fn Vm.base_light(mut vm: Vm, lit: Lit) -> f64 needs { Page } fails { Thrown } {
     (total / 6.0) * strength * lit.around
 }
 
-/// `parts`: the object `CienieLamp`, the scene, the thing, the lamps of the scene, `Gra` and `Grafika`. Returns the
-/// lamps that light the thing, the strongest first, each with the strength of the shadow it gives.
-fn Vm.lamps_of(mut vm: Vm, parts: [u64; 6], clear_sky: f64) -> u64 needs { Page } fails { Thrown } {
-    let shadows = parts[0]
-    let scene = parts[1]
-    let thing = parts[2]
-    let lamps = parts[3]
-    let graphics = parts[5]
-    let time = vm.bn(parts[4], vm.bind.time)?
-    let lamp_colour = vm.bf(shadows, vm.bind.lamp_tints)?
-    let around_colour = vm.bf(shadows, vm.bind.ambient_tints)?
+const POWERS: u64 = 512
+
+/// What is the same for all things in one frame.
+struct Shading {
+    shadows: u64
+    scene: u64
+    lamps: u64
+    game: u64
+    graphics: u64
+    lit: Lit
+    time: f64
+    /// Light that is everywhere.
+    base: f64
+    outside: bool
+    eye: [f64; 3]
+    ahead: [f64; 3]
+    torch: u64
+    torch_power: f64
+    /// Powers of lamps counted in this frame, by the number of the lamp.
+    lamps_known: Vec<u64>
+    powers: Vec<f64>
+}
+
+/// Reads the light of this frame: `shadows` is `LampShadows`, `game` and `graphics` are `Game` and `Graphics` of scripts.
+fn Vm.shading(mut vm: Vm, shadows: u64, scene: u64, lamps: u64, game: u64, graphics: u64, clear_sky: f64) -> Shading needs { Page } fails { Thrown } {
     let lit = Lit {
-        scene, lamp_colour: vm.triple(lamp_colour)?, around_colour: vm.triple(around_colour)?,
+        scene, lamp_colour: vm.triple(vm.bf(shadows, vm.bind.lamp_tints)?)?, around_colour: vm.triple(vm.bf(shadows, vm.bind.ambient_tints)?)?,
         around: vm.bn(shadows, vm.bind.surround_tint)?, sky: clear_sky,
     }
+    let torch = vm.bf(shadows, vm.bind.torch)?
+    let power = vm.bn(torch, vm.bind.power)?
+    Shading {
+        shadows, scene, lamps, game, graphics, lit, time: vm.bn(game, vm.bind.time)?, base: vm.base_light(lit)?,
+        outside: vm.bt(scene, vm.bind.is_outdoors)?, eye: vm.triple(vm.bf(graphics, vm.bind.eye)?)?,
+        ahead: vm.triple(vm.bf(graphics, vm.bind.forward)?)?, torch, torch_power: if power == power { power } else { 0.0 },
+        lamps_known: Vec.filled(POWERS, 0), powers: Vec.filled(POWERS, 0.0),
+    }
+}
+
+/// The lamps that light a thing, the strongest first, each with the strength of the shadow it gives.
+fn Vm.lamps_of(mut vm: Vm, mut around: Shading, thing: u64, mut out: Vec<f64>, mut out_lamps: Vec<u64>) needs { Page } fails { Thrown } {
+    let shadows = around.shadows
+    let scene = around.scene
     let x = vm.bn(thing, vm.bind.x)?
     let z = vm.bn(thing, vm.bind.z)?
     let bottom = vm.bn(thing, vm.bind.y0)?
@@ -236,20 +318,15 @@ fn Vm.lamps_of(mut vm: Vm, parts: [u64; 6], clear_sky: f64) -> u64 needs { Page 
     let alive = vm.bt(thing, vm.bind.alive)?
     let standing = vm.bt(thing, vm.bind.constant_at)?
     let known = vm.bt(thing, vm.bind.candidates)?
-    if !known || (!standing && time > vm.bn(thing, vm.bind.check_time)? && (alive || elsewhere)) {
-        vm.find_lamps(scene, thing, lamps, time)?
+    if !known || (!standing && around.time > vm.bn(thing, vm.bind.check_time)? && (alive || elsewhere)) {
+        vm.find_lamps(scene, thing, around.lamps, around.time)?
     }
-    let total = vm.base_light(lit)?
+    let total = around.base
     let player = vm.bt(thing, vm.bind.player)?
-    let flash = vm.bf(shadows, vm.bind.torch)?
     let from_flashlight: f64 = 0.0
-    let power = vm.bn(flash, vm.bind.power)?
-    if power != 0.0 && power == power && !player {
-        let eye_value = vm.bf(graphics, vm.bind.eye)?
-        let eye = vm.triple(eye_value)?
-        let ahead_value = vm.bf(graphics, vm.bind.forward)?
-        let ahead = vm.triple(ahead_value)?
-        from_flashlight = krew.shade.flashlight_on([x - eye[0], middle - eye[1], z - eye[2]], ahead, vm.bn(thing, vm.bind.radius)?, power)
+    if around.torch_power != 0.0 && !player {
+        let eye = around.eye
+        from_flashlight = krew.shade.flashlight_on([x - eye[0], middle - eye[1], z - eye[2]], around.ahead, vm.bn(thing, vm.bind.radius)?, around.torch_power)
     }
     let lights: Vec<f64> = []
     let sources: Vec<u64> = []
@@ -258,8 +335,9 @@ fn Vm.lamps_of(mut vm: Vm, parts: [u64; 6], clear_sky: f64) -> u64 needs { Page 
         let entry = vm.bat(candidates, i)?
         let lamp = vm.bf(entry, vm.bind.lamp)?
         // A candle on a table hardly reaches the floor, but its shadow falls on the wall.
-        let low = vm.light_at(lit, lamp, [x, bottom, z], false)?
-        let high = vm.light_at(lit, lamp, [x, middle, z], true)? * 0.55
+        let light = vm.light_on(mut around, lamp, x, z, bottom, middle)?
+        let low = light.0
+        let high = light.1 * 0.55
         let brightness = if low != low || high != high { std.f64.NAN } else { krew.people.larger(low, high) }
         if !vm.bt(entry, vm.bind.is_visible)? {
             total += brightness * 0.25
@@ -278,29 +356,26 @@ fn Vm.lamps_of(mut vm: Vm, parts: [u64; 6], clear_sky: f64) -> u64 needs { Page 
     lights.truncate(most)
     sources.truncate(most)
     vm.bset(thing, vm.bind.brightness, total)?
-    let outside = vm.bt(scene, vm.bind.is_outdoors)?
+    let outside = around.outside
     let nearness = vm.bn(thing, vm.bind.proximity)?
     let caster = krew.shade.Caster { total, alive, player, standing, outside, nearness }
     let powers: Vec<f64> = []
     krew.shade.strengths(caster, lights, mut powers)
-    let pairs: Vec<u64> = []
     for i in 0..powers.len() {
         if powers[i] == krew.shade.LEFT_OUT { continue }
-        let pair = vm.array([num(powers[i]), sources[i]])
-        pairs.push(pair)
+        out.push(powers[i])
+        out_lamps.push(sources[i])
     }
     // In the shade of a block, where neither the moon nor any lantern reaches, a soft patch from the bright sky stays.
-    if pairs.len() == 0 && outside {
-        let sky = vm.bf(shadows, vm.bind.sky)?
-        let pair = vm.array([num(0.3 * nearness), sky])
-        pairs.push(pair)
+    if out.len() == 0 && outside {
+        out.push(0.3 * nearness)
+        out_lamps.push(vm.bf(shadows, vm.bind.sky)?)
     }
     // What the shadow of the flashlight really takes is counted by the card at every point.
     if from_flashlight > 0.02 {
-        let pair = vm.array([num(krew.people.clamp(from_flashlight * 12.0, 0.0, 1.0) * nearness), flash])
-        pairs.push(pair)
+        out.push(krew.people.clamp(from_flashlight * 12.0, 0.0, 1.0) * nearness)
+        out_lamps.push(around.torch)
     }
-    vm.array(move pairs)
 }
 
 // ---------- where shadows fall ----------

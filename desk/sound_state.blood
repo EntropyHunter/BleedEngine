@@ -1,0 +1,189 @@
+namespace desk
+
+// The window of the sound editor: what it remembers and the recipes it changes. The recipes are kept in
+// soundEdits.json (data of the game), so undo, redo and saving are those of every file of the editor. The work on
+// samples is done by the engine in the page (web/sounds.js, engine/sound/); here are only its results.
+
+/// The file with the recipes: {"sounds": [{"sound": name, "title"?, "source"?, "frames", "steps": […]}]}.
+pub const RECIPES: str = "soundEdits.json"
+
+/// Where variants are listed among the recordings.
+pub const VARIANTS: str = "sounds/effects/variants/"
+
+/// What the right side of the window shows.
+@derive(Copy, Eq)
+pub enum TunePanel { Steps, Add, Presets }
+
+/// What the mouse holds.
+@derive(Copy, Eq)
+pub enum TuneDrag {
+    Nothing,
+    /// The selection on the waveform.
+    Select,
+    /// A point of the volume line: the step and the point.
+    Point(u64, u64),
+    /// The slider of a setting: the step and the setting.
+    Knob(u64, u64),
+    /// A step dragged to another place.
+    Step(u64)
+}
+
+/// Requests of the window.
+pub enum TuneMsg {
+    /// Opens a recording given by its file name or by the title of a sound.
+    Open(str),
+    Close,
+    /// Starts or stops listening.
+    Play,
+    /// Listen to the original or to the changed sound.
+    Switch,
+    Loop,
+    Zoom(f64, f64),
+    WholeView,
+    Down(f32, f32, u32, u32),
+    Move(f32, f32),
+    Up,
+    Wheel(f32, f32, f32, bool),
+    TrimSelection,
+    LoopSelection,
+    Show(TunePanel),
+    Search(str),
+    Add(str),
+    Preset(u64),
+    Flip(u64),
+    Drop(u64),
+    Shift(u64, bool),
+    KnobAt(u64, u64, f32),
+    KnobHold(u64, u64, f32),
+    KnobStep(u64, u64, f64),
+    KnobTyped(u64, u64, str),
+    KnobUp,
+    StepDown(u64, f32),
+    StepMove(f32),
+    StepUp,
+    Undo,
+    Redo,
+    AskName,
+    Name(str),
+    SaveNew,
+    Restore,
+    Export,
+    Import,
+    Scroll(f32)
+}
+
+pub struct Tune {
+    pub open: bool = false,
+    /// The name of the recipe: a file, or a variant.
+    pub name: str = "",
+    /// The recording it works on.
+    pub source: str = "",
+    /// Samples of the recording, known once the page has read it.
+    pub frames: u64 = 0,
+    pub before: Vec<krew.timeline.Peaks> = [],
+    pub after: Vec<krew.timeline.Peaks> = [],
+    /// The loudest sample of the result, before it was cut to fit: above 1 it is clipped.
+    pub peak: f64 = 0.0,
+    /// The number of the last request to compute, and of the result shown.
+    pub asked: u64 = 0,
+    pub shown: u64 = 0,
+    /// Listen and look at the original.
+    pub original: bool = false,
+    /// The seen part of the waveform, seconds; a span of 0 is the whole sound.
+    pub from: f64 = 0.0,
+    pub span: f64 = 0.0,
+    pub mark_a: f64 = 0.0,
+    pub mark_b: f64 = 0.0,
+    pub playing: bool = false,
+    pub looping: bool = false,
+    pub head: f64 = 0.0,
+    pub panel: TunePanel = TunePanel.Steps,
+    pub search: str = "",
+    pub scroll: f32 = 0.0,
+    pub drag: TuneDrag = TuneDrag.Nothing,
+    pub drag_y: f32 = 0.0,
+    /// The setting whose value is typed and what is typed.
+    pub typing: str = "",
+    pub typed: str = "",
+    /// Asking for the name of a variant.
+    pub naming: bool = false,
+    pub new_name: str = "",
+    /// The steps the recording had when the window opened; a new variant leaves the recording so.
+    pub at_start: krew.data.Value = krew.data.Value {},
+    pub had_record: bool = false,
+    /// The version of the recipes that the page knows.
+    pub told: u64 = 0,
+    pub note: str = ""
+}
+
+// ---- the recipes ----
+
+fn App.recipe_list(s: App) -> krew.data.Value { s.studio.value_at(RECIPES, "sounds") }
+
+/// The place of the recipe of a name in the list.
+pub fn App.recipe_number(s: App, name: str) -> Option<u64> {
+    let list = s.recipe_list()
+    for i in 0..list.items.len() { if list.items[i].text_or("sound", "") == name { return .Some(i) } }
+    .None
+}
+
+pub fn App.recipe_of(s: App, name: str) -> krew.data.Value {
+    let .Some(i) = s.recipe_number(name) else { return krew.data.nothing() }
+    s.recipe_list().items[i].clone()
+}
+
+/// The steps of the recipe that the window shows.
+pub fn App.tune_steps(s: App) -> Vec<krew.data.Value> {
+    let out: Vec<krew.data.Value> = []
+    if s.recipe_of(s.tune.name).find("steps") is .Some(steps) { for x in steps.items { out.push(x.clone()) } }
+    out
+}
+
+fn App.recipes_file(mut s: App) {
+    if !s.studio.has_file(RECIPES) {
+        s.studio.create(RECIPES, krew.data.record().with("sounds", krew.data.list([])))
+        if s.file_number(RECIPES) is .None { s.files.push(File { name: RECIPES, size: 0, loaded: true }) }
+    }
+    if !s.studio.value_at(RECIPES, "").has("sounds") { let _ = s.studio.put(RECIPES, "sounds", krew.data.list([]), "Nowy plik", false) }
+}
+
+/// Puts a new list of recipes in the file, as one change that can be taken back.
+fn App.put_recipes(mut s: App, move list: Vec<krew.data.Value>, title: str, more: bool) {
+    s.recipes_file()
+    let _ = s.studio.put(RECIPES, "sounds", krew.data.list(move list), title, more)
+}
+
+fn App.all_recipes(s: App) -> Vec<krew.data.Value> {
+    let out: Vec<krew.data.Value> = []
+    for x in s.recipe_list().items { out.push(x.clone()) }
+    out
+}
+
+/// Writes the recipe of a name anew, adding it when there was none.
+pub fn App.put_recipe(mut s: App, move record: krew.data.Value, title: str, more: bool) {
+    let name = record.text_or("sound", "")
+    let list = s.all_recipes()
+    let found = false
+    for i in 0..list.len() {
+        if list[i].text_or("sound", "") != name { continue }
+        list[i] = record.clone()
+        found = true
+    }
+    if !found { list.push(move record) }
+    s.put_recipes(move list, title, more)
+}
+
+pub fn App.drop_recipe(mut s: App, name: str, title: str) {
+    let rest: Vec<krew.data.Value> = []
+    for x in s.recipe_list().items { if x.text_or("sound", "") != name { rest.push(x.clone()) } }
+    s.put_recipes(move rest, title, false)
+}
+
+/// Gives the shown recording new steps.
+pub fn App.put_steps(mut s: App, move steps: Vec<krew.data.Value>, title: str, more: bool) {
+    let old = s.recipe_of(s.tune.name)
+    let record = krew.data.record().with("sound", krew.data.text(s.tune.name.clone()))
+    for key in ["title", "source"] { if old.has(key) { record = record.with(key, krew.data.text(old.text_or(key, ""))) } }
+    record = record.with("frames", krew.data.number(s.tune.frames.to_f64())).with("steps", krew.data.list(move steps))
+    s.put_recipe(move record, title, more)
+}

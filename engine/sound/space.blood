@@ -1,0 +1,62 @@
+namespace krew.sound
+
+// Echo and a small room. Neither makes the recording longer: add silence after it first for the tail to be heard.
+
+/// Repeats the sound every `seconds`, each repeat `feedback` times the one before; `mix` is how loud the repeats are.
+pub fn echo(mut x: Vec<f32>, sample_rate: f64, seconds: f64, feedback: f64, mix: f64) {
+    let delay = samples_of(seconds, sample_rate)
+    if delay == 0 { return }
+    let line: Vec<f32> = Vec.filled(delay, 0.0f32)
+    let at: u64 = 0
+    let back = feedback.max(0.0).min(0.95)
+    for i in 0..x.len() {
+        let late = line[at].to_f64()
+        let dry = x[i].to_f64()
+        line[at] = (dry + late * back).to_f32()
+        x[i] = (dry + late * mix).to_f32()
+        at += 1
+        if at == delay { at = 0 }
+    }
+}
+
+/// A delay line with feedback that loses the high notes: one of the walls of the room.
+struct Comb { line: Vec<f32>, at: u64, kept: f64 }
+
+fn Comb.new(length: u64) -> Comb { Comb { line: Vec.filled(length, 0.0f32), at: 0, kept: 0.0 } }
+
+fn Comb.next(mut c: Comb, input: f64, back: f64, damping: f64) -> f64 {
+    let out = c.line[c.at].to_f64()
+    c.kept = out * (1.0 - damping) + c.kept * damping
+    c.line[c.at] = (input + c.kept * back).to_f32()
+    c.at = (c.at + 1) % c.line.len()
+    out
+}
+
+/// Spreads echoes so that they stop being heard one by one.
+fn smear(mut line: Vec<f32>, at: u64, input: f64) -> f64 {
+    let late = line[at].to_f64()
+    line[at] = (input + late * 0.5).to_f32()
+    late - input
+}
+
+/// A room of the given `size` (0 small to 1 a church), `damping` of the high notes, and `mix` of the room in the sound.
+pub fn reverb(mut x: Vec<f32>, sample_rate: f64, size: f64, damping: f64, mix: f64) {
+    let room = size.max(0.0).min(1.0)
+    let wet = mix.max(0.0).min(1.0)
+    // Delay times in milliseconds with no common measure, as in Freeverb.
+    let times: [f64; 4] = [29.7, 37.1, 41.1, 43.7]
+    let combs: Vec<Comb> = []
+    for t in times { combs.push(Comb.new(samples_of(t * (0.6 + room * 1.2) / 1000.0, sample_rate) + 1)) }
+    let first: Vec<f32> = Vec.filled(samples_of(0.005, sample_rate) + 1, 0.0f32)
+    let second: Vec<f32> = Vec.filled(samples_of(0.0017, sample_rate) + 1, 0.0f32)
+    let back = 0.7 + room * 0.27
+    let damp = damping.max(0.0).min(1.0) * 0.8
+    for i in 0..x.len() {
+        let dry = x[i].to_f64()
+        let sum: f64 = 0.0
+        for k in 0..4u64 { sum += combs[k].next(dry, back, damp) }
+        let a = smear(mut first, i % first.len(), sum * 0.25)
+        let b = smear(mut second, i % second.len(), a)
+        x[i] = (dry * (1.0 - wet * 0.6) + b * wet).to_f32()
+    }
+}

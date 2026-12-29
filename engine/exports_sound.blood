@@ -1,0 +1,82 @@
+namespace krew
+
+// What the page calls to work on a recording (web/sounds.js). The room takes a recipe (JSON, a list of steps) and, from
+// the next even byte, the samples of one channel as 16 bit numbers; the answer is the new samples in the same form.
+
+/// The request and the answer of one call.
+struct SoundDesk {
+    room: Vec<u8>
+    answer: std.bytes.Bytes
+    peak: f64
+}
+
+/// Makes a desk.
+@export("krew_sound_new")
+pub fn krew_sound_new() -> u64 {
+    std.hot.box_new(SoundDesk { room: [], answer: std.bytes.Bytes.new(), peak: 0.0 })
+}
+
+/// Address where the page writes a request of `bytes` bytes.
+@export("krew_sound_room")
+pub fn krew_sound_room(desk: u64, bytes: u32) -> u32 {
+    std.hot.with_box_mut<SoundDesk, u32>(desk) { d =>
+        d.room = Vec.filled(bytes.to_u64(), 0u8)
+        provide { krew.vm.Js } { krew.vm.Js.address(d.room) }
+    }
+}
+
+/// Address of the samples of the last call.
+@export("krew_sound_answer")
+pub fn krew_sound_answer(desk: u64) -> u32 {
+    std.hot.with_box_mut<SoundDesk, u32>(desk) { d =>
+        provide { krew.vm.Js } { krew.vm.Js.address(d.answer.view_of()) }
+    }
+}
+
+/// The loudest sample of the last result before it was cut to fit: above 1 it was clipped.
+@export("krew_sound_peak")
+pub fn krew_sound_peak(desk: u64) -> f64 {
+    std.hot.with_box_mut<SoundDesk, f64>(desk) { d => d.peak }
+}
+
+fn recipe_in(room: [u8], length: u64) -> krew.data.Value {
+    if length > room.len() { return krew.data.nothing() }
+    (try krew.data.parse(room[0..length])).ok() ?? krew.data.nothing()
+}
+
+/// How many samples the recipe of `length` bytes in the room makes of `frames` samples.
+@export("krew_sound_length")
+pub fn krew_sound_length(desk: u64, length: u32, rate: f64, frames: u32) -> u32 {
+    std.hot.with_box_mut<SoundDesk, u32>(desk) { d =>
+        krew.sound.length_after(recipe_in(d.room.view_of(), length.to_u64()), rate, frames.to_u64()).to_u32()
+    }
+}
+
+/// Does the recipe of `length` bytes on the samples that follow it. Gives the number of samples of the answer.
+@export("krew_sound_render")
+pub fn krew_sound_render(desk: u64, length: u32, rate: f64, frames: u32) -> u32 {
+    std.hot.with_box_mut<SoundDesk, u32>(desk) { d =>
+        let from = (length.to_u64() + 1) / 2 * 2
+        let n = frames.to_u64()
+        if from + n * 2 > d.room.len() { return 0u32 }
+        let samples: Vec<f32> = Vec.filled(n, 0.0f32)
+        for i in 0..n {
+            let low = d.room[from + i * 2].to_u32()
+            let high = d.room[from + i * 2 + 1].to_u32()
+            let value = (low | (high << 8u32)).to_i64()
+            if value >= 32768 { value -= 65536 }
+            samples[i] = (value.to_f64() / 32768.0).to_f32()
+        }
+        let out = krew.sound.apply(recipe_in(d.room.view_of(), length.to_u64()), rate, move samples)
+        d.peak = krew.sound.peak_of(out.view_of())
+        let answer = std.bytes.Bytes.new()
+        for i in 0..out.len() {
+            let v = std.f64.round(out[i].to_f64() * 32768.0).max(-32768.0).min(32767.0).to_i64()
+            let bits = if v < 0 { (v + 65536).to_u64() } else { v.to_u64() }
+            answer.push_byte((bits & 255).to_u8())
+            answer.push_byte((bits >> 8).to_u8())
+        }
+        d.answer = move answer
+        out.len().to_u32()
+    }
+}

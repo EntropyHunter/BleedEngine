@@ -1,0 +1,80 @@
+namespace krew.sound
+
+// A recipe is the list of steps of one sound, in data: [{"do": "speed", "rate": 1.2}, {"do": "reverb", "off": true}].
+// The recording itself is never changed; the steps are done on a copy, in order, each time it is loaded.
+
+fn number(step: krew.data.Value, name: str) -> f64 { step.number_or(name, knob_start(step.text_or("do", ""), name)) }
+
+fn points_of(step: krew.data.Value) -> krew.data.Value { step.find("points") ?? krew.data.nothing() }
+
+/// Whether a step is switched off.
+pub fn is_off(step: krew.data.Value) -> bool { step.truth_or("off", false) }
+
+/// How many samples a step makes of `n`.
+pub fn step_length(step: krew.data.Value, sample_rate: f64, n: u64) -> u64 {
+    match step.text_or("do", "") {
+        "trim" => {
+            let (first, last) = trim_range(n, sample_rate, number(step, "from"), number(step, "to"))
+            last - first
+        }
+        "silence" => samples_of(number(step, "before"), sample_rate) + n + samples_of(number(step, "after"), sample_rate)
+        "loop" => {
+            let (first, last, fade) = loop_range(n, sample_rate, number(step, "from"), number(step, "to"), number(step, "cross"))
+            last - fade - first
+        }
+        "speed" | "tempo" => sped_length(n, number(step, "rate"))
+        _ => n
+    }
+}
+
+/// How long the recording of `n` samples is after all the steps that are on.
+pub fn length_after(steps: krew.data.Value, sample_rate: f64, n: u64) -> u64 {
+    let length = n
+    for i in 0..steps.items.len() {
+        if !is_off(steps.items[i]) { length = step_length(steps.items[i], sample_rate, length) }
+    }
+    length
+}
+
+/// Does one step.
+pub fn apply_step(step: krew.data.Value, sample_rate: f64, move x: Vec<f32>) -> Vec<f32> {
+    match step.text_or("do", "") {
+        "trim" => {
+            let (first, last) = trim_range(x.len(), sample_rate, number(step, "from"), number(step, "to"))
+            return part_of(x.view_of(), first, last)
+        }
+        "silence" => return add_silence(x.view_of(), sample_rate, number(step, "before"), number(step, "after"))
+        "reverse" => return reversed(x.view_of())
+        "loop" => return make_loop(x.view_of(), sample_rate, number(step, "from"), number(step, "to"), number(step, "cross"))
+        "speed" => return resample(x.view_of(), sped_length(x.len(), number(step, "rate")), sample_rate)
+        "tempo" => return stretch(x.view_of(), sped_length(x.len(), number(step, "rate")), sample_rate)
+        "pitch" => return if number(step, "semitones") == 0.0 { move x } else { repitch(x.view_of(), number(step, "semitones"), sample_rate) }
+        "volume" => scale(mut x, factor_of(number(step, "db")))
+        "normalize" => normalise(mut x, number(step, "peak"))
+        "fade" => fade(mut x, sample_rate, number(step, "in"), number(step, "out"))
+        "envelope" => follow_line(mut x, sample_rate, points_of(step))
+        "lowpass" => filter(mut x, lowpass(sample_rate, number(step, "hz"), number(step, "q")))
+        "highpass" => filter(mut x, highpass(sample_rate, number(step, "hz"), number(step, "q")))
+        "bandpass" => filter(mut x, bandpass(sample_rate, number(step, "hz"), number(step, "q")))
+        "eq" => {
+            filter(mut x, shelf(sample_rate, 250.0, number(step, "low"), false))
+            filter(mut x, peaking(sample_rate, 1000.0, 0.8, number(step, "mid")))
+            filter(mut x, shelf(sample_rate, 4000.0, number(step, "high"), true))
+        }
+        "echo" => echo(mut x, sample_rate, number(step, "time"), number(step, "feedback"), number(step, "mix"))
+        "reverb" => reverb(mut x, sample_rate, number(step, "size"), number(step, "damping"), number(step, "mix"))
+        "crush" => crush(mut x, sample_rate, number(step, "bits"), number(step, "hz"), number(step, "drive"))
+        "compressor" => compress(mut x, sample_rate, number(step, "threshold"), number(step, "ratio"), number(step, "attack"), number(step, "release"), number(step, "makeup"))
+        _ => ()
+    }
+    x
+}
+
+/// Does all the steps that are on, one after another.
+pub fn apply(steps: krew.data.Value, sample_rate: f64, move x: Vec<f32>) -> Vec<f32> {
+    let out = move x
+    for i in 0..steps.items.len() {
+        if !is_off(steps.items[i]) { out = apply_step(steps.items[i], sample_rate, move out) }
+    }
+    out
+}

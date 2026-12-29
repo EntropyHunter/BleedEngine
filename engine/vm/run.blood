@@ -601,16 +601,58 @@ fn Vm.get_at_site(mut vm: Vm, v: u64, at: u64) -> u64 needs { Page } fails { Thr
     let atom = vm.fields[at].atom
     if is_obj(v) {
         let o = id_of(v)
-        if vm.objs[o.to_u64()].kind == Kind.Array && atom == vm.names.length { return int(vm.objs[o.to_u64()].list.len()) }
+        let kind = vm.objs[o.to_u64()].kind
+        if kind == Kind.Plain {
+            let kept = vm.kept_above(o, at)
+            if kept != HOLE { return kept }
+        }
+        if kind == Kind.Array && atom == vm.names.length { return int(vm.objs[o.to_u64()].list.len()) }
         let shape = vm.objs[o.to_u64()].shape
         let slot = vm.shapes.find(shape, atom)
         if slot != 0 && (slot & SLOT_ACCESSOR) == 0 {
             let s = (slot & SLOT_MASK) - 1
-            if !vm.shapes.list[shape.to_u64()].single { vm.fields[at] = FieldSite { atom, shape, slot: s } }
+            vm.shapes.list[shape.to_u64()].noted = true
+            vm.fields[at].shape = shape
+            vm.fields[at].slot = s
             return vm.objs[o.to_u64()].slots[s.to_u64()]
         }
+        if kind == Kind.Plain && slot == 0 { vm.note_above(o, at) }
     }
     vm.get(v, atom)?
+}
+
+/// The field as the script remembers it from the prototypes of an object like this one; HOLE = not remembered.
+fn Vm.kept_above(vm: Vm, o: u32, at: u64) -> u64 {
+    let i = o.to_u64()
+    let site = vm.fields[at]
+    if site.age != vm.age || site.lacking != vm.objs[i].shape || site.proto != vm.objs[i].proto { return HOLE }
+    if site.holder == 0 { return UNDEF }
+    vm.objs[site.holder.to_u64()].slots[site.holder_slot.to_u64()]
+}
+
+/// Remembers which prototype has the field that the object itself lacks, or that none has it.
+fn Vm.note_above(mut vm: Vm, o: u32, at: u64) {
+    let atom = vm.fields[at].atom
+    let holder = vm.objs[o.to_u64()].proto
+    let slot: u32 = 0
+    while holder != 0 {
+        let i = holder.to_u64()
+        // Things of the browser and lists answer in their own way.
+        if vm.objs[i].kind != Kind.Plain && vm.objs[i].kind != Kind.Array { return }
+        vm.objs[i].relied_on = true
+        slot = vm.own(holder, atom)
+        if slot != 0 { break }
+        holder = vm.objs[i].proto
+    }
+    if (slot & SLOT_ACCESSOR) != 0 { return }
+    let shape = vm.objs[o.to_u64()].shape
+    vm.shapes.list[shape.to_u64()].noted = true
+    vm.shapes.list[shape.to_u64()].noted_lack = true
+    vm.fields[at].lacking = shape
+    vm.fields[at].proto = vm.objs[o.to_u64()].proto
+    vm.fields[at].holder = holder
+    vm.fields[at].holder_slot = if holder != 0 { (slot & SLOT_MASK) - 1 } else { 0 }
+    vm.fields[at].age = vm.age
 }
 
 fn Vm.set_at_site(mut vm: Vm, v: u64, at: u64, x: u64) needs { Page } fails { Thrown } {
@@ -621,7 +663,9 @@ fn Vm.set_at_site(mut vm: Vm, v: u64, at: u64, x: u64) needs { Page } fails { Th
         let slot = vm.shapes.find(shape, atom)
         if slot != 0 && (slot & SLOT_ACCESSOR) == 0 {
             let s = (slot & SLOT_MASK) - 1
-            if !vm.shapes.list[shape.to_u64()].single { vm.fields[at] = FieldSite { atom, shape, slot: s } }
+            vm.shapes.list[shape.to_u64()].noted = true
+            vm.fields[at].shape = shape
+            vm.fields[at].slot = s
             vm.objs[o.to_u64()].slots[s.to_u64()] = x
             return
         }
@@ -638,8 +682,12 @@ fn Vm.method_at_site(mut vm: Vm, v: u64, at: u64) -> u64 needs { Page } fails { 
         let k = vm.objs[o.to_u64()].kind
         if k == Kind.Host && vm.own(o, atom) == 0 && (vm.code[vm.pc] & 255) != I_IF_NULLISH { return vm.host_method_name(atom) }
         if k == Kind.Host || k == Kind.Regex || k == Kind.Typed { return vm.get(v, atom)? }
-    } else if is_nullish(v) {
-        return vm.get(v, atom)?
+        // Lists keep their length and numbered places apart, but no function under such a name.
+        if (k == Kind.Plain || k == Kind.Array) && vm.objs[o.to_u64()].proto != 0 {
+            let kept = vm.kept_above(o, at)
+            if kept != HOLE && kept != UNDEF { return kept }
+            if vm.own(o, atom) == 0 { vm.note_above(o, at) }
+        }
     } else { o = vm.proto_of_value(v) }
     while o != 0 {
         let slot = vm.shapes.find(vm.objs[o.to_u64()].shape, atom)
@@ -882,6 +930,7 @@ fn Vm.make_class(mut vm: Vm, a: u64) needs { Page } fails { Thrown } {
         vm.objs[f.to_u64()].proto = id_of(up)
         let q = vm.get(up, vm.names.prototype)?
         if is_obj(q) { vm.objs[p.to_u64()].proto = id_of(q) }
+        vm.age += 1
     }
     vm.put_flagged(p, vm.names.constructor, obj_value(f), SLOT_HIDDEN)
     vm.put_flagged(f, vm.names.prototype, obj_value(p), SLOT_HIDDEN)

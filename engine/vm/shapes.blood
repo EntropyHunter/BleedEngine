@@ -19,6 +19,10 @@ pub struct Shape {
     index: Vec<(u32, u32)>
     /// Belongs to one object only: fields can be removed, and the list of names is kept here.
     single: bool = false
+    /// Some script remembers where a field lies in this shape.
+    noted: bool = false
+    /// Some script remembers that this shape of one object has no such field.
+    noted_lack: bool = false
     names: Vec<u32>
     name_flags: Vec<u32>
 }
@@ -26,34 +30,40 @@ pub struct Shape {
 pub struct Shapes {
     list: Vec<Shape>
     free: Vec<u32>
-    /// Remembered answers of `find`: shape << 32 | atom, and the answer.
-    seen: Vec<u64>
-    answer: Vec<u32>
+    /// Numbers that scripts may still remember; `give_back` makes them free when no script does.
+    retired: Vec<u32>
+    /// Remembered answers of `find`. A question has two neighbouring places, so two often asked ones don't push each other out.
+    seen: Vec<Seen>
 }
+
+/// A question (shape << 32 | atom) and its answer.
+@derive(Copy)
+struct Seen { key: u64 = 0, answer: u32 = 0 }
 
 const SEEN: u64 = 16384
 /// Objects with more fields than this get a shape of their own.
 const SHARED_FIELDS: u32 = 48
 
 pub fn Shapes.new() -> Shapes {
-    let s = Shapes { list: [], free: [], seen: Vec.filled(SEEN, 0), answer: Vec.filled(SEEN, 0) }
+    let s = Shapes { list: [], free: [], retired: [], seen: Vec.filled(SEEN, Seen {}) }
     // Shape 0 is "no fields".
     s.list.push(Shape { next: [], index: [], names: [], name_flags: [] })
     s
 }
 
 @overflow(wrap)
-fn seen_at(shape: u32, atom: u32) -> u64 { ((shape * 2_654_435_761) ^ (atom * 40_503)).to_u64() & (SEEN - 1) }
+fn seen_at(shape: u32, atom: u32) -> u64 { (((shape * 2_654_435_761) ^ (atom * 2_246_822_519)) >> 18).to_u64() }
 
 /// Where the field lies: slot + 1 with flags, or 0 when the shape has no such field.
 pub fn Shapes.find(mut s: Shapes, shape: u32, atom: u32) -> u32 {
     if shape == 0 { return 0 }
     let key = (shape.to_u64() << 32) | atom.to_u64()
     let at = seen_at(shape, atom)
-    if s.seen[at] == key { return s.answer[at] }
-    let r = s.search(shape, atom)
-    s.seen[at] = key
-    s.answer[at] = r
+    if s.seen[at].key == key { return s.seen[at].answer }
+    let beside = at ^ 1
+    let r = if s.seen[beside].key == key { s.seen[beside].answer } else { s.search(shape, atom) }
+    s.seen[beside] = s.seen[at]
+    s.seen[at] = Seen { key, answer: r }
     r
 }
 
@@ -120,6 +130,10 @@ fn Shapes.build_index(mut s: Shapes, shape: u32) {
 /// The shape after adding a field. For a shape of one object the same shape is changed.
 pub fn Shapes.with_field(mut s: Shapes, shape: u32, atom: u32, flags: u32) -> u32 {
     let i = shape.to_u64()
+    if s.list[i].single && s.list[i].noted_lack {
+        let other = s.renewed(shape)
+        return s.with_field(other, atom, flags)
+    }
     if s.list[i].single {
         s.list[i].names.push(atom)
         s.list[i].name_flags.push(flags)
@@ -164,7 +178,7 @@ pub fn Shapes.alone(mut s: Shapes, shape: u32) -> u32 {
 
 fn Shapes.forget(mut s: Shapes, shape: u32, atom: u32) {
     let at = seen_at(shape, atom)
-    if s.seen[at] == ((shape.to_u64() << 32) | atom.to_u64()) { s.seen[at] = 0 }
+    for k in [at, at ^ 1] { if s.seen[k].key == ((shape.to_u64() << 32) | atom.to_u64()) { s.seen[k] = Seen {} } }
 }
 
 /// Removes the field from the shape of one object. Its slot stays, empty.
@@ -186,8 +200,26 @@ pub fn Shapes.drop_single(mut s: Shapes, shape: u32) {
     let i = shape.to_u64()
     if !s.list[i].single { return }
     s.list[i] = Shape { next: [], index: [], names: [], name_flags: [] }
-    s.free.push(shape)
+    s.retired.push(shape)
+}
+
+/// A new number for the shape of one object whose fields are about to change places, when scripts remember the old one.
+pub fn Shapes.renewed(mut s: Shapes, shape: u32) -> u32 {
+    let i = shape.to_u64()
+    if !s.list[i].noted { return shape }
+    let old = Shape { next: [], index: [], names: [], name_flags: [] }
+    std.mem.swap(mut old, mut s.list[i])
+    old.noted = false
+    old.noted_lack = false
+    s.retired.push(shape)
+    s.put(move old)
+}
+
+/// No script remembers the retired numbers any more.
+pub fn Shapes.give_back(mut s: Shapes) {
+    let all = std.mem.take(mut s.retired)
+    s.free.append_move(move all)
 }
 
 /// Forgets the remembered answers; called after numbers of shapes were given back.
-pub fn Shapes.forget_all(mut s: Shapes) { for k in 0..SEEN { s.seen[k] = 0 } }
+pub fn Shapes.forget_all(mut s: Shapes) { for k in 0..SEEN { s.seen[k] = Seen {} } }

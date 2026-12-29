@@ -1,0 +1,58 @@
+namespace krew.vm
+
+// The light at one point of a scene, for people and things whose light can't be baked in advance. Asked for hundreds of
+// times in a frame, so it reads the lamps itself instead of leaving that to a script.
+
+/// `scene.lightAtPoint(x, y, z, daylight, lampLight)`: red, green and blue.
+fn Vm.light_at_point(mut vm: Vm, scene: u64, at: [f64; 3], daylight: [f64; 3], lamp_light: [f64; 3]) -> [f64; 3] needs { Page } fails { Thrown } {
+    let around = vm.bf(scene, vm.bind.ambient_light)?
+    let strength_value = vm.bf(scene, vm.bind.ambient_strength)?
+    let strength = if is_nullish(strength_value) { 0.72 } else { vm.number_of(strength_value)? * 1.2 }
+    let below_value = vm.bf(around, vm.bind.light_from_below)?
+    let below = vm.triple(below_value)?
+    let above_value = vm.bf(around, vm.bind.light_from_above)?
+    let above = vm.triple(above_value)?
+    let light: [f64; 3] = [0.0; 3]
+    for k in 0..3 { light[k] = (below[k] + (above[k] - below[k]) * 0.62) * daylight[k] * strength }
+    let builder = vm.bf(scene, vm.bind.builder)?
+    let covers = vm.bf(builder, vm.bind.occluders)?
+    let sun = vm.bf(around, vm.geo.sun)?
+    if vm.truthy(sun) {
+        let way_value = vm.bf(sun, vm.geo.way)?
+        let way = vm.triple(way_value)?
+        if !vm.wall_between(at, [at[0] + way[0] * 90.0, at[1] + way[1] * 90.0, at[2] + way[2] * 90.0], covers)? {
+            let tint_value = vm.bf(sun, vm.geo.sun_color)?
+            let tint = vm.triple(tint_value)?
+            for k in 0..3 { light[k] += tint[k] * 0.55 * daylight[k] }
+        }
+    }
+    let voxels = vm.bf(scene, vm.geo.voxels)?
+    let any_voxels = vm.truthy(voxels)
+    let any_covers = vm.list_length(covers)? != 0
+    let lamps = vm.bf(scene, vm.geo.lights)?
+    for i in 0..vm.list_length(lamps)? {
+        let lamp = vm.bat(lamps, i)?
+        let source = vm.coords(lamp)?
+        let range = vm.bn(lamp, vm.bind.range)?
+        let distance = krew.geo.length3(source[0] - at[0], source[1] - at[1], source[2] - at[2])
+        if distance >= range { continue }
+        if any_covers && vm.wall_between(source, at, covers)? { continue }
+        let part = distance / range
+        let left = 1.0 - part
+        let blink: f64 = 1.0
+        let number = vm.bf(lamp, vm.bind.lamp_index)?
+        if vm.truthy(number) {
+            let blinking = vm.bf(scene, vm.bind.flickering_lamps)?
+            let entry = vm.bat(blinking, vm.number_of(number)?.to_u64() - 1)?
+            blink = vm.bn(entry, vm.bind.brightness)?
+        }
+        let open: f64 = 1.0
+        if any_voxels && distance > 0.6 { open = 0.25 + 0.75 * vm.way_through(voxels, at, source, 0.45, 0.5)? }
+        let power = left * left * 0.8 * vm.bor(lamp, vm.bind.intensity, 1.0)? * blink * (0.62 + 0.95 * std.f64.exp(-3.4 * part)) * open
+        let factor = if vm.bt(lamp, vm.bind.mains_powered)? { lamp_light } else { daylight }
+        let colour_value = vm.bf(lamp, vm.bind.color)?
+        let colour = vm.triple(colour_value)?
+        for k in 0..3 { light[k] += colour[k] * power * factor[k] }
+    }
+    light
+}

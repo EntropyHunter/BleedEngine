@@ -13,7 +13,7 @@ export class TimelineAudio {
     this.context ??= new AudioContext();
     let coming = this.buffers.get(name);
     if (!coming) {
-      coming = Packs.sound(name, this.context);
+      coming = SoundEdits.sound(name, this.context);
       this.buffers.set(name, coming);
     }
     return coming;

@@ -1,0 +1,170 @@
+namespace krew.sound
+
+fn steps(source: str) -> krew.data.Value fails { krew.data.BadData } { krew.data.parse(std.bytes.of_str(source))? }
+
+fn run(source: str, move x: Vec<f32>) -> Vec<f32> fails { krew.data.BadData } { apply(steps(source)?, 1000.0, move x) }
+
+/// The numbers 0.001, 0.002… of `n` samples.
+fn ramp(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n { out.push(((i + 1).to_f64() / 1000.0).to_f32()) }
+    out
+}
+
+fn tone(n: u64, hz: f64, rate: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n { out.push((0.5 * std.f64.sin(6.283185307179586 * hz * i.to_f64() / rate)).to_f32()) }
+    out
+}
+
+/// How often the recording goes up through zero: its pitch.
+fn rises(x: [f32], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from + 1..to { if x[i - 1] < 0.0f32 && x[i] >= 0.0f32 { n += 1 } }
+    n
+}
+
+fn near(a: f32, b: f64) -> bool { (a.to_f64() - b).abs() < 0.0001 }
+
+fn loudness(x: [f32], from: u64, to: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in from..to { sum += x[i].to_f64() * x[i].to_f64() }
+    std.f64.sqrt(sum / (to - from).to_f64())
+}
+
+test "trim keeps the samples between two times" {
+    let out = run(r#"[{"do":"trim","from":0.002,"to":0.005}]"#, ramp(10))?
+    assert out.len() == 3
+    assert near(out[0], 0.003) && near(out[2], 0.005)
+    assert run(r#"[{"do":"trim","from":0.008}]"#, ramp(10))?.len() == 2
+}
+
+test "a step that is off changes nothing" {
+    let out = run(r#"[{"do":"volume","db":-6,"off":true},{"do":"reverse"}]"#, ramp(4))?
+    assert near(out[0], 0.004) && near(out[3], 0.001)
+}
+
+test "silence before and after" {
+    let out = run(r#"[{"do":"silence","before":0.002,"after":0.003}]"#, ramp(2))?
+    assert out.len() == 7
+    assert out[0] == 0.0f32 && near(out[2], 0.001) && out[6] == 0.0f32
+}
+
+test "volume, normalise and fade" {
+    let louder = run(r#"[{"do":"volume","db":20}]"#, ramp(2))?
+    assert near(louder[0], 0.01) && near(louder[1], 0.02)
+    let full = run(r#"[{"do":"normalize","peak":0}]"#, ramp(4))?
+    assert near(full[3], 1.0) && near(full[0], 0.25)
+    let faded = run(r#"[{"do":"fade","in":0.002,"out":0.002}]"#, Vec.filled(6, 1.0f32))?
+    assert near(faded[0], 0.0) && near(faded[1], 0.5) && near(faded[3], 1.0) && near(faded[4], 0.5) && near(faded[5], 0.0)
+}
+
+test "the volume line goes straight between its points" {
+    let out = run(r#"[{"do":"envelope","points":[[0.001,0],[0.003,1]]}]"#, Vec.filled(5, 1.0f32))?
+    assert near(out[0], 0.0) && near(out[1], 0.0) && near(out[2], 0.5) && near(out[3], 1.0) && near(out[4], 1.0)
+}
+
+test "speed halves the length and doubles the pitch; tempo keeps the pitch" {
+    let x = tone(8000, 200.0, 8000.0)
+    let fast = apply(steps(r#"[{"do":"speed","rate":2}]"#)?, 8000.0, part_of(x.view_of(), 0, 8000))
+    assert fast.len() == 4000
+    assert rises(fast.view_of(), 0, 4000) >= 198 && rises(fast.view_of(), 0, 4000) <= 201
+    let kept = apply(steps(r#"[{"do":"tempo","rate":2}]"#)?, 8000.0, part_of(x.view_of(), 0, 8000))
+    assert kept.len() == 4000
+    assert rises(kept.view_of(), 0, 4000) >= 97 && rises(kept.view_of(), 0, 4000) <= 101
+    let slow = apply(steps(r#"[{"do":"tempo","rate":0.5}]"#)?, 8000.0, part_of(x.view_of(), 0, 8000))
+    assert slow.len() == 16000
+    assert rises(slow.view_of(), 0, 16000) >= 394 && rises(slow.view_of(), 0, 16000) <= 401
+    assert (peak_of(slow.view_of()) - 0.5).abs() < 0.03
+}
+
+test "pitch up an octave keeps the length and doubles the tone" {
+    let out = apply(steps(r#"[{"do":"pitch","semitones":12}]"#)?, 8000.0, tone(8000, 200.0, 8000.0))
+    assert out.len() == 8000
+    assert rises(out.view_of(), 0, 8000) >= 390 && rises(out.view_of(), 0, 8000) <= 402
+}
+
+test "filters keep their side of the spectrum" {
+    let low = tone(8000, 100.0, 8000.0)
+    let high = tone(8000, 3000.0, 8000.0)
+    let cut = r#"[{"do":"lowpass","hz":500}]"#
+    let kept = apply(steps(cut)?, 8000.0, part_of(low.view_of(), 0, 8000))
+    let lost = apply(steps(cut)?, 8000.0, part_of(high.view_of(), 0, 8000))
+    assert loudness(kept.view_of(), 800, 8000) > 0.33
+    assert loudness(lost.view_of(), 800, 8000) < 0.02
+    let over = r#"[{"do":"highpass","hz":1000}]"#
+    assert loudness(apply(steps(over)?, 8000.0, part_of(low.view_of(), 0, 8000)).view_of(), 800, 8000) < 0.01
+    assert loudness(apply(steps(over)?, 8000.0, part_of(high.view_of(), 0, 8000)).view_of(), 800, 8000) > 0.33
+    let band = r#"[{"do":"bandpass","hz":100,"q":4}]"#
+    assert loudness(apply(steps(band)?, 8000.0, part_of(low.view_of(), 0, 8000)).view_of(), 1600, 8000) > 0.33
+    assert loudness(apply(steps(band)?, 8000.0, part_of(high.view_of(), 0, 8000)).view_of(), 1600, 8000) < 0.01
+    let bass = apply(steps(r#"[{"do":"eq","low":12}]"#)?, 8000.0, tone(8000, 40.0, 8000.0))
+    assert loudness(bass.view_of(), 1600, 8000) > 1.2
+}
+
+test "an echo repeats after its time, quieter each time" {
+    let x: Vec<f32> = Vec.filled(10, 0.0f32)
+    x[0] = 1.0f32
+    let out = run(r#"[{"do":"echo","time":0.003,"feedback":0.5,"mix":0.8}]"#, move x)?
+    assert near(out[0], 1.0) && near(out[3], 0.8) && near(out[6], 0.4) && near(out[9], 0.2) && near(out[2], 0.0)
+}
+
+test "a room rings on after a click" {
+    let x: Vec<f32> = Vec.filled(2000, 0.0f32)
+    x[0] = 1.0f32
+    let out = run(r#"[{"do":"reverb","size":0.8,"mix":0.5}]"#, move x)?
+    assert loudness(out.view_of(), 200, 1000) > 0.005
+    assert loudness(out.view_of(), 1500, 2000) < loudness(out.view_of(), 100, 600)
+    assert peak_of(out.view_of()) <= 1.0
+}
+
+test "crush leaves few levels and holds samples" {
+    let out = run(r#"[{"do":"crush","bits":3,"hz":500}]"#, ramp(8))?
+    // 3 bits: steps of a quarter; a new value every other sample.
+    for i in 0..8u64 { assert near(out[i], 0.0) }
+    let big = run(r#"[{"do":"crush","bits":3,"hz":500}]"#, [0.6f32, 0.1f32, -0.4f32, 0.9f32])?
+    assert near(big[0], 0.5) && near(big[1], 0.5) && near(big[2], -0.5) && near(big[3], -0.5)
+}
+
+test "the compressor pulls down what is loud" {
+    let out = run(r#"[{"do":"compressor","threshold":-20,"ratio":10,"attack":1,"release":50}]"#, Vec.filled(500, 0.5f32))?
+    // 14 dB over the line become 1.4 dB.
+    let db = 20.0 * std.f64.log10(out[499].to_f64())
+    assert db < -18.0 && db > -19.2
+}
+
+test "a loop is shorter by its crossfade and its end meets its beginning" {
+    let x = tone(1000, 37.0, 1000.0)
+    let out = run(r#"[{"do":"loop","from":0.1,"to":0.9,"cross":0.05}]"#, move x)?
+    assert out.len() == 750
+    // The first sample is what followed the last one in the recording.
+    let y = tone(1000, 37.0, 1000.0)
+    assert near(out[0], y[850].to_f64())
+}
+
+test "the length is known from the recipe alone" {
+    let all = [
+        r#"[{"do":"trim","from":0.1,"to":0.7},{"do":"speed","rate":1.3},{"do":"silence","before":0.05,"after":0.5},{"do":"echo"},{"do":"tempo","rate":0.77}]"#,
+        r#"[{"do":"loop","from":0.1,"to":0.5,"cross":0.3},{"do":"pitch","semitones":-3.5},{"do":"reverse"},{"do":"compressor"},{"do":"speed","rate":0.33}]"#
+    ]
+    for source in all {
+        let recipe = steps(source)?
+        assert apply(recipe, 1000.0, tone(997, 50.0, 1000.0)).len() == length_after(recipe, 1000.0, 997)
+    }
+}
+
+test "every preset can be read and keeps the sound within reach" {
+    for p in presets() {
+        let recipe = steps(p.steps)?
+        assert recipe.items.len() > 2
+        let out = apply(recipe, 24000.0, tone(24000, 300.0, 24000.0))
+        assert out.len() == length_after(recipe, 24000.0, 24000)
+        let peak = peak_of(out.view_of())
+        assert peak > 0.001 && peak < 1.3
+    }
+}
+
+test "every kind of step has settings the recipe knows" {
+    assert kinds().len() == 19
+    assert knob_start("speed", "rate") == 1.0
+}

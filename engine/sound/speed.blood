@@ -1,0 +1,138 @@
+namespace krew.sound
+
+// Faster and slower. Resampling changes speed and pitch together, like a tape. WSOLA changes the speed and keeps the
+// pitch: short overlapping windows are taken from the recording at the new pace, each shifted a little to the place
+// that continues the previous one best. A change of pitch is one after the other.
+
+/// How many samples `n` make when played `rate` times faster.
+pub fn sped_length(n: u64, rate: f64) -> u64 {
+    if n == 0 { return 0 }
+    let out = std.f64.round(n.to_f64() / rate.max(0.05))
+    if out < 1.0 { 1 } else { out.to_u64() }
+}
+
+fn sample_at(x: [f32], i: i64) -> f64 {
+    if i < 0 { return x[0].to_f64() }
+    let k = i.to_u64()
+    if k >= x.len() { x[x.len() - 1].to_f64() } else { x[k].to_f64() }
+}
+
+/// The recording read `length` times at even places over its whole length, smoothly between samples. When it gets
+/// shorter, what would be too high to keep is filtered away first.
+pub fn resample(x: [f32], length: u64, sample_rate: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(length, 0.0f32)
+    if x.len() == 0 || length == 0 { return out }
+    if length == x.len() {
+        for i in 0..length { out[i] = x[i] }
+        return out
+    }
+    let step = x.len().to_f64() / length.to_f64()
+    if step > 1.01 {
+        let smooth = part_of(x, 0, x.len())
+        let cut = sample_rate * 0.45 / step
+        filter(mut smooth, lowpass(sample_rate, cut, 0.54))
+        filter(mut smooth, lowpass(sample_rate, cut, 1.31))
+        read_along(smooth.view_of(), step, mut out)
+    } else {
+        read_along(x, step, mut out)
+    }
+    out
+}
+
+fn read_along(x: [f32], step: f64, mut out: Vec<f32>) {
+    for i in 0..out.len() {
+        let at = i.to_f64() * step
+        let whole = at.floor()
+        let t = at - whole
+        let k = whole.to_i64()
+        let a = sample_at(x, k - 1)
+        let b = sample_at(x, k)
+        let c = sample_at(x, k + 1)
+        let d = sample_at(x, k + 2)
+        // A Hermite curve through the two samples around the place.
+        let v = b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+        out[i] = v.to_f32()
+    }
+}
+
+/// How alike the windows that start at `a` and `b` are; every fourth sample is enough to tell.
+fn likeness(x: [f32], a: u64, b: u64, length: u64) -> f64 {
+    let product: f64 = 0.0
+    let power: f64 = 0.000000001
+    let i: u64 = 0
+    while i < length && a + i < x.len() && b + i < x.len() {
+        let y = x[b + i].to_f64()
+        product += x[a + i].to_f64() * y
+        power += y * y
+        i += 4
+    }
+    product / power.sqrt()
+}
+
+/// The place near `ideal` (at most `reach` away) that best continues what starts at `wanted`.
+fn best_place(x: [f32], wanted: u64, aimed: u64, reach: u64, length: u64) -> u64 {
+    let ideal = aimed
+    let low = if ideal > reach { ideal - reach } else { 0 }
+    // A window must lie wholly in the recording.
+    let last = if x.len() > 2 * length { x.len() - 2 * length } else { 0 }
+    let high = if ideal + reach < last { ideal + reach } else { last }
+    if ideal > last { ideal = last }
+    let best = ideal
+    let most = likeness(x, wanted, ideal, length)
+    let at = low
+    while at <= high {
+        let found = likeness(x, wanted, at, length)
+        if found > most { most = found; best = at }
+        at += 4
+    }
+    let coarse = best
+    for near in (if coarse > 3 { coarse - 3 } else { 0 })..coarse + 4 {
+        let found = likeness(x, wanted, near, length)
+        if found > most { most = found; best = near }
+    }
+    best
+}
+
+/// The recording made `length` samples long with its pitch unchanged.
+pub fn stretch(x: [f32], length: u64, sample_rate: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(length, 0.0f32)
+    if x.len() == 0 || length == 0 { return out }
+    if length == x.len() {
+        for i in 0..length { out[i] = x[i] }
+        return out
+    }
+    let hop = samples_of(0.015, sample_rate)
+    let window = hop * 2
+    let reach = samples_of(0.010, sample_rate)
+    let pace = x.len().to_f64() / length.to_f64()
+    let weights: Vec<f32> = Vec.filled(length, 0.0f32)
+    let shape: Vec<f64> = []
+    for i in 0..window { shape.push(0.5 - 0.5 * std.f64.cos(std.f64.TAU * (i.to_f64() + 0.5) / window.to_f64())) }
+    let taken: u64 = 0
+    let k: u64 = 0
+    while k * hop < length {
+        let ideal = std.f64.round((k * hop).to_f64() * pace).to_u64()
+        if k > 0 { taken = best_place(x, taken + hop, ideal, reach, hop) }
+        let from = k * hop
+        for i in 0..window {
+            if from + i >= length || taken + i >= x.len() { break }
+            // The first window has nothing before it to fade into.
+            let w = if k == 0 && i < hop { 1.0 } else { shape[i] }
+            out[from + i] = (out[from + i].to_f64() + x[taken + i].to_f64() * w).to_f32()
+            weights[from + i] = (weights[from + i].to_f64() + w).to_f32()
+        }
+        k += 1
+    }
+    for i in 0..length {
+        if weights[i] > 0.001f32 { out[i] = out[i] / weights[i] }
+    }
+    out
+}
+
+/// The recording higher (or lower, when negative) by semitones, as long as it was.
+pub fn repitch(x: [f32], semitones: f64, sample_rate: f64) -> Vec<f32> {
+    let factor = std.f64.pow(2.0, semitones / 12.0)
+    let long = std.f64.round(x.len().to_f64() * factor).to_u64()
+    let stretched = stretch(x, long, sample_rate)
+    resample(stretched.view_of(), x.len(), sample_rate)
+}

@@ -1,0 +1,572 @@
+namespace desk
+
+// What the requests of the sound editor do.
+
+fn rounded_to(x: f64, step: f64) -> f64 {
+    let n = std.f64.round(x / step)
+    std.f64.round(n * step * 100000.0) / 100000.0
+}
+
+/// The setting `k` of a step, when the kind of step has one.
+pub fn knob_of(step: krew.data.Value, k: u64) -> Option<krew.sound.Knob> {
+    for kind in krew.sound.kinds() {
+        if kind.name != step.text_or("do", "") { continue }
+        if k < kind.knobs.len() {
+            let n = kind.knobs[k].name.clone()
+            for x in kind.knobs { if x.name == n {
+                return .Some(krew.sound.Knob { name: x.name.clone(), title: x.title.clone(), unit: x.unit.clone(), low: x.low, high: x.high, start: x.start, step: x.step })
+            } }
+        }
+    }
+    .None
+}
+
+/// Seconds of the sound that the waveform shows: the original or the result.
+pub fn App.tune_seconds(s: App) -> f64 {
+    let waves = if s.tune.original { s.tune.before.len() } else { s.tune.after.len() }
+    if waves == 0 { return s.tune.frames.to_f64() / 24000.0 }
+    (if s.tune.original { s.tune.before[0].samples } else { s.tune.after[0].samples }).to_f64() / 24000.0
+}
+
+/// The seen part: where it starts and how long it is.
+pub fn App.tune_view(s: App) -> (f64, f64) {
+    let whole = s.tune_seconds().max(0.01)
+    if s.tune.span <= 0.0 || s.tune.span >= whole { return (0.0, whole) }
+    (s.tune.from.max(0.0).min(whole - s.tune.span), s.tune.span)
+}
+
+/// Seconds under a place of the waveform.
+pub fn App.tune_time(s: App, x: f32) -> f64 {
+    let (from, span) = s.tune_view()
+    (from + x.to_f64() / s.wave_wide().to_f64() * span).max(0.0).min(s.tune_seconds())
+}
+
+/// The selection, when there is one.
+pub fn App.tune_marked(s: App) -> Option<(f64, f64)> {
+    let a = s.tune.mark_a.min(s.tune.mark_b)
+    let b = s.tune.mark_a.max(s.tune.mark_b)
+    if b - a < 0.005 { .None } else { .Some((a, b)) }
+}
+
+pub const TUNE_SIDE: f32 = 380.0
+
+pub fn App.wave_wide(s: App) -> f32 { s.width - TUNE_SIDE - 24.0 }
+
+pub fn App.wave_high(s: App) -> f32 { (s.height - 200.0).max(120.0) }
+
+/// The volume of a point drawn at height `y` of the waveform (0 to 2).
+fn App.level_at(s: App, y: f32) -> f64 { (2.0 - 2.0 * y.to_f64() / s.wave_high().to_f64()).max(0.0).min(2.0) }
+
+// ---- the page ----
+
+fn App.ask_render(mut s: App) {
+    if !s.tune.open || s.tune.frames == 0 { return }
+    s.tune.asked += 1
+    let steps = krew.data.list(s.tune_steps())
+    s.order(file_deed("tuneRender", s.tune.source).with("steps", steps).with("number", krew.data.number(s.tune.asked.to_f64())))
+}
+
+/// Says what to listen to; "stop" is silence.
+fn App.ask_play(mut s: App) {
+    if !s.tune.playing { s.order(deed("tuneStop")); return }
+    let (from, to) = match s.tune_marked() {
+        .Some((a, b)) => (a, b)
+        .None => (s.tune.head, s.tune_seconds())
+    }
+    if from >= to - 0.01 { from = 0.0 }
+    s.order(deed("tunePlay").with("original", krew.data.truth(s.tune.original)).with("from", krew.data.number(from))
+        .with("to", krew.data.number(to)).with("loop", krew.data.truth(s.tune.looping)))
+}
+
+/// A sound computed or played by the page: "tuneAt", "tuneStopped", "tuneOpened", "tuneImported".
+pub fn App.tune_told(mut s: App, what: krew.data.Value) {
+    match what.text_or("do", "") {
+        "tuneAt" => s.tune.head = what.number_or("at", 0.0)
+        "tuneStopped" => { s.tune.playing = false; s.tune.head = 0.0 }
+        "tuneOpened" => s.tune_opened(what.text_or("file", ""), what.number_or("frames", 0.0).to_u64())
+        "tuneImported" => {
+            let file = what.text_or("file", "")
+            if s.file_number(file) is .None { s.files.push(File { name: file.clone(), size: what.number_or("size", 0.0).to_u64(), loaded: true }) }
+            s.tab = Tab.Sounds
+            s.tune_open(file)
+        }
+        _ => ()
+    }
+}
+
+/// The samples of the original ("tune:before:…") or of a result ("tune:after:number:peak:…"), 16 bit each.
+pub fn App.tune_arrived(mut s: App, name: str, content: [u8]) -> bool {
+    if !name.starts_with("tune:") { return false }
+    let parts = name.split(":")
+    if parts.len() < 3 { return true }
+    let samples: Vec<f32> = []
+    let n = content.len() / 2
+    for i in 0..n {
+        let value = (content[2 * i].to_u32() | (content[2 * i + 1].to_u32() << 8u32)).to_i64()
+        if value >= 32768 { value -= 65536 }
+        samples.push((value.to_f64() / 32768.0).to_f32())
+    }
+    if parts[1] == "before" {
+        s.tune.before = [krew.timeline.build_peaks(samples.view_of())]
+        return true
+    }
+    if parts.len() < 4 || parts[parts.len() - 1] != s.tune.source { return true }
+    let number = (try std.num.parse_u64(parts[2])).ok() ?? 0
+    if number < s.tune.shown { return true }
+    s.tune.shown = number
+    s.tune.peak = ((try std.num.parse_u64(parts[3])).ok() ?? 0).to_f64() / 1000.0
+    s.tune.after = [krew.timeline.build_peaks(samples.view_of())]
+    true
+}
+
+// ---- opening ----
+
+/// Opens the window on a recording; a name without a folder is the title of a sound, which the page knows.
+pub fn App.tune_open(mut s: App, name: str) {
+    let told = s.tune.told
+    s.line_stop()
+    s.tune = Tune { open: true, told, note: "Wczytuję nagranie…" }
+    s.menu = Menu.Closed
+    s.order(file_deed("tuneOpen", name))
+}
+
+/// The page found the recording and read it.
+fn App.tune_opened(mut s: App, name: str, frames: u64) {
+    if !s.tune.open { return }
+    if frames == 0 { s.tune.note = "Nie da się otworzyć nagrania „$name”."; return }
+    let record = s.recipe_of(name)
+    s.tune.name = name.clone()
+    s.tune.source = record.text_or("source", name)
+    s.tune.frames = frames
+    s.tune.note = ""
+    s.tune.had_record = record.has("steps")
+    s.tune.at_start = record.find("steps") ?? krew.data.list([])
+    s.order(file_deed("tuneBefore", s.tune.source))
+    s.ask_render()
+}
+
+/// After every message: the page learns the new recipes, the lists show the variants and the window computes anew.
+pub fn App.tune_after(mut s: App) {
+    let version = s.studio.version_of(RECIPES)
+    if version == s.tune.told { return }
+    s.tune.told = version
+    s.order(deed("recipes").with("text", krew.data.text(s.studio.text_of(RECIPES))))
+    s.list_variants()
+    // Waveforms on the timeline are of sounds as they were.
+    s.line.waves = []
+    s.line.asked = []
+    s.ask_waves()
+    s.ask_render()
+}
+
+/// The variants stand among the recordings like files, so that they can be chosen everywhere.
+fn App.list_variants(mut s: App) {
+    let kept: Vec<File> = []
+    for f in s.files { if !f.name.starts_with(VARIANTS) { kept.push(File { name: f.name.clone(), size: f.size, loaded: f.loaded }) } }
+    let list = s.studio.value_at(RECIPES, "sounds")
+    for x in list.items {
+        let name = x.text_or("sound", "")
+        if !name.starts_with(VARIANTS) { continue }
+        kept.push(File { name: name.clone(), size: 0, loaded: true })
+        let title = x.text_or("title", "")
+        if !has_text(s.whole.known.sounds, title) { s.whole.known.sounds.push(title.clone()); s.whole.problems_old = true }
+        if !has_text(s.whole.known.sounds, name) { s.whole.known.sounds.push(name.clone()) }
+    }
+    s.files = move kept
+}
+
+// ---- requests ----
+
+pub fn App.tune_update(mut s: App, msg: TuneMsg) {
+    match msg {
+        .Open(name) => s.tune_open(name)
+        .Close => { s.tune.playing = false; s.ask_play(); s.order(deed("tuneClose")); s.tune.open = false }
+        _ => if s.tune.open && s.tune.name.len() > 0 { s.tune_do(msg) }
+    }
+}
+
+fn App.tune_do(mut s: App, msg: TuneMsg) {
+    match msg {
+        .Play => { s.tune.playing = !s.tune.playing; s.ask_play() }
+        .Switch => { s.tune.original = !s.tune.original; if s.tune.playing { s.ask_play() } }
+        .Loop => { s.tune.looping = !s.tune.looping; if s.tune.playing { s.ask_play() } }
+        .Zoom(factor, at) => s.tune_zoom(factor, at)
+        .WholeView => { s.tune.span = 0.0; s.tune.from = 0.0 }
+        .Down(x, y, button, clicks) => s.wave_down(x, y, button, clicks)
+        .Move(x, y) => s.wave_move(x, y)
+        .Up => s.wave_up()
+        .Wheel(x, dx, dy, ctrl) => {
+            if dx != 0.0 { let (from, span) = s.tune_view(); s.tune.from = from + dx.to_f64() / s.wave_wide().to_f64() * span; s.tune.span = span }
+            else if dy != 0.0 { s.tune_zoom(if dy > 0.0 { 0.8 } else { 1.25 }, s.tune_time(x)) }
+        }
+        .TrimSelection => if s.tune_marked() is .Some((a, b)) && !s.tune.original {
+            s.add_step_with(krew.data.record().with("do", krew.data.text("trim")).with("from", krew.data.number(rounded_to(a, 0.001))).with("to", krew.data.number(rounded_to(b, 0.001))), "Przytnij do zaznaczenia")
+            s.tune.mark_a = 0.0
+            s.tune.mark_b = 0.0
+            s.tune.span = 0.0
+        }
+        .LoopSelection => if s.tune_marked() is .Some((a, b)) && !s.tune.original {
+            s.add_step_with(krew.data.record().with("do", krew.data.text("loop")).with("from", krew.data.number(rounded_to(a, 0.001))).with("to", krew.data.number(rounded_to(b, 0.001))), "Pętla z zaznaczenia")
+            s.tune.mark_a = 0.0
+            s.tune.mark_b = 0.0
+            s.tune.span = 0.0
+            s.tune.looping = true
+        }
+        .Show(panel) => {
+            s.tune.panel = if s.tune.panel == panel { TunePanel.Steps } else { panel }
+            s.tune.search = ""
+            s.tune.scroll = 0.0
+            // The search field is ready to be typed into.
+            if s.tune.panel == TunePanel.Add { s.order(deed("type").with("label", krew.data.text("Szukaj kroku"))) }
+        }
+        .Search(words) => s.tune.search = words.clone()
+        .Add(kind) => s.add_step(kind)
+        .Preset(k) => s.use_preset(k)
+        .Flip(i) => s.change_steps("Włącz albo wyłącz", i, { steps => let now = steps[i].truth_or("off", false); let _ = steps[i].put("off", krew.data.truth(!now)) })
+        .Drop(i) => s.change_steps("Usuń krok", i, { steps => let _ = (try steps.remove(i)).ok() })
+        .Shift(i, up) => {
+            let n = s.tune_steps().len()
+            if up && i > 0 { s.change_steps("Kolejność", i, { steps => let a = steps[i].clone(); steps[i] = steps[i - 1].clone(); steps[i - 1] = a }) }
+            else if !up && i + 1 < n { s.change_steps("Kolejność", i, { steps => let a = steps[i].clone(); steps[i] = steps[i + 1].clone(); steps[i + 1] = a }) }
+        }
+        .KnobAt(i, k, share) => { s.tune.drag = TuneDrag.Knob(i, k); s.tune.typing = ""; s.slide_knob(i, k, share, false) }
+        .KnobHold(i, k, share) => if s.tune.drag == TuneDrag.Knob(i, k) { s.slide_knob(i, k, share, true) }
+        .KnobStep(i, k, by) => {
+            let steps = s.tune_steps()
+            if i < steps.len() && knob_of(steps[i], k) is .Some(knob) {
+                s.set_knob(i, k, steps[i].number_or(knob.name, knob.start) + by * knob.step, false)
+            }
+        }
+        .KnobTyped(i, k, words) => {
+            s.tune.typing = "$i/$k"
+            s.tune.typed = words.clone()
+            let steps = s.tune_steps()
+            if i < steps.len() && knob_of(steps[i], k) is .Some(_) && (try std.num.parse_f64(words.replace(",", "."))) is .Ok(value) { s.set_knob(i, k, value, true) }
+        }
+        .KnobUp => s.tune.drag = TuneDrag.Nothing
+        .StepDown(i, y) => { s.tune.drag = TuneDrag.Step(i); s.tune.drag_y = y }
+        .StepMove(y) => s.step_move(y)
+        .StepUp => s.tune.drag = TuneDrag.Nothing
+        .Undo => { if !s.studio.undo(RECIPES) { s.nothing_to_undo() } }
+        .Redo => { let _ = s.studio.redo(RECIPES) }
+        .AskName => {
+            s.tune.naming = !s.tune.naming
+            s.tune.new_name = s.free_title()
+        }
+        .Name(words) => s.tune.new_name = words.clone()
+        .SaveNew => s.save_new()
+        .Restore => s.restore_original()
+        .Export => s.order(file_deed("tuneExport", s.tune.source).with("name", krew.data.text(s.tune_title())).with("steps", krew.data.list(s.tune_steps())))
+        .Import => s.order(deed("tuneImport"))
+        .Scroll(by) => s.tune.scroll = (s.tune.scroll + by).max(0.0)
+        _ => ()
+    }
+}
+
+/// The short name of what is edited.
+pub fn App.tune_title(s: App) -> str {
+    let record = s.recipe_of(s.tune.name)
+    if record.has("title") { return record.text_or("title", "") }
+    let name = s.tune.name.clone()
+    if name.starts_with("sounds/") { name = name[7..].clone() }
+    name.replace(".mp3", "").replace(".wav", "")
+}
+
+fn App.tune_zoom(mut s: App, factor: f64, at: f64) {
+    let (from, span) = s.tune_view()
+    let whole = s.tune_seconds().max(0.01)
+    let next = (span * factor).max(0.02).min(whole)
+    s.tune.from = at - (at - from) * next / span
+    s.tune.span = if next >= whole { 0.0 } else { next }
+}
+
+// ---- the waveform under the mouse ----
+
+/// The volume line to draw: the number of its step.
+pub fn App.line_step(s: App) -> Option<u64> {
+    let steps = s.tune_steps()
+    let found: Option<u64> = .None
+    for i in 0..steps.len() { if steps[i].text_or("do", "") == "envelope" && !steps[i].truth_or("off", false) { found = .Some(i) } }
+    found
+}
+
+/// Points of the volume line as (seconds, level).
+pub fn points_of(step: krew.data.Value) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if step.find("points") is .Some(points) { for p in points.items { if p.items.len() == 2 { out.push((p.items[0].x, p.items[1].x)) } } }
+    out
+}
+
+fn point_list(points: Vec<(f64, f64)>) -> krew.data.Value {
+    let out: Vec<krew.data.Value> = []
+    for p in points {
+        let (time, level) = p
+        out.push(krew.data.list([krew.data.number(rounded_to(time, 0.001)), krew.data.number(rounded_to(level, 0.01))]))
+    }
+    krew.data.list(move out)
+}
+
+/// The point of the volume line near a place of the waveform.
+fn App.point_near(s: App, i: u64, x: f32, y: f32) -> Option<u64> {
+    let (from, span) = s.tune_view()
+    let points = points_of(s.tune_steps()[i])
+    for k in 0..points.len() {
+        let (time, level) = points[k]
+        let px = ((time - from) / span).to_f32() * s.wave_wide()
+        let py = (1.0 - level / 2.0).to_f32() * s.wave_high()
+        if (px - x).abs() < 8.0 && (py - y).abs() < 8.0 { return .Some(k) }
+    }
+    .None
+}
+
+fn App.put_points(mut s: App, i: u64, move points: Vec<(f64, f64)>, title: str, more: bool) {
+    let steps = s.tune_steps()
+    let _ = steps[i].put("points", point_list(points))
+    s.put_steps(move steps, title, more)
+}
+
+fn App.wave_down(mut s: App, x: f32, y: f32, button: u32, clicks: u32) {
+    if s.line_step() is .Some(i) && !s.tune.original {
+        if s.point_near(i, x, y) is .Some(k) {
+            if button == 2u32 || clicks >= 2u32 {
+                let points = points_of(s.tune_steps()[i])
+                let _ = (try points.remove(k)).ok()
+                s.put_points(i, move points, "Usuń punkt głośności", false)
+            } else { s.tune.drag = TuneDrag.Point(i, k) }
+            return
+        }
+        if clicks >= 2u32 {
+            let points = points_of(s.tune_steps()[i])
+            let time = s.tune_time(x)
+            let at: u64 = 0
+            while at < points.len() && points[at].0 < time { at += 1 }
+            let out: Vec<(f64, f64)> = []
+            for k in 0..points.len() + 1 {
+                if k < at { out.push(points[k]) } else if k == at { out.push((time, s.level_at(y))) } else { out.push(points[k - 1]) }
+            }
+            s.put_points(i, move out, "Nowy punkt głośności", false)
+            return
+        }
+    }
+    s.tune.drag = TuneDrag.Select
+    s.tune.mark_a = s.tune_time(x)
+    s.tune.mark_b = s.tune.mark_a
+}
+
+fn App.wave_move(mut s: App, x: f32, y: f32) {
+    match s.tune.drag {
+        .Select => s.tune.mark_b = s.tune_time(x)
+        .Point(i, k) => {
+            let points = points_of(s.tune_steps()[i])
+            if k >= points.len() { return }
+            let least = if k > 0 { points[k - 1].0 } else { 0.0 }
+            let most = if k + 1 < points.len() { points[k + 1].0 } else { s.tune_seconds() }
+            points[k] = (s.tune_time(x).max(least).min(most), s.level_at(y))
+            s.put_points(i, move points, "Punkt głośności", true)
+        }
+        _ => ()
+    }
+}
+
+fn App.wave_up(mut s: App) {
+    if s.tune.drag == TuneDrag.Select {
+        // A plain click only moves the playhead.
+        if s.tune_marked() is .None {
+            s.tune.head = s.tune.mark_a
+            s.tune.mark_a = 0.0
+            s.tune.mark_b = 0.0
+        }
+        if s.tune.playing { s.ask_play() }
+    }
+    s.tune.drag = TuneDrag.Nothing
+}
+
+// ---- steps ----
+
+fn App.change_steps(mut s: App, title: str, i: u64, change: |mut Vec<krew.data.Value>| -> ()) {
+    let steps = s.tune_steps()
+    if i >= steps.len() { return }
+    change(mut steps)
+    s.put_steps(move steps, title, false)
+}
+
+fn App.add_step_with(mut s: App, move step: krew.data.Value, title: str) {
+    let steps = s.tune_steps()
+    steps.push(move step)
+    s.put_steps(move steps, title, false)
+}
+
+fn App.add_step(mut s: App, kind: str) {
+    let step = krew.data.record().with("do", krew.data.text(kind.clone()))
+    for k in krew.sound.kinds() {
+        if k.name != kind { continue }
+        for n in k.knobs { step = step.with(n.name, krew.data.number(n.start)) }
+    }
+    if kind == "trim" || kind == "loop" { let _ = step.put("to", krew.data.number(rounded_to(s.tune_seconds(), 0.001))) }
+    if kind == "envelope" {
+        let end = rounded_to(s.tune_seconds(), 0.001)
+        step = step.with("points", point_list([(0.0, 1.0), (end, 1.0)]))
+    }
+    s.tune.panel = TunePanel.Steps
+    s.add_step_with(move step, "Dodaj krok")
+}
+
+/// Adds the steps of a ready recipe after what is there.
+fn App.use_preset(mut s: App, k: u64) {
+    let all = krew.sound.presets()
+    if k >= all.len() { return }
+    let steps = s.tune_steps()
+    if (try krew.data.parse(std.bytes.of_str(all[k].steps))) is .Ok(more) {
+        for x in more.items { steps.push(x.clone()) }
+    }
+    s.tune.panel = TunePanel.Steps
+    s.put_steps(move steps, "Gotowe brzmienie: ${all[k].title}", false)
+}
+
+fn App.set_knob(mut s: App, i: u64, k: u64, value: f64, more: bool) {
+    let steps = s.tune_steps()
+    if i >= steps.len() { return }
+    let .Some(knob) = knob_of(steps[i], k) else { return }
+    // Times of a cut go as far as the sound does.
+    let high = if knob.name == "from" || knob.name == "to" { knob.high.max(s.tune.frames.to_f64() / 24000.0 * 4.0) } else { knob.high }
+    let _ = steps[i].put(knob.name, krew.data.number(rounded_to(value.max(knob.low).min(high), knob.step)))
+    s.put_steps(move steps, "${knob.title} ($i)", more)
+}
+
+/// The ends of a slider: for the times of a cut, the length of the sound.
+pub fn App.knob_high(s: App, knob: krew.sound.Knob) -> f64 {
+    if knob.name == "from" || knob.name == "to" { s.tune.frames.to_f64() / 24000.0 } else { knob.high }
+}
+
+/// Where a value lies along a slider; wide ranges of hertz and times of rates are spread evenly by factor.
+pub fn share_of(knob: krew.sound.Knob, high: f64, value: f64) -> f64 {
+    if by_factor(knob) { return std.f64.ln(value.max(knob.low) / knob.low) / std.f64.ln(high / knob.low) }
+    (value - knob.low) / (high - knob.low).max(0.000001)
+}
+
+fn by_factor(knob: krew.sound.Knob) -> bool { knob.unit == "×" || knob.unit == "Hz" }
+
+fn App.slide_knob(mut s: App, i: u64, k: u64, share: f32, more: bool) {
+    let steps = s.tune_steps()
+    if i >= steps.len() { return }
+    let .Some(knob) = knob_of(steps[i], k) else { return }
+    let at = share.to_f64().max(0.0).min(1.0)
+    let high = s.knob_high(knob)
+    let value = if by_factor(knob) { knob.low * std.f64.pow(high / knob.low, at) } else { knob.low + (high - knob.low) * at }
+    // The first touch starts a move, so that the whole drag is taken back at once.
+    s.set_knob(i, k, value, more)
+}
+
+/// A step dragged over its neighbour changes places with it.
+fn App.step_move(mut s: App, y: f32) {
+    let .Step(i) = s.tune.drag else { return }
+    let steps = s.tune_steps()
+    if i >= steps.len() { return }
+    let by = y - s.tune.drag_y
+    if by < -24.0 && i > 0 {
+        let above = step_high(steps[i - 1])
+        if -by > above / 2.0 {
+            let a = steps[i].clone()
+            steps[i] = steps[i - 1].clone()
+            steps[i - 1] = a
+            s.put_steps(move steps, "Kolejność", false)
+            s.tune.drag = TuneDrag.Step(i - 1)
+            s.tune.drag_y -= above
+        }
+    } else if by > 24.0 && i + 1 < steps.len() {
+        let below = step_high(steps[i + 1])
+        if by > below / 2.0 {
+            let a = steps[i].clone()
+            steps[i] = steps[i + 1].clone()
+            steps[i + 1] = a
+            s.put_steps(move steps, "Kolejność", false)
+            s.tune.drag = TuneDrag.Step(i + 1)
+            s.tune.drag_y += below
+        }
+    }
+}
+
+// ---- variants ----
+
+/// Small letters without Polish marks, joined by underscores.
+pub fn slug_of(text: str) -> str {
+    let out = ""
+    for c in text.lower().chars() {
+        let plain = match c {
+            261u32 => "a", 263u32 => "c", 281u32 => "e", 322u32 => "l", 324u32 => "n", 243u32 => "o", 347u32 => "s", 378u32 => "z", 380u32 => "z",
+            _ => ""
+        }
+        if plain.len() > 0 { out.push(plain) }
+        else if (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) { let at = (if c >= 97u32 { c - 97u32 } else { c - 48u32 + 26u32 }).to_u64(); out.push("abcdefghijklmnopqrstuvwxyz0123456789"[at..at + 1]) }
+        else if out.len() > 0 && !out.ends_with("_") { out.push("_") }
+    }
+    out
+}
+
+fn App.title_taken(s: App, title: str) -> bool {
+    has_text(s.whole.known.sounds, title) || s.recipe_number("$VARIANTS$title.wav") is .Some(_)
+}
+
+fn App.free_title(s: App) -> str {
+    let record = s.recipe_of(s.tune.name)
+    let from = if record.has("title") { record.text_or("title", "") } else {
+        let parts = s.tune.name.split("/")
+        let last = parts[parts.len() - 1].clone()
+        let stem = last.replace(".mp3", "").replace(".wav", "")
+        if parts.len() > 2 { "${parts[parts.len() - 2]}_$stem" } else { stem }
+    }
+    let base = slug_of(from)
+    let n: u64 = 2
+    while s.title_taken("${base}_$n") { n += 1 }
+    "${base}_$n"
+}
+
+/// The steps of the window become a new sound; the recording they were tried on stays as it was.
+fn App.save_new(mut s: App) {
+    let title = slug_of(s.tune.new_name)
+    if title.len() == 0 { s.say("Podaj nazwę nowego dźwięku.", true); return }
+    if s.title_taken(title) { s.say("Dźwięk „$title” już jest; wybierz inną nazwę.", true); return }
+    let name = "$VARIANTS$title.wav"
+    let steps = krew.data.list(s.tune_steps())
+    let record = krew.data.record().with("sound", krew.data.text(name.clone())).with("title", krew.data.text(title.clone()))
+        .with("source", krew.data.text(s.tune.source.clone())).with("frames", krew.data.number(s.tune.frames.to_f64())).with("steps", steps.clone())
+    s.recipes_file()
+    let list = s.all_recipes_kept()
+    list.push(move record)
+    s.put_recipes(move list, "Nowy dźwięk $title", false)
+    s.tune.name = name
+    s.tune.naming = false
+    s.tune.had_record = true
+    s.tune.at_start = steps
+    s.say("Nowy dźwięk „$title”. Oryginał bez zmian. Zapisz, żeby został na stałe.", false)
+}
+
+/// Every recipe, with the one of the window as it was when the window opened (unless it is a variant itself).
+fn App.all_recipes_kept(s: App) -> Vec<krew.data.Value> {
+    let out: Vec<krew.data.Value> = []
+    for x in s.studio.value_at(RECIPES, "sounds").items {
+        let same = x.text_or("sound", "") == s.tune.name && !x.has("source")
+        if !same { out.push(x.clone()) }
+    }
+    if !s.tune.name.starts_with(VARIANTS) && s.tune.had_record && s.tune.at_start.items.len() > 0 {
+        out.push(krew.data.record().with("sound", krew.data.text(s.tune.name.clone()))
+            .with("frames", krew.data.number(s.tune.frames.to_f64())).with("steps", s.tune.at_start.clone()))
+    }
+    out
+}
+
+/// A recording gets back its own sound; a variant goes away.
+fn App.restore_original(mut s: App) {
+    let name = s.tune.name.clone()
+    if s.recipe_number(name) is .None { return }
+    let variant = name.starts_with(VARIANTS)
+    s.drop_recipe(name, if variant { "Usuń wariant" } else { "Przywróć oryginał" })
+    if variant {
+        s.say("Wariant usunięty (Ctrl+Z przywraca).", false)
+        s.tune.playing = false
+        s.ask_play()
+        s.tune.open = false
+    } else {
+        s.say("Przywrócony oryginał.", false)
+    }
+}

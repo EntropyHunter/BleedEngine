@@ -42,6 +42,8 @@ function glForEngine(gl, machine, pictures) {
 
   function open(context) {
     gl = context;
+    usedArray = null;
+    usedTextures.length = 0;
     gl.activeTexture(gl.TEXTURE0 + BENCH);
     empty = gl.createVertexArray();
     const whole = (set) => (place, values) => gl[set](place, Int32Array.from(values));
@@ -52,6 +54,28 @@ function glForEngine(gl, machine, pictures) {
       [gl.INT, whole('uniform1iv')], [gl.INT_VEC2, whole('uniform2iv')], [gl.INT_VEC3, whole('uniform3iv')],
       [gl.INT_VEC4, whole('uniform4iv')],
     ]);
+  }
+
+  /* What the card uses now; telling it the same again takes time in every frame. */
+  let usedArray = null;
+  const usedTextures = [];
+
+  function useArray(array) {
+    if (array !== usedArray) gl.bindVertexArray(array);
+    usedArray = array;
+  }
+
+  function useTexture(slot, { kind, texture }) {
+    if (usedTextures[slot] === texture && slot !== BENCH) return;
+    gl.activeTexture(gl.TEXTURE0 + slot);
+    gl.bindTexture(kind, texture);
+    gl.activeTexture(gl.TEXTURE0 + BENCH);
+    usedTextures[slot] = texture;
+  }
+
+  function forgetTexture(texture) {
+    gl.deleteTexture(texture);
+    usedTextures.forEach((used, slot) => { if (used === texture) usedTextures[slot] = null; });
   }
 
   /** Remembers the kinds of all uniforms of a program by name. */
@@ -106,10 +130,7 @@ function glForEngine(gl, machine, pictures) {
       if (where) where.set(where, numbers(at, n));
     },
     gl_set_texture(place, slot, texture) {
-      const thing = things[texture];
-      gl.activeTexture(gl.TEXTURE0 + slot);
-      gl.bindTexture(thing.kind, thing.texture);
-      gl.activeTexture(gl.TEXTURE0 + BENCH);
+      useTexture(slot, things[texture]);
       if (things[place]) gl.uniform1i(things[place], slot);
     },
     gl_uniform_int: (place, x) => gl.uniform1i(things[place], x),
@@ -123,7 +144,7 @@ function glForEngine(gl, machine, pictures) {
     gl_mesh(at, n) {
       const array = gl.createVertexArray();
       const buffer = gl.createBuffer();
-      gl.bindVertexArray(array);
+      useArray(array);
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
       gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(machine.wasm.memory.buffer, at, n), gl.STATIC_DRAW);
       // place, texture, layer, two lights (always on, electric), blinking lamp and its strength
@@ -140,7 +161,7 @@ function glForEngine(gl, machine, pictures) {
     gl_simple_mesh(size) {
       const array = gl.createVertexArray();
       const buffer = gl.createBuffer();
-      gl.bindVertexArray(array);
+      useArray(array);
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
       gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0, size, gl.FLOAT, false, 0, 0);
@@ -152,17 +173,18 @@ function glForEngine(gl, machine, pictures) {
     },
     gl_drop_mesh(mesh) {
       if (!mesh) return;
+      if (usedArray === things[mesh].array) useArray(empty);
       gl.deleteVertexArray(things[mesh].array);
       gl.deleteBuffer(things[mesh].buffer);
       drop(mesh);
     },
-    gl_bind_mesh: (mesh) => gl.bindVertexArray(mesh ? things[mesh].array : empty),
+    gl_bind_mesh: (mesh) => useArray(mesh ? things[mesh].array : empty),
     gl_draw: (mode, first, count) => gl.drawArrays(mode, first, count),
     gl_layout(at, n, sizesAt, sizesCount) {
       const sizes = Array.from(new Uint32Array(machine.wasm.memory.buffer, sizesAt, sizesCount));
       const array = gl.createVertexArray();
       const buffer = gl.createBuffer();
-      gl.bindVertexArray(array);
+      useArray(array);
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
       gl.bufferData(gl.ARRAY_BUFFER, numbers(at, n), gl.STATIC_DRAW);
       const whole = sizes.reduce((sum, size) => sum + size, 0) * 4;
@@ -248,7 +270,7 @@ function glForEngine(gl, machine, pictures) {
     },
     gl_drop_texture(texture) {
       if (!texture) return;
-      gl.deleteTexture(things[texture].texture);
+      forgetTexture(things[texture].texture);
       drop(texture);
     },
     /** Depth alone, compared when it is read: a sheet for shadows. */
@@ -295,8 +317,8 @@ function glForEngine(gl, machine, pictures) {
     gl_drop_target(target) {
       if (!target) return;
       const { texture, depth, frame, colour } = things[target];
-      gl.deleteTexture(texture);
-      gl.deleteTexture(things[depth].texture);
+      forgetTexture(texture);
+      forgetTexture(things[depth].texture);
       gl.deleteFramebuffer(frame);
       gl.deleteFramebuffer(colour);
       drop(depth);
@@ -309,13 +331,12 @@ function glForEngine(gl, machine, pictures) {
     gl_free_slot(slot) {
       gl.activeTexture(gl.TEXTURE0 + slot);
       gl.bindTexture(gl.TEXTURE_2D, null);
+      usedTextures[slot] = null;
       gl.activeTexture(gl.TEXTURE0 + BENCH);
     },
     gl_use_target: (target) => gl.bindFramebuffer(gl.FRAMEBUFFER, target ? things[target].frame : null),
     gl_bind_texture(slot, texture) {
-      gl.activeTexture(gl.TEXTURE0 + slot);
-      gl.bindTexture(things[texture].kind, things[texture].texture);
-      gl.activeTexture(gl.TEXTURE0 + BENCH);
+      useTexture(slot, things[texture]);
     },
 
     gl_viewport: (width, height) => gl.viewport(0, 0, width, height),

@@ -1,0 +1,109 @@
+namespace krew.vm
+
+// What is under somebody's feet and what Tomek looks at: loops through all floors and all things to do in a scene.
+
+/// The highest floor one can step onto from this height: `{ y, surface }`, or null.
+fn Vm.floor_under(mut vm: Vm, floors: u64, x: f64, z: f64, y: f64) -> u64 needs { Page } fails { Thrown } {
+    let n = vm.around
+    let best: u64 = NULL
+    let highest: f64 = 0.0
+    for i in 0..vm.list_length(floors)? {
+        let floor = vm.bat(floors, i)?
+        let x0 = vm.bn(floor, n.x0)?
+        let x1 = vm.bn(floor, n.x1)?
+        if x < x0 || x > x1 { continue }
+        let z0 = vm.bn(floor, n.z0)?
+        let z1 = vm.bn(floor, n.z1)?
+        if z < z0 || z > z1 { continue }
+        let progress = if vm.along_z(vm.bf(floor, n.axis)?) { (z - z0) / (z1 - z0) } else { (x - x0) / (x1 - x0) }
+        let low = vm.bn(floor, vm.bind.y)?
+        let height = low + (vm.bn(floor, n.y2)? - low) * progress
+        if height <= y + STEP_UP && (best == NULL || height > highest) {
+            best = floor
+            highest = height
+        }
+    }
+    if best == NULL { return NULL }
+    let surface = vm.bf(best, n.surface)?
+    let found = obj_value(vm.plain())
+    vm.set(found, vm.bind.y, num(highest))?
+    vm.set(found, n.surface, surface)?
+    found
+}
+
+/// Whether a slope rises along the z axis.
+fn Vm.along_z(mut vm: Vm, axis: u64) -> bool {
+    let z = vm.word_value("z")
+    vm.same(axis, z)
+}
+
+/// How high somebody steps up without jumping, in metres.
+const STEP_UP: f64 = 0.55
+
+/// The thing among `items` that Tomek looks at and reaches for: the one closer to the screen centre and to him wins.
+/// `is_hidden(item, dx, dy, dz)` says whether a wall stands in the way; it is asked only about a thing that would win.
+fn Vm.looked_at(mut vm: Vm, items: u64, eyes: [f64; 3], gaze: [f64; 3], is_hidden: u64) -> u64 needs { Page } fails { Thrown } {
+    let n = vm.around
+    let best: u64 = NULL
+    let best_score: f64 = -9.0
+    for i in 0..vm.list_length(items)? {
+        let item = vm.bat(items, i)?
+        if !vm.allows(item)? { continue }
+        let character = vm.bf(item, n.character)?
+        if vm.truthy(character) && !vm.allows(character)? { continue }
+        let dx = vm.bn(item, vm.bind.x)? - eyes[0]
+        let dy = vm.bn(item, vm.bind.y)? - eyes[1]
+        let dz = vm.bn(item, vm.bind.z)? - eyes[2]
+        let distance = krew.geo.length3(dx, dy, dz)
+        let from_afar = vm.bor(item, n.from_afar, 0.0)?
+        if distance > vm.bn(item, vm.bind.range)? + 0.5 { continue }
+        if if from_afar != 0.0 { std.f64.hypot(dx, dz) < from_afar } else { dy.abs() > 1.7 } { continue }
+        let alignment = (dx * gaze[0] + dy * gaze[1] + dz * gaze[2]) / (if distance == 0.0 { 1.0 } else { distance })
+        let near_player = vm.bor(item, n.near_player, 0.0)?
+        if near_player != 0.0 {
+            let flat = std.f64.hypot(dx, dz)
+            if near_player < 2.0 && (dx * gaze[0] + dz * gaze[2]) / (if flat == 0.0 { 1.0 } else { flat }) < 0.25 { continue }
+        } else if alignment < (if from_afar != 0.0 { 0.993 } else if distance < 0.9 { 0.55 } else { 0.8 }) { continue }
+        let priority = vm.bf(item, n.priority)?
+        let extra = if vm.truthy(priority) {
+            0.12 * vm.number_of(if vm.kind_of(priority) == Kind.Func { vm.call(priority, item, [])? } else { priority })?
+        } else if vm.truthy(character) { 0.1 } else { 0.0 }
+        let score = (if near_player != 0.0 && alignment < 0.5 { 0.5 } else { alignment }) * 1.6 - distance * 0.16 + extra
+        if score > best_score && !vm.truthy(vm.call(is_hidden, UNDEF, [item, num(dx), num(dy), num(dz)])?) {
+            best_score = score
+            best = item
+        }
+    }
+    best
+}
+
+/// Whether the `condition` of a thing, if it has one, holds now.
+fn Vm.allows(mut vm: Vm, thing: u64) -> bool needs { Page } fails { Thrown } {
+    let condition = vm.bf(thing, vm.looped.condition)?
+    if !vm.truthy(condition) { return true }
+    vm.truthy(vm.call(condition, thing, [])?)
+}
+
+/// Names of the fields read here.
+@derive(Copy)
+struct AroundNames {
+    x0: u32 = 0
+    x1: u32 = 0
+    z0: u32 = 0
+    z1: u32 = 0
+    y2: u32 = 0
+    axis: u32 = 0
+    surface: u32 = 0
+    character: u32 = 0
+    from_afar: u32 = 0
+    near_player: u32 = 0
+    priority: u32 = 0
+}
+
+fn Vm.make_around(mut vm: Vm) {
+    vm.around = AroundNames {
+        x0: vm.st.word("x0"), x1: vm.st.word("x1"), z0: vm.st.word("z0"), z1: vm.st.word("z1"), y2: vm.st.word("y2"),
+        axis: vm.st.word("ax"), surface: vm.st.word("surface"), character: vm.st.word("character"),
+        from_afar: vm.st.word("fromAfar"), near_player: vm.st.word("nearPlayer"), priority: vm.st.word("priority"),
+    }
+}

@@ -159,6 +159,93 @@ const TESTS = {
             log(wrap(box.wrap)[0])`,
         expect: [2],
     },
+
+    // Scripts remember where a field was found last time. These places must notice every change.
+    'a big object can lose, regain and add fields between two readings at one place': {
+        code: `let big = {}
+            for i in 0..60 { big["f" + i] = i }
+            let read = () => { log(big.f50); log(big.late) }
+            read(); read()
+            delete big.f50
+            read()
+            big.late = "came"
+            read(); read()
+            big.f50 = "back"
+            read()`,
+        expect: [50, undefined, 50, undefined, undefined, undefined,
+            undefined, 'came', undefined, 'came', 'back', 'came'],
+    },
+    'two big objects read at one place are not mixed up': {
+        code: `let make = (shift) => { let o = {}
+                for i in 0..60 { o["f" + (i + shift) % 60] = i }
+                return o }
+            let one = make(0)
+            let two = make(7)
+            for o in [one, two, one, two] { log(o.f20) }`,
+        expect: [20, 13, 20, 13],
+    },
+    'a field missing at first is seen once the class or the object gets it': {
+        code: `class Lamp { function constructor() { self.on = 1 } }
+            let lamp = new Lamp()
+            let read = () => log(lamp.colour)
+            read(); read()
+            Lamp.prototype.colour = "red"
+            read(); read()
+            Lamp.prototype.colour = "blue"
+            read()
+            lamp.colour = "own"
+            read()
+            delete lamp.colour
+            read()
+            delete Lamp.prototype.colour
+            read()`,
+        expect: [undefined, undefined, 'red', 'red', 'blue', 'own', 'blue', undefined],
+    },
+    'a method changed in the class, in between or on the object is the one that is called': {
+        code: `class Base { function say() { return "base" } }
+            class Middle extends Base {}
+            class Top extends Middle {}
+            let thing = new Top()
+            let say = () => log(thing.say())
+            say(); say()
+            Middle.prototype.say = () => "middle"
+            say(); say()
+            Base.prototype.say = () => "new base"
+            say()
+            thing.say = () => "own"
+            say()
+            delete thing.say
+            delete Middle.prototype.say
+            say()`,
+        expect: ['base', 'base', 'middle', 'middle', 'middle', 'own', 'new base'],
+    },
+    'objects of different classes with the same fields call their own methods': {
+        code: `class Cat { function constructor() { self.name = "cat" }
+                function voice() { return "miau" } }
+            class Dog { function constructor() { self.name = "dog" }
+                function voice() { return "hau" } }
+            for one in [new Cat(), new Dog(), new Cat(), new Dog()] { log(one.voice()) }
+            let cat = new Cat()
+            let voice = () => log(cat.voice())
+            voice()
+            Object.setPrototypeOf(cat, Dog.prototype)
+            voice()`,
+        expect: ['miau', 'hau', 'miau', 'hau', 'miau', 'hau'],
+    },
+    'remembered places survive the collecting of garbage': {
+        code: `let read = (o) => o.f55
+            let sum = 0
+            for round in 0..400 {
+                let o = {}
+                for i in 0..60 { o["f" + (i + round) % 60] = i }
+                let expected = (55 - round % 60 + 60) % 60
+                if read(o) != expected or read(o) != expected or o.nothing != none { sum += 1 }
+                let waste = []
+                for i in 0..3000 { waste.push({ i }) }
+            }
+            log(sum)`,
+        expect: [0],
+    },
 };
 
 /** Runs one program and gives what it logged. A fresh machine for each, so they can't disturb one another. */

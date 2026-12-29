@@ -1,0 +1,383 @@
+namespace desk
+
+// The window of the sound editor: the waveform on the left, the steps of the recipe on the right. It takes the place of
+// the whole editor while it is open.
+
+const WAVE_BACK: u32 = 0x14171B
+const WAVE_INK: u32 = 0x6FB3A8
+const WAVE_OLD: u32 = 0x8B949F
+const MARKED: u32 = 0x3A3A52
+const RULER_HIGH: f32 = 20.0
+
+fn tune_keys(s: App, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Tune(if s.tune.naming { TuneMsg.AskName } else if s.tune.panel != TunePanel.Steps { TuneMsg.Show(TunePanel.Steps) } else { TuneMsg.Close }))
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { cmd: true }, Msg.Save)
+    v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true }, Msg.Tune(TuneMsg.Undo))
+    v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, Msg.Tune(TuneMsg.Redo))
+    v.key(ui.KeyIn.Char { ch: 90u32 }, ui.Mods { cmd: true, shift: true }, Msg.Tune(TuneMsg.Redo))
+    v.key(ui.KeyIn.Char { ch: 121u32 }, ui.Mods { cmd: true }, Msg.Tune(TuneMsg.Redo))
+    if s.tune.naming || s.tune.typing.len() > 0 || s.tune.panel == TunePanel.Add { return }
+    v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Tune(TuneMsg.Play))
+    v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods {}, Msg.Tune(TuneMsg.Switch))
+}
+
+fn heading(mut v: ui.View<Msg>, key: str, what: str, width: f32) {
+    let style = v.style(ui.Style { color: .Some(rgb(AMBER)), font: face(14.0, true) })
+    v.text_box(key, what, ui.Sizing.Fixed { pt: width }, ui.Sizing.Hug, style)
+}
+
+fn seconds_text(x: f64) -> str { "${krew.data.number_text(std.f64.round(x * 100.0) / 100.0)} s" }
+
+pub fn tune_window(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(BACK)), clip_children: true })
+    v.col("tune", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        tune_keys(s, mut v)
+        tune_head(s, mut v, width)
+        v.row("parts", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height - 40.0 }, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.col("left", ui.Box { w: ui.Sizing.Fixed { pt: s.wave_wide() }, h: ui.Sizing.Fixed { pt: height - 40.0 }, gap: 6.0 }) { mut v =>
+                wave_bar(s, mut v)
+                if s.tune.name.len() == 0 { text(mut v, "wait", s.tune.note, DIM) } else {
+                    ruler(s, mut v)
+                    waveform(s, mut v)
+                    wave_facts(s, mut v)
+                    file_bar(s, mut v)
+                }
+            }
+            if s.tune.name.len() > 0 { side(s, mut v, height - 48.0) }
+        }
+    }
+}
+
+fn tune_head(s: App, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(10.0, 6.0) })
+    v.row("head", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 40.0 }, gap: 14.0, align: ui.Align.Center }) { mut v =>
+        heading(mut v, "what", "Dźwięk", 60.0)
+        let ink_name = ink(mut v, INK)
+        v.text_box("name", if s.tune.name.len() > 0 { s.tune_title() } else { "" }, ui.Sizing.Fill, ui.Sizing.Hug, ink_name)
+        small(mut v, "undo", "Cofnij", false, Msg.Tune(TuneMsg.Undo))
+        small(mut v, "redo", "Ponów", false, Msg.Tune(TuneMsg.Redo))
+        small(mut v, "save", if s.unsaved_count() > 0 { "Zapisz •" } else { "Zapisz" }, false, Msg.Save)
+        small(mut v, "close", "Zamknij", false, Msg.Tune(TuneMsg.Close))
+    }
+}
+
+fn wave_bar(s: App, mut v: ui.View<Msg>) {
+    v.row("bar", ui.Box { w: ui.Sizing.Fixed { pt: s.wave_wide() }, h: ui.Sizing.Fixed { pt: 28.0 }, gap: 4.0, align: ui.Align.Center }) { mut v =>
+        button(mut v, "play", if s.tune.playing { "■ Stop" } else { "▶ Słuchaj" }, 92.0, s.tune.playing, Msg.Tune(TuneMsg.Play))
+        button(mut v, "switch", if s.tune.original { "Słychać: oryginał" } else { "Słychać: po zmianach" }, 150.0, s.tune.original, Msg.Tune(TuneMsg.Switch))
+        small(mut v, "loop", "Zapętl", s.tune.looping, Msg.Tune(TuneMsg.Loop))
+        upright(mut v, "a", 20.0)
+        small(mut v, "in", "Bliżej", false, Msg.Tune(TuneMsg.Zoom(0.5, middle_of(s))))
+        small(mut v, "out", "Dalej", false, Msg.Tune(TuneMsg.Zoom(2.0, middle_of(s))))
+        small(mut v, "all", "Całość", false, Msg.Tune(TuneMsg.WholeView))
+        upright(mut v, "b", 20.0)
+        let can = s.tune_marked() is .Some(_) && !s.tune.original
+        button_if(mut v, "trim", "Przytnij do zaznaczenia", 168.0, can, Msg.Tune(TuneMsg.TrimSelection))
+        button_if(mut v, "loopsel", "Pętla z zaznaczenia", 144.0, can, Msg.Tune(TuneMsg.LoopSelection))
+    }
+}
+
+fn middle_of(s: App) -> f64 {
+    let (from, span) = s.tune_view()
+    from + span / 2.0
+}
+
+fn ruler(s: App, mut v: ui.View<Msg>) {
+    let wide = s.wave_wide()
+    let (from, span) = s.tune_view()
+    v.stack("ruler", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: RULER_HIGH } }) { mut v =>
+        let each = 0.01
+        let steps: [f64; 12] = [0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0]
+        for x in steps { each = x; if span / x * 60.0 <= wide.to_f64() { break } }
+        let t = std.f64.floor(from / each) * each
+        while t <= from + span {
+            if t >= from {
+                let x = (t - from) / span * wide.to_f64()
+                tl_box(mut v, x, 12.0, 1.0, 8.0, LINE, 0.0)
+                tl_text(mut v, seconds_text(t), x + 3.0, 2.0, 60.0, DIM)
+            }
+            t += each
+        }
+    }
+}
+
+fn waveform(s: App, mut v: ui.View<Msg>) {
+    let wide = s.wave_wide()
+    let high = s.wave_high()
+    let w = wide.to_f64()
+    let h = high.to_f64()
+    let (from, span) = s.tune_view()
+    let style = v.style(ui.Style { bg: .Some(rgb(WAVE_BACK)), clip_children: true })
+    v.stack("wave", ui.Box { style, w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        let lines: Vec<LineStroke> = []
+        v.stack("marks", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+            if s.tune_marked() is .Some((a, b)) {
+                let left = ((a - from) / span * w).max(0.0)
+                let right = ((b - from) / span * w).min(w)
+                tl_box(mut v, left, 0.0, right - left, h, MARKED, 0.0)
+            }
+            tl_box(mut v, 0.0, h / 2.0, w, 1.0, LINE, 0.0)
+        }
+        let waves = if s.tune.original { s.tune.before.len() } else { s.tune.after.len() }
+        if waves > 0 {
+            let columns = (w / 1.3).to_u64()
+            let each = w / columns.to_f64()
+            for c in 0..columns {
+                let start = (from + span * c.to_f64() / columns.to_f64()) * 24000.0
+                let end = (from + span * (c + 1).to_f64() / columns.to_f64()) * 24000.0
+                let peak = if s.tune.original { s.tune.before[0].between(start.to_u64(), end.to_u64()) } else { s.tune.after[0].between(start.to_u64(), end.to_u64()) }
+                if start >= s.tune_seconds() * 24000.0 { continue }
+                let x = c.to_f64() * each + 0.5
+                let top = h / 2.0 - peak.high.to_f64() * h * 0.48
+                let bottom = h / 2.0 - peak.low.to_f64() * h * 0.48
+                let red = peak.high.to_f64() >= 0.9999 || peak.low.to_f64() <= -0.9999
+                stroke(mut lines, x, top, x, bottom.max(top + 1.0), if red { RED } else if s.tune.original { WAVE_OLD } else { WAVE_INK })
+            }
+        }
+        if s.line_step() is .Some(i) && !s.tune.original {
+            let points = points_of(s.tune_steps()[i])
+            for k in 0..points.len() {
+                let (time, level) = points[k]
+                let x = (time - from) / span * w
+                let y = (1.0 - level / 2.0) * h
+                if k > 0 {
+                    let (before, was) = points[k - 1]
+                    stroke(mut lines, (before - from) / span * w, (1.0 - was / 2.0) * h, x, y, AMBER)
+                }
+            }
+        }
+        let head = (s.tune.head - from) / span * w
+        if head >= 0.0 && head <= w { stroke(mut lines, head, 0.0, head, h, CHOSEN_INK) }
+        line_layer(s, mut v, lines, wide, high)
+        v.stack("points", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+            if s.line_step() is .Some(i) && !s.tune.original {
+                for p in points_of(s.tune_steps()[i]) {
+                    let (time, level) = p
+                    tl_box(mut v, (time - from) / span * w - 4.0, (1.0 - level / 2.0) * h - 4.0, 8.0, 8.0, AMBER, 4.0)
+                }
+            }
+        }
+        let held = s.tune.drag != TuneDrag.Nothing
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button, clicks } => .Send(Msg.Tune(TuneMsg.Down(ev.x, ev.y, if button == ui.Button.Right { 2u32 } else { 0u32 }, clicks)))
+                .Move => if held { .Send(Msg.Tune(TuneMsg.Move(ev.x, ev.y))) } else { .Pass }
+                .Up { button } => .Send(Msg.Tune(TuneMsg.Up))
+                .Wheel { dx, dy, precise } => .Send(Msg.Tune(TuneMsg.Wheel(ev.x, dx, dy, ev.mods.ctrl)))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+fn wave_facts(s: App, mut v: ui.View<Msg>) {
+    v.row("facts", ui.Box { w: ui.Sizing.Fixed { pt: s.wave_wide() }, h: ui.Sizing.Fixed { pt: 20.0 }, gap: 16.0, align: ui.Align.Center }) { mut v =>
+        let before = s.tune.frames.to_f64() / 24000.0
+        let after = if s.tune.after.len() > 0 { s.tune.after[0].samples.to_f64() / 24000.0 } else { before }
+        text(mut v, "length", "Długość: ${seconds_text(before)} → ${seconds_text(after)}", INK)
+        if s.tune_marked() is .Some((a, b)) { text(mut v, "marked", "zaznaczone ${seconds_text(a)} – ${seconds_text(b)}", DIM) }
+        if s.tune.asked > s.tune.shown { text(mut v, "busy", "liczę…", AMBER) }
+        if s.tune.peak > 1.0 {
+            let over = std.f64.round(200.0 * std.f64.log10(s.tune.peak)) / 10.0
+            text(mut v, "clip", "Przester: szczyt +${krew.data.number_text(over)} dB – ścisz albo dodaj „Wyrównaj głośność”", RED)
+        }
+    }
+}
+
+fn file_bar(s: App, mut v: ui.View<Msg>) {
+    let variant = s.tune.name.starts_with(VARIANTS)
+    v.row("files", ui.Box { w: ui.Sizing.Fixed { pt: s.wave_wide() }, h: ui.Sizing.Fixed { pt: 28.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+        small(mut v, "new", "Zapisz jako nowy dźwięk", s.tune.naming, Msg.Tune(TuneMsg.AskName))
+        button_if(mut v, "restore", if variant { "Usuń wariant" } else { "Przywróć oryginał" }, 130.0, s.recipe_number(s.tune.name) is .Some(_), Msg.Tune(TuneMsg.Restore))
+        small(mut v, "export", "Eksportuj WAV", false, Msg.Tune(TuneMsg.Export))
+        small(mut v, "import", "Wczytaj własny plik…", false, Msg.Tune(TuneMsg.Import))
+    }
+    if s.tune.naming {
+        v.row("naming", ui.Box { w: ui.Sizing.Fixed { pt: s.wave_wide() }, h: ui.Sizing.Fixed { pt: 30.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+            text(mut v, "ask", "Nazwa nowego dźwięku:", DIM)
+            let style = field_style(mut v)
+            v.field("newname", "nazwa dźwięku", s.tune.new_name, ui.FieldSpec { w: ui.Sizing.Fixed { pt: 260.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, style }, { move t => Msg.Tune(TuneMsg.Name(t.clone())) })
+            v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Tune(TuneMsg.SaveNew))
+            small(mut v, "create", "Utwórz", true, Msg.Tune(TuneMsg.SaveNew))
+        }
+    }
+    text(mut v, "message", s.message, if s.bad { RED } else { DIM })
+}
+
+fn field_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(FIELD)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 3.0, color: .Some(rgb(INK)), font: face(12.5, false), pad: ui.Insets.xy(5.0, 2.0) })
+}
+
+// ---- the right side ----
+
+/// The height of a step in the list.
+pub fn step_high(step: krew.data.Value) -> f32 {
+    let knobs: u64 = 0
+    while knob_of(step, knobs) is .Some(_) { knobs += 1 }
+    32.0 + knobs.to_f32() * 24.0 + if step.text_or("do", "") == "envelope" { 36.0 } else { 0.0 }
+}
+
+fn tune_kind(name: str) -> (str, str) {
+    for k in krew.sound.kinds() { if k.name == name { return (k.title.clone(), k.about.clone()) } }
+    (name.clone(), "")
+}
+
+fn side(s: App, mut v: ui.View<Msg>, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true, pad: ui.Insets.xy(8.0, 6.0) })
+    v.col("side", ui.Box { style, w: ui.Sizing.Fixed { pt: TUNE_SIDE }, h: ui.Sizing.Fixed { pt: height }, gap: 4.0 }) { mut v =>
+        v.row("tabs", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 28.0 }, gap: 6.0 }) { mut v =>
+            small(mut v, "add", "+ Dodaj", s.tune.panel == TunePanel.Add, Msg.Tune(TuneMsg.Show(TunePanel.Add)))
+            small(mut v, "presets", "Gotowe brzmienia", s.tune.panel == TunePanel.Presets, Msg.Tune(TuneMsg.Show(TunePanel.Presets)))
+        }
+        match s.tune.panel {
+            .Steps => tune_steps_list(s, mut v, height - 44.0)
+            .Add => add_list(s, mut v)
+            .Presets => preset_list(s, mut v)
+        }
+    }
+}
+
+fn add_list(s: App, mut v: ui.View<Msg>) {
+    let style = field_style(mut v)
+    v.field("search", "Szukaj kroku", s.tune.search, ui.FieldSpec { w: ui.Sizing.Fixed { pt: TUNE_SIDE - 20.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, style }, { move t => Msg.Tune(TuneMsg.Search(t.clone())) })
+    let words = s.tune.search.lower()
+    let all = krew.sound.kinds()
+    let first = true
+    for i in 0..all.len() {
+        if words.len() > 0 && !all[i].title.lower().contains(words) && !all[i].about.lower().contains(words) { continue }
+        if first && words.len() > 0 { v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Tune(TuneMsg.Add(all[i].name.clone()))) }
+        first = false
+        choice_line(mut v, i, all[i].title, Msg.Tune(TuneMsg.Add(all[i].name.clone())))
+    }
+    if first { text(mut v, "none", "Nie ma takiego kroku.", DIM) }
+}
+
+fn preset_list(s: App, mut v: ui.View<Msg>) {
+    text(mut v, "about", "Dokłada kroki, które można potem zmieniać.", DIM)
+    let all = krew.sound.presets()
+    for i in 0..all.len() { choice_line(mut v, i, all[i].title, Msg.Tune(TuneMsg.Preset(i))) }
+}
+
+fn choice_line(mut v: ui.View<Msg>, i: u64, title: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), hover_bg: .Some(rgb(0x363C45)), radius: 3.0 })
+    v.row_ix(i, ui.Box { style, w: ui.Sizing.Fixed { pt: TUNE_SIDE - 20.0 }, h: ui.Sizing.Fixed { pt: ROW }, align: ui.Align.Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        let written = ink(mut v, INK)
+        v.text_box("label", title, ui.Sizing.Fill, ui.Sizing.Hug, written)
+        v.on_click(msg)
+    }
+}
+
+fn tune_steps_list(s: App, mut v: ui.View<Msg>, height: f32) {
+    let steps = s.tune_steps()
+    if steps.len() == 0 {
+        paragraph(mut v, "empty", "Nagranie gra bez zmian. Dodaj krok albo wybierz gotowe brzmienie.", TUNE_SIDE - 24.0, DIM)
+        return
+    }
+    let first = (s.tune.scroll / 40.0).to_u64()
+    if first + 1 > steps.len() { first = steps.len() - 1 }
+    let style = v.style(ui.Style { clip_children: true })
+    v.col("steps", ui.Box { style, w: ui.Sizing.Fixed { pt: TUNE_SIDE - 16.0 }, h: ui.Sizing.Fixed { pt: height }, gap: 4.0 }) { mut v =>
+        if first > 0 { text(mut v, "above", "▲ jeszcze ${first}", DIM) }
+        for i in first..steps.len() { step_box(s, mut v, i, steps[i]) }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Wheel { dx, dy, precise } => .Send(Msg.Tune(TuneMsg.Scroll(if dy > 0.0 { 40.0 } else { -40.0 })))
+            _ => .Pass
+        }
+    })
+}
+
+fn step_box(s: App, mut v: ui.View<Msg>, i: u64, step: krew.data.Value) {
+    let off = step.truth_or("off", false)
+    let (title, about) = tune_kind(step.text_or("do", ""))
+    let held = s.tune.drag == TuneDrag.Step(i)
+    let style = v.style(ui.Style { bg: .Some(rgb(if held { CHOSEN } else { RAISED })), radius: 5.0, pad: ui.Insets.xy(6.0, 3.0), clip_children: true })
+    v.col_ix(i, ui.Box { style, w: ui.Sizing.Fixed { pt: TUNE_SIDE - 16.0 }, h: ui.Sizing.Fixed { pt: step_high(step) } }) { mut v =>
+        v.row("head", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 4.0, align: ui.Align.Center }) { mut v =>
+            button(mut v, "on", if off { " " } else { "✓" }, 22.0, !off, Msg.Tune(TuneMsg.Flip(i)))
+            v.row("grip", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 24.0 }, align: ui.Align.Center, gap: 6.0 }) { mut v =>
+                text(mut v, "dots", "≡", DIM)
+                long_text(mut v, "title", title, if off { DIM } else { INK })
+            }
+            let dragging = s.tune.drag is .Step(_)
+            v.on_input({ move ev =>
+                match ev.kind {
+                    .Down { button, clicks } => .Send(Msg.Tune(TuneMsg.StepDown(i, ev.rect.y + ev.y)))
+                    .Move => if dragging { .Send(Msg.Tune(TuneMsg.StepMove(ev.rect.y + ev.y))) } else { .Pass }
+                    .Up { button } => .Send(Msg.Tune(TuneMsg.StepUp))
+                    _ => .Pass
+                }
+            })
+            button(mut v, "up", "↑", 22.0, false, Msg.Tune(TuneMsg.Shift(i, true)))
+            button(mut v, "down", "↓", 22.0, false, Msg.Tune(TuneMsg.Shift(i, false)))
+            button(mut v, "drop", "×", 22.0, false, Msg.Tune(TuneMsg.Drop(i)))
+        }
+        if step.text_or("do", "") == "envelope" { paragraph(mut v, "how", about, TUNE_SIDE - 32.0, DIM) }
+        let k: u64 = 0
+        while knob_of(step, k) is .Some(knob) {
+            knob_line(s, mut v, i, k, knob, step)
+            k += 1
+        }
+    }
+}
+
+fn knob_line(s: App, mut v: ui.View<Msg>, i: u64, k: u64, knob: krew.sound.Knob, step: krew.data.Value) {
+    let value = step.number_or(knob.name, knob.start)
+    let track: f32 = 118.0
+    let share = share_of(knob, s.knob_high(knob), value).max(0.0).min(1.0)
+    v.row_ix(k, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+        let dim = ink(mut v, DIM)
+        v.text_box("label", knob.title, ui.Sizing.Fixed { pt: 92.0 }, ui.Sizing.Hug, dim)
+        let ground = v.style(ui.Style { bg: .Some(rgb(RAISED)) })
+        v.stack("slider", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: track }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v =>
+            let at = share * track.to_f64()
+            tl_box(mut v, 0.0, 8.0, track.to_f64(), 4.0, FIELD, 2.0)
+            tl_box(mut v, 0.0, 8.0, at, 4.0, AMBER, 2.0)
+            tl_box(mut v, (at - 5.0).max(0.0), 4.0, 10.0, 12.0, CHOSEN_INK, 3.0)
+        }
+        let dragging = s.tune.drag == TuneDrag.Knob(i, k)
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button, clicks } => .Send(Msg.Tune(TuneMsg.KnobAt(i, k, ev.x / track)))
+                .Move => if dragging { .Send(Msg.Tune(TuneMsg.KnobHold(i, k, ev.x / track))) } else { .Pass }
+                .Up { button } => .Send(Msg.Tune(TuneMsg.KnobUp))
+                _ => .Pass
+            }
+        })
+        button(mut v, "less", "−", 20.0, false, Msg.Tune(TuneMsg.KnobStep(i, k, -1.0)))
+        button(mut v, "more", "+", 20.0, false, Msg.Tune(TuneMsg.KnobStep(i, k, 1.0)))
+        let style = field_style(mut v)
+        let shown = if s.tune.typing == "$i/$k" { s.tune.typed } else { krew.data.number_text(value) }
+        v.field("value", "${knob.title} ${i + 1}", shown, ui.FieldSpec { w: ui.Sizing.Fixed { pt: 52.0 }, h: ui.Sizing.Fixed { pt: 22.0 }, style }, { move t => Msg.Tune(TuneMsg.KnobTyped(i, k, t.clone())) })
+        text(mut v, "unit", knob.unit, DIM)
+    }
+}
+
+/// Buttons under a node of a board for the recordings that it names: a sound, or a line that was recorded.
+pub fn node_sounds(s: App, mut v: ui.View<Msg>, pins: Vec<krew.graph.Pin>) {
+    let who = ""
+    let said = ""
+    let k: u64 = 0
+    for pin in pins {
+        // A pin of a talk is named after its place, like "step/who".
+        let parts = pin.name.split("/")
+        let field = parts[parts.len() - 1].clone()
+        let named = pin.text.replace("\"", "")
+        if field == "who" { who = named.clone() }
+        if field == "text" { said = named.clone() }
+        let sounds = field == "sound" || field == "effect" || field == "backdrop" || field == "name"
+        if sounds && named.len() > 0 && has_text(s.whole.known.sounds, named) {
+            small(mut v, "tune$k", "Edytuj dźwięk: $named", false, Msg.Tune(TuneMsg.Open(named.clone())))
+            k += 1
+        }
+    }
+    if who.len() == 0 || said.len() == 0 { return }
+    let end = "/${krew.project.voice_key(who, said)}.mp3"
+    for f in s.files {
+        if f.name.starts_with("sounds/voices/") && f.name.ends_with(end) {
+            small(mut v, "voice", "Edytuj nagranie kwestii", false, Msg.Tune(TuneMsg.Open(f.name.clone())))
+            return
+        }
+    }
+}

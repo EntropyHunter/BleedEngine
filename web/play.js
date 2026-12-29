@@ -438,7 +438,9 @@ const Play = (() => {
     const restart = starts++ > 0;
     dispose();
     order = message;
-    prepare(message.files ?? {});
+    Game.files = message.files ?? {};
+    await Game.loadSoundEdits(module);
+    prepare(Game.files);
     const stages = {};
     const mark = (name) => (stages[name] = Math.round(performance.now() - began));
     try {

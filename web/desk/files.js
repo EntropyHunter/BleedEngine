@@ -171,7 +171,7 @@ export class Files {
     this.audio ??= new AudioContext();
     this.sound?.stop();
     const source = this.audio.createBufferSource();
-    source.buffer = await Packs.sound(name, this.audio);
+    source.buffer = await SoundEdits.sound(name, this.audio);
     source.connect(this.audio.destination);
     source.start();
     this.sound = source;

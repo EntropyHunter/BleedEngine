@@ -8,6 +8,7 @@ import { listen } from './input.js';
 import { Files, inGame } from './files.js';
 import { Places } from './places.js';
 import { TimelineAudio } from './timeline.js';
+import { Tuner } from './tune.js';
 
 const byId = (id) => document.getElementById(id);
 const query = new URLSearchParams(location.search);
@@ -42,6 +43,8 @@ async function start() {
   const module = await Editor.load('editor.wasm');
   const editor = new Editor(module, gl, files.pictures);
   await files.open(PACKS, module);
+  await SoundEdits.open(module);
+  await SoundEdits.load();
   const ui = await openWindow(editor.surface(), innerWidth, innerHeight, false);
   const [, draw] = await renderer(byId('back'), (error) => console.error(error), overlayBack);
   const places = new Places(files, view3d, byId('game'), byId('thumbs'), byId('long'));
@@ -135,6 +138,8 @@ async function start() {
   }
 
   // ---- the running game (see web/PLAY.md) ----
+
+  const tuner = new Tuner(files, editor, (what) => hear(what), () => step());
 
   /** The order to start, waiting until the game's page is ready for it. */
   let starting = null;
@@ -249,6 +254,27 @@ async function start() {
     } else if (name === 'sound') {
       const seconds = await files.play(file);
       if (!order.quiet) tell(`${file} – ${seconds.toFixed(1)} s`);
+    } else if (name === 'recipes') {
+      SoundEdits.read(order.text);
+      audio.buffers.clear();
+    } else if (name === 'tuneOpen') {
+      // not awaited: reading a long recording must not hold up the other deeds
+      tuner.open(file);
+    } else if (name === 'tuneBefore') {
+      tuner.sendBefore();
+    } else if (name === 'tuneRender') {
+      tuner.render(order);
+    } else if (name === 'tunePlay') {
+      tuner.play(order).catch((error) => tell(error.message, true));
+    } else if (name === 'tuneStop') {
+      tuner.stop();
+    } else if (name === 'tuneClose') {
+      tuner.close();
+    } else if (name === 'tuneExport') {
+      tuner.export(order).catch((error) => tell(error.message, true));
+    } else if (name === 'tuneImport') {
+      // the file dialog may stay open for long
+      tuner.import().catch((error) => tell(error.message, true));
     } else if (name === 'import') {
       const texture = await files.importPicture();
       if (texture) {

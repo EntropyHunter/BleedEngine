@@ -78,12 +78,36 @@ const Game = {
     return canvases;
   },
 
+  /** A script of the page that is only fetched when it is needed. */
+  addScript(file) {
+    return new Promise((done, fail) => {
+      const tag = document.createElement('script');
+      tag.src = file;
+      tag.onload = done;
+      tag.onerror = () => fail(new Error(`Nie ma pliku ${file}`));
+      document.head.append(tag);
+    });
+  },
+
+  /** Reads which sounds are changed (data/soundEdits.json, see sounds.js). A game without that file needs nothing. */
+  async loadSoundEdits(module) {
+    Game.edits = null;
+    const given = Game.files['data/soundEdits.json'];
+    if (given === undefined && !Packs.info('data/soundEdits.json')) return;
+    if (typeof SoundEdits === 'undefined') await Game.addScript('sounds.js');
+    await SoundEdits.open(module);
+    if (await SoundEdits.load(given)) Game.edits = SoundEdits;
+  },
+
   /** What scripts can ask of the packs. */
   givePacks(machine) {
+    const edits = Game.edits;
     /** The entries of a folder: { name, size, …extra data }. */
-    machine.globals.packIndex = (folder) => Packs.list(folder).map(Packs.info);
+    machine.globals.packIndex = edits
+      ? (folder) => edits.list(folder).map(edits.info).filter(Boolean)
+      : (folder) => Packs.list(folder).map(Packs.info);
     machine.globals.loadPack = (folder) => Packs.load(folder);
-    machine.globals.packBytes = (name) => Packs.bytes(name);
+    machine.globals.packBytes = edits ? (name) => edits.bytes(name) : (name) => Packs.bytes(name);
     machine.globals.loadTextures = Game.loadTextures;
   },
 
@@ -95,19 +119,14 @@ const Game = {
     machine.globals.openDrawing = glForEngine.openDrawing(machine);
     Game.machine = machine;
     machine.globals.runScripts = Game.runScripts;
+    await Game.loadSoundEdits(module);
     Game.givePacks(machine);
     await Game.runScripts(['start']);
   },
 
   /** The page inside the editor: play.js waits for its orders instead of showing the menu. */
   async startPlay(engine) {
-    await new Promise((done, fail) => {
-      const tag = document.createElement('script');
-      tag.src = 'play.js';
-      tag.onload = done;
-      tag.onerror = () => fail(new Error('Nie ma pliku play.js'));
-      document.head.append(tag);
-    });
+    await Game.addScript('play.js');
     await Play.open(engine);
   },
 };
