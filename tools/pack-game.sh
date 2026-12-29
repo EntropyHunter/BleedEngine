@@ -12,7 +12,7 @@ case " $* " in
 esac
 game=${1:-$tools/../game}
 web="$tools/../web"
-for f in host.js packs.js game.js play.js offline.js offline-worker.js krew.wasm editor.html editor.wasm gl.js; do
+for f in index.html style.css overlays.css sounds.js host.js packs.js game.js play.js offline.js offline-worker.js krew.wasm editor.html editor.wasm gl.js; do
     cp "$web/$f" "$game/$f"
 done
 rm -rf "$game/fonts" "$game/desk" "$game/ui"

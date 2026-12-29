@@ -41,14 +41,15 @@ function filesIn(game, folder) {
 async function packed(game) {
   const desk = await engine();
   const folder = path.join(game, 'packs');
-  const manifest = JSON.parse(fs.readFileSync(path.join(folder, 'packs.json'), 'utf8'));
+  const list = path.join(folder, 'packs.json');
+  const sums = new Map(fs.existsSync(list) ? JSON.parse(fs.readFileSync(list, 'utf8')).packs.map((line) => [line.file, line.sum]) : []);
   const groups = new Map();
-  for (const line of manifest.packs) {
-    const file = fs.readFileSync(path.join(folder, line.file));
-    if (sumOf(file) !== line.sum) throw new Error(`Kontener ${line.file} jest uszkodzony`);
+  for (const name of fs.readdirSync(folder).filter((file) => file.endsWith('.pak')).sort(order)) {
+    const file = fs.readFileSync(path.join(folder, name));
+    if (sums.has(name) && sumOf(file) !== sums.get(name)) throw new Error(`Kontener ${name} jest uszkodzony`);
     const zipped = file[0] === 0x1f && file[1] === 0x8b;
     const pack = zipped ? zlib.gunzipSync(file) : file;
-    const group = groupOf(line.file);
+    const group = groupOf(name);
     if (!groups.has(group)) groups.set(group, new Map());
     groups.get(group).packed = zipped;
     for (const { start, ...entry } of desk.index(pack)) {

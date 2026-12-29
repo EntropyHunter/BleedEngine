@@ -1,0 +1,109 @@
+namespace krew.world
+
+fn close(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-9 }
+
+/// The middle brightness of five lamps over two and a half minutes.
+fn mean(rhythm: Rhythm) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..4000u64 { sum += rhythm.at(i.to_f64() * 0.0371, (i % 5).to_f64()) }
+    sum / 4000.0
+}
+
+test "lamps blink exactly as in the first version of the game" {
+    assert close(mean(Rhythm.Contact), 0.6806625000000079)
+    assert close(mean(Rhythm.Dying), 0.35121728700171323)
+    assert close(mean(Rhythm.Weak), 0.793477119829248)
+    assert close(mean(Rhythm.Flame(0.2)), 0.8000281442363743)
+    assert close(mean(Rhythm.Television), 0.768343580879699)
+    assert close(mean(Rhythm.Tube), 0.7858341038947642)
+}
+
+test "motions of one field add up" {
+    let bulb = Motion { kind: Kind.Sway, field: Field.TurnZ, by: 0.02, speed: 1.1 }
+    let fan = Motion { kind: Kind.Spin, field: Field.TurnY, speed: 0.22 }
+    let more = Motion { kind: Kind.Sway, field: Field.TurnZ, by: 0.01, speed: 0.0, phase: krew.people.HALF_TURN / 2.0 }
+    let out = moved([bulb, fan, more], 3.0)
+    assert close(out[5], std.f64.sin(3.3) * 0.02 + 0.01)
+    assert close(out[4], 0.66)
+    assert out[0] == 0.0
+}
+
+test "a shiver comes only on the top of the calm wave" {
+    let handbag = Motion { kind: Kind.Twitch, field: Field.TurnZ, by: 0.03, speed: 31.0, calm_speed: 0.7, above: 0.93 }
+    assert handbag.at(0.0) == 0.0
+    let top = krew.people.HALF_TURN / 2.0 / 0.7
+    assert close(handbag.at(top), std.f64.sin(top * 31.0) * 0.03)
+}
+
+test "a repeated way starts anew, a nod never goes back past the middle" {
+    let flakes = Motion { kind: Kind.Repeat, field: Field.Y, by: -5.95, speed: 0.085, phase: 0.5 }
+    assert close(flakes.at(0.0), -2.975)
+    assert close(flakes.at(10.0), -0.35 * 5.95)
+    let bird = Motion { kind: Kind.Nod, field: Field.TurnX, by: 0.35, speed: 1.0 }
+    assert bird.at(4.0) == 0.0
+    assert bird.at(1.0) > 0.0
+}
+
+test "a wall pushes a body out by the nearest side" {
+    let wall = Block { x0: 0.0, x1: 4.0, z0: 0.0, z1: 0.2 }
+    assert wall.push([2.0, 1.0])[1] == 1.0
+    assert close(wall.push([2.0, 0.3])[1], 0.44)
+    assert close(wall.push([2.0, 0.15])[1], 0.44)
+    assert close(wall.push([2.0, 0.05])[1], -0.24)
+    let corner = wall.push([4.1, 0.3])
+    assert close(std.f64.hypot(corner[0] - 4.0, corner[1] - 0.2), BODY_RADIUS)
+}
+
+test "nobody walks through a person" {
+    assert close(pushed_by_person([1.0, 0.1], [1.0, 0.0])[1], PERSON_ROOM)
+    assert pushed_by_person([1.0, 0.6], [1.0, 0.0])[1] == 0.6
+}
+
+fn swing() -> Hanging { Hanging { length: 1.77, half_width: 0.27, half_thickness: 0.12, damping: 0.24, phase: 0.0, swing: 0.0, speed: 0.0 } }
+
+test "a pushed swing goes back and forth, creaks at the ends and calms down" {
+    let s = swing()
+    s.speed = 1.5
+    let creaks: u64 = 0
+    let highest: f64 = 0.0
+    for i in 0..1800u64 {
+        if s.step(i.to_f64() / 60.0, 1.0 / 60.0, 0.0, false) { creaks += 1 }
+        if s.swing.abs() > highest { highest = s.swing.abs() }
+    }
+    assert highest > 0.5 && highest < 0.9
+    assert creaks > 3 && creaks < 20
+    assert s.power() < 0.1
+}
+
+test "an illusion keeps the swing moving" {
+    let s = swing()
+    for i in 0..1800u64 { let _ = s.step(i.to_f64() / 60.0, 1.0 / 60.0, 0.0, true) }
+    assert s.power() > 0.3
+}
+
+test "a body doesn't pass through the seat" {
+    let s = swing()
+    let beside = Beside { before: 1.5 }
+    let touches: u64 = 0
+    for i in 0..60u64 {
+        let ahead = 1.5 - i.to_f64() / 60.0 * 1.4
+        let push = s.push(mut beside, 0.0, ahead, 0.0, 2.2, 1.0 / 60.0)
+        if push.touched { touches += 1 }
+        assert -s.length * std.f64.sin(s.swing) < ahead
+    }
+    assert touches == 1
+    assert s.speed > 0.0
+    assert !s.push(mut beside, 1.0, 0.1, 0.0, 2.2, 1.0 / 60.0).touched
+}
+
+fn after_a_touch(speed: [f64; 2]) -> f64 {
+    let .Some(faster) = spun_by_body(0.0, 1.05, [1.2, 0.0], speed, 0.1) else { return 0.0 }
+    faster
+}
+
+test "who runs around a merry-go-round spins it" {
+    let along = after_a_touch([0.0, 2.0])
+    assert along < -0.9 && along > -1.0
+    let straight_in = after_a_touch([2.0, 0.0])
+    assert straight_in == 0.0
+}

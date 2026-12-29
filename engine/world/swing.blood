@@ -1,0 +1,111 @@
+namespace krew.world
+
+// Things that hang and have their own weight: a swing, a rug on the carpet frame. They sway by themselves, in the wind and
+// when a body pushes them; the seat comes back and can hit.
+
+/// What hangs, and how it moves now. The swing is an angle around the x axis of the thing.
+@derive(Copy)
+pub struct Hanging {
+    /// From the axis to the seat, in metres.
+    length: f64
+    half_width: f64
+    half_thickness: f64
+    damping: f64
+    /// So that two things don't sway evenly in the wind.
+    phase: f64
+    swing: f64
+    speed: f64
+}
+
+/// A body beside a hanging thing, as the thing sees it.
+@derive(Copy)
+pub struct Beside {
+    /// How far in front of the thing the body was a frame ago.
+    before: f64 = 0.0
+    /// On which side of the seat the body is: 1, -1, or 0 when it isn't known yet.
+    side: f64 = 0.0
+    touches: bool = false
+}
+
+/// What a push did.
+@derive(Copy)
+pub struct Push {
+    /// The seat has just touched the body, and how fast they met.
+    touched: bool = false
+    impact: f64 = 0.0
+    /// How fast the seat hits the body, and how fast the body goes itself.
+    hit: f64 = 0.0
+    body_speed: f64 = 0.0
+    /// How far the seat pushes the body away, along the z axis of the thing.
+    away: f64 = 0.0
+    /// Where the seat is: in front of the thing and above the ground.
+    seat: [f64; 2] = [0.0, 0.0]
+}
+
+const GRAVITY: f64 = 9.8
+
+fn Hanging.pace(h: Hanging) -> f64 { GRAVITY / h.length * 0.72 }
+
+/// How strongly the thing sways, counting height and speed together.
+pub fn Hanging.power(h: Hanging) -> f64 { std.f64.hypot(h.swing, h.speed / h.pace().sqrt()) }
+
+/// One frame of swaying. `by_itself` keeps the thing moving although nobody touches it.
+/// Gives back whether it has turned back high enough for the hinge to creak.
+pub fn Hanging.step(mut h: Hanging, moment: f64, dt: f64, wind: f64, by_itself: bool) -> bool {
+    let speed_before = h.speed
+    let gust = std.f64.sin(moment * 1.9 + h.phase) + 0.6 * std.f64.sin(moment * 0.7 + h.phase)
+    let pull = -h.pace() * std.f64.sin(h.swing) - h.damping * h.speed + (0.05 + wind * 0.45) * gust
+    if by_itself && h.power() < 0.5 { pull += if h.speed < 0.0 { -0.42 } else { 0.42 } }
+    h.speed += pull * dt
+    h.swing += h.speed * dt
+    if h.swing.abs() > 1.3 {
+        h.swing = if h.swing < 0.0 { -1.3 } else { 1.3 }
+        if h.speed * h.swing > 0.0 { h.speed = 0.0 }
+    }
+    speed_before * h.speed < 0.0 && h.swing.abs() > 0.2
+}
+
+/// A body pushes the seat ahead of it. `aside` and `ahead` say where the body stands in the axes of the thing, `body_y` and
+/// `thing_y` how high the feet and the axis are.
+pub fn Hanging.push(mut h: Hanging, mut beside: Beside, aside: f64, ahead: f64, body_y: f64, thing_y: f64, dt: f64) -> Push {
+    let body_speed = krew.people.clamp((ahead - beside.before) / dt, -6.0, 6.0)
+    beside.before = ahead
+    let seat = [-h.length * std.f64.sin(h.swing), thing_y - h.length * std.f64.cos(h.swing)]
+    let gap = seat[0] - ahead
+    let range = 0.2 + h.half_thickness
+    let side = if gap < 0.0 { -1.0 } else { 1.0 }
+    if aside.abs() > h.half_width + 0.2 || seat[1] > body_y + 1.3 || ahead.abs() > 2.4 {
+        beside.side = side
+        beside.touches = false
+        return Push {}
+    }
+    if beside.side == 0.0 { beside.side = side }
+    if gap * beside.side >= range {
+        beside.touches = false
+        return Push {}
+    }
+    let seat_speed = -h.length * std.f64.cos(h.swing) * h.speed
+    let impact = (body_speed - seat_speed) * beside.side
+    h.swing = -std.f64.asin(krew.people.clamp((ahead + beside.side * range) / h.length, -0.93, 0.93))
+    if impact > 0.0 {
+        h.speed = -(body_speed + beside.side * impact * 0.3) / (h.length * krew.people.larger(0.4, std.f64.cos(h.swing)))
+    }
+    let hit = krew.people.larger(0.0, -seat_speed * beside.side)
+    // The seat has its weight: it slows the body down, and when it comes back, it hits.
+    let away = if hit > 1.0 { krew.people.smaller(0.09, hit * 0.03) }
+        else if body_speed * beside.side > 0.0 { krew.people.smaller(body_speed.abs(), 3.0) * dt * 0.3 } else { 0.0 }
+    let first = !beside.touches
+    beside.touches = true
+    Push { touched: first, impact, hit, body_speed, away: beside.side * away, seat }
+}
+
+/// The speed of a merry-go-round of this radius after a body has brushed against its rim: `at` is where the body stands
+/// from the middle and `speed` how it goes. None when the body doesn't move it.
+pub fn spun_by_body(turning: f64, radius: f64, at: [f64; 2], speed: [f64; 2], dt: f64) -> Option<f64> {
+    let away = std.f64.hypot(at[0], at[1])
+    if dt <= 0.0 || away >= radius + 0.4 || away <= 0.1 { return .None }
+    let along_rim = (speed[0] * at[1] - speed[1] * at[0]) / away
+    let turn = along_rim / radius
+    if std.f64.hypot(speed[0], speed[1]) <= 0.4 || along_rim.abs() <= 0.3 || turn.abs() <= turning.abs() * 0.9 { return .None }
+    .Some(turning + (turn - turning) * krew.people.smaller(1.0, dt * 5.0))
+}

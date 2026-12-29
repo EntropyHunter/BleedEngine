@@ -1,0 +1,119 @@
+namespace krew.vm
+
+// The rest of the loops of a frame: the building, what is present in the scene, see-through and shining things, and the soft
+// shadows people stand on.
+
+/// Puts on the list the things whose condition holds now.
+fn Vm.gather_present(mut vm: Vm, things: u64, out: u64) needs { Page } fails { Thrown } {
+    for i in 0..vm.list_length(things)? {
+        let thing = vm.bat(things, i)?
+        if vm.allows(thing)? { vm.objs[id_of(out).to_u64()].list.push(thing) }
+    }
+}
+
+/// Draws the pieces of a building that are near and in the picture.
+fn Vm.draw_pieces(mut vm: Vm, pieces: u64, range: f64, daylight: u64, lamp_light: u64) needs { Page } fails { Thrown } {
+    for i in 0..vm.list_length(pieces)? {
+        let piece = vm.bat(pieces, i)?
+        let bounds = vm.bf(piece, vm.bind.bounds)?
+        if vm.is_near(bounds, range)? && vm.draw.renderer.view.sees(vm.bounds_value(bounds)?) {
+            vm.draw_mesh(vm.bf(piece, vm.bind.mesh_obj)?, NULL, daylight, lamp_light)?
+        }
+    }
+}
+
+/// Whether a box is closer to the eye than so many metres.
+fn Vm.is_near(mut vm: Vm, bounds: u64, range: f64) -> bool needs { Page } fails { Thrown } {
+    let box = vm.bounds_value(bounds)?
+    let eye = vm.draw.renderer.view.eye
+    let away = krew.space.Vec3.new(gap(box.low.x, eye.x, box.high.x), gap(box.low.y, eye.y, box.high.y), gap(box.low.z, eye.z, box.high.z))
+    away.length() < range
+}
+
+/// Things one can see through: glass, smoke, ghosts. `how` is the same as for `things`.
+fn Vm.draw_see_through(mut vm: Vm, things: u64, how: u64, time: f64) needs { Page } fails { Thrown } {
+    let n = vm.looped
+    let scene = vm.bf(how, n.scene)?
+    let white = vm.bf(how, n.whiteness)?
+    for i in 0..vm.list_length(things)? {
+        let thing = vm.bat(things, i)?
+        if !vm.bt(thing, n.see_through)? { continue }
+        let place = vm.matrix_of(vm.place_of_thing(thing, scene, time, UNDEF)?)?
+        let light = vm.triple(vm.light_of_thing(thing, 0.15, how)?)?
+        for k in 0..3 { light[k] += 0.05 }
+        let glowing = vm.bf(thing, n.glowing)?
+        let lamps = vm.triple(if vm.truthy(glowing) { vm.call(glowing, thing, [])? } else { white })?
+        let mesh = vm.bf(thing, vm.bind.mesh_obj)?
+        if vm.bt(thing, n.phantom)? {
+            let cover = vm.bn(thing, n.transparency)?
+            vm.draw.renderer.ghost(.Depth, cover)
+            vm.draw_placed(mesh, place.m, light, lamps)?
+            vm.draw.renderer.ghost(.Colour, cover)
+            vm.draw_placed(mesh, place.m, light, lamps)?
+            vm.draw.renderer.ghost(.Done, cover)
+        } else {
+            vm.draw.renderer.cover(vm.bor(thing, n.transparency, 0.8)?)
+            vm.draw_placed(mesh, place.m, light, lamps)?
+        }
+    }
+}
+
+/// Things that only add light, like beams from windows.
+fn Vm.draw_shining(mut vm: Vm, things: u64, how: u64, time: f64) needs { Page } fails { Thrown } {
+    let n = vm.looped
+    let scene = vm.bf(how, n.scene)?
+    let white = vm.triple(vm.bf(how, n.whiteness)?)?
+    for i in 0..vm.list_length(things)? {
+        let thing = vm.bat(things, i)?
+        if !vm.bt(thing, n.adds)? { continue }
+        let place = if vm.bt(thing, vm.moving_names.motion)? { vm.matrix_of(vm.place_of_thing(thing, scene, time, UNDEF)?)? } else { krew.people.Mat.identity() }
+        let light = vm.triple(vm.call(vm.bf(thing, n.glowing)?, thing, [])?)?
+        vm.draw_placed(vm.bf(thing, vm.bind.mesh_obj)?, place.m, white, light)?
+    }
+}
+
+/// Soft shadows under people and animals. `human` is the class of people and `about` tells their stature by name.
+fn Vm.draw_blots(mut vm: Vm, people: u64, mesh: u64, how: u64, human: u64, about: u64) needs { Page } fails { Thrown } {
+    let n = vm.looped
+    let b = vm.blot_names
+    let scene = vm.bf(how, n.scene)?
+    let range = vm.bn(how, n.reach)?
+    let outside = vm.bt(scene, vm.bind.is_outdoors)?
+    let white = vm.triple(vm.bf(how, n.whiteness)?)?
+    let sits = vm.word_value("sits")
+    let crouches = vm.word_value("crouches")
+    for i in 0..vm.list_length(people)? {
+        let person = vm.bat(people, i)?
+        if vm.bt(person, vm.around.ghost)? || !vm.allows(person)? { continue }
+        let visible = vm.bf(person, b.visible)?
+        if is_num(visible) && as_num(visible) == 0.0 { continue }
+        if vm.bt(vm.bf(person, b.options)?, b.own_lamp)? { continue }
+        if outside && vm.is_behind(person, range)? { continue }
+        let is_human = vm.is_kind(person, human)?
+        // An animal lying on something steep has no floor under it.
+        if !is_human && vm.bt(person, n.rx)? { continue }
+        let size = if is_human {
+            let pose = vm.bf(person, vm.swing_names.pose)?
+            let who = vm.bf(person, b.id)?
+            let stature = vm.bor(vm.get_index(about, who)?, b.stature, 1.0)?
+            (if vm.same(pose, sits) || vm.same(pose, crouches) { 0.95 } else { 0.72 }) * stature
+        } else { vm.bor(person, b.blot, 0.34)? }
+        let at = vm.coords(person)?
+        let snow = if at[1] < 1.0 { vm.snow_depth(scene, at[0], at[2])? } else { 0.0 }
+        let place = krew.people.Mat.translation(at[0], at[1] + 0.022 + snow, at[2])
+            .times(krew.people.Mat.turn_y(vm.bn(person, vm.bind.yaw)?))
+            .times(krew.people.Mat.scaling(size, 1.0, size * (if is_human { 0.85 } else { 1.8 })))
+        vm.draw_placed(mesh, place.m, white, white)?
+    }
+}
+
+/// Names of fields of people read here.
+@derive(Copy)
+struct BlotNames { visible: u32 = 0, options: u32 = 0, own_lamp: u32 = 0, id: u32 = 0, stature: u32 = 0, blot: u32 = 0 }
+
+fn Vm.make_frame_draw(mut vm: Vm) {
+    vm.blot_names = BlotNames {
+        visible: vm.st.word("visible"), options: vm.st.word("options"), own_lamp: vm.st.word("ownLamp"), id: vm.st.word("id"),
+        stature: vm.st.word("stature"), blot: vm.st.word("blot"),
+    }
+}

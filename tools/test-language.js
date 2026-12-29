@@ -232,6 +232,74 @@ const TESTS = {
             voice()`,
         expect: ['miau', 'hau', 'miau', 'hau', 'miau', 'hau'],
     },
+    'a thing with motion moves by itself, around the place a script gives it': {
+        code: `let round = (x) => Math.round(x * 1000) / 1000
+            let bulb = { x: 2, y: 1, rz: 0.5, motion: [{ kind: "sway", field: "turnZ", by: 0.2, speed: 1 }, { kind: "spin", field: "turnY", speed: 0.5 }] }
+            World.moveThing(bulb, 2)
+            log([round(bulb.rz), round(bulb.ry), bulb.x])
+            World.moveThing(bulb, 3)
+            log([round(bulb.rz), round(bulb.ry)])
+            bulb.rz = 1
+            World.moveThing(bulb, 3)
+            log(round(bulb.rz))
+            let copy = { ..bulb, ry: 0 }
+            log(Object.keys(copy).includes("motionNumber"))
+            World.moveThing(copy, 1)
+            log([round(copy.ry), round(bulb.ry)])
+            try { World.moveThing({ motion: [{ kind: "fly", field: "x" }] }, 0) } catch mistake { log(mistake.message.includes("fly")) }`,
+        expect: [[0.682, 1, 2], [0.528, 1.5], 1.028, false, [0.5, 1.5], true],
+    },
+    'a walking body stops at walls and people, and steps over what is low': {
+        code: `let round = (x) => Math.round(x * 1000) / 1000
+            let wall = { x0: 0, x1: 4, y0: 0, y1: 2, z0: 1, z1: 1.2 }
+            let sill = { x0: 0, x1: 4, y0: 0, y1: 0.1, z0: 0.4, z1: 0.6 }
+            let walks = (obstacles, people) => {
+                let tomek = { x: 2, y: 0, z: 0.3 }
+                for i in 0..20 { World.walk(tomek, obstacles, people, 0, 0.1) }
+                return [round(tomek.x), round(tomek.z)]
+            }
+            log(walks([sill], []))
+            log(walks([sill, wall], []))
+            log(walks([], [{ x: 2, y: 0, z: 1.5 }]))
+            log(walks([], [{ x: 2, y: 0, z: 1.5, ghost: 1 }, { x: 2, y: 0, z: 1.5, condition: () => false }]))
+            log(round(World.brightness({ rhythm: "weak", number: 1 }, 0)))`,
+        expect: [[2, 2.3], [2, 0.76], [2, 1.02], [2, 2.3], 0.834],
+    },
+    'a swing sways after a push, tells when it creaks and stops a body': {
+        code: `let seat = { x: 0, y: 2.2, z: 0, ry: 0, rx: 0, swinging: {
+                length: 1.77, halfSpan: 0.27, halfThickness: 0.12, damping: 0.24, phaseShift: 0, swing: 0, speed: 2 } }
+            let events = []
+            let tomek = { x: 0, y: 0, z: 1.5 }
+            let around = { moment: 0, dt: 1 / 60, wind: 0, tomek, tomekPushes: false, people: [], happened: (thing, what, strength, push) => {
+                events.push(what)
+                if push { around.last = push }
+            } }
+            for i in 0..200 { around.moment += around.dt; World.swing(seat, around) }
+            log([events.length > 0, events.every((one) => one == "creak"), seat.rx == seat.swinging.swing])
+            seat.swinging.swing = seat.swinging.speed = 0
+            events.length = 0
+            around.tomekPushes = true
+            for i in 0..60 { tomek.z -= 1.4 / 60; World.swing(seat, around) }
+            log([events.filter((one) => one == "touch").length, seat.swinging.speed > 0, around.last.impact > 0.35, tomek.z > 0.1])
+            let round = { x: 0, z: 0, ry: 0, momentum: 1 }
+            World.spin(round, { dt: 0.1, radius: 1, slowsDown: true, tomekPushes: false })
+            log([round.ry == 0.1, round.momentum < 1])`,
+        expect: [[true, true, true], [1, true, true, true], [true, true]],
+    },
+    'a lamp blinks by its rhythm or by the function of a script': {
+        code: `let round = (x) => Math.round(x * 1000) / 1000
+            let scene = { flickeringLamps: [
+                { color: [1, 0.5, 0], rhythm: "television", number: 2, mainsPowered: 1 },
+                { color: [1, 1, 1], power: (moment) => moment / 10 }] }
+            let around = { lampsTint: [1, 1, 1], surroundTint: [0.5, 0.5, 0.5], lampBrightnesses: new Float32Array(48) }
+            World.blinkLamps(scene, around, 4)
+            let b = scene.flickeringLamps.map((lamp) => round(lamp.brightness))
+            let shot = Math.floor(4 * 0.55 + 2)
+            log(b[0] == round(0.45 + 0.5 * Math.abs(Math.sin(shot * 91.7 + 26)) + 0.05 * Math.sin(52) * 1))
+            log(b[1])
+            log([round(around.lampBrightnesses[4]) == round(scene.flickeringLamps[0].brightness / 2), round(around.lampBrightnesses[6])])`,
+        expect: [true, 0.4, [true, 0.2]],
+    },
     'remembered places survive the collecting of garbage': {
         code: `let read = (o) => o.f55
             let sum = 0

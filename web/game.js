@@ -17,11 +17,18 @@ const Game = {
   keptPictures: null,
 
   async read(name) {
-    const given = Game.files[`${Game.scripts}${name}.krew`];
-    if (given !== undefined) return given;
-    const answer = await fetch(`${Game.scripts}${name}.krew`);
+    const answer = await Game.fetch(`${Game.scripts}${name}.krew`);
     if (!answer.ok) throw new Error(`Nie ma skryptu ${name}.krew (${answer.status})`);
     return answer.text();
+  },
+
+  /** Like fetch, but takes what stands in for a file, then what the packs have, and only then asks the server. */
+  async fetch(address, options) {
+    const name = String(address).replace(/^\.?\//, '').split('?')[0];
+    const given = Game.files[name];
+    if (given !== undefined) return new Response(given);
+    if (Packs.info(name)) return new Response(await Packs.bytes(name));
+    return fetch(address, options);
   },
 
   /** Reads scripts at once, but runs them in the order of the list. */
@@ -119,6 +126,7 @@ const Game = {
     machine.globals.openDrawing = glForEngine.openDrawing(machine);
     Game.machine = machine;
     machine.globals.runScripts = Game.runScripts;
+    machine.globals.fetch = Game.fetch;
     await Game.loadSoundEdits(module);
     Game.givePacks(machine);
     await Game.runScripts(['start']);

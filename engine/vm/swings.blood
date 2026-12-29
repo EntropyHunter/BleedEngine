@@ -1,0 +1,180 @@
+namespace krew.vm
+
+// Swings, a rug on the carpet frame and merry-go-rounds, moved by `World.swing` and `World.spin`.
+//
+// A script says what is around in one object: `moment`, `dt`, `wind` (0–1), `tomek`, `tomekPushes`, `people`, `byItself`, and the
+// function `happened(thing, what, strength, push)`, called when the hinge creaks ("creak") or the seat touches Tomek ("touch").
+
+/// How far from a hanging thing the engine still remembers where a body was, in metres.
+const NEARBY: f64 = 4.0
+
+/// A body beside a hanging thing: numbers of both objects, and what the thing knows about it.
+@derive(Copy)
+struct NearSwing { thing: u32, body: u32, beside: krew.world.Beside }
+
+/// Names of the fields read here.
+@derive(Copy)
+struct SwingNames {
+    swinging: u32 = 0
+    length: u32 = 0
+    half_width: u32 = 0
+    half_thickness: u32 = 0
+    damping: u32 = 0
+    phase: u32 = 0
+    swing: u32 = 0
+    power: u32 = 0
+    moment: u32 = 0
+    dt: u32 = 0
+    wind: u32 = 0
+    tomek: u32 = 0
+    tomek_pushes: u32 = 0
+    people: u32 = 0
+    by_itself: u32 = 0
+    happened: u32 = 0
+    pose: u32 = 0
+    momentum: u32 = 0
+    radius: u32 = 0
+    speed_x: u32 = 0
+    speed_z: u32 = 0
+    impact: u32 = 0
+    hit: u32 = 0
+    body_speed: u32 = 0
+}
+
+fn Vm.make_swings(mut vm: Vm) {
+    vm.swing_names = SwingNames {
+        swinging: vm.st.word("swinging"), length: vm.st.word("length"), half_width: vm.st.word("halfSpan"),
+        half_thickness: vm.st.word("halfThickness"), damping: vm.st.word("damping"), phase: vm.st.word("phaseShift"),
+        swing: vm.st.word("swing"), power: vm.st.word("swingPower"), moment: vm.st.word("moment"), dt: vm.st.word("dt"),
+        wind: vm.st.word("wind"), tomek: vm.st.word("tomek"), tomek_pushes: vm.st.word("tomekPushes"), people: vm.st.word("people"),
+        by_itself: vm.st.word("byItself"), happened: vm.st.word("happened"), pose: vm.st.word("pose"),
+        momentum: vm.st.word("momentum"), radius: vm.st.word("radius"), speed_x: vm.st.word("speedX"), speed_z: vm.st.word("speedZ"),
+        impact: vm.st.word("impact"), hit: vm.st.word("hit"), body_speed: vm.st.word("bodySpeed"),
+    }
+}
+
+fn Vm.swing_thing(mut vm: Vm, thing: u64, around: u64) needs { Page } fails { Thrown } {
+    let n = vm.swing_names
+    let speed = vm.moving_names.speed
+    let state = vm.bf(thing, n.swinging)?
+    let dt = krew.people.clamp(vm.bor(around, n.dt, 0.0)?, 0.0, 0.05)
+    let h = krew.world.Hanging {
+        length: vm.bn(state, n.length)?, half_width: vm.bn(state, n.half_width)?, half_thickness: vm.bn(state, n.half_thickness)?,
+        damping: vm.bn(state, n.damping)?, phase: vm.bn(state, n.phase)?, swing: vm.bn(state, n.swing)?, speed: vm.bn(state, speed)?,
+    }
+    if dt > 0.0 {
+        vm.bset(state, n.power, h.power())?
+        let creaks = h.step(vm.bn(around, n.moment)?, dt, vm.bor(around, n.wind, 0.0)?, vm.bt(around, n.by_itself)?)
+        let happened = vm.bf(around, n.happened)?
+        let touch = krew.world.Push {}
+        if vm.bt(around, n.tomek_pushes)? {
+            let tomek = vm.bf(around, n.tomek)?
+            touch = vm.push_hanging(mut h, thing, tomek, dt)?
+            vm.push_back(thing, tomek, touch.away)?
+        }
+        let people = vm.bf(around, n.people)?
+        let walks = vm.word_value("isWalking")
+        for i in 0..vm.list_length(people)? {
+            let person = vm.bat(people, i)?
+            if !vm.same(vm.bf(person, n.pose)?, walks) || vm.bt(person, vm.around.ghost)? { continue }
+            if std.f64.hypot(vm.bn(person, vm.bind.x)? - vm.bn(thing, vm.bind.x)?, vm.bn(person, vm.bind.z)? - vm.bn(thing, vm.bind.z)?) >= 2.6 { continue }
+            if !vm.allows(person)? { continue }
+            let _ = vm.push_hanging(mut h, thing, person, dt)?
+        }
+        vm.save_hanging(state, h)?
+        if creaks {
+            let loud = krew.people.smaller(0.7, h.swing.abs())
+            let _ = vm.call(happened, UNDEF, [thing, vm.word_value("creak"), num(loud)])?
+        }
+        if touch.touched && touch.impact > 0.35 {
+            let what = vm.touch_value(thing, touch)?
+            let _ = vm.call(happened, UNDEF, [thing, vm.word_value("touch"), num(touch.impact), what])?
+        }
+    }
+    vm.bset(thing, vm.moving_names.places[3], h.swing)?
+}
+
+/// What a script is told about a touch: how fast they met, how hard the seat hits, how fast Tomek goes and where the seat is.
+fn Vm.touch_value(mut vm: Vm, thing: u64, touch: krew.world.Push) -> u64 needs { Page } fails { Thrown } {
+    let n = vm.swing_names
+    let turn = vm.bor(thing, vm.moving_names.places[4], 0.0)?
+    let out = obj_value(vm.plain())
+    vm.bset(out, n.impact, touch.impact)?
+    vm.bset(out, n.hit, touch.hit)?
+    vm.bset(out, n.body_speed, touch.body_speed)?
+    vm.bset(out, vm.bind.x, vm.bn(thing, vm.bind.x)? + std.f64.sin(turn) * touch.seat[0])?
+    vm.bset(out, vm.bind.y, touch.seat[1])?
+    vm.bset(out, vm.bind.z, vm.bn(thing, vm.bind.z)? + std.f64.cos(turn) * touch.seat[0])?
+    out
+}
+
+fn Vm.save_hanging(mut vm: Vm, state: u64, h: krew.world.Hanging) needs { Page } fails { Thrown } {
+    vm.bset(state, vm.swing_names.swing, h.swing)?
+    vm.bset(state, vm.moving_names.speed, h.speed)?
+}
+
+/// Where a body stands in the axes of a thing: aside and ahead.
+fn Vm.seen_from(mut vm: Vm, thing: u64, body: u64) -> [f64; 2] needs { Page } fails { Thrown } {
+    let turn = vm.bor(thing, vm.moving_names.places[4], 0.0)?
+    let dx = vm.bn(body, vm.bind.x)? - vm.bn(thing, vm.bind.x)?
+    let dz = vm.bn(body, vm.bind.z)? - vm.bn(thing, vm.bind.z)?
+    [dx * std.f64.cos(turn) - dz * std.f64.sin(turn), dx * std.f64.sin(turn) + dz * std.f64.cos(turn)]
+}
+
+fn Vm.push_hanging(mut vm: Vm, mut h: krew.world.Hanging, thing: u64, body: u64, dt: f64) -> krew.world.Push needs { Page } fails { Thrown } {
+    let at = vm.seen_from(thing, body)?
+    let index = vm.beside_swing(id_of(thing), id_of(body))
+    if std.f64.hypot(at[0], at[1]) > NEARBY {
+        if index < vm.near_swings.len() { vm.near_swings[index] = vm.near_swings[vm.near_swings.len() - 1]; let _ = vm.near_swings.try_pop() }
+        return krew.world.Push {}
+    }
+    if index == vm.near_swings.len() {
+        vm.near_swings.push(NearSwing { thing: id_of(thing), body: id_of(body), beside: krew.world.Beside { before: at[1] } })
+    }
+    let beside = vm.near_swings[index].beside
+    let push = h.push(mut beside, at[0], at[1], vm.bn(body, vm.bind.y)?, vm.bn(thing, vm.bind.y)?, dt)
+    beside.before -= push.away
+    vm.near_swings[index].beside = beside
+    push
+}
+
+/// The place of a body beside a thing on the list, or the length of the list.
+fn Vm.beside_swing(vm: Vm, thing: u32, body: u32) -> u64 {
+    for i in 0..vm.near_swings.len() { if vm.near_swings[i].thing == thing && vm.near_swings[i].body == body { return i } }
+    vm.near_swings.len()
+}
+
+/// The seat pushes Tomek back.
+fn Vm.push_back(mut vm: Vm, thing: u64, body: u64, away: f64) needs { Page } fails { Thrown } {
+    if away == 0.0 { return }
+    let turn = vm.bor(thing, vm.moving_names.places[4], 0.0)?
+    vm.bset(body, vm.bind.x, vm.bn(body, vm.bind.x)? - std.f64.sin(turn) * away)?
+    vm.bset(body, vm.bind.z, vm.bn(body, vm.bind.z)? - std.f64.cos(turn) * away)?
+}
+
+// ---------- merry-go-rounds ----------
+
+/// `around` says `dt`, `radius`, `tomek`, `tomekPushes`, how fast he goes (`speedX`, `speedZ`) and `slowsDown`: whether the engine
+/// slows the thing down, or a script does.
+fn Vm.spin_thing(mut vm: Vm, thing: u64, around: u64) needs { Page } fails { Thrown } {
+    let n = vm.swing_names
+    let turn = vm.moving_names.places[4]
+    let dt = vm.bor(around, n.dt, 0.0)?
+    let momentum = vm.bor(thing, n.momentum, 0.0)?
+    if vm.truthy(vm.bf(around, vm.st.word("slowsDown"))?) {
+        vm.bset(thing, turn, vm.bor(thing, turn, 0.0)? + momentum * dt)?
+        momentum = momentum * std.f64.pow(0.62, dt)
+        if momentum.abs() < 0.02 { momentum = 0.0 }
+    }
+    if vm.bt(around, n.tomek_pushes)? {
+        let tomek = vm.bf(around, n.tomek)?
+        let at = [vm.bn(tomek, vm.bind.x)? - vm.bn(thing, vm.bind.x)?, vm.bn(tomek, vm.bind.z)? - vm.bn(thing, vm.bind.z)?]
+        let speed = [vm.bor(around, n.speed_x, 0.0)?, vm.bor(around, n.speed_z, 0.0)?]
+        if krew.world.spun_by_body(momentum, vm.bn(around, n.radius)?, at, speed, dt) is .Some(faster) {
+            vm.bset(thing, n.momentum, faster)?
+            if momentum.abs() < 0.3 { let _ = vm.call(vm.bf(around, n.happened)?, UNDEF, [thing, vm.word_value("creak"), num(faster.abs())])? }
+            return
+        }
+    }
+    vm.bset(thing, n.momentum, momentum)?
+}

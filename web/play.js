@@ -352,12 +352,6 @@ const Play = (() => {
     shownScene = null;
   }
 
-  /** The editor's unsaved files stand in for the packed and served ones. */
-  function fileOf(files, address) {
-    const path = String(address).replace(/^\.?\//, '').split('?')[0];
-    return Object.hasOwn(files, path) ? files[path] : undefined;
-  }
-
   /** A copy of the browser's storage that is forgotten: play never touches the player's saves. */
   function forgetfulStorage() {
     const kept = new Map();
@@ -391,10 +385,7 @@ const Play = (() => {
         if (script && !script.started) script.failed = true;
       },
     };
-    machine.globals.fetch = (address, options) => {
-      const text = fileOf(files, address);
-      return text === undefined ? fetch(address, options) : Promise.resolve(new Response(text));
-    };
+    machine.globals.fetch = Game.fetch;
     machine.globals.editorPlay = script;
     machine.globals.runScripts = async (names) => {
       try {

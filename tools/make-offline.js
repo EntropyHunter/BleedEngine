@@ -8,10 +8,13 @@ const { sumOf } = require('../web/packs.js');
 
 const NEEDED = /\.(html|js|css|json|wasm|wgsl|krew|pak|woff2|txt)$/;
 
+/** Folders whose files the page takes out of the packs. */
+const IN_PACKS = ['recordings', 'scripts', 'data'];
+
 function filesOf(folder, inside = '') {
   return fs.readdirSync(path.join(folder, inside), { withFileTypes: true }).flatMap((entry) => {
     const name = inside + entry.name;
-    if (entry.isDirectory()) return name === 'recordings' ? [] : filesOf(folder, `${name}/`);
+    if (entry.isDirectory()) return IN_PACKS.includes(name) ? [] : filesOf(folder, `${name}/`);
     return NEEDED.test(name) && name !== 'offline.json' && name !== 'offline-worker.js' ? [name] : [];
   });
 }
