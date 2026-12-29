@@ -4,36 +4,85 @@ namespace desk
 
 const ADJUST_WIDE: f32 = 200.0
 
-/// The three numbers of the last change; turning has only the first.
+/// The three numbers of an amount; turning has only the first.
 fn parts_of(pull: bleed.editor.Pull) -> [f64; 3] {
     match pull {
         .By { way } => [way.x, way.y, way.z]
-        .Around { degrees } => [degrees, 0.0, 0.0]
+        .Around { degrees, .. } => [degrees, 0.0, 0.0]
         .Times { by } => [by.x, by.y, by.z]
     }
 }
 
+fn part_of(name: str) -> u64 { if name == "0" { 0 } else if name == "1" { 1 } else { 2 } }
+
+/// A setting of scattering: the two sizes are a list of their own.
+fn scatter_place(name: str) -> str { if name == "small" { "scale/0" } else if name == "big" { "scale/1" } else { name.clone() } }
+
+/// The value of a field of the panel; `path` is "@last/" and the number of an axis or the name of a setting.
 pub fn App.last_number(s: App, path: str) -> f64 {
-    let .Some(pull) = s.studio.last_pull() else { return 0.0 }
-    parts_of(pull)[part_of(path)]
+    let name = bleed.data.last_step(path)
+    let .Some(last) = s.studio.last else { return 0.0 }
+    if last.op is .Scattered { ask } {
+        return if ask.find(scatter_place(name)) is .Some(x) { x.x } else { 0.0 }
+    }
+    let k = part_of(name)
+    // A new thing is told by where it stands, everything else by how far it went.
+    let from: [f64; 3] = if last.op is .Added { [last.from.x, last.from.y, last.from.z] } else { [0.0, 0.0, 0.0] }
+    parts_of(last.pull)[k] + from[k]
 }
 
-fn part_of(path: str) -> u64 { if path.ends_with("/0") { 0 } else if path.ends_with("/1") { 1 } else { 2 } }
-
 pub fn App.set_last_number(mut s: App, path: str, value: f64) {
-    let .Some(pull) = s.studio.last_pull() else { return }
-    let parts = parts_of(pull)
-    parts[part_of(path)] = value
+    if !s.studio.can_adjust() { return }
+    let name = bleed.data.last_step(path)
+    let .Some(last) = s.studio.last else { return }
+    if last.op is .Scattered { ask } {
+        let changed = ask.clone()
+        let _ = changed.put(scatter_place(name), bleed.data.number(value))
+        s.studio.redo_last(bleed.editor.Operation.Scattered { ask: changed })
+        return
+    }
+    let k = part_of(name)
+    let from: [f64; 3] = if last.op is .Added { [last.from.x, last.from.y, last.from.z] } else { [0.0, 0.0, 0.0] }
+    let parts = parts_of(last.pull)
+    parts[k] = value - from[k]
     let way = bleed.space.Vec3.new(parts[0], parts[1], parts[2])
-    s.studio.adjust_last(match pull {
+    s.studio.adjust_last(match last.pull {
         .By { .. } => bleed.editor.Pull.By { way }
-        .Around { .. } => bleed.editor.Pull.Around { degrees: parts[0] }
+        .Around { axis, .. } => bleed.editor.Pull.Around { axis, degrees: parts[0] }
         .Times { .. } => bleed.editor.Pull.Times { by: way }
     })
 }
 
-fn adjust_field(s: App, mut v: ui.View<Msg>, i: u64, name: str, unit: str, glue: u32) {
-    let path = "@last/$i"
+fn App.adjust_align(mut s: App, move axis: str) {
+    let .Some(last) = s.studio.last else { return }
+    match last.op {
+        .Aligned { edge, .. } => s.studio.redo_last(bleed.editor.Operation.Aligned { axis, edge: edge.clone() })
+        .Spread { .. } => s.studio.redo_last(bleed.editor.Operation.Spread { axis })
+        // A turn: the same angle around another axis of the world.
+        .Shaped => {
+            if last.pull is .Around { degrees, .. } {
+                let way = if axis == "x" { bleed.space.Vec3.new(1.0, 0.0, 0.0) } else if axis == "y" { bleed.space.Vec3.new(0.0, 1.0, 0.0) } else { bleed.space.Vec3.new(0.0, 0.0, 1.0) }
+                s.studio.adjust_last(bleed.editor.Pull.Around { axis: way, degrees })
+            }
+        }
+        _ => {}
+    }
+    s.view_changed = true
+}
+
+/// The axis of the world a turn went around, "" for the way one looks or a thing's own.
+fn world_axis(way: bleed.space.Vec3) -> str {
+    if way.x.abs() > 0.999 { "x" } else if way.y.abs() > 0.999 { "y" } else if way.z.abs() > 0.999 { "z" } else { "" }
+}
+
+fn App.adjust_edge(mut s: App, move edge: str) {
+    let .Some(last) = s.studio.last else { return }
+    if last.op is .Aligned { axis, .. } { s.studio.redo_last(bleed.editor.Operation.Aligned { axis: axis.clone(), edge }) }
+    s.view_changed = true
+}
+
+fn adjust_field(s: App, mut v: ui.View<Msg>, i: u64, key: str, name: str, unit: str, glue: u32) {
+    let path = "@last/$key"
     let look = plain_number(ADJUST_WIDE - 16.0)
     look.name = name.clone()
     look.unit = unit.clone()
@@ -48,26 +97,100 @@ fn adjust_head(mut v: ui.View<Msg>, title: str, open: bool) {
     v.on_click(Msg.ToggleAdjust)
 }
 
+/// Three glued buttons of which one is on.
+fn adjust_choice(mut v: ui.View<Msg>, key: str, on: str, names: [str; 3], values: [str; 3], edges: bool) {
+    let each = (ADJUST_WIDE - 16.0) / 3.0
+    v.row(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v =>
+        for i in 0..3u64 {
+            let name = names[i].clone()
+            let value = values[i].clone()
+            let chosen = value == on
+            v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+                glued(mut v, "one", name, each, chosen, i == 0, i == 2, if edges { Msg.AdjustEdge(value.clone()) } else { Msg.AdjustAlign(value.clone()) })
+            }
+        }
+    }
+}
+
+fn axis_choice(mut v: ui.View<Msg>, on: str) { adjust_choice(mut v, "axis", on, ["X", "Y", "Z"], ["x", "y", "z"], false) }
+
+fn adjust_title(op: bleed.editor.Operation, pull: bleed.editor.Pull) -> str {
+    match op {
+        .Shaped => match pull { .By { .. } => "Move", .Around { .. } => "Rotate", .Times { .. } => "Scale" }
+        .Added => "Add: location"
+        .Copied => "Duplicate: offset"
+        .Aligned { .. } => "Align"
+        .Spread { .. } => "Equal gaps"
+        .Scattered { .. } => "Scatter"
+    }
+}
+
+/// How many rows the panel has under its title.
+fn adjust_rows(op: bleed.editor.Operation, pull: bleed.editor.Pull) -> f32 {
+    match op {
+        .Aligned { .. } => 2.0
+        .Spread { .. } => 1.0
+        .Scattered { .. } => 6.0
+        _ => if pull is .Around { .. } { 2.0 } else { 3.0 }
+    }
+}
+
+fn scatter_fields(s: App, mut v: ui.View<Msg>) {
+    let keys: [str; 6] = ["count", "apart", "room", "small", "big", "seed"]
+    let names: [str; 6] = ["Count", "Apart", "Room", "Smallest", "Largest", "Seed"]
+    for i in 0..6u64 {
+        let unit = if i == 1 || i == 2 { "m" } else { "" }
+        let glue = if i == 0 { GLUE_DOWN } else if i == 5 { GLUE_UP } else { GLUE_UP | GLUE_DOWN }
+        adjust_field(s, mut v, i, keys[i], names[i], unit, glue)
+    }
+}
+
+fn place_fields(s: App, mut v: ui.View<Msg>, pull: bleed.editor.Pull) {
+    if pull is .Around { axis, .. } {
+        adjust_field(s, mut v, 0, "0", "Angle", "°", 0)
+        axis_choice(mut v, world_axis(axis))
+        return
+    }
+    let unit = if pull is .By { .. } { "m" } else { "" }
+    adjust_field(s, mut v, 0, "0", "X", unit, GLUE_DOWN)
+    adjust_field(s, mut v, 1, "1", "Y", unit, GLUE_UP | GLUE_DOWN)
+    adjust_field(s, mut v, 2, "2", "Z", unit, GLUE_UP)
+}
+
 pub fn adjust_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
-    if s.studio.modal is .Some(_) { return }
-    let .Some(pull) = s.studio.last_pull() else { return }
+    if s.studio.modal is .Some(_) || !s.studio.can_adjust() { return }
+    let .Some(last) = s.studio.last else { return }
     let open = !s.adjust_shut
-    let turning = pull is .Around { .. }
-    let rows: f32 = if !open { 1.0 } else if turning { 2.0 } else { 4.0 }
-    let high = rows * FIELD_ROW + 10.0
+    let high = (1.0 + if open { adjust_rows(last.op, last.pull) } else { 0.0 }) * FIELD_ROW + 10.0
     v.col("adjust-room", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, justify: ui.Justify.End, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
         let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(PANEL, 0.94)), radius: 6.0 })
         v.col("adjust", ui.Box { style, w: ui.Sizing.Fixed { pt: ADJUST_WIDE }, h: ui.Sizing.Fixed { pt: high }, pad: ui.Insets.xy(8.0, 5.0) }) { mut v =>
-            let title = match pull { .By { .. } => "Move", .Around { .. } => "Rotate", .Times { .. } => "Scale" }
-            adjust_head(mut v, title, open)
+            let .Some(shown) = s.studio.last else { return }
+            adjust_head(mut v, adjust_title(shown.op, shown.pull), open)
             if !open { return }
-            if turning { adjust_field(s, mut v, 0, "Angle", "°", 0); return }
-            let unit = if pull is .By { .. } { "m" } else { "" }
-            adjust_field(s, mut v, 0, "X", unit, GLUE_DOWN)
-            adjust_field(s, mut v, 1, "Y", unit, GLUE_UP | GLUE_DOWN)
-            adjust_field(s, mut v, 2, "Z", unit, GLUE_UP)
+            match shown.op {
+                .Aligned { axis, edge } => {
+                    axis_choice(mut v, axis)
+                    adjust_choice(mut v, "edge", edge, ["Start", "Middle", "End"], ["low", "middle", "high"], true)
+                }
+                .Spread { axis } => axis_choice(mut v, axis)
+                .Scattered { .. } => scatter_fields(s, mut v)
+                _ => place_fields(s, mut v, shown.pull)
+            }
         }
         v.on_click(Msg.Noop)
+    }
+}
+
+/// The box being drawn over the view.
+pub fn drawn_box(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let .Some(box) = s.studio.drawn_box() else { return }
+    let x = box[0].to_f32() * width
+    let y = box[1].to_f32() * height
+    let wide = (box[2] - box[0]).to_f32() * width
+    let high = (box[3] - box[1]).to_f32() * height
+    v.stack("box-room", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        line_mark(mut v, x, y, wide, high, ui.Color.from_rgb(0xFFFFFF, 0.06), 0.0, rgb(0xE6E6E6), 1.0)
     }
 }
 

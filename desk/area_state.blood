@@ -8,7 +8,18 @@ pub const SPACES_HIGH: f32 = 26.0
 const VIEW_HEAD_WIDE: f32 = 400.0
 
 /// What dragging a corner of an area would do where the mouse is now.
-pub enum CornerPlan { Nothing, Cut { across: bool, ratio: f32, new_first: bool }, Swallow { target: u64 } }
+pub enum CornerPlan { Nothing, Cut { across: bool, ratio: f32, new_first: bool }, Swallow { target: u64 }, Dock { target: u64, side: Landing }, Swap { target: u64 } }
+
+/// What letting a corner go would do, in words.
+pub fn plan_words(plan: CornerPlan) -> str {
+    match plan {
+        .Nothing => "Nothing"
+        .Cut { across, ratio, new_first } => "Split"
+        .Swallow { target } => "Join"
+        .Swap { target } => "Swap"
+        .Dock { target, side } => match side { .Whole => "Replace", .Left => "Dock left", .Right => "Dock right", .Top => "Dock top", .Bottom => "Dock bottom" }
+    }
+}
 
 fn App.body_place(s: App, node: u64) -> Place {
     let top = s.bar_high()
@@ -44,11 +55,21 @@ pub fn App.head_high(s: App, node: u64, width: f32) -> f32 {
     HEADER + files
 }
 
+/// Whether the header of the area stands under its content.
+pub fn App.low_head(s: App, node: u64) -> bool { s.has_leaf(node) && s.spaces[s.space].nodes[node].low_head }
+
+/// Where a menu of the header of an area opens: under a header on top; above a low one, said as less than zero.
+pub fn App.menu_edge(s: App, node: u64) -> f32 {
+    let p = s.place_of(node)
+    if s.low_head(node) { HEADER - p.y - p.h } else { p.y + HEADER }
+}
+
 /// The place under the head of an area.
 fn App.content_place(s: App, node: u64) -> Place {
     let p = s.place_of(node)
     let head = s.head_high(node, p.w)
-    Place { node, x: p.x, y: p.y + head, w: p.w, h: (p.h - head).max(0.0) }
+    let above = if s.low_head(node) { head - HEADER } else { head }
+    Place { node, x: p.x, y: p.y + above, w: p.w, h: (p.h - head).max(0.0) }
 }
 
 /// Lays the areas out again and remembers what the parts that work by the mouse need to know.
@@ -226,7 +247,8 @@ pub fn App.toggle_dock(mut s: App, d: Dock) needs { bleed.gl.Gl } {
 }
 
 /// Splits or joins as the menu of an area or of a border says: 0 cut side by side, 1 cut one over the other, 2 join
-/// with the neighbour, 3 change places with it, 4 close, 5 fill the window.
+/// with the neighbour, 3 change places with it, 4 close, 5 fill the window, 6 the header to the other edge, 7 a second
+/// area showing the same.
 pub fn App.area_op(mut s: App, op: u32) {
     let node = s.menu_area
     s.menu = Menu.Closed
@@ -239,6 +261,8 @@ pub fn App.area_op(mut s: App, op: u32) {
         2u32 => if other is .Some(o) { s.close_area(o) } else { s.say("There is no single area next to this one to join with.", false) }
         3u32 => if other is .Some(o) { s.spaces[s.space].swap(node, o) } else { s.say("There is no single area next to this one to swap with.", false) }
         4u32 => s.close_area(node)
+        6u32 => s.spaces[s.space].nodes[node].low_head = !s.spaces[s.space].nodes[node].low_head
+        7u32 => { let _ = s.spaces[s.space].cut(node, true, 0.5, s.kind_at(node), false) }
         _ => s.full = .Some(node)
     }
     s.lay_out()
@@ -260,16 +284,18 @@ pub fn App.maximize(mut s: App) {
 
 // ---- borders and corners ----
 
-/// A border is dragged: phase 0 down, 1 move, 2 up.
+/// A border is dragged: phase 0 down, 1 move, 2 up, 3 move that snaps to eighths.
 pub fn App.border(mut s: App, node: u64, phase: u32, x: f32, y: f32) {
-    if phase == 0u32 { s.border_held = .Some(node) }
+    if phase == 0u32 { s.border_held = .Some(node); s.border_was = s.spaces[s.space].nodes[node].ratio }
     if phase == 2u32 { s.border_held = .None; return }
-    if phase != 1u32 || s.border_held is .None { return }
+    if phase != 1u32 && phase != 3u32 || s.border_held is .None { return }
     let p = s.place_of(node)
     let across = s.spaces[s.space].nodes[node].across
     let length = if across { p.w } else { p.h }
     let at = if across { x - p.x } else { y - p.y }
-    s.spaces[s.space].nodes[node].ratio = first_length(at / (length - GAP).max(1.0), length, across) / (length - GAP).max(1.0)
+    let share = at / (length - GAP).max(1.0)
+    let share = if phase == 3u32 { ((share * 8.0 + 0.5).to_u32().to_f32() / 8.0).max(0.125).min(0.875) } else { share }
+    s.spaces[s.space].nodes[node].ratio = first_length(share, length, across) / (length - GAP).max(1.0)
     if s.spaces[s.space].nodes[node].across == false {
         let low = s.spaces[s.space].nodes[node].second
         if !s.spaces[s.space].nodes[low].split && is_lower(s.spaces[s.space].nodes[low].kind) { s.timeline_high = (p.h - (y - p.y) - GAP).max(80.0) }
@@ -278,24 +304,42 @@ pub fn App.border(mut s: App, node: u64, phase: u32, x: f32, y: f32) {
     s.view_changed = true
 }
 
-/// A corner is dragged: phase 0 down, 1 move, 2 up.
+/// Gives up the corner or border in the hand; true when there was one.
+pub fn App.cancel_area_drag(mut s: App) -> bool {
+    if s.border_held is .Some(node) {
+        s.spaces[s.space].nodes[node].ratio = s.border_was
+        s.border_held = .None
+        s.lay_out()
+        s.view_changed = true
+        return true
+    }
+    if s.corner_held is .None { return false }
+    s.corner_held = .None
+    true
+}
+
+/// A corner is dragged: phase 0 down, 1 move, 2 up, 3 down with Ctrl, which swaps.
 pub fn App.corner(mut s: App, node: u64, phase: u32, x: f32, y: f32) {
-    if phase == 0u32 { s.corner_held = .Some(node); s.corner_x = x; s.corner_y = y; s.drag_x = x; s.drag_y = y; return }
+    if phase == 0u32 || phase == 3u32 { s.corner_held = .Some(node); s.corner_swaps = phase == 3u32; s.corner_x = x; s.corner_y = y; s.drag_x = x; s.drag_y = y; return }
     s.drag_x = x
     s.drag_y = y
     if phase != 2u32 { return }
     let plan = s.corner_plan()
     s.corner_held = .None
     match plan {
-        .Nothing => ()
-        .Cut { across, ratio, new_first } => { s.full = .None; let _ = s.spaces[s.space].cut(node, across, ratio, s.kind_for_copy(node), new_first) }
-        .Swallow { target } => s.close_area(target)
+        .Nothing => return
+        .Cut { across, ratio, new_first } => { let _ = s.spaces[s.space].cut(node, across, ratio, s.kind_for_copy(node), new_first) }
+        .Swallow { target } => { let _ = s.spaces[s.space].close(target) }
+        .Swap { target } => s.spaces[s.space].swap(node, target)
+        .Dock { target, side } => s.spaces[s.space].dock(node, target, side)
     }
+    s.full = .None
     s.lay_out()
     s.view_changed = true
 }
 
-/// Into the area itself a drag cuts it, along the way it went; into its neighbour it swallows the neighbour.
+/// Into the area itself a drag cuts it, along the way it went. Onto another area it lands in its middle or at a side of
+/// it; the middle of the area next door joins the two. With Ctrl they change places.
 pub fn App.corner_plan(s: App) -> CornerPlan {
     let .Some(node) = s.corner_held else { return .Nothing }
     let p = s.place_of(node)
@@ -309,9 +353,21 @@ pub fn App.corner_plan(s: App) -> CornerPlan {
         let ratio = if across { (x - p.x) / p.w } else { (y - p.y) / p.h }
         return .Cut { across, ratio: ratio.max(0.1).min(0.9), new_first: !across || s.corner_x < p.x + p.w / 2.0 }
     }
-    let .Some(other) = s.spaces[s.space].neighbour(node) else { return .Nothing }
-    if s.area_at(x, y) is .Some(under) && under == other { return .Swallow { target: other } }
-    .Nothing
+    let .Some(target) = s.area_at(x, y) else { return .Nothing }
+    if target == node { return .Nothing }
+    if s.corner_swaps { return .Swap { target } }
+    let t = s.place_of(target)
+    let side = drop_side((x - t.x) / t.w.max(1.0), (y - t.y) / t.h.max(1.0))
+    let next_door = s.spaces[s.space].neighbour(node) is .Some(other) && other == target
+    if side == Landing.Whole && next_door { return .Swallow { target } }
+    .Dock { target, side }
+}
+
+/// The side of an area that a point of it, in parts of its width and height, is nearest to; the middle is the whole.
+pub fn drop_side(fx: f32, fy: f32) -> Landing {
+    if fx > 0.25 && fx < 0.75 && fy > 0.25 && fy < 0.75 { return .Whole }
+    let nearest = fx.min(1.0 - fx).min(fy.min(1.0 - fy))
+    if nearest == fx { .Left } else if nearest == 1.0 - fx { .Right } else if nearest == fy { .Top } else { .Bottom }
 }
 
 // ---- workspaces ----
@@ -340,12 +396,12 @@ fn App.open_first_graph(mut s: App) needs { bleed.gl.Gl } {
     let talks = name == "Talks"
     if s.boards.len() > 0 && (!talks && name != "Scripts" || s.boards[0].is_talk() == talks) { return }
     let was = s.tab
-    let items = s.list_of(Tab.Graphs, "")
+    let names = s.graph_names()
     // Talks for the workspace of talks, scripts for the others.
-    for item in items {
-        if talks != is_talk_file(item.path) || item.path.contains("#") { continue }
+    for name in names {
+        if talks != is_talk_file(name) { continue }
         s.switch_tab(Tab.Graphs)
-        if talks { s.open_talks(item.path.clone(), 0) } else { s.open_graph(item.path.clone(), 0) }
+        if talks { s.open_talks(name.clone(), 0) } else { s.open_graph(name.clone(), 0) }
         s.switch_tab(was)
         return
     }
@@ -409,7 +465,7 @@ pub const LAYOUT_FILE: str = "editor/layout.json"
 
 /// Puts the shape of the window into the project, before it is carried out to a file.
 pub fn App.write_layout(mut s: App) {
-    s.order(file_deed("write", LAYOUT_FILE).with("text", bleed.data.text(write_spaces(s.spaces, s.space))))
+    s.order(file_deed("write", LAYOUT_FILE).with("text", bleed.data.text(s.layout_text())))
 }
 
 /// The shape of the window at the start: the one kept here, else the one the project brought.
@@ -421,7 +477,7 @@ pub fn App.start_layout(mut s: App, kept: str) {
 /// Sends the shape of the window to the page whenever it has changed, to be there next time.
 pub fn App.keep_layout(mut s: App) {
     if !s.ready || s.border_held is .Some(_) { return }
-    let now = write_spaces(s.spaces, s.space)
+    let now = s.layout_text()
     if now == s.layout_kept { return }
     s.layout_kept = now.clone()
     s.order(deed("layout").with("text", bleed.data.text(now)))
@@ -433,6 +489,7 @@ pub fn App.take_layout(mut s: App, text: str) {
     let (spaces, shown) = read
     s.spaces = move spaces
     s.space = shown
+    s.take_view_settings(text)
     s.layout_kept = text.clone()
     s.forget_places()
 }
@@ -441,11 +498,11 @@ pub fn App.take_layout(mut s: App, text: str) {
 pub fn App.open_area_menu(mut s: App, node: u64, which: u32, x: f32, y: f32) {
     let p = s.place_of(node)
     s.menu_area = node
-    s.menu = match which { 0u32 => Menu.Kinds, 1u32 => Menu.BorderOps, 3u32 => Menu.AreaWords, 4u32 => Menu.TreeMode, 5u32 => Menu.TreeFilter, _ => Menu.AreaOps }
+    s.menu = match which { 0u32 => Menu.Kinds, 1u32 => Menu.BorderOps, 3u32 => Menu.AreaWords, 4u32 => Menu.TreeMode, 5u32 => Menu.TreeFilter, 6u32 => Menu.LineNew, _ => Menu.AreaOps }
     // What belongs to the header opens under it, what was asked for with the mouse opens where it is.
     let under = which != 1u32 && which != 2u32
-    s.menu_x = if which == 0u32 || which == 3u32 { p.x + 8.0 } else if which == 4u32 { p.x + 44.0 } else if which == 5u32 { p.x + p.w - 150.0 } else { x }
-    s.menu_y = if under { p.y + HEADER } else { y }
+    s.menu_x = if which == 0u32 || which == 3u32 { p.x + 8.0 } else if which == 4u32 { p.x + 44.0 } else if which == 5u32 { p.x + p.w - 150.0 } else if which == 6u32 { x - 8.0 } else { x }
+    s.menu_y = if under { s.menu_edge(node) } else { y }
 }
 
 pub fn App.set_kind(mut s: App, kind: AreaKind) needs { bleed.gl.Gl } {
@@ -516,20 +573,68 @@ pub fn App.has_prop_tabs(s: App) -> bool { !s.graph_shown() && !s.playing && !s.
 /// What the mouse and keys do in the area last used: the kind of the drawing (0 a key, 1 2 3 a button), the key and
 /// what it does.
 pub fn App.hints(s: App) -> Vec<(u32, str, str)> {
+    if s.corner_held is .Some(_) { return [(1u32, "", "Release: ${plan_words(s.corner_plan())}"), (0u32, "Esc", "Cancel"), (0u32, "Ctrl", "Drag from a corner to swap")] }
+    if s.border_held is .Some(_) { return [(1u32, "", "Move the border"), (0u32, "Ctrl", "Snap"), (0u32, "Esc", "Cancel")] }
     if s.playing { return [(1u32, "", "Take control"), (0u32, "Esc", "Release the mouse"), (0u32, "F5", "Restart")] }
-    if s.studio.modal is .Some(_) {
+    if s.studio.modal is .Some(m) {
         // A narrow window has room only for what has to be known.
         if s.width < 1200.0 { return [(1u32, "", "Accept"), (3u32, "", "Cancel"), (0u32, "X Y Z", "Axis"), (0u32, "0-9", "Amount")] }
-        return [(1u32, "", "Accept"), (3u32, "", "Cancel"), (0u32, "X Y Z", "Axis"), (0u32, "Shift+X", "Without that axis"), (0u32, "0-9", "Exact amount"), (0u32, "Shift", "Finer"), (0u32, "Ctrl", "Snap")]
+        return [(1u32, "", "Accept"), (3u32, "", "Cancel"), (0u32, "X Y Z", "Axis"), if m.change == bleed.editor.Shaping.Turn { (0u32, "R", "View axis") } else { (0u32, "Shift+X", "Without that axis") }, (0u32, "0-9", "Exact amount"), (0u32, "Shift", "Finer"), (0u32, "Ctrl", "Snap")]
     }
+    if s.tool_hints() is .Some(hints) { return hints }
+    if s.studio.boxing { return [(1u32, "", "Draw the box"), (3u32, "", "Cancel"), (0u32, "Shift", "Add to the selection")] }
     let kind = if s.has_leaf(s.active) { s.kind_at(s.active) } else if s.has_leaf(s.main_area) { s.kind_at(s.main_area) } else { AreaKind.View }
+    s.area_hints(kind)
+}
+
+/// What a tool or a drag in progress answers to; nothing when the hand is free.
+fn App.tool_hints(s: App) -> Option<Vec<(u32, str, str)>> {
+    if s.build.measuring { return .Some([(1u32, "", "Place an end of the measure"), (3u32, "", "Look around"), (0u32, "Esc", "Stop measuring")]) }
+    if s.poses.seating { return .Some([(1u32, "", "Sit the person there"), (0u32, "Esc", "Cancel")]) }
+    if s.studio.boxing { return .None }
+    if s.paint.open { return .Some([(1u32, "", "Paint"), (3u32, "", "Pick the colour under the mouse"), (0u32, "Esc", "Close")]) }
+    if s.dragging == Dragging.Number { return .Some([(1u32, "", "Let go to take it"), (0u32, "Shift", "Finer"), (0u32, "Ctrl", "Round steps"), (0u32, "↑↓", "More fields")]) }
+    if s.dragging == Dragging.Rows { return .Some([(1u32, "", "Drop onto a group")]) }
+    if s.dragging == Dragging.Model { return .Some([(1u32, "", "Drop into the view")]) }
+    match s.canvas.grab {
+        .Nothing => ()
+        .Pan => return .Some([(3u32, "", "Pan")])
+        .Nodes => return .Some([(1u32, "", "Move; drop onto a wire to put the node in it")])
+        .Wire => return .Some([(1u32, "", "Drop on a pin to join, on the ground for a new node")])
+        .Box => return .Some([(1u32, "", "Choose what the box touches")])
+        .Frame => return .Some([(1u32, "", "Move the frame with its nodes")])
+        .Cut => return .Some([(3u32, "", "Cut the wires crossed")])
+    }
+    match s.line.held.what {
+        .Nothing => ()
+        .Playhead => return .Some([(1u32, "", "Scrub")])
+        .Items | .Copies => return .Some([(1u32, "", "Move in time"), (0u32, "Ctrl", "Snap")])
+        .Box => return .Some([(1u32, "", "Choose what the box touches")])
+        .Pan => return .Some([(2u32, "", "Pan the time")])
+        _ => return .Some([(1u32, "", "Drag, then let go")])
+    }
+    if s.line.grabbed { return .Some([(1u32, "", "Accept"), (3u32, "", "Cancel"), (0u32, "Enter", "Accept")]) }
+    .None
+}
+
+/// What the mouse and keys do in an area of a kind.
+fn App.area_hints(s: App, kind: AreaKind) -> Vec<(u32, str, str)> {
     match kind {
         .View => match s.studio.handles.tool {
             .Walls => [(1u32, "", "Wall of a solid"), (3u32, "", "Look around"), (2u32, "", "Orbit")]
             .Choose => [(1u32, "", "Select"), (3u32, "", "Look around"), (2u32, "", "Orbit"), (0u32, "G R S", "Move, rotate, scale")]
             _ => [(1u32, "", "Select, drag a handle"), (3u32, "", "Look around"), (2u32, "", "Orbit"), (0u32, "G R S", "Move, rotate, scale")]
         }
-        .Graph => [(1u32, "", "Select, drag"), (3u32, "", "New node, pan"), (0u32, "F", "Fit")]
+        .Graph => [(1u32, "", "Select, drag"), (3u32, "", "New node, pan"), (0u32, "Home", "Fit"), (0u32, "X", "Delete"), (0u32, "M", "Mute"), (0u32, "H", "Fold")]
+        .Timeline => [(1u32, "", "Scrub, choose keys"), (2u32, "", "Pan"), (0u32, "I", "Insert key"), (0u32, "G", "Move"), (0u32, "Space", "Play"), (0u32, "Tab", "Curves")]
+        .Graphs | .Data => [(1u32, "", "Open"), (0u32, "Ctrl+Space", "Maximize")]
+        .Models => [(1u32, "", "Open, drag into the view"), (0u32, "Ctrl+Space", "Maximize")]
+        .Textures => [(1u32, "", "Look, paint"), (0u32, "Ctrl+Space", "Maximize")]
+        .Sounds => [(1u32, "", "Hear; double click edits"), (0u32, "Ctrl+Space", "Maximize")]
+        .Map => [(1u32, "", "Go to the place"), (0u32, "Ctrl+Space", "Maximize")]
+        .Problems | .Uses => [(1u32, "", "Go to it"), (3u32, "", "Area menu")]
+        .History => [(1u32, "", "Look at a version"), (3u32, "", "Area menu")]
+        .Rehearsal => [(1u32, "", "Choose an answer"), (3u32, "", "Area menu")]
         .Tree => [(1u32, "", "Select"), (3u32, "", "Menu"), (0u32, "↑↓", "Walk"), (0u32, "←→", "Open")]
         .Properties => [(1u32, "", "Drag or type"), (3u32, "", "Field menu"), (0u32, "-", "Negate")]
         _ => [(3u32, "", "Area menu"), (0u32, "Ctrl+Space", "Maximize")]

@@ -19,6 +19,12 @@ fn Studio.ray(s: Studio, x: f64, y: f64) -> bleed.space.Vec3 {
 pub fn Studio.press(mut s: Studio, button: u32, x: f64, y: f64, keys: Keys) {
     s.mouse = [x, y]
     s.moved = 0.0
+    s.box_from = [x, y]
+    if s.boxing {
+        // Only the left button draws the box; another one gives it up.
+        if button == 0 { s.hold = Hold.Box } else { s.boxing = false; s.hold = Hold.Nothing }
+        return
+    }
     let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
     if button == 2 { s.hold = Hold.Look }
     else if button == 1 { s.hold = if keys.shift { Hold.Slide } else { Hold.Circle } }
@@ -64,7 +70,8 @@ pub fn Studio.move_mouse(mut s: Studio, x: f64, y: f64, keys: Keys) {
             if s.handles.tool == Tool.Walls { let _ = s.find_wall(x, y) } else { s.wall = .None }
         }
         .Wall => s.pull_wall(x, y, keys.control)
-        .Click => { if s.moved > 0.02 { s.hold = Hold.Look } }
+        .Click => { if s.moved > 0.02 { s.hold = if s.handles.tool == Tool.Choose { Hold.Box } else { Hold.Look } } }
+        .Box => {}
     }
 }
 
@@ -81,7 +88,19 @@ pub fn Studio.let_go(mut s: Studio, x: f64, y: f64, keys: Keys, double: bool) {
         s.drag_path(view, s.ray(x, y), keys.control, true)
         return
     }
+    if hold == Hold.Box {
+        s.boxing = false
+        s.choose_in_box(keys.shift)
+        return
+    }
     if hold == Hold.Handle {
+        // A second click on the same place goes behind, even when a handle of the chosen thing lies there.
+        if s.moved < 0.005 && s.same_spot(x, y) && !keys.shift {
+            s.handles.release()
+            s.drag = .None
+            s.click(x, y, keys, double)
+            return
+        }
         s.handles.release()
         s.end_drag()
         return
@@ -103,7 +122,7 @@ pub fn Studio.set_flight(mut s: Studio, right: f64, up: f64, ahead: f64) { s.fli
 fn describe(p: Pull) -> bleed.data.Value {
     match p {
         .By { way } => bleed.data.record().with("move", bleed.data.point(way))
-        .Around { degrees } => bleed.data.record().with("turn", bleed.data.number(degrees))
+        .Around { axis, degrees } => bleed.data.record().with("turn", bleed.data.number(degrees)).with("axis", bleed.data.point(axis))
         .Times { by } => bleed.data.record().with("scale", bleed.data.point(by))
     }
 }
@@ -111,7 +130,10 @@ fn describe(p: Pull) -> bleed.data.Value {
 // ---- clicking ----
 
 /// The nearest thing under the ray: its path and distance.
-pub fn Studio.under(s: Studio, way: bleed.space.Vec3) -> Option<(str, f64)> {
+pub fn Studio.under(s: Studio, way: bleed.space.Vec3) -> Option<(str, f64)> { s.under_skipping(way, []) }
+
+/// The nearest thing under the ray that is none of `skip` and not inside one of them.
+fn Studio.under_skipping(s: Studio, way: bleed.space.Vec3, skip: Vec<str>) -> Option<(str, f64)> {
     let from = s.viewer.lens().at
     let best: Option<u64> = .None
     let nearest: f64 = 1.0e9
@@ -122,6 +144,7 @@ pub fn Studio.under(s: Studio, way: bleed.space.Vec3) -> Option<(str, f64)> {
     while i < n {
         let leaf = !parents[i] && s.shown.pick_things
             && !s.inside_of(s.hidden, s.built.pieces[i].path) && !s.inside_of(s.locked, s.built.pieces[i].path)
+            && !is_under(skip, s.built.pieces[i].path)
         if leaf && s.built.pieces[i].to > s.built.pieces[i].from && ray_to_box(from, way, s.built.pieces[i].bounds) is .Some(near) && near < nearest {
             if s.hit_vertices(s.built.pieces[i].from, s.built.pieces[i].to, from, way) is .Some(d) && d <= nearest { nearest = d; best = .Some(i) }
         }
@@ -129,8 +152,8 @@ pub fn Studio.under(s: Studio, way: bleed.space.Vec3) -> Option<(str, f64)> {
     }
     let path = if best is .Some(k) { s.built.pieces[k].path.clone() } else { "" }
     for m in s.marks {
-        if s.inside_of(s.hidden, m.path) || s.inside_of(s.locked, m.path) { continue }
-        if !s.shown.overlays || m.is_lamp && !(s.shown.lamps && s.shown.pick_lamps) || !m.is_lamp && !(s.shown.points && s.shown.pick_points) { continue }
+        if s.inside_of(s.hidden, m.path) || s.inside_of(s.locked, m.path) || is_under(skip, m.path) { continue }
+        if !s.shown.overlays || !s.mark_shown(m.path, m.is_lamp) || m.is_lamp && !s.shown.pick_lamps || !m.is_lamp && !s.shown.pick_points { continue }
         let ahead = m.at.minus(from).dot(way)
         if ahead <= 0.0 || ahead > nearest + 0.4 { continue }
         let miss = m.at.minus(from.plus(way.times(ahead))).length()
@@ -170,9 +193,29 @@ fn Studio.vertex(s: Studio, i: u64) -> bleed.space.Vec3 {
     bleed.space.Vec3.new(s.built.mesh.vertices[k], s.built.mesh.vertices[k + 1], s.built.mesh.vertices[k + 2])
 }
 
-/// A click chooses a whole thing; a double click goes one step into it; with Shift it is added or taken away.
+fn Studio.same_spot(s: Studio, x: f64, y: f64) -> bool { (x - s.spot[0]).abs() < 0.006 && (y - s.spot[1]).abs() < 0.006 }
+
+/// A click chooses a whole thing; a double click goes one step into it; with Shift it is added or taken away. A click
+/// again on the same place goes to the thing behind, and after the last one back to the front.
 fn Studio.click(mut s: Studio, x: f64, y: f64, keys: Keys, double: bool) {
-    let .Some(hit) = s.under(s.ray(x, y)) else {
+    // The first click of a double click may have gone behind: what was meant is what was chosen before it.
+    if double && s.went_behind { s.choose(s.before_click.clone()) }
+    let again = !double && !keys.shift && s.same_spot(x, y) && s.chosen.len() == 1
+    s.spot = [x, y]
+    s.before_click = s.chosen.clone()
+    s.went_behind = false
+    let way = s.ray(x, y)
+    let found: Option<(str, f64)> = .None
+    if again {
+        s.passed.push(s.chosen[0].clone())
+        found = s.under_skipping(way, s.passed.clone())
+        s.went_behind = found is .Some(_)
+    }
+    if found is .None {
+        s.passed.clear()
+        found = s.under(way)
+    }
+    let .Some(hit) = found else {
         if !keys.shift { s.choose([]) }
         return
     }
@@ -181,6 +224,74 @@ fn Studio.click(mut s: Studio, x: f64, y: f64, keys: Keys, double: bool) {
     let next = [p.clone() for p in s.chosen if p != path]
     if next.len() == s.chosen.len() { next.push(path) }
     s.choose(next)
+}
+
+/// The box being drawn, as parts of the view: left, top, right, bottom.
+pub fn Studio.drawn_box(s: Studio) -> Option<[f64; 4]> {
+    if s.hold != Hold.Box { return .None }
+    .Some([s.box_from[0].min(s.mouse[0]), s.box_from[1].min(s.mouse[1]), s.box_from[0].max(s.mouse[0]), s.box_from[1].max(s.mouse[1])])
+}
+
+/// Whether a point of the world is seen inside the box.
+fn Studio.is_in_box(s: Studio, at: bleed.space.Vec3, box: [f64; 4]) -> bool {
+    let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
+    if at.minus(view.eye).dot(view.ahead) <= 0.05 { return false }
+    let place = on_screen(view, at)
+    let low = s.mouse_in_picture([box[0], box[3]])
+    let high = s.mouse_in_picture([box[2], box[1]])
+    place[0] >= low[0] && place[0] <= high[0] && place[1] >= low[1] && place[1] <= high[1]
+}
+
+/// Chooses the things whose middle is inside the drawn box; with `more` they join what is chosen.
+fn Studio.choose_in_box(mut s: Studio, more: bool) {
+    let box: [f64; 4] = [s.box_from[0].min(s.mouse[0]), s.box_from[1].min(s.mouse[1]), s.box_from[0].max(s.mouse[0]), s.box_from[1].max(s.mouse[1])]
+    let (paths, bounds) = s.whole_bounds()
+    let found = if more { s.chosen.clone() } else { [] }
+    for k in 0..paths.len() {
+        if s.is_in_box(bounds[k].middle(), box) && !found.contains(paths[k]) { found.push(paths[k].clone()) }
+    }
+    for m in s.marks {
+        let pickable = s.shown.overlays && (if m.is_lamp { s.shown.lamps && s.shown.pick_lamps } else { s.shown.points && s.shown.pick_points })
+        if !pickable || s.inside_of(s.hidden, m.path) || s.inside_of(s.locked, m.path) { continue }
+        if s.is_in_box(m.at, box) && !found.contains(m.path) { found.push(m.path.clone()) }
+    }
+    s.choose(found)
+}
+
+/// Every thing that can be chosen as a whole, with the box around all its pieces.
+fn Studio.whole_bounds(s: Studio) -> (Vec<str>, Vec<bleed.space.Bounds>) {
+    let paths: Vec<str> = []
+    let bounds: Vec<bleed.space.Bounds> = []
+    let places = Map<str, u64>.new()
+    for i in 0..s.built.pieces.len() {
+        let piece = s.built.pieces[i]
+        if !s.shown.pick_things || piece.bounds.is_nothing() || s.inside_of(s.hidden, piece.path) || s.inside_of(s.locked, piece.path) { continue }
+        let path = s.whole_thing(piece.path, false)
+        if (try places.get(path)).ok() is .Some(k) { bounds[k].join(piece.bounds); continue }
+        let _ = places.insert(path.clone(), paths.len())
+        paths.push(path)
+        bounds.push(piece.bounds)
+    }
+    (paths, bounds)
+}
+
+/// Goes into the chosen group: its first thing becomes chosen. `false`: there is no group to go into.
+pub fn Studio.step_in(mut s: Studio) -> bool {
+    if s.chosen.len() != 1 { return false }
+    let path = s.chosen[0].clone()
+    let node = s.node(path).unwrap_or(bleed.data.nothing())
+    let inside = if node.find("parts") is .Some(parts) { parts.items.len() } else { 0 }
+    if inside == 0 { return false }
+    s.choose(["$path/parts/0"])
+    true
+}
+
+/// Goes out to the group that holds the chosen thing.
+pub fn Studio.step_out(mut s: Studio) {
+    if s.chosen.len() == 0 { return }
+    let path = s.chosen[s.chosen.len() - 1].clone()
+    // "actors/3/parts/1" is in the group "actors/3".
+    if bleed.data.steps(path).len() > 2 { s.choose([bleed.data.parent_path(bleed.data.parent_path(path))]) }
 }
 
 /// How much of the path a click means: the top thing, or – when something inside the same group is chosen – its
@@ -202,4 +313,10 @@ fn Studio.whole_thing(s: Studio, path: str, deeper: bool) -> str {
     let out = ""
     for i in 0..level { out = bleed.data.join(out, all[i]) }
     out
+}
+
+/// Whether the path is one of these or lies inside one.
+fn is_under(paths: Vec<str>, path: str) -> bool {
+    for p in paths { if path == p || path.starts_with("$p/") { return true } }
+    false
 }

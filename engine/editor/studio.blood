@@ -26,6 +26,9 @@ pub struct Shown {
     pub floors: bool = false,
     pub points: bool = true,
     pub lamps: bool = true,
+    pub triggers: bool = true,
+    /// How far every source of sound is heard, not only the chosen one.
+    pub sounds: bool = false,
     pub grid: bool = true,
     pub fog: bool = false,
     /// What every person sees, not only the chosen one.
@@ -46,7 +49,7 @@ struct Drag { nodes: Vec<bleed.data.Value>, last: Pull, copied: bool }
 
 /// What the mouse does while a button is held.
 @derive(Copy, Eq)
-enum Hold { Nothing, Look, Circle, Slide, Handle, Click, Wall, Pose, Path }
+enum Hold { Nothing, Look, Circle, Slide, Handle, Click, Wall, Pose, Path, Box }
 
 pub struct Studio {
     renderer: bleed.draw.Renderer,
@@ -96,11 +99,25 @@ pub struct Studio {
     scene_version: u64,
 
     pub chosen: Vec<str>,
+    /// What chosen things turn and grow around.
+    pub pivot: Pivot,
+    /// The handles and the axis keys follow how the thing is turned instead of the world.
+    pub local_axes: bool,
+    /// What is moved comes to rest on what is below it.
+    pub snap_floor: bool,
     drag: Option<Drag>,
     /// A move, turn or resizing by keys that is going on, and the last one that was accepted.
     pub modal: Option<Modal>,
     pub last: Option<Last>,
     hold: Hold,
+    /// Choosing with the mouse: where the last click was, what it passed on the way behind, whether it went behind and
+    /// what was chosen before it; a box waits to be drawn, and where it starts.
+    spot: [f64; 2],
+    passed: Vec<str>,
+    went_behind: bool,
+    before_click: Vec<str>,
+    pub boxing: bool,
+    box_from: [f64; 2],
     mouse: [f64; 2],
     moved: f64,
     flight: [f64; 3],
@@ -137,8 +154,8 @@ pub fn Studio.new() -> Studio needs { bleed.gl.Gl } {
     Studio {
         renderer: bleed.draw.Renderer.new(), lines: bleed.draw.Lines.new(), viewer: Viewer.new(), left_view: .None, wires: bleed.draw.Lines.new(), handles: Handles.new(), shown: Shown {}, hover_mark: "", hidden: [], locked: [],
         around: bleed.draw.Surroundings {}, names: [], places: Map.new(), documents: [], scene: "", textures: Map.new(), density: [], built: nothing_built(), marks: [],
-        solid: no_mesh(), glass: no_mesh(), whole: no_mesh(), whole_glass: no_mesh(), through: false, lit: no_light(), relight: .None, light_in: -1.0, stale: [], stale_all: true, light_words: "", slice: 1500, scene_version: 0, chosen: [], drag: .None, modal: .None, last: .None,
-        hold: Hold.Nothing, mouse: [0.0, 0.0], moved: 0.0, flight: [0.0; 3], news: bleed.data.record(), measure: [], wall: .None, moment: Moment {}, follow_moment: false, cover: Cover.None, cover_mesh: no_mesh(), cover_of: "", dark_light: .None, pulled: 0.0, path: CameraPath.new(), time: 0.0, posing: Posing.none(), mannequin: Mannequin { bone: no_mesh(), ball: no_mesh() }
+        solid: no_mesh(), glass: no_mesh(), whole: no_mesh(), whole_glass: no_mesh(), through: false, lit: no_light(), relight: .None, light_in: -1.0, stale: [], stale_all: true, light_words: "", slice: 1500, scene_version: 0, chosen: [], pivot: Pivot.Own, local_axes: false, snap_floor: false, drag: .None, modal: .None, last: .None,
+        hold: Hold.Nothing, spot: [-1.0, -1.0], passed: [], went_behind: false, before_click: [], boxing: false, box_from: [0.0, 0.0], mouse: [0.0, 0.0], moved: 0.0, flight: [0.0; 3], news: bleed.data.record(), measure: [], wall: .None, moment: Moment {}, follow_moment: false, cover: Cover.None, cover_mesh: no_mesh(), cover_of: "", dark_light: .None, pulled: 0.0, path: CameraPath.new(), time: 0.0, posing: Posing.none(), mannequin: Mannequin { bone: no_mesh(), ball: no_mesh() }
     }
 }
 
@@ -258,7 +275,7 @@ fn to_world(p: bleed.geo.Placement, v: bleed.space.Vec3) -> bleed.space.Vec3 {
 
 /// A direction of the world seen from inside a placement.
 fn way_inside(p: bleed.geo.Placement, v: bleed.space.Vec3) -> bleed.space.Vec3 {
-    bleed.space.Vec3.new((v.x * p.cosine - v.z * p.sine) / p.scale, v.y / p.scale, (v.x * p.sine + v.z * p.cosine) / p.scale)
+    p.rotation.back().way(v).times(1.0 / p.scale)
 }
 
 /// Where the thing stands in the world.
@@ -272,16 +289,34 @@ fn Studio.world_place(s: Studio, path: str) -> Option<bleed.space.Vec3> {
             return .Some(bleed.space.Vec3.new(middle.x, piece.bounds.low.y, middle.z))
         }
     }
+    // A trigger fastened to someone is held where its area lies, not at its distance from them.
+    if path.starts_with("triggers/") && node.has("near") && s.number_of(s.scene) is .Some(i) {
+        if area_of(s.documents[i].value, path) is .Some(a) { return .Some(bleed.space.Vec3.new(a.zone.x, a.y, a.zone.z)) }
+    }
     let .Some(at) = place_of(node) else { return .None }
     .Some(to_world(s.placement(path), at))
+}
+
+/// The point a thing is rotated around: the middle of what is seen of a group, otherwise where the thing stands.
+fn Studio.turning_middle(s: Studio, path: str) -> bleed.space.Vec3 {
+    if s.node(path) is .Some(node) && kind_of(node) == "group" {
+        for i in 0..s.built.pieces.len() { if s.built.pieces[i].path == path && !s.built.pieces[i].bounds.is_nothing() { return s.built.pieces[i].bounds.middle() } }
+    }
+    s.world_place(path).unwrap_or(s.handles.at)
 }
 
 fn Studio.place_handles(mut s: Studio) {
     s.handles.shown = false
     let roots = s.chosen_roots()
     if roots.len() == 0 { return }
-    if s.world_place(roots[0]) is .Some(at) { s.handles.at = at; s.handles.shown = true }
+    if s.world_place(roots[0]) is .Some(at) { s.handles.at = at; s.handles.middle = s.turning_middle(roots[0]); s.handles.shown = true }
+    if s.common_pivot() is .Some(centre) { s.handles.at = centre; s.handles.middle = centre }
+    s.handles.own = if s.local_axes { s.turned_as(roots[0]) } else { bleed.space.Rotation {} }
 }
+
+pub fn Studio.set_pivot(mut s: Studio, pivot: Pivot) { s.pivot = pivot; s.place_handles() }
+
+pub fn Studio.set_local_axes(mut s: Studio, local: bool) { s.local_axes = local; s.place_handles() }
 
 /// The box around the chosen things in the world.
 /// The box of the geometry built from the node, nothing without one.
@@ -299,6 +334,7 @@ fn Studio.chosen_bounds(s: Studio) -> bleed.space.Bounds {
         while p.len() > 0 && s.world_place(p) is .None && s.built_of(p).is_nothing() { p = bleed.data.parent_path(p) }
         let found = false
         for i in 0..s.built.pieces.len() { if s.built.pieces[i].path == p { b.join(s.built.pieces[i].bounds); found = !s.built.pieces[i].bounds.is_nothing() } }
+        if s.ground_of(p) is .Some(ground) { b.join(ground); continue }
         if !found && s.world_place(p) is .Some(at) { b.add(at.minus(bleed.space.Vec3.new(0.4, 0.4, 0.4))); b.add(at.plus(bleed.space.Vec3.new(0.4, 1.0, 0.4))) }
     }
     b

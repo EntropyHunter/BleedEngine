@@ -6,7 +6,7 @@ namespace bleed.editor
 @derive(Copy, Eq)
 pub enum Shaping { Move, Turn, Resize }
 
-/// Which directions are free: `axis` 0 1 2 for X Y Z and 3 for all; `plane` keeps the two other axes instead;
+/// Which directions are free: `axis` 0 1 2 for X Y Z, 3 for all and, when turning, 4 for the way one looks; `plane` keeps the two other axes instead;
 /// `local` turns the axes with the thing.
 @derive(Copy, Eq)
 pub struct Lock { pub axis: u32 = 3, pub plane: bool = false, pub local: bool = false }
@@ -14,9 +14,14 @@ pub struct Lock { pub axis: u32 = 3, pub plane: bool = false, pub local: bool = 
 /// What pressing an axis key does: holds the axis, then its own axis of the thing, then lets everything free.
 pub fn next_lock(lock: Lock, axis: u32, plane: bool) -> Lock {
     if lock.axis != axis || lock.plane != plane { return Lock { axis, plane, local: false } }
-    if !lock.local { return Lock { axis, plane, local: true } }
+    if !lock.local && axis != LOOKING { return Lock { axis, plane, local: true } }
     Lock {}
 }
+
+/// The same held axis, of the thing instead of the world and the other way round.
+fn other_axes(lock: Lock) -> Lock { if lock.axis < 3u32 { Lock { axis: lock.axis, plane: lock.plane, local: !lock.local } } else { lock } }
+
+pub const LOOKING: u32 = 4
 
 pub struct Modal {
     pub change: Shaping,
@@ -29,20 +34,25 @@ pub struct Modal {
     /// Where the mouse was when it began, and the middle of what is chosen.
     from: [f64; 2],
     middle: bleed.space.Vec3,
-    /// Degrees of the thing, for its own axes.
-    yaw: f64,
+    /// Which way the thing is turned in the world, for its own axes.
+    own: bleed.space.Rotation,
     pub snap: bool
 }
 
 const RADIANS: f64 = 0.017453292519943295
 
-fn axis_way(axis: u32, yaw: f64) -> bleed.space.Vec3 {
-    let (sine, cosine) = (std.f64.sin(yaw * RADIANS), std.f64.cos(yaw * RADIANS))
+/// Where an axis points: of the world, or of a thing turned that way.
+fn axis_way(axis: u32, own: bleed.space.Rotation) -> bleed.space.Vec3 {
     match axis {
-        0u32 => bleed.space.Vec3.new(cosine, 0.0, -sine)
-        1u32 => bleed.space.Vec3.new(0.0, 1.0, 0.0)
-        _ => bleed.space.Vec3.new(sine, 0.0, cosine)
+        0u32 => bleed.space.Vec3.new(own.xx, own.yx, own.zx)
+        1u32 => bleed.space.Vec3.new(own.xy, own.yy, own.zy)
+        _ => bleed.space.Vec3.new(own.xz, own.yz, own.zz)
     }
+}
+
+/// The axis something is turned around. Without a held one that is the upright axis: things mostly stand on a floor.
+fn turning_axis(lock: Lock, own: bleed.space.Rotation, ahead: bleed.space.Vec3) -> bleed.space.Vec3 {
+    if lock.axis == 3u32 { bleed.space.Vec3.new(0.0, 1.0, 0.0) } else if lock.axis == LOOKING { ahead.times(-1.0) } else { axis_way(lock.axis, if lock.local { own } else { bleed.space.Rotation {} }) }
 }
 
 fn rounded(x: f64, step: f64) -> f64 { (x / step).round() * step }
@@ -51,8 +61,10 @@ fn rounded(x: f64, step: f64) -> f64 { (x / step).round() * step }
 fn typed_amount(typed: str) -> Option<f64> { if typed.len() == 0 { .None } else { bleed.editor.sum_of(typed) } }
 
 /// The change that stands for an amount: metres along the held axis, degrees, or a factor.
-pub fn pull_of(change: Shaping, lock: Lock, value: bleed.space.Vec3, yaw: f64) -> Pull {
-    let turn = if lock.local { yaw } else { 0.0 }
+/// `own` is how the thing is turned and `ahead` the way one looks.
+pub fn pull_of(change: Shaping, lock: Lock, value: bleed.space.Vec3, own: bleed.space.Rotation, ahead: bleed.space.Vec3) -> Pull {
+    let turn = if lock.local { own } else { bleed.space.Rotation {} }
+    // Resizing is always along the thing's own axes: that is how its sides are written.
     match change {
         .Move => {
             if lock.axis == 3u32 { return Pull.By { way: value } }
@@ -60,7 +72,7 @@ pub fn pull_of(change: Shaping, lock: Lock, value: bleed.space.Vec3, yaw: f64) -
             let part = along.times(value.dot(along))
             Pull.By { way: if lock.plane { value.minus(part) } else { part } }
         }
-        .Turn => Pull.Around { degrees: value.x }
+        .Turn => Pull.Around { axis: turning_axis(lock, own, ahead), degrees: value.x }
         .Resize => {
             let k = value.x
             if lock.axis == 3u32 { return Pull.Times { by: bleed.space.Vec3.new(k, k, k) } }
@@ -87,7 +99,7 @@ fn Studio.mouse_in_picture(s: Studio, place: [f64; 2]) -> [f64; 2] {
 fn Studio.raw_amount(s: Studio, m: Modal) -> bleed.space.Vec3 {
     let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
     if m.change == Shaping.Move {
-        let turn = if m.lock.local { m.yaw } else { 0.0 }
+        let turn = if m.lock.local { m.own } else { bleed.space.Rotation {} }
         let way = s.ray(s.mouse[0], s.mouse[1])
         let first = s.ray(m.from[0], m.from[1])
         if m.lock.axis != 3u32 && !m.lock.plane {
@@ -105,8 +117,8 @@ fn Studio.raw_amount(s: Studio, m: Modal) -> bleed.space.Vec3 {
     let now = s.mouse_in_picture(s.mouse)
     if m.change == Shaping.Turn {
         let turned = std.f64.atan2(now[1] - middle[1], now[0] - middle[0]) - std.f64.atan2(was[1] - middle[1], was[0] - middle[0])
-        // Seen from below, round the other way is the same way.
-        let degrees = turned / RADIANS * if view.ahead.y > 0.0 { -1.0 } else { 1.0 }
+        // Seen from the other end of the axis, round the other way is the same way.
+        let degrees = turned / RADIANS * if view.ahead.dot(turning_axis(m.lock, m.own, view.ahead)) > 0.0 { -1.0 } else { 1.0 }
         return bleed.space.Vec3.new(degrees - ((degrees / 360.0).round() * 360.0), 0.0, 0.0)
     }
     let near = std.f64.sqrt((was[0] - middle[0]) * (was[0] - middle[0]) + (was[1] - middle[1]) * (was[1] - middle[1])).max(0.02)
@@ -118,7 +130,7 @@ fn Studio.raw_amount(s: Studio, m: Modal) -> bleed.space.Vec3 {
 fn Studio.amount(s: Studio, m: Modal) -> bleed.space.Vec3 {
     if typed_amount(m.typed) is .Some(x) {
         if m.change != Shaping.Move { return bleed.space.Vec3.new(x, 0.0, 0.0) }
-        let turn = if m.lock.local { m.yaw } else { 0.0 }
+        let turn = if m.lock.local { m.own } else { bleed.space.Rotation {} }
         // Without a held axis a typed distance goes along X.
         return axis_way(if m.lock.axis == 3u32 || m.lock.plane { 0u32 } else { m.lock.axis }, turn).times(x)
     }
@@ -129,10 +141,13 @@ fn Studio.amount(s: Studio, m: Modal) -> bleed.space.Vec3 {
     bleed.space.Vec3.new(rounded(v.x, step), rounded(v.y, step), rounded(v.z, step))
 }
 
+/// The way one looks.
+fn Studio.looking(s: Studio) -> bleed.space.Vec3 { s.viewer.lens().view(s.renderer.width, s.renderer.height).ahead }
+
 /// Shows the chosen things changed, without building anything again.
 fn Studio.show_modal(mut s: Studio) {
     let .Some(m) = s.modal else { return }
-    let pull = pull_of(m.change, m.lock, s.amount(m), m.yaw)
+    let pull = pull_of(m.change, m.lock, s.amount(m), m.own, s.looking())
     if s.drag is .Some(d) { s.drag = .Some(Drag { nodes: d.nodes.clone(), last: pull, copied: false }) }
 }
 
@@ -145,8 +160,8 @@ pub fn Studio.begin_modal(mut s: Studio, change: Shaping) -> bool {
     let start = if change == Shaping.Resize { bleed.space.Vec3.new(1.0, 0.0, 0.0) } else { zero }
     s.start_drag(false)
     s.modal = .Some(Modal {
-        change, lock: Lock {}, typed: "", raw: start, value: start, from: s.mouse, middle: s.handles.at,
-        yaw: node.number_or("turn", node.number_or("rotation", 0.0)), snap: false
+        change, lock: Lock {}, typed: "", raw: start, value: start, from: s.mouse, middle: if change == Shaping.Turn { s.handles.middle } else { s.handles.at },
+        own: s.turned_as(first), snap: false
     })
     s.show_modal()
     true
@@ -159,15 +174,19 @@ pub fn Studio.move_modal(mut s: Studio, x: f64, y: f64, fine: bool, snap: bool) 
     let raw = s.raw_amount(m)
     let step = raw.minus(m.raw).times(if fine { 0.1 } else { 1.0 })
     let value = m.value.plus(step)
-    s.modal = .Some(Modal { change: m.change, lock: m.lock, typed: m.typed.clone(), raw, value, from: m.from, middle: m.middle, yaw: m.yaw, snap })
+    s.modal = .Some(Modal { change: m.change, lock: m.lock, typed: m.typed.clone(), raw, value, from: m.from, middle: m.middle, own: m.own, snap })
     s.show_modal()
 }
 
-/// An axis key; turning goes only around the upright axis, so it takes none.
+/// An axis key. Turning goes around one axis, so it has no plane; only it can go around the way one looks (`LOOKING`).
 pub fn Studio.lock_modal(mut s: Studio, axis: u32, plane: bool) {
     let .Some(m) = s.modal.take() else { return }
-    let lock = if m.change == Shaping.Turn { m.lock } else { next_lock(m.lock, axis, plane) }
-    let again = Modal { change: m.change, lock, typed: m.typed.clone(), raw: m.raw, value: m.value, from: m.from, middle: m.middle, yaw: m.yaw, snap: m.snap }
+    let turning = m.change == Shaping.Turn
+    // With local axes chosen in the header the first press gives the own axis, the second the world's.
+    let lock = if !turning && axis == LOOKING { m.lock } else if s.local_axes { other_axes(next_lock(other_axes(m.lock), axis, plane && !turning)) } else { next_lock(m.lock, axis, plane && !turning) }
+    // Resizing has no other axes than the thing's own, so there is nothing to switch to.
+    if m.change == Shaping.Resize && lock.local { lock = Lock {} }
+    let again = Modal { change: m.change, lock, typed: m.typed.clone(), raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: m.snap }
     // Counted anew, so that the value is what the held axis makes of the whole way of the mouse.
     let raw = s.raw_amount(again)
     again.raw = raw
@@ -183,7 +202,7 @@ pub fn Studio.type_modal(mut s: Studio, key: str) {
         else if key == "-" && m.typed.len() > 0 && m.typed.byte(0) == '-' { m.typed[1..m.typed.len()].clone() }
         else if key == "-" { "-${m.typed}" }
         else { "${m.typed}$key" }
-    s.modal = .Some(Modal { change: m.change, lock: m.lock, typed, raw: m.raw, value: m.value, from: m.from, middle: m.middle, yaw: m.yaw, snap: m.snap })
+    s.modal = .Some(Modal { change: m.change, lock: m.lock, typed, raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: m.snap })
     s.show_modal()
 }
 
@@ -200,12 +219,13 @@ pub fn Studio.modal_words(s: Studio) -> str {
     let .Some(m) = s.modal else { return "" }
     let names: [str; 4] = ["X", "Y", "Z", ""]
     let held = if m.lock.axis == 3u32 { "" } else {
-        "  ${if m.lock.plane { "without " } else { "along " }}${if m.lock.local { "own " } else { "" }}${names[m.lock.axis.to_u64()]}"
+        let own = m.lock.local || (m.change == Shaping.Resize && !m.own.is_none())
+        if m.lock.axis == LOOKING { "  around the view" } else { "  ${if m.lock.plane { "without " } else if m.change == Shaping.Turn { "around " } else { "along " }}${if own { "own " } else { "" }}${names[m.lock.axis.to_u64()]}" }
     }
     let typed = if m.typed.len() > 0 { "  [${m.typed}]" } else { "" }
-    match pull_of(m.change, m.lock, s.amount(m), m.yaw) {
+    match pull_of(m.change, m.lock, s.amount(m), m.own, s.looking()) {
         .By { way } => "Move  X ${metres(way.x)}  Y ${metres(way.y)}  Z ${metres(way.z)} m$held$typed"
-        .Around { degrees } => "Rotate  ${metres(degrees)}°$typed"
+        .Around { degrees, .. } => "Rotate  ${metres(degrees)}°$held$typed"
         .Times { by } => "Scale  X ${metres(by.x)}  Y ${metres(by.y)}  Z ${metres(by.z)}$held$typed"
     }
 }
@@ -213,9 +233,9 @@ pub fn Studio.modal_words(s: Studio) -> str {
 /// The line of the held axis through what is being changed.
 fn Studio.add_modal_axis(mut s: Studio) {
     let .Some(m) = s.modal else { return }
-    if m.lock.axis == 3u32 { return }
+    if m.lock.axis == 3u32 || m.lock.axis == LOOKING { return }
     let colours: [u32; 3] = [0xE5484D, 0x5BB98B, 0x4F8FF0]
-    let turn = if m.lock.local { m.yaw } else { 0.0 }
+    let turn = if m.lock.local || m.change == Shaping.Resize { m.own } else { bleed.space.Rotation {} }
     for axis in 0u32..3u32 {
         if (axis == m.lock.axis) == m.lock.plane { continue }
         let way = axis_way(axis, turn)
@@ -227,33 +247,39 @@ fn Studio.add_modal_axis(mut s: Studio) {
     }
 }
 
-// ---- adjusting what was done last ----
-
-/// The last move, turn or resizing and the state of the file right after it.
-pub struct Last { pub pull: Pull, version: u64, done: bool }
-
-/// The last change, as long as nothing else was done since.
-pub fn Studio.last_pull(s: Studio) -> Option<Pull> {
-    let .Some(last) = s.last else { return .None }
-    let .Some(i) = s.number_of(s.scene) else { return .None }
-    if s.documents[i].version == last.version { .Some(last.pull) } else { .None }
-}
-
-/// Does the last change again with another amount, still as one step.
-pub fn Studio.adjust_last(mut s: Studio, pull: Pull) {
-    if s.last_pull() is .None { return }
-    let done = if s.last is .Some(l) { l.done } else { false }
-    if done { let _ = s.undo(s.scene) }
-    s.apply(pull)
-}
-
 /// Holds the axis the mouse has gone along the most.
 pub fn Studio.lock_by_way(mut s: Studio) {
     let .Some(m) = s.modal.take() else { return }
-    let free = Modal { change: m.change, lock: Lock {}, typed: m.typed.clone(), raw: m.raw, value: m.value, from: m.from, middle: m.middle, yaw: m.yaw, snap: m.snap }
+    let free = Modal { change: m.change, lock: Lock {}, typed: m.typed.clone(), raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: m.snap }
     let way = s.raw_amount(free)
     s.modal = .Some(move m)
     let parts: [f64; 3] = [way.x.abs(), way.y.abs(), way.z.abs()]
     let most: u32 = if parts[0] >= parts[1] && parts[0] >= parts[2] { 0u32 } else if parts[1] >= parts[2] { 1u32 } else { 2u32 }
     s.lock_modal(most, false)
+}
+
+/// Which way the thing is turned in the world: with its groups.
+fn Studio.turned_as(s: Studio, path: str) -> bleed.space.Rotation {
+    s.placement(path).rotation.after(facing_of(s.node(path).unwrap_or(bleed.data.nothing())))
+}
+
+/// How a thing is drawn while it is changed: resized along its own axes, or evenly when it has no sides of its own.
+fn Studio.preview_matrix(s: Studio, path: str, pull: Pull) -> bleed.space.Matrix {
+    bleed.space.Matrix.shift(s.way_round(path, pull, s.common_pivot())).times(s.own_preview(path, pull))
+}
+
+fn Studio.own_preview(s: Studio, path: str, pull: Pull) -> bleed.space.Matrix {
+    let pivot = s.world_place(path).unwrap_or(s.handles.at)
+    if pull is .Around { .. } { return pull_matrix(pull, s.turning_middle(path)) }
+    let .Times { by } = pull else { return pull_matrix(pull, pivot) }
+    let node = s.node(path).unwrap_or(bleed.data.nothing())
+    if sides_of(node) is .None {
+        let k = grown_by(by)
+        return pull_matrix(Pull.Times { by: bleed.space.Vec3.new(k, k, k) }, pivot)
+    }
+    let own = s.turned_as(path)
+    let turned = own.matrix().times(bleed.space.Matrix.scale(by.x, by.y, by.z)).times(own.back().matrix())
+    // Its sides grow around their own middle, which need not be where the thing is said to stand.
+    let middle = s.bounds_at(path).middle()
+    bleed.space.Matrix.shift(middle).times(turned).times(bleed.space.Matrix.shift(middle.times(-1.0)))
 }

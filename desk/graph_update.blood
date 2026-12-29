@@ -7,6 +7,8 @@ struct Hit { what: u32, node: u64, pin: u64, is_out: bool }
 
 const ON_NOTHING: u32 = 0u32
 const ON_NODE: u32 = 1u32
+/// The triangle in a title that folds the node.
+const ON_FOLD: u32 = 6u32
 const ON_PIN: u32 = 2u32
 const ON_VALUE: u32 = 3u32
 const ON_FRAME: u32 = 4u32
@@ -21,6 +23,11 @@ fn App.hit(s: App, x: f64, y: f64) -> Hit {
         let wide = s.boards[0].looks[i].wide
         let high = s.boards[0].looks[i].high
         if x < left - 10.0 || x > left + wide + 10.0 || y < top || y > top + high + 6.0 { continue }
+        if y < top + bleed.graph.TITLE_HIGH && x >= left && x < left + 17.0 { return Hit { what: ON_FOLD, node: i, pin: 0, is_out: false } }
+        if s.boards[0].looks[i].folded {
+            if x >= left && x <= left + wide && y <= top + high { return Hit { what: ON_NODE, node: i, pin: 0, is_out: false } }
+            continue
+        }
         let first = top + s.boards[0].looks[i].top()
         if y >= first {
             let row = ((y - first) / bleed.graph.ROW_HIGH).to_u64()
@@ -188,6 +195,7 @@ pub fn App.board_down(mut s: App, button: u32, x: f32, y: f32, keep: bool, click
     s.canvas.at_x = x
     s.canvas.at_y = y
     s.canvas.moved = false
+    if button == 3u32 { s.canvas.grab = Grab.Cut; return }
     if button != 0u32 { s.canvas.grab = Grab.Pan; return }
     let (bx, by) = s.to_board(x, y)
     // The dot at the corner of a node sets a stop while the game runs.
@@ -197,7 +205,9 @@ pub fn App.board_down(mut s: App, button: u32, x: f32, y: f32, keep: bool, click
         }
     }
     let hit = s.hit(bx, by)
-    if hit.what == ON_PIN {
+    if hit.what == ON_FOLD {
+        s.boards[0].switch_folded([s.boards[0].graph.nodes[hit.node].id.clone()], s.catalog)
+    } else if hit.what == ON_PIN {
         s.pin_down(hit.node, hit.pin, hit.is_out, clicks)
     } else if hit.what == ON_VALUE {
         s.value_down(hit.node, hit.pin, clicks)
@@ -319,7 +329,8 @@ pub fn App.board_up(mut s: App, button: u32, x: f32, y: f32) {
         else { s.open_palette(x, y) }
         return
     }
-    if grab == Grab.Nodes && s.canvas.moved { s.graph_changed() }
+    if grab == Grab.Cut { s.cut_stroke(x, y) }
+    if grab == Grab.Nodes && s.canvas.moved { s.graph_changed(); s.drop_on_wire() }
     if grab == Grab.Frame && s.canvas.moved { s.move_frame(x, y) }
     if grab == Grab.Box && s.canvas.moved { s.choose_box() }
     if grab != Grab.Wire { return }
@@ -390,7 +401,7 @@ pub fn App.open_palette(mut s: App, x: f32, y: f32) {
     s.canvas.waiting_wire = false
     s.menu = Menu.Palette
     s.menu_x = s.board_place.x + x
-    s.menu_y = s.board_place.y + s.graph_bar_high() + y
+    s.menu_y = s.board_place.y + y
     s.answer = ""
 }
 
@@ -400,7 +411,7 @@ fn App.open_frame_menu(mut s: App, frame: u64, x: f32, y: f32) {
     s.canvas.frame = frame
     s.menu = Menu.Frame
     s.menu_x = s.board_place.x + x
-    s.menu_y = s.board_place.y + s.graph_bar_high() + y
+    s.menu_y = s.board_place.y + y
 }
 
 /// Puts a titled frame round the chosen nodes.
@@ -438,7 +449,7 @@ fn App.open_node_menu(mut s: App, node: u64, x: f32, y: f32) {
     if !has_text(s.canvas.chosen, id) { s.canvas.chosen = [id] }
     s.menu = Menu.Node
     s.menu_x = s.board_place.x + x
-    s.menu_y = s.board_place.y + s.graph_bar_high() + y
+    s.menu_y = s.board_place.y + y
 }
 
 /// Adds a setting to the chosen step.
@@ -516,6 +527,22 @@ pub fn App.graph_duplicate(mut s: App) {
     for n in s.boards[0].graph.nodes { if has_text(s.canvas.chosen, n.id) { x = x.min(n.x); y = y.min(n.y) } }
     s.canvas.chosen = s.boards[0].paste(text, x + 30.0, y + 30.0, s.catalog)
     s.graph_changed()
+}
+
+/// M: the chosen statements are switched off, written as `if false { … }`, or back on.
+pub fn App.graph_mute(mut s: App) {
+    if !s.graph_shown() { return }
+    s.menu = Menu.Closed
+    if s.boards[0].is_talk() { s.say("Steps of a talk cannot be muted.", true); return }
+    if !s.boards[0].switch_muted(s.canvas.chosen.clone(), s.catalog) { s.say("Only a statement that names no variable can be muted.", true); return }
+    s.graph_changed()
+}
+
+/// H: the chosen nodes are shrunk to their titles, or opened.
+pub fn App.graph_fold(mut s: App) {
+    if !s.graph_shown() || s.canvas.chosen.len() == 0 { return }
+    s.menu = Menu.Closed
+    s.boards[0].switch_folded(s.canvas.chosen.clone(), s.catalog)
 }
 
 pub fn App.graph_tidy(mut s: App) {

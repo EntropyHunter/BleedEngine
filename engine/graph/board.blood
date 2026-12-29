@@ -21,6 +21,8 @@ pub struct Board {
     pub owner: str,
     /// Grows with every change; the page draws anew when it does.
     pub version: u64,
+    /// Nodes shrunk to their titles; how they are looked at, not part of the file.
+    pub folded: Vec<str>,
     undone: Vec<Step>,
     done: Vec<Step>,
     next_id: u64
@@ -30,7 +32,7 @@ pub struct Board {
 pub fn Board.open(file: str, text: str, piece: u64, kept: bleed.data.Value, c: Catalog) -> Board fails { Wrong } {
     let script = Script.open(text)?
     let b = Board {
-        file: file.clone(), script: move script, piece, talks: [], data: bleed.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0
+        file: file.clone(), script: move script, piece, talks: [], data: bleed.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0, folded: []
     }
     b.show(piece, kept, c)?
     b
@@ -41,7 +43,7 @@ pub fn Board.open_talk(file: str, move data: bleed.data.Value, talk: u64, kept: 
     let talks = talks_in(data)
     if talk >= talks.len() { fail Wrong { message: "There is no such talk in this file.", at: 0 } }
     let b = Board {
-        file: file.clone(), script: Script { pieces: [] }, piece: talk, talks, data: move data, graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0
+        file: file.clone(), script: Script { pieces: [] }, piece: talk, talks, data: move data, graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0, folded: []
     }
     b.show(talk, kept, c)?
     b
@@ -104,6 +106,7 @@ pub fn Board.keep(b: Board, mut kept: bleed.data.Value) { let _ = kept.put(b.kep
 
 fn Board.look_again(mut b: Board, c: Catalog) {
     b.looks = looks(b.graph, c, b.owner)
+    for i in 0..b.graph.nodes.len() { if b.folded.contains(b.graph.nodes[i].id) { b.looks[i].fold() } }
     b.version += 1
 }
 
@@ -245,6 +248,44 @@ fn Board.runs(b: Board, i: u64) -> bool {
     false
 }
 
+/// Takes away the wires with these numbers, as one change.
+pub fn Board.cut(mut b: Board, numbers: Vec<u64>, c: Catalog) {
+    if numbers.len() == 0 { return }
+    b.begin("cut wires")
+    let wires: Vec<Wire> = []
+    for k in 0..b.graph.wires.len() {
+        let gone = false
+        for n in numbers { if n == k { gone = true } }
+        if !gone { wires.push(b.graph.wires[k].clone()) }
+    }
+    b.graph.wires = move wires
+    b.look_again(c)
+}
+
+/// Puts a node that no wire touches into the middle of wire `number`: what led to the old end now leads through it.
+/// False when the node has no pin of the right kind on one of the sides.
+pub fn Board.insert_on(mut b: Board, id: str, number: u64, c: Catalog) -> bool {
+    if number >= b.graph.wires.len() { return false }
+    for w in b.graph.wires { if w.from == id || w.to == id { return false } }
+    let old = b.graph.wires[number].clone()
+    let flow = old.pin == "in"
+    let .Some(i) = b.place(id) else { return false }
+    let kind = if flow { Use.Flow } else { Use.Value }
+    let into = ""
+    let out = ""
+    for p in b.looks[i].ins { if into.len() == 0 && p.use_as == kind { into = p.name.clone() } }
+    for p in b.looks[i].outs { if out.len() == 0 && p.use_as == kind { out = p.name.clone() } }
+    if into.len() == 0 || out.len() == 0 { return false }
+    b.begin("insert node")
+    let wires: Vec<Wire> = []
+    for k in 0..b.graph.wires.len() { if k != number { wires.push(b.graph.wires[k].clone()) } }
+    wires.push(Wire { from: old.from.clone(), out: old.out.clone(), to: id.clone(), pin: into })
+    wires.push(Wire { from: id.clone(), out, to: old.to.clone(), pin: old.pin.clone() })
+    b.graph.wires = move wires
+    b.look_again(c)
+    true
+}
+
 /// Takes away the wires of one pin.
 pub fn Board.disconnect(mut b: Board, id: str, pin: str, is_out: bool, c: Catalog) {
     b.begin("disconnect")
@@ -300,7 +341,50 @@ pub fn Board.set_parameters(mut b: Board, params: Vec<str>, c: Catalog) {
     b.look_again(c)
 }
 
-/// Turns on or off a setting that is only there or not: `wait`, `new`, `const`, `maybe`.
+/// Shrinks the nodes to their titles, or opens them all when every one of them already is.
+pub fn Board.switch_folded(mut b: Board, ids: Vec<str>, c: Catalog) {
+    let all = true
+    for id in ids { if !b.folded.contains(id) { all = false } }
+    let kept: Vec<str> = []
+    for id in b.folded { if !ids.contains(id) { kept.push(id.clone()) } }
+    if !all { for id in ids { kept.push(id.clone()) } }
+    b.folded = move kept
+    b.look_again(c)
+}
+
+/// Switches the statements of these nodes off or back on; false when none of them can be.
+pub fn Board.switch_muted(mut b: Board, ids: Vec<str>, c: Catalog) -> bool {
+    let wanted = [id.clone() for id in ids if b.can_mute(id)]
+    if wanted.len() == 0 { return false }
+    let off = false
+    for id in wanted { if b.place(id) is .Some(i) { if !b.graph.nodes[i].fields.has("muted") { off = true } } }
+    b.begin("mute")
+    for id in wanted {
+        let .Some(i) = b.place(id) else { continue }
+        let _ = b.graph.nodes[i].fields.take("muted")
+        if off { let _ = b.graph.nodes[i].fields.put("muted", bleed.data.truth(true)) }
+    }
+    b.look_again(c)
+    true
+}
+
+/// Whether the node can be switched off: a statement of a script that names nothing.
+pub fn Board.can_mute(b: Board, id: str) -> bool {
+    let .Some(i) = b.place(id) else { return false }
+    let n = b.graph.nodes[i].clone()
+    if b.is_talk() || n.fields.text_or("result", "").len() > 0 { return false }
+    !names_something(n.kind) && has_flow_in(b.looks[i])
+}
+
+/// Statements that cannot stand inside `if false`: they name a variable or end a way.
+fn names_something(kind: str) -> bool { match kind { "start" | "let" | "break" | "continue" | "return" | "throw" => true, _ => false } }
+
+fn has_flow_in(look: Look) -> bool {
+    for pin in look.ins { if pin.name == "in" { return true } }
+    false
+}
+
+/// Turns on or off a setting that is only there or not: `wait`, `new`, `const`, `maybe`, `muted`.
 pub fn Board.switch_flag(mut b: Board, id: str, name: str, c: Catalog) {
     let .Some(i) = b.place(id) else { return }
     b.begin("set")

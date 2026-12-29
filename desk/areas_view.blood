@@ -75,7 +75,7 @@ fn border_line(s: App, mut v: ui.View<Msg>, node: u64, across: bool, width: f32,
         let y = ev.rect.y + ev.y
         match ev.kind {
             .Down { button, clicks } => if button == .Right { .Send(Msg.AreaMenu(about, 1u32, x, y)) } else { .Send(Msg.Border(node, 0u32, x, y)) }
-            .Move => if held { .Send(Msg.Border(node, 1u32, x, y)) } else { .Pass }
+            .Move => if held { .Send(Msg.Border(node, if ev.mods.ctrl || ev.mods.cmd { 3u32 } else { 1u32 }, x, y)) } else { .Pass }
             .Up { button } => .Send(Msg.Border(node, 2u32, x, y))
             .Cancel => .Send(Msg.Border(node, 2u32, x, y))
             _ => .Pass
@@ -89,9 +89,11 @@ fn area(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
     v.col_ix(node, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
         let kind = s.kind_at(node)
         let head = s.head_high(node, width)
-        area_header(s, mut v, node, width)
+        let low = s.low_head(node)
+        if !low { area_header(s, mut v, node, width) }
         if head > HEADER && node == s.main_area && holds_files(kind) { files_row(s, mut v, width) }
         area_content(s, mut v, node, width, (height - head).max(0.0))
+        if low { area_header(s, mut v, node, width) }
     }
 }
 
@@ -103,6 +105,7 @@ fn area_header(s: App, mut v: ui.View<Msg>, node: u64, width: f32) {
     v.row("head", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: HEADER }, gap: 3.0, align: ui.Align.Center }) { mut v =>
         grip(s, mut v, "grip-a", node)
         kind_button(s, mut v, node, kind)
+        if kind == AreaKind.Timeline { line_choice(s, mut v, node, width) }
         let shaping = kind == AreaKind.View && s.studio.modal is .Some(_)
         if shaping {
             let said = s.studio.modal_words()
@@ -112,9 +115,12 @@ fn area_header(s: App, mut v: ui.View<Msg>, node: u64, width: f32) {
         v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
         if kind == AreaKind.View && width >= 760.0 && !s.playing && !shaping { snap_steps(s, mut v) }
         if list_tab(kind) is .Some(tab) { tree_header(s, mut v, node, tab, width) }
+        if kind == AreaKind.Timeline { line_transport(s, mut v) }
+        if kind == AreaKind.Graph && node == s.main_area && s.graph_shown() { graph_piece(s, mut v, width) }
         v.spacer("grow-more", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
         if kind == AreaKind.Properties && s.has_prop_tabs() { properties_head(s, mut v, width) }
         if kind == AreaKind.View { area_view_icons(s, mut v, node, width) }
+        if kind == AreaKind.Timeline { line_times(s, mut v, width) }
         grip(s, mut v, "grip-b", node)
     }
     v.on_input({ move ev =>
@@ -125,10 +131,26 @@ fn area_header(s: App, mut v: ui.View<Msg>, node: u64, width: f32) {
     })
 }
 
+/// The function or talk shown, to choose another of the same file; the one it stands in is a step back.
+fn graph_piece(s: App, mut v: ui.View<Msg>, width: f32) {
+    let chain = s.crumbs()
+    if chain.len() == 0 { return }
+    if chain.len() > 1 && width >= 620.0 {
+        let (parent, label) = chain[chain.len() - 2].clone()
+        let back = fitted(mut v, label, 110.0)
+        header_word(mut v, "parent", "‹ $back", false, Msg.OpenPiece(parent))
+    }
+    let (_, label) = chain[chain.len() - 1].clone()
+    let said = fitted(mut v, label, if width < 620.0 { 110.0 } else { 220.0 })
+    header_word(mut v, "piece", "$said ▾", s.menu == Menu.Pieces, Msg.Pick("", s.board_place.x + 120.0, s.board_place.y, Menu.Pieces))
+    if s.boards[0].is_talk() { header_word(mut v, "rehearse", "▶ Rehearse", s.trial_shown(), Msg.Rehearse) }
+}
+
 /// The words of the menus of an area of this kind.
 pub fn area_words(kind: AreaKind) -> Vec<(str, Menu)> {
     match kind {
         .View => [("View", Menu.View), ("Select", Menu.Select), ("Add", Menu.Add), ("Object", Menu.Context)]
+        .Timeline => [("Playback", Menu.Playback), ("Keying", Menu.Keying), ("View", Menu.LineView), ("Marker", Menu.LineMarker)]
         .Graph => [("View", Menu.GraphView), ("Select", Menu.GraphSelect), ("Add", Menu.Palette), ("Node", Menu.Node)]
         _ => []
     }
@@ -138,7 +160,7 @@ pub fn area_words(kind: AreaKind) -> Vec<(str, Menu)> {
 fn area_menus(s: App, mut v: ui.View<Msg>, node: u64, kind: AreaKind, width: f32) {
     let words = area_words(kind)
     if words.len() == 0 { return }
-    if width < 600.0 {
+    if width < if kind == AreaKind.Timeline { 780.0 } else { 600.0 } {
         header_button(mut v, "fold", Icon.Lines, "Menus", s.menu == Menu.AreaWords && s.menu_area == node, 24.0, node, 3u32)
         return
     }
@@ -158,7 +180,7 @@ fn area_menus(s: App, mut v: ui.View<Msg>, node: u64, kind: AreaKind, width: f32
 }
 
 /// A square button of a header that opens a list under itself.
-fn header_button(mut v: ui.View<Msg>, key: str, icon: Icon, tip: str, open: bool, width: f32, node: u64, which: u32) {
+pub fn header_button(mut v: ui.View<Msg>, key: str, icon: Icon, tip: str, open: bool, width: f32, node: u64, which: u32) {
     v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 22.0 } }) { mut v =>
         box_mark(mut v, 0.0, 0.0, width, 22.0, rgb(if open { BLUE } else { 0x454545 }), 4.0)
         if width > 30.0 { words(mut v, "▾", width - 14.0, 5.0, 12.0, 11.0, rgb(DIM), .Center, false) }
@@ -200,7 +222,7 @@ fn grip(s: App, mut v: ui.View<Msg>, key: str, node: u64) {
         let x = ev.rect.x + ev.x
         let y = ev.rect.y + ev.y
         match ev.kind {
-            .Down { button, clicks } => if button == .Left { .Send(Msg.Corner(node, 0u32, x, y)) } else { .Pass }
+            .Down { button, clicks } => if button == .Left { .Send(Msg.Corner(node, if ev.mods.ctrl || ev.mods.cmd { 3u32 } else { 0u32 }, x, y)) } else { .Pass }
             .Move => if held { .Send(Msg.Corner(node, 1u32, x, y)) } else { .Pass }
             .Up { button } => .Send(Msg.Corner(node, 2u32, x, y))
             .Cancel => .Send(Msg.Corner(node, 2u32, x, y))
@@ -262,25 +284,39 @@ fn panel_of(s: App, mut v: ui.View<Msg>, kind: AreaKind, width: f32, height: f32
     }
 }
 
-/// What dragging a corner would do, painted over the window.
+/// What dragging a corner would do, painted over the window: the line of a cut, or where the area would land.
 pub fn corner_layer(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     let plan = s.corner_plan()
-    let shade: f32 = 0.6
-    let thin: f32 = 3.0
-    let half: f32 = 1.0
-    let (x, y, w, h, dark) = match plan {
-        .Nothing => return
-        .Cut { across, ratio, new_first } => {
-            let p = s.place_of(s.corner_held ?? 0)
-            if across { (p.x + p.w * ratio - half, p.y, thin, p.h, false) } else { (p.x, p.y + p.h * ratio - half, p.w, thin, false) }
-        }
-        .Swallow { target } => {
-            let p = s.place_of(target)
-            (p.x, p.y, p.w, p.h, true)
-        }
-    }
+    if plan is .Nothing { return }
     let back = v.style(ui.Style { overlay: true, blocks_input: false })
     v.stack("corner", ui.Box { style: back, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
-        box_mark(mut v, x, y, w, h, if dark { ui.Color.from_rgb(0x000000, shade) } else { rgb(0x6FA8FF) }, 2.0)
+        match plan {
+            .Nothing => ()
+            .Cut { across, ratio, new_first } => {
+                let p = s.place_of(s.corner_held ?? 0)
+                if across { box_mark(mut v, p.x + p.w * ratio - 1.0, p.y, 3.0, p.h, rgb(0x6FA8FF), 2.0) }
+                else { box_mark(mut v, p.x, p.y + p.h * ratio - 1.0, p.w, 3.0, rgb(0x6FA8FF), 2.0) }
+            }
+            .Swallow { target } => landing(mut v, s.place_of(target), Landing.Whole, "Join", ui.Color.from_rgb(0x000000, 0.6))
+            .Swap { target } => {
+                landing(mut v, s.place_of(target), Landing.Whole, "Swap", ui.Color.from_rgb(0x4772B3, 0.45))
+                landing(mut v, s.place_of(s.corner_held ?? 0), Landing.Whole, "Swap", ui.Color.from_rgb(0x4772B3, 0.25))
+            }
+            .Dock { target, side } => {
+                let p = s.place_of(target)
+                box_mark(mut v, p.x, p.y, p.w, p.h, ui.Color.from_rgb(0x000000, 0.45), 6.0)
+                landing(mut v, p, side, plan_words(plan), ui.Color.from_rgb(0x4772B3, 0.55))
+            }
+        }
     }
+}
+
+/// The part of an area that the dragged one would take, with the word for it in its middle.
+fn landing(mut v: ui.View<Msg>, p: Place, side: Landing, word: str, colour: ui.Color) {
+    let x = if side == Landing.Right { p.x + p.w / 2.0 } else { p.x }
+    let y = if side == Landing.Bottom { p.y + p.h / 2.0 } else { p.y }
+    let w = if side == Landing.Left || side == Landing.Right { p.w / 2.0 } else { p.w }
+    let h = if side == Landing.Top || side == Landing.Bottom { p.h / 2.0 } else { p.h }
+    box_mark(mut v, x, y, w, h, colour, 6.0)
+    words(mut v, word, x, y + h / 2.0 - 9.0, w, 15.0, rgb(0xFFFFFF), .Center, true)
 }

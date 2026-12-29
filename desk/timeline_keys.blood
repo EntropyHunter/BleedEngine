@@ -1,0 +1,184 @@
+namespace desk
+
+// What the keys of the timeline do: stepping through time, jumping between keys, and moving, stretching and copying
+// what is chosen with the mouse and no button held.
+
+const STEP: f64 = 0.0333333333333
+
+/// The times of everything on the timeline that can be jumped to.
+fn moments(q: bleed.timeline.Sequence) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for t in 0..q.tracks.len() {
+        for c in 0..q.tracks[t].channels.len() { for i in 0..q.tracks[t].channels[c].keys.len() { out.push(q.tracks[t].channels[c].keys[i].time) } }
+        for i in 0..q.tracks[t].clips.len() { out.push(q.tracks[t].clips[i].start) }
+        for i in 0..q.tracks[t].events.len() { out.push(q.tracks[t].events[i].time) }
+    }
+    for i in 0..q.markers.len() { out.push(q.markers[i].time) }
+    out
+}
+
+/// The nearest of the moments after `from`, or before it.
+pub fn next_moment(times: Vec<f64>, from: f64, after: bool) -> Option<f64> {
+    let best: Option<f64> = .None
+    for time in times {
+        if after && time > from + 0.001 && time < (best ?? 1.0e9) { best = .Some(time) }
+        if !after && time < from - 0.001 && time > (best ?? -1.0) { best = .Some(time) }
+    }
+    best
+}
+
+/// By how much S stretches: how far the mouse is from the playhead now, against where it was.
+pub fn stretch_factor(from: f64, now: f64, middle: f64) -> f64 {
+    let was = from - middle
+    // Begun on the playhead itself there is no distance to compare with: a second then doubles.
+    if was.abs() < 0.05 { return (1.0 + now - from).max(0.0) }
+    ((now - middle) / was).max(0.0)
+}
+
+fn App.seek(mut s: App, time: f64) {
+    s.line.position = time.max(0.0)
+    s.line_stop()
+    s.line_scrub_sound()
+}
+
+pub fn App.step_time(mut s: App, forward: bool) { s.seek(s.line.position + if forward { STEP } else { -STEP }) }
+
+pub fn App.jump_key(mut s: App, forward: bool) {
+    if next_moment(moments(s.sequence()), s.line.position, forward) is .Some(time) { s.seek(time) }
+}
+
+pub fn App.go_to_end(mut s: App, last: bool) { s.seek(if last { s.sequence().length } else { 0.0 }) }
+
+/// The whole sequence in the width of the panel.
+pub fn App.show_whole_line(mut s: App) {
+    let length = s.sequence().length.max(1.0)
+    s.line.span = bleed.timeline.Span { from: 0.0, zoom: ((s.line.width - bleed.timeline.NAMES - 30.0) / length).max(4.0).min(2000.0) }
+    s.line.scroll = 0.0
+}
+
+/// Every key, clip and call, or none of them.
+pub fn App.choose_all_keys(mut s: App, all: bool) {
+    s.line.picks = []
+    if !all { return }
+    let q = s.sequence()
+    for t in 0..q.tracks.len() {
+        for c in 0..q.tracks[t].channels.len() {
+            let name = q.tracks[t].channels[c].name.clone()
+            for i in 0..q.tracks[t].channels[c].keys.len() { s.line.picks.push(bleed.timeline.pick(t, "channels/$name", i)) }
+        }
+        for i in 0..q.tracks[t].clips.len() { s.line.picks.push(bleed.timeline.pick(t, "clips", i)) }
+        for i in 0..q.tracks[t].events.len() { s.line.picks.push(bleed.timeline.pick(t, "events", i)) }
+    }
+}
+
+/// Starts a change of what is chosen that follows the mouse until a button accepts or gives it up.
+pub fn App.grab_line(mut s: App, what: LineGrab) {
+    if s.line.picks.len() == 0 { s.say("Choose keys or clips first.", false); return }
+    let first: f64 = 1.0e9
+    let q = s.sequence()
+    if s.line.held.what != LineGrab.Nothing { return }
+    if s.studio.lend(s.line.file) is .Some(d) {
+        first = bleed.timeline.earliest(d, s.line.picks)
+        if what == LineGrab.Copies { s.line.clipboard = bleed.timeline.copy_picks(d, s.line.picks) }
+        s.studio.give_back(s.line.file, move d)
+    }
+    s.hold(what, -1.0, 0.0)
+    s.line.held.time = first
+    s.line.grabbed = true
+}
+
+/// Where the mouse is, as a time, when a grab has just begun or moves.
+fn App.grab_times(s: App, x: f64) -> (f64, f64) { (s.line.span.time(s.line.held.x0), s.line.span.time(x)) }
+
+/// Stretches the chosen keys about the playhead.
+pub fn App.drag_stretch(mut s: App, x: f64) {
+    s.drag_again()
+    let (from, now) = s.grab_times(x)
+    let factor = stretch_factor(from, now, s.line.position)
+    s.line.picks = []
+    for p in s.line.held.picks { s.line.picks.push(bleed.timeline.pick(p.track, p.list, p.index)) }
+    if (factor - 1.0).abs() < 0.001 { return }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Scale on timeline", false)
+    let before = d.version
+    s.line.picks = bleed.timeline.scale_picks(mut d, s.line.held.picks, s.line.position, factor)
+    s.line.held.applied = d.version != before
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+/// Puts copies of what was chosen as far from the originals as the mouse has gone.
+pub fn App.drag_copies(mut s: App, x: f64) {
+    s.drag_again()
+    let (from, now) = s.grab_times(x)
+    let at = (s.line.held.time + now - from).max(0.0)
+    if (at - s.line.held.time).abs() < 0.001 { return }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Duplicate on timeline", false)
+    let before = d.version
+    s.line.picks = bleed.timeline.paste(mut d, s.line.clipboard, at, .None)
+    s.line.held.applied = d.version != before
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+/// Ends a grab: what is shown stays, or everything goes back.
+pub fn App.end_grab(mut s: App, accept: bool) {
+    if !s.line.grabbed { return }
+    if !accept {
+        s.drag_again()
+        s.line.picks = []
+        for p in s.line.held.picks { s.line.picks.push(bleed.timeline.pick(p.track, p.list, p.index)) }
+    }
+    s.line.grabbed = false
+    s.line_up()
+}
+
+/// The menu of the ways from one key to the next, for the chosen keys.
+pub fn App.ease_menu(mut s: App) {
+    let menu: Vec<Choice> = []
+    let names: [str; 9] = ["Constant (no transition)", "Linear", "Smooth", "Ease in", "Ease out", "Ease in and out", "Custom curve", "Cut (on/off)", "Turn the gaze"]
+    for i in 0..9u64 { menu.push(Choice { label: names[i].clone(), code: 10u32 + i.to_u32() }) }
+    s.line.menu = move menu
+    s.line.menu_x = bleed.timeline.NAMES
+    s.line.menu_y = bleed.timeline.RULER
+}
+
+pub fn App.add_marker_here(mut s: App) {
+    s.line.menu_time = s.line.position
+    s.line_change(20u32)
+}
+
+/// The keys of the panel, while it was the last thing clicked.
+pub fn line_keys(s: App, mut v: ui.View<Msg>) {
+    if !s.line.focused { return }
+    v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Line(LineMsg.Play))
+    if s.editing.len() > 0 || s.menu != Menu.Closed { return }
+    if s.line.grabbed { v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Line(LineMsg.Accept)); return }
+    let letters: [u8; 7] = ['i', 'k', 'g', 's', 'x', 't', 'm']
+    for i in 0..7u64 {
+        let msg = match i {
+            0u64 => LineMsg.Key
+            1u64 => LineMsg.Key
+            2u64 => LineMsg.Grab
+            3u64 => LineMsg.Stretch
+            4u64 => LineMsg.Delete
+            5u64 => LineMsg.Eases
+            _ => LineMsg.Marker
+        }
+        v.key(ui.KeyIn.Char { ch: letters[i].to_u32() }, ui.Mods {}, Msg.Line(msg))
+    }
+    v.key(ui.KeyIn.Char { ch: 75u32 }, ui.Mods { shift: true }, Msg.Line(LineMsg.Split))
+    v.key(ui.KeyIn.Char { ch: 68u32 }, ui.Mods { shift: true }, Msg.Line(LineMsg.Duplicate))
+    v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { cmd: true }, Msg.Line(LineMsg.Copy))
+    v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, Msg.Line(LineMsg.Paste))
+    v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Line(LineMsg.Step(false)))
+    v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Line(LineMsg.Step(true)))
+    v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Line(LineMsg.Jump(true)))
+    v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Line(LineMsg.Jump(false)))
+    v.key(ui.KeyIn.Left, ui.Mods { shift: true }, Msg.Line(LineMsg.Ends(false)))
+    v.key(ui.KeyIn.Right, ui.Mods { shift: true }, Msg.Line(LineMsg.Ends(true)))
+    // The browser keeps Ctrl+Tab for itself where it may, so Tab alone does the same.
+    v.key(ui.KeyIn.Tab, ui.Mods {}, Msg.Line(LineMsg.Curves))
+    v.key(ui.KeyIn.Tab, ui.Mods { cmd: true }, Msg.Line(LineMsg.Curves))
+}

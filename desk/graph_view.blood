@@ -23,8 +23,6 @@ fn App.eye_of(s: App, node: u64) -> Eye {
 pub fn graph_area(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
     let live = node == s.live_graph
     let eye = s.eye_of(node)
-    graph_bar(s, mut v, width)
-    let height = (height - s.graph_bar_high()).max(0.0)
     let style = v.style(ui.Style { bg: .Some(rgb(BOARD_BACK)), clip_children: true })
     // A field waits for the value of a pin; it is out of sight until one is chosen.
     let field: ui.Id = ui.Id.none()
@@ -45,53 +43,6 @@ pub fn graph_area(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f3
 }
 
 /// What a thing of the board's toolbar does: 0 opens a piece, 1 goes to a mark, the rest are the buttons.
-struct BarThing { pub bar_kind: u32, pub bar_arg: u64, pub bar_label: str, pub bar_on: bool }
-
-fn bar_thing(kind: u32, arg: u64, label: str, on: bool) -> BarThing { BarThing { bar_kind: kind, bar_arg: arg, bar_label: label.clone(), bar_on: on } }
-
-fn App.bar_things(s: App) -> Vec<BarThing> {
-    let out: Vec<BarThing> = []
-    let chain = s.crumbs()
-    for i in 0..chain.len() {
-        let (piece, label) = chain[i].clone()
-        out.push(bar_thing(0u32, piece, if i > 0 { "› $label" } else { label }, piece == s.boards[0].piece))
-    }
-    for key in 1..10u64 {
-        for m in s.marks.list { if m.key == key { out.push(bar_thing(1u32, key, "$key", false)); break } }
-    }
-    if s.boards[0].is_talk() { out.push(bar_thing(2u32, 0, "▶ Rehearse", s.trial_shown())) }
-    out.push(bar_thing(3u32, 0, "+ Node", false))
-    out.push(bar_thing(4u32, 0, "Frame all (F)", false))
-    out.push(bar_thing(5u32, 0, "Arrange", false))
-    if !s.boards[0].is_talk() { out.push(bar_thing(6u32, 0, "Text", s.canvas.show_text)) }
-    out
-}
-
-fn thing_widths(things: [BarThing]) -> Vec<f32> { [wide(things[i].bar_label) + 14.0 for i in 0..things.len()] }
-
-/// How high the toolbar of the board is.
-pub fn App.graph_bar_high(s: App) -> f32 {
-    if !s.graph_shown() { return GRAPH_BAR }
-    flow_rows(thing_widths(s.bar_things()), s.board_width() - 12.0, 4.0).to_f32() * GRAPH_BAR
-}
-
-fn graph_bar(s: App, mut v: ui.View<Msg>, width: f32) {
-    let style = v.style(ui.Style { bg: .Some(rgb(BACK)), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
-    v.col("graph-bar", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: s.graph_bar_high() } }) { mut v =>
-        let widths = thing_widths(s.bar_things())
-        flow(mut v, "things", widths, width - 12.0, 4.0, GRAPH_BAR) { i, mut v =>
-            let things = s.bar_things()
-            let widths = thing_widths(things)
-            let kind = things[i].bar_kind
-            let msg = match kind {
-                0u32 => Msg.OpenPiece(things[i].bar_arg), 1u32 => Msg.MarkGo(things[i].bar_arg), 2u32 => Msg.Rehearse, 3u32 => Msg.Palette,
-                4u32 => Msg.Focus, 5u32 => Msg.Tidy, _ => Msg.ToggleText
-            }
-            v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => button(mut v, "thing", things[i].bar_label, widths[i], things[i].bar_on, move msg) }
-        }
-    }
-}
-
 /// True when the rectangle of the view is at least partly seen.
 pub fn seen(x: f32, y: f32, w: f32, h: f32, width: f32, height: f32) -> bool { x + w >= 0.0 && y + h >= 0.0 && x <= width && y <= height }
 
@@ -132,11 +83,11 @@ fn App.pin_place(s: App, eye: Eye, node: u64, name: str, is_out: bool) -> (f32, 
 
 /// A wire ready to be drawn: its ends in the view, its colour and width.
 @derive(Copy)
-struct Line { x0: f32, y0: f32, x1: f32, y1: f32, flow: bool, back: bool, lane: f32, lit: bool }
+struct Line { x0: f32, y0: f32, x1: f32, y1: f32, colour: u32, flow: bool, back: bool, lane: f32, lit: bool }
 
 fn draw_line(mut c: ui.canvas.Ctx, l: Line, zoom: f32) {
     let pull = ((l.x1 - l.x0).abs() / 2.0).max(40.0 * zoom).min(160.0 * zoom)
-    let ink = if l.lit { rgb(AMBER) } else if l.flow { rgb(0xE8EAED) } else { rgb(0x6FB3FF) }
+    let ink = if l.lit { rgb(AMBER) } else if l.flow { rgb(0xE8EAED) } else { rgb(l.colour) }
     let width = (if l.lit { 4.0 } else if l.flow { 2.6 } else { 1.8 }) * zoom.max(0.5)
     if l.back { draw_back(mut c, l, zoom, ui.canvas.StrokeStyle { width, ink }); return }
     c.cubic_bezier(ui.canvas.Pt { x: l.x0, y: l.y0 }, ui.canvas.Pt { x: l.x0 + pull, y: l.y0 }, ui.canvas.Pt { x: l.x1 - pull, y: l.y1 },
@@ -197,7 +148,8 @@ fn visible_wires(s: App, eye: Eye, width: f32, height: f32) -> Vec<Line> {
         let top = y0.min(y1).min(lane)
         if !seen(x0.min(x1) - spread, top, (x1 - x0).abs() + 2.0 * spread, y0.max(y1).max(lane) - top, width, height) { continue }
         let lit = s.trial_shown() && has_text(s.trial.play[0].trail, "${w.from}:${w.out}") || s.playing && has_text(s.play.lit_wires, "${w.from}:${w.out}")
-        out.push(Line { x0, y0, x1, y1, flow, back, lane, lit })
+        let colour = if flow { 0u32 } else { s.boards[0].graph.gives_colour(w.from) }
+        out.push(Line { x0, y0, x1, y1, colour, flow, back, lane, lit })
     }
     out
 }
@@ -270,11 +222,17 @@ fn board_nodes(s: App, mut v: ui.View<Msg>, eye: Eye, width: f32, height: f32) {
         }
         if problem is .Some(message) { words(mut v, message, x, y + h + 2.0, 420.0 * z, 11.5 * z, rgb(RED), .Left, false) }
         if z < 0.35 { continue }
-        words(mut v, s.boards[0].looks[i].title, x + 8.0 * z, y + 5.0 * z, w - 12.0 * z, 12.5 * z, rgb(0xFFFFFF), .Left, true)
+        let folded = s.boards[0].looks[i].folded
+        words(mut v, if folded { "▸" } else { "▾" }, x + 5.0 * z, y + 5.0 * z, 12.0 * z, 11.0 * z, rgb(0xFFFFFF), .Left, false)
+        words(mut v, s.boards[0].looks[i].title, x + 18.0 * z, y + 5.0 * z, w - 22.0 * z, 12.5 * z, rgb(0xFFFFFF), .Left, true)
         if s.boards[0].looks[i].subtitle.len() > 0 {
             words(mut v, s.boards[0].looks[i].subtitle, x + 8.0 * z, y + 22.0 * z, w - 12.0 * z, 10.5 * z, ui.Color.from_rgb(0xFFFFFF, 0.75), .Left, false)
         }
-        node_pins(s, mut v, eye, i, x, y, w, z)
+        if folded { folded_pins(s, mut v, i, x, y + head / 2.0, w, z) } else { node_pins(s, mut v, eye, i, x, y, w, z) }
+        if s.boards[0].graph.nodes[i].fields.has("muted") {
+            box_mark(mut v, x, y, w, h, ui.Color.from_rgb(0x15171B, 0.65), 6.0 * z)
+            words(mut v, "muted", x, y + h - 14.0 * z, w - 6.0 * z, 10.5 * z, rgb(AMBER), .Right, false)
+        }
     }
 }
 
@@ -290,7 +248,7 @@ fn node_pins(s: App, mut v: ui.View<Msg>, eye: Eye, i: u64, x: f32, y: f32, w: f
         let middle = top + (k.to_f32() + 0.5) * row
         match p.use_as {
             .Flow => words(mut v, if p.wired { "▶" } else { "▷" }, x + 3.0 * z, middle - 8.0 * z, 14.0 * z, 11.0 * z, rgb(0xFFFFFF), .Left, false)
-            .Value => dot(mut v, x, middle, p.wired, z)
+            .Value => dot(mut v, x, middle, p.wired, s.boards[0].graph.takes_colour(s.boards[0].graph.nodes[i].id, p.name, p.text), z)
             _ => ()
         }
         if p.use_as == bleed.graph.Use.More {
@@ -312,20 +270,35 @@ fn node_pins(s: App, mut v: ui.View<Msg>, eye: Eye, i: u64, x: f32, y: f32, w: f
         if p.use_as == bleed.graph.Use.Flow {
             words(mut v, if p.wired { "▶" } else { "▷" }, x + w - 12.0 * z, middle - 8.0 * z, 14.0 * z, 11.0 * z, rgb(0xFFFFFF), .Left, false)
         } else {
-            dot(mut v, x + w, middle, p.wired, z)
+            dot(mut v, x + w, middle, p.wired, s.boards[0].graph.gives_colour(s.boards[0].graph.nodes[i].id), z)
         }
         if p.label.len() > 0 { words(mut v, p.label, x + w - 154.0 * z, middle - 8.0 * z, 140.0 * z, size, rgb(0xC3C9D0), .Right, false) }
     }
 }
 
-fn dot(mut v: ui.View<Msg>, x: f32, y: f32, full: bool, z: f32) {
+fn dot(mut v: ui.View<Msg>, x: f32, y: f32, full: bool, colour: u32, z: f32) {
     let r = 4.5 * z
-    line_mark(mut v, x + 3.0 * z - r, y - r, 2.0 * r, 2.0 * r, if full { rgb(0x6FB3FF) } else { rgb(NODE_BACK) }, r, rgb(0x6FB3FF), 1.5 * z.max(0.7))
+    line_mark(mut v, x + 3.0 * z - r, y - r, 2.0 * r, 2.0 * r, if full { rgb(colour) } else { rgb(NODE_BACK) }, r, rgb(colour), 1.5 * z.max(0.7))
+}
+
+/// A folded node shows only that wires end at it, at the sides of its title.
+fn folded_pins(s: App, mut v: ui.View<Msg>, i: u64, x: f32, middle: f32, w: f32, z: f32) {
+    let ins = false
+    let outs = false
+    for p in s.boards[0].looks[i].ins { if p.wired { ins = true } }
+    for p in s.boards[0].looks[i].outs { if p.wired { outs = true } }
+    if ins { dot(mut v, x, middle, true, 0xFFFFFF, z) }
+    if outs { dot(mut v, x + w - 6.0 * z, middle, true, 0xFFFFFF, z) }
 }
 
 /// The wire in the hand or the box that chooses.
 fn board_hand(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     let box = s.canvas.grab == Grab.Box && s.canvas.moved
+    if s.canvas.grab == Grab.Cut {
+        let (x0, y0, x1, y1) = (s.canvas.down_x, s.canvas.down_y, s.canvas.at_x, s.canvas.at_y)
+        v.canvas("cut", ui.Size.new(width, height)) { mut c, t => c.line(pt(x0, y0), pt(x1, y1), ui.canvas.StrokeStyle { width: 1.5, ink: rgb(RED) }) }
+        return
+    }
     let wire = s.canvas.grab == Grab.Wire || s.menu == Menu.Palette && s.canvas.waiting_wire
     if !box && !wire { return }
     let x0 = s.canvas.down_x
@@ -341,7 +314,7 @@ fn board_hand(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     let .Some(n) = s.boards[0].graph.number_of(s.canvas.wire.node) else { return }
     let (px, py) = s.pin_place(s.eye(), n, s.canvas.wire.pin, s.canvas.wire.is_out)
     let flow = s.canvas.wire.pin == "in" || pin_is_flow(s, n, s.canvas.wire.pin, s.canvas.wire.is_out)
-    let line = if s.canvas.wire.is_out { Line { x0: px, y0: py, x1, y1, flow, back: false, lane: 0.0, lit: false } } else { Line { x0: x1, y0: y1, x1: px, y1: py, flow, back: false, lane: 0.0, lit: false } }
+    let line = if s.canvas.wire.is_out { Line { x0: px, y0: py, x1, y1, colour: bleed.graph.ANY_VALUE, flow, back: false, lane: 0.0, lit: false } } else { Line { x0: x1, y0: y1, x1: px, y1: py, colour: bleed.graph.ANY_VALUE, flow, back: false, lane: 0.0, lit: false } }
     let zoom = s.canvas.zoom.to_f32()
     v.canvas("hand", ui.Size.new(width, height)) { mut c, t => draw_line(mut c, line, zoom) }
 }
@@ -389,7 +362,8 @@ fn board_input(s: App, mut v: ui.View<Msg>, field: ui.Id) {
         let ctrl = ev.mods.cmd || ev.mods.ctrl
         match ev.kind {
             .Down { button, clicks } => {
-                let b: u32 = match button { .Left => 0u32, .Middle => 1u32, .Right => 2u32 }
+                // Ctrl with the right button draws the stroke that cuts wires.
+                let b: u32 = match button { .Left => 0u32, .Middle => 1u32, .Right => if ctrl { 3u32 } else { 2u32 } }
                 .Send(Msg.BoardDown(b, ev.x, ev.y, ev.mods.shift || ctrl, clicks, field))
             }
             .Move => .Send(Msg.BoardMove(ev.x, ev.y))

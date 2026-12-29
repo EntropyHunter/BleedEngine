@@ -1,0 +1,93 @@
+namespace bleed.editor
+
+// What chosen things turn around, what they are brought to, and choosing those that lie together.
+
+/// Each thing around its own place, all around the middle of them, or around the one chosen last.
+@derive(Copy, Eq)
+pub enum Pivot { Own, Middle, Active }
+
+/// The point the chosen things turn and grow around; none when each does around its own.
+fn Studio.common_pivot(s: Studio) -> Option<bleed.space.Vec3> {
+    let roots = s.chosen_roots()
+    if roots.len() < 2 { return .None }
+    match s.pivot {
+        .Own => .None,
+        .Active => .Some(s.turning_middle(roots[roots.len() - 1])),
+        .Middle => {
+            let box = bleed.space.Bounds.nothing()
+            for p in roots { box.add(s.turning_middle(p)) }
+            .Some(box.middle())
+        }
+    }
+}
+
+/// How far a thing has to go, besides its own turning or growing, for the whole to turn or grow around `pivot`.
+fn Studio.way_round(s: Studio, path: str, pull: Pull, pivot: Option<bleed.space.Vec3>) -> bleed.space.Vec3 {
+    let none = bleed.space.Vec3.new(0.0, 0.0, 0.0)
+    let .Some(centre) = pivot else { return none }
+    let away = s.turning_middle(path).minus(centre)
+    match pull {
+        .By { .. } => none,
+        .Around { axis, degrees } => bleed.space.Rotation.around(axis, degrees * RADIANS).way(away).minus(away),
+        .Times { by } => bleed.space.Vec3.new(away.x * (by.x - 1.0), away.y * (by.y - 1.0), away.z * (by.z - 1.0))
+    }
+}
+
+/// Moves each chosen thing by what `by` gives for it, as one step that can be taken back.
+fn Studio.shift_chosen(mut s: Studio, title: str, ways: Vec<(str, bleed.space.Vec3)>) {
+    let .Some(i) = s.number_of(s.scene) else { return }
+    s.documents[i].start(title, false)
+    for (path, way) in ways {
+        if way.length() < 1.0e-6 { continue }
+        let .Some(node) = s.node(path) else { continue }
+        let _ = s.documents[i].put(path, shifted(node, way_inside(s.placement(path), way)))
+    }
+    s.documents[i].finish()
+    s.after_change(i)
+}
+
+/// Brings the chosen things to the nearest points of a grid with this step.
+pub fn Studio.snap_to_grid(mut s: Studio, step: f64) {
+    let ways: Vec<(str, bleed.space.Vec3)> = []
+    for p in s.chosen_roots() {
+        let .Some(at) = s.world_place(p) else { continue }
+        let near = bleed.space.Vec3.new((at.x / step).round() * step, (at.y / step).round() * step, (at.z / step).round() * step)
+        ways.push((p.clone(), near.minus(at)))
+    }
+    s.shift_chosen("Snap to grid", ways)
+}
+
+/// Brings the chosen things to where the one chosen last stands.
+pub fn Studio.snap_to_active(mut s: Studio) {
+    let roots = s.chosen_roots()
+    if roots.len() < 2 { return }
+    let .Some(to) = s.world_place(roots[roots.len() - 1]) else { return }
+    let ways: Vec<(str, bleed.space.Vec3)> = []
+    for p in roots { if s.world_place(p) is .Some(at) { ways.push((p.clone(), to.minus(at))) } }
+    s.shift_chosen("Snap to active", ways)
+}
+
+/// Chooses everything that lies in the same group or list as the chosen things.
+pub fn Studio.choose_alike(mut s: Studio) {
+    let .Some(i) = s.number_of(s.scene) else { return }
+    let parents: Vec<str> = []
+    for p in s.chosen {
+        let parent = bleed.data.parent_path(p)
+        if !parents.contains(parent) { parents.push(parent) }
+    }
+    let found: Vec<str> = []
+    for parent in parents {
+        let .Some(node) = s.documents[i].value.find(parent) else { continue }
+        for k in 0..node.items.len() {
+            let name = if node.names.len() == node.items.len() { node.names[k].clone() } else { "$k" }
+            found.push(bleed.data.join(parent, name))
+        }
+    }
+    // The one that was active stays the last.
+    if s.chosen.len() > 0 {
+        let last = s.chosen[s.chosen.len() - 1].clone()
+        let ordered = [p.clone() for p in found if p != last]
+        ordered.push(last)
+        s.choose(ordered)
+    }
+}

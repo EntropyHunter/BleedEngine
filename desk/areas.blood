@@ -67,17 +67,19 @@ pub struct Node {
     /// Opened by asking for it, so asking again closes it.
     pub popped: bool,
     /// What the area showed before the map took it over.
-    pub back: Option<AreaKind>
+    pub back: Option<AreaKind>,
+    /// The header stands under the content instead of above it.
+    pub low_head: bool
 }
 
-fn leaf(kind: AreaKind) -> Node { Node { split: false, across: false, ratio: 0.5, first: 0, second: 0, kind, popped: false, back: .None } }
+fn leaf(kind: AreaKind) -> Node { Node { split: false, across: false, ratio: 0.5, first: 0, second: 0, kind, popped: false, back: .None, low_head: false } }
 
 pub struct Workspace { pub name: str, pub nodes: Vec<Node>, pub root: u64 }
 
 fn Workspace.add(mut w: Workspace, kind: AreaKind) -> u64 { w.nodes.push(leaf(kind)); w.nodes.len() - 1 }
 
 fn Workspace.join_two(mut w: Workspace, across: bool, ratio: f32, first: u64, second: u64) -> u64 {
-    w.nodes.push(Node { split: true, across, ratio, first, second, kind: AreaKind.View, popped: false, back: .None })
+    w.nodes.push(Node { split: true, across, ratio, first, second, kind: AreaKind.View, popped: false, back: .None, low_head: false })
     w.nodes.len() - 1
 }
 
@@ -117,6 +119,7 @@ pub fn Workspace.cut(mut w: Workspace, node: u64, across: bool, ratio: f32, kind
     let kept = w.add(old)
     w.nodes[kept].popped = popped
     w.nodes[kept].back = w.nodes[node].back
+    w.nodes[kept].low_head = w.nodes[node].low_head
     let new = w.add(kind)
     w.nodes[node].split = true
     w.nodes[node].across = across
@@ -148,6 +151,28 @@ pub fn Workspace.swap(mut w: Workspace, one: u64, two: u64) {
     let kind = w.nodes[one].kind
     w.nodes[one].kind = w.nodes[two].kind
     w.nodes[two].kind = kind
+}
+
+/// Where an area is taken by its corner onto another: the sides of it, or its whole.
+@derive(Copy, Eq)
+pub enum Landing { Left, Right, Top, Bottom, Whole }
+
+/// Moves the area `source` onto `target`: it takes a half of it, or all of it, and its old room goes to its neighbour.
+pub fn Workspace.dock(mut w: Workspace, source: u64, target: u64, side: Landing) {
+    let kind = w.nodes[source].kind
+    let popped = w.nodes[source].popped
+    let low = w.nodes[source].low_head
+    if !w.close(source) { return }
+    if side == Landing.Whole {
+        w.nodes[target].kind = kind
+        w.nodes[target].popped = popped
+        w.nodes[target].low_head = low
+        w.nodes[target].back = .None
+        return
+    }
+    let new = w.cut(target, side == Landing.Left || side == Landing.Right, 0.5, kind, side == Landing.Left || side == Landing.Top)
+    w.nodes[new].popped = popped
+    w.nodes[new].low_head = low
 }
 
 /// Changes what an area shows. A kind that is open only once and stands elsewhere changes places with this one.
@@ -218,23 +243,32 @@ pub fn standard_space(name: str) -> Workspace {
 // ---- writing them down ----
 
 fn Workspace.write_node(w: Workspace, node: u64) -> bleed.data.Value {
-    if !w.nodes[node].split { return bleed.data.record().with("kind", bleed.data.text(kind_word(w.nodes[node].kind))) }
+    if !w.nodes[node].split {
+        let leaf = bleed.data.record().with("kind", bleed.data.text(kind_word(w.nodes[node].kind)))
+        return if w.nodes[node].low_head { leaf.with("lowHead", bleed.data.truth(true)) } else { leaf }
+    }
     bleed.data.record().with("across", bleed.data.truth(w.nodes[node].across)).with("at", bleed.data.number(w.nodes[node].ratio.to_f64()))
         .with("first", w.write_node(w.nodes[node].first)).with("second", w.write_node(w.nodes[node].second))
 }
 
 fn Workspace.read_node(mut w: Workspace, v: bleed.data.Value, depth: u32) -> u64 {
-    if !v.has("first") || !v.has("second") || depth > 12u32 { return w.add(word_kind(v.text_or("kind", "view"))) }
+    if !v.has("first") || !v.has("second") || depth > 12u32 {
+        let node = w.add(word_kind(v.text_or("kind", "view")))
+        w.nodes[node].low_head = v.truth_or("lowHead", false)
+        return node
+    }
     let first = w.read_node(v.find("first") ?? bleed.data.record(), depth + 1u32)
     let second = w.read_node(v.find("second") ?? bleed.data.record(), depth + 1u32)
     w.join_two(v.truth_or("across", true), v.number_or("at", 0.5).to_f32(), first, second)
 }
 
 /// All workspaces and which one is shown, as text.
-pub fn write_spaces(spaces: [Workspace], shown: u64) -> str {
+pub fn write_spaces(spaces: [Workspace], shown: u64) -> str { spaces_value(spaces, shown).write_short() }
+
+pub fn spaces_value(spaces: [Workspace], shown: u64) -> bleed.data.Value {
     let all: Vec<bleed.data.Value> = []
     for i in 0..spaces.len() { all.push(bleed.data.record().with("name", bleed.data.text(spaces[i].name.clone())).with("tree", spaces[i].write_node(spaces[i].root))) }
-    bleed.data.record().with("shown", bleed.data.number(shown.to_f64())).with("workspaces", bleed.data.list(move all)).write_short()
+    bleed.data.record().with("shown", bleed.data.number(shown.to_f64())).with("workspaces", bleed.data.list(move all))
 }
 
 /// Layouts kept before the editor spoke English name the standard workspaces in Polish.

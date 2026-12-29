@@ -1,0 +1,102 @@
+namespace bleed.world
+
+// Places that notice Tomek: a circle or a turned box on the ground, between two heights. A trigger fires when he comes
+// in, when he goes out, or again and again while he stays.
+
+/// How far beyond the edge he must go to count as outside again, so that standing on the edge doesn't flicker (metres).
+pub const LEAVE_MARGIN: f64 = 0.25
+
+/// An area in the world. A circle when `radius` is above 0, otherwise a box turned by `turn` radians around its middle.
+@derive(Copy)
+pub struct Zone {
+    pub x: f64 = 0.0,
+    pub z: f64 = 0.0,
+    /// Heights of the feet it notices, from `floor` to `top`.
+    pub floor: f64 = -1.0e9,
+    pub top: f64 = 1.0e9,
+    pub radius: f64 = 0.0,
+    pub half_width: f64 = 0.0,
+    pub half_depth: f64 = 0.0,
+    pub turn: f64 = 0.0
+}
+
+/// Whether feet at this place are inside the zone made wider on every side by `margin`.
+pub fn Zone.holds(a: Zone, x: f64, y: f64, z: f64, margin: f64) -> bool {
+    if y < a.floor - margin || y > a.top + margin { return false }
+    let dx = x - a.x
+    let dz = z - a.z
+    if a.radius > 0.0 { return std.f64.hypot(dx, dz) < a.radius + margin }
+    let across = dx * std.f64.cos(a.turn) - dz * std.f64.sin(a.turn)
+    let along = dx * std.f64.sin(a.turn) + dz * std.f64.cos(a.turn)
+    across.abs() < a.half_width + margin && along.abs() < a.half_depth + margin
+}
+
+/// The edge of the zone as lines at the height `y`.
+pub fn Zone.outline(a: Zone, y: f64) -> Vec<(bleed.space.Vec3, bleed.space.Vec3)> {
+    let corners = a.corners(y)
+    [(corners[i], corners[(i + 1) % corners.len()]) for i in 0..corners.len()]
+}
+
+/// Points around the zone in order: the four corners of a box, or many places on a circle.
+pub fn Zone.corners(a: Zone, y: f64) -> Vec<bleed.space.Vec3> {
+    if a.radius > 0.0 {
+        return [bleed.space.Vec3.new(a.x + a.radius * std.f64.cos(i.to_f64() * STEP), y, a.z + a.radius * std.f64.sin(i.to_f64() * STEP)) for i in 0..CIRCLE_SIDES]
+    }
+    let (c, s) = (std.f64.cos(a.turn), std.f64.sin(a.turn))
+    let signs: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+    [bleed.space.Vec3.new(a.x + signs[i][0] * a.half_width * c + signs[i][1] * a.half_depth * s, y, a.z - signs[i][0] * a.half_width * s + signs[i][1] * a.half_depth * c) for i in 0..4]
+}
+
+/// A circle is drawn with this many sides.
+const CIRCLE_SIDES: u64 = 40
+const STEP: f64 = 0.15707963267948966
+
+/// When a trigger fires.
+@derive(Copy, Eq)
+pub enum FiresOn { Enter, Leave, Inside }
+
+/// What a trigger remembers about Tomek from one frame to the next.
+@derive(Copy)
+pub struct Watched {
+    /// He is in the zone, or has not yet gone far enough out.
+    pub inside: bool = false,
+    /// For `Enter`: has fired during this visit. For `Leave`: there is a visit to end.
+    pub spent: bool = false,
+    /// For `Inside`: seconds until the next time.
+    pub wait: f64 = 0.0
+}
+
+/// Moves on by one frame and says whether the trigger wants to fire now. A caller that fires says so with `fired`;
+/// one that cannot just now leaves it, and is asked again.
+pub fn Watched.step(mut w: Watched, on: FiresOn, zone: Zone, x: f64, y: f64, z: f64, seconds: f64) -> bool {
+    let here = zone.holds(x, y, z, 0.0)
+    w.inside = here || w.inside && zone.holds(x, y, z, LEAVE_MARGIN)
+    match on {
+        .Enter => {
+            if !w.inside { w.spent = false }
+            here && !w.spent
+        }
+        .Leave => {
+            if w.inside { w.spent = true }
+            !w.inside && w.spent
+        }
+        .Inside => {
+            w.wait = if w.inside { (w.wait - seconds).max(0.0) } else { 0.0 }
+            here && w.wait <= 0.000001
+        }
+    }
+}
+
+/// The trigger has fired; `every` is the pause of one that fires while he stays.
+pub fn Watched.fired(mut w: Watched, on: FiresOn, every: f64) {
+    match on {
+        .Enter => w.spent = true
+        .Leave => w.spent = false
+        .Inside => w.wait = every
+    }
+}
+
+/// A visit that ended while the condition did not hold is forgotten.
+pub fn Watched.missed(mut w: Watched, on: FiresOn) {
+    if on == FiresOn.Leave { w.spent = false }
+}

@@ -14,6 +14,9 @@ const Offline = (() => {
   const LIST = 'offline.json';
   /** How many files are fetched at once in the background. */
   const AT_ONCE = 3;
+  /** The background starts after the page has asked for nothing this long (ms), or at the latest after the other. */
+  const QUIET = 1500;
+  const LONGEST_WAIT = 30000;
 
   const network = window.fetch.bind(window);
   /** The store of the page around this one (the editor), when it holds the same files. */
@@ -29,6 +32,9 @@ const Offline = (() => {
   /** address → promise of the file as a Blob. */
   const kept = new Map();
   const missing = new Set();
+  /** Files the page itself is waiting for, and when it last got one. */
+  let asked = 0;
+  let lastAnswer = 0;
   let note = null;
   let cachePromise = null;
 
@@ -105,7 +111,10 @@ const Offline = (() => {
     if (method === 'GET' && (await list)) {
       const address = addressOf(input);
       if (listed.has(address)) {
+        asked++;
         const blob = await take(address).catch(() => null);
+        asked--;
+        lastAnswer = performance.now();
         if (blob) return new Response(blob, { headers: { 'content-type': blob.type } });
       }
     }
@@ -140,8 +149,21 @@ const Offline = (() => {
       : `Brak sieci, nie zapisano jeszcze ${size} MB`;
   }
 
+  /** Waits until the page has what it asked for itself, so the background does not slow down its start. */
+  async function pageIsServed() {
+    const began = performance.now();
+    while (performance.now() - began < LONGEST_WAIT) {
+      if (document.readyState === 'complete' && !asked && performance.now() - Math.max(began, lastAnswer) > QUIET) return;
+      await new Promise((done) => setTimeout(done, 100));
+    }
+  }
+
+  /** The editor comes last when the page is the game. */
+  const isForEditor = (address) => /\/(editor\.[a-z]+|desk\/.*|ui\/.*)$/.test(address);
+
   async function fetchAll() {
     const queue = [...missing];
+    if (!isForEditor(location.pathname)) queue.sort((a, b) => isForEditor(a) - isForEditor(b));
     const worker = async () => {
       for (let address = queue.shift(); address; address = queue.shift()) {
         await take(address).catch(() => {});
@@ -168,6 +190,7 @@ const Offline = (() => {
     window.addEventListener('online', fetchAll);
     window.addEventListener('offline', show);
     loadFonts();
+    await pageIsServed();
     await fetchAll();
     return !missing.size;
   })();

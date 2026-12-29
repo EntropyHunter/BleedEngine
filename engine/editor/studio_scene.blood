@@ -324,13 +324,17 @@ fn find_marks(scene: bleed.data.Value) -> Vec<Mark> {
         if name == "actors" { continue }
         let some = false
         for j in 0..scene.items[i].items.len() {
-            let is_lamp = name == "lights"
+            let is_lamp = name == "lights" || name == "lampChanges" || name == "shafts"
             let inside = if scene.items[i].kind == bleed.data.Kind.Record { scene.items[i].names[j].clone() } else { "$j" }
-            if !(is_lamp && scene.items[i].items[j].has("at") || scene.items[i].items[j].has("x") && scene.items[i].items[j].has("z")) { continue }
-            let at = place_of(scene.items[i].items[j]).unwrap_or(bleed.space.Vec3.new(0.0, 0.0, 0.0))
+            let path = "$name/$inside"
+            let area = area_of(scene, path)
+            if !(is_lamp && scene.items[i].items[j].has("at") || scene.items[i].items[j].has("x") && scene.items[i].items[j].has("z") || area is .Some(_)) { continue }
+            let at = if area is .Some(a) { bleed.space.Vec3.new(a.zone.x, a.y, a.zone.z) } else { place_of(scene.items[i].items[j]).unwrap_or(bleed.space.Vec3.new(0.0, 0.0, 0.0)) }
+            // Lists with areas have colours of their own and leave the others theirs.
+            if area is .Some(_) { out.push(Mark { path, at, turn: .None, colour: area_colour(name) ?? 0, is_lamp: false, range: 0.0 }); continue }
             let turn: Option<f64> = if scene.items[i].items[j].has("rotation") { .Some(scene.items[i].items[j].number_or("rotation", 0.0)) } else if scene.items[i].items[j].has("turn") { .Some(scene.items[i].items[j].number_or("turn", 0.0)) } else { .None }
             let colour = if is_lamp { LAMP_COLOUR } else { colours[group % 6] }
-            out.push(Mark { path: "$name/$inside", at, turn, colour, is_lamp, range: scene.items[i].items[j].number_or("range", 0.0) })
+            out.push(Mark { path, at, turn, colour, is_lamp, range: scene.items[i].items[j].number_or("range", 0.0) })
             some = true
         }
         if some { group += 1 }
@@ -460,8 +464,7 @@ fn Studio.dragged_ranges(s: Studio) -> Vec<(u32, u32, bleed.space.Matrix)> {
     for i in 0..s.built.pieces.len() {
         for p in roots {
             if s.built.pieces[i].path != p || s.built.pieces[i].from == s.built.pieces[i].to { continue }
-            let pivot = s.world_place(p).unwrap_or(s.handles.at)
-            out.push((s.built.pieces[i].from.to_u32(), s.built.pieces[i].to.to_u32(), pull_matrix(d.last, pivot)))
+            out.push((s.built.pieces[i].from.to_u32(), s.built.pieces[i].to.to_u32(), s.preview_matrix(p, d.last)))
         }
     }
     out.sort_by_key { r => r.0 }
@@ -471,7 +474,7 @@ fn Studio.dragged_ranges(s: Studio) -> Vec<(u32, u32, bleed.space.Matrix)> {
 fn pull_matrix(pull: Pull, pivot: bleed.space.Vec3) -> bleed.space.Matrix {
     let inner = match pull {
         .By { way } => return bleed.space.Matrix.shift(way)
-        .Around { degrees } => bleed.space.Matrix.turn_y(degrees * 0.017453292519943295)
+        .Around { axis, degrees } => bleed.space.Rotation.around(axis, degrees * RADIANS).matrix()
         .Times { by } => bleed.space.Matrix.scale(by.x, by.y, by.z)
     }
     bleed.space.Matrix.shift(pivot).times(inner).times(bleed.space.Matrix.shift(pivot.times(-1.0)))
@@ -513,6 +516,7 @@ fn Studio.add_helpers(mut s: Studio) {
     s.add_wall()
     s.add_sight()
     s.add_marks()
+    s.add_areas()
     s.add_chosen()
 }
 
@@ -528,20 +532,26 @@ fn Studio.add_grid(mut s: Studio) {
 
 fn Studio.add_marks(mut s: Studio) {
     for i in 0..s.marks.len() {
-        if s.marks[i].is_lamp && !s.shown.lamps || !s.marks[i].is_lamp && !s.shown.points { continue }
+        if !s.mark_shown(s.marks[i].path, s.marks[i].is_lamp) { continue }
         let at = s.marks[i].at
+        let range = s.marks[i].range
         // The mannequin stands where this person's mark would be.
         if s.posing.open && s.posing.person == s.marks[i].path { continue }
         let chosen = s.chosen.contains(s.marks[i].path)
         let colour = if chosen { CHOSEN_COLOUR } else { s.marks[i].colour }
         if s.inside_of(s.hidden, s.marks[i].path) { continue }
+        // The chosen ones follow the mouse while they are changed.
+        if chosen && s.being_changed(s.marks[i].path) is .Some(node) {
+            if !node.has("near") && place_of(node) is .Some(moved) { at = moved }
+            range = node.number_or("range", 0.0)
+        }
         // Only the one under the mouse and the chosen ones are drawn in full; the rest are dots.
         if !chosen && s.hover_mark != s.marks[i].path { s.add_dot(at, colour); continue }
         if s.marks[i].is_lamp {
             let ways: [bleed.space.Vec3; 3] = [bleed.space.Vec3.new(1.0, 0.0, 0.0), bleed.space.Vec3.new(0.0, 1.0, 0.0), bleed.space.Vec3.new(0.0, 0.0, 1.0)]
             for w in ways {
                 s.lines.add_circle(at, w, 0.09, colour)
-                if chosen && s.marks[i].range > 0.0 { s.lines.add_circle(at, w, s.marks[i].range, colour) }
+                if chosen && range > 0.0 { s.lines.add_circle(at, w, range, colour) }
             }
             continue
         }
@@ -580,11 +590,19 @@ fn Studio.mark_under(s: Studio, ray: bleed.space.Vec3) -> str {
     found
 }
 
+/// Whether the marks of this kind are shown.
+fn Studio.mark_shown(s: Studio, path: str, is_lamp: bool) -> bool {
+    if is_lamp { return s.shown.lamps }
+    if path.starts_with("triggers/") { return s.shown.triggers }
+    s.shown.points
+}
+
 fn Studio.add_chosen(mut s: Studio) {
     if s.posing.open { return }
     for i in 0..s.built.pieces.len() {
         if s.built.pieces[i].bounds.is_nothing() || !s.chosen.contains(s.built.pieces[i].path) { continue }
-        let place = if s.drag is .Some(d) { pull_matrix(d.last, s.world_place(s.built.pieces[i].path).unwrap_or(s.handles.at)) } else { bleed.space.Matrix.identity() }
-        s.lines.add_box(s.built.pieces[i].bounds, place, CHOSEN_COLOUR)
+        let place = if s.drag is .Some(d) { s.preview_matrix(s.built.pieces[i].path, d.last) } else { bleed.space.Matrix.identity() }
+        let (box, lean) = s.chosen_box(i)
+        s.lines.add_box(box, place.times(lean), CHOSEN_COLOUR)
     }
 }

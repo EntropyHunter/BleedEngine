@@ -4,6 +4,16 @@ namespace desk
 
 /// Messages of the rest of the window that the timeline takes over while it has the keys. True: nothing more to do.
 pub fn App.line_takes(mut s: App, msg: Msg) -> bool needs { bleed.gl.Gl } {
+    // A click elsewhere accepts keys that are following the mouse.
+    if s.line.grabbed {
+        match msg {
+            .Press(_, _, _, _, _, _) => s.end_grab(true)
+            .RowDown(_, _, _, _, _, _, _) => s.end_grab(true)
+            .BoardDown(_, _, _, _, _, _) => s.end_grab(true)
+            .OpenFile(_) => s.end_grab(true)
+            _ => ()
+        }
+    }
     match msg {
         .Press(_, _, _, _, _, _) => { s.line.focused = false; s.line.released = false }
         .RowDown(_, _, _, _, _, _, _) => s.line.focused = false
@@ -20,7 +30,10 @@ pub fn App.line_takes(mut s: App, msg: Msg) -> bool needs { bleed.gl.Gl } {
         .Undo => s.line_act(.Undo)
         .Redo => s.line_act(.Redo)
         .Take => s.line_act(.Delete)
-        .Escape => { s.line.menu = []; s.line.trimming = false; s.line.picks = []; s.line.focused = false }
+        .Escape => if s.line.grabbed { s.end_grab(false) } else { s.line.menu = []; s.line.trimming = false; s.line.picks = []; s.line.focused = false }
+        .SelectAll(all) => s.choose_all_keys(all)
+        .LookAll => s.show_whole_line()
+        .Floor => s.go_to_end(true)
         _ => return false
     }
     true
@@ -40,7 +53,7 @@ pub fn App.line_after(mut s: App) needs { bleed.gl.Gl } {
 /// Keeps the size of the painted area as the window lays it out, for hits and scales.
 fn App.line_measure(mut s: App) {
     s.line.width = s.line_place.w.to_f64()
-    s.line.height = (s.line_place.h - s.line_bar_high()).to_f64().max(40.0)
+    s.line.height = s.line_place.h.to_f64().max(40.0)
 }
 
 /// Whether the timeline is the panel under the view.
@@ -49,12 +62,11 @@ pub fn App.line_shown(s: App) -> bool { s.docked(Dock.Timeline) }
 /// The sequence shown, read from its file.
 pub fn App.sequence(s: App) -> bleed.timeline.Sequence { s.resolved(bleed.timeline.read_sequence(s.studio.value_at(s.line.file, ""))) }
 
-/// Height of the row of buttons above the timeline.
-pub const LINE_BAR: f32 = 60.0
-
 pub fn App.line_update(mut s: App, msg: LineMsg) needs { bleed.gl.Gl } {
     s.line.focused = true
     s.line_measure()
+    // An entry of a menu of the header has been chosen: its menu is done with.
+    if is_header_menu(s.menu) { s.menu = Menu.Closed }
     match msg {
         .Down(button, x, y, shift, ctrl, clicks) => s.line_down(button, x.to_f64(), y.to_f64(), shift, ctrl, clicks)
         .Move(x, y) => s.line_move(x.to_f64(), y.to_f64())
@@ -62,6 +74,10 @@ pub fn App.line_update(mut s: App, msg: LineMsg) needs { bleed.gl.Gl } {
         .Wheel(x, dx, dy, ctrl) => s.line_wheel(x.to_f64(), dx.to_f64(), dy.to_f64(), ctrl)
         _ => s.line_act(msg)
     }
+}
+
+fn is_header_menu(menu: Menu) -> bool {
+    menu == Menu.Playback || menu == Menu.Keying || menu == Menu.LineView || menu == Menu.LineMarker || menu == Menu.LineNew
 }
 
 fn App.line_act(mut s: App, msg: LineMsg) needs { bleed.gl.Gl } {
@@ -97,6 +113,17 @@ fn App.line_act(mut s: App, msg: LineMsg) needs { bleed.gl.Gl } {
         .Fields => s.show_file(s.line.file.clone())
         .References => s.line.references = !s.line.references
         .Refer(name) => s.refer_key(name)
+        .Step(forward) => s.step_time(forward)
+        .Jump(forward) => s.jump_key(forward)
+        .Ends(last) => s.go_to_end(last)
+        .Grab => s.grab_line(LineGrab.Items)
+        .Stretch => s.grab_line(LineGrab.Stretch)
+        .Duplicate => s.grab_line(LineGrab.Copies)
+        .Accept => s.end_grab(true)
+        .Eases => s.ease_menu()
+        .Marker => s.add_marker_here()
+        .ShowWhole => s.show_whole_line()
+        .Channel(name) => s.add_channel(name)
         _ => ()
     }
 }
@@ -309,6 +336,7 @@ pub fn App.key_thing(mut s: App, path: str) {
     let id = bleed.editor.track_id(node)
     // People go by their name in the scene file.
     if person { id = path[8..].clone() }
+    if lamp && id.len() == 0 { id = node.text_or("name", "") }
     if !lamp && !person && !s.moves(path) { s.say("First turn on “Animatable in sequences” for this object (right panel).", true); return }
     if id.len() == 0 { s.say("This cannot be animated: pick a person, a lamp or a solid with a number", true); return }
     let name = node.text_or("name", node.text_or("firstName", id))
@@ -327,6 +355,14 @@ pub fn App.key_thing(mut s: App, path: str) {
         let _ = bleed.timeline.add_key(mut d, t, "at", time, move at, "inOut")
         let turn = number_in(node, if person { "rotation" } else { "turn" }, 0.0)
         let _ = bleed.timeline.add_key(mut d, t, "turn", time, bleed.data.number(turn), "inOut")
+        // A tilt is recorded once the thing has one, or once the track has its channel: standing straight is a key too.
+        if !person {
+            let q = s.sequence_of(d)
+            for name in ["pitch", "roll"] {
+                let angle = node.number_or(name, 0.0)
+                if angle != 0.0 || q.tracks[t].at(name, time) is .Some(_) { let _ = bleed.timeline.add_key(mut d, t, name, time, bleed.data.number(angle), "inOut") }
+            }
+        }
         if node.find("scale") is .Some(scale) { let _ = bleed.timeline.add_key(mut d, t, "scale", time, scale.clone(), "inOut") }
         if person {
             let pose = node.text_or("posture", node.text_or("beyond", ""))
@@ -588,4 +624,19 @@ pub fn clip_name(name: str) -> str {
         at -= 1
     }
     name[at..].clone()
+}
+
+/// Starts a channel of an angle for the chosen thing at the playhead.
+fn App.add_channel(mut s: App, name: str) {
+    if !s.in_scene() || s.studio.chosen.len() == 0 { s.say("Select a solid, a group or a model first.", false); return }
+    let path = s.studio.chosen[0].clone()
+    let node = s.studio.value_at(s.studio.scene, path)
+    if !turns_all_ways(node, path) { s.say("People and lamps turn only around the upright axis.", false); return }
+    if !s.moves(path) { s.say("First turn on “Animatable in sequences” for this object (right panel).", true); return }
+    let id = bleed.editor.track_id(node)
+    let label = node.text_or("name", id)
+    let .Some(d) = s.lend_line("Add channel") else { return }
+    let t = s.track_for(mut d, "actor", id, label)
+    let _ = bleed.timeline.add_key(mut d, t, name, s.line.position, bleed.data.number(node.number_or(name, 0.0)), "inOut")
+    s.give_line(move d)
 }

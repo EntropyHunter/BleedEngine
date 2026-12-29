@@ -86,6 +86,16 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Palette => { if s.graph_shown() { s.open_palette(s.board_width() / 2.0 - 160.0, 40.0) } }
         .PickNode(k) => s.add_node(k)
         .Tidy => s.graph_tidy()
+        .Mute => s.graph_mute()
+        .FoldNodes => s.graph_fold()
+        .AtMouse(menu) => s.menu_at_mouse(menu)
+        .Face(side) => { s.studio.face(side); s.view_changed = true }
+        .SnapTo(what) => s.snap_to(what)
+        .Alike => { s.studio.choose_alike(); s.view_changed = true }
+        .PivotAt(n) => { s.studio.set_pivot(match n { 1u32 => bleed.editor.Pivot.Middle, 2u32 => bleed.editor.Pivot.Active, _ => bleed.editor.Pivot.Own }); s.view_changed = true }
+        .LocalAxes(local) => { s.studio.set_local_axes(local); s.view_changed = true }
+        .SnapFloor => s.studio.snap_floor = !s.studio.snap_floor
+        .JoinOrShow => if !s.join_chosen() { s.fit_graph() }
         .ToggleText => { s.canvas.show_text = !s.canvas.show_text; s.scroll[1] = 0.0 }
         .TextScroll(dy, lines) => { let most = lines.to_f32() * 17.0 - 100.0; s.scroll[1] = (s.scroll[1] + dy).min(most).max(0.0) }
         .Copy => if s.over_field.len() > 0 { s.copy_value(s.over_field.clone()) } else { s.graph_copy() }
@@ -248,6 +258,11 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .ToggleAdjust => s.adjust_shut = !s.adjust_shut
         .ToggleSidebar => { s.sidebar = !s.sidebar; s.view_changed = true }
         .SidebarTab(i) => s.sidebar_tab = i
+        .StepGroup(out_only) => s.step_group(out_only)
+        .ShadeMenu => s.shade_at_mouse()
+        .BoxSelect => s.studio.boxing = true
+        .AdjustAlign(axis) => s.adjust_align(axis)
+        .AdjustEdge(edge) => s.adjust_edge(edge)
         .ShapeLight(studio) => s.light_shapes(studio)
         .ShapeColour(which) => s.colour_shapes(which)
         .ShapeBacks => { s.studio.shown.solid.hide_backs = !s.studio.shown.solid.hide_backs; s.view_changed = true }
@@ -256,6 +271,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .SwitchOver(_, y) => s.switch_over(y)
         .SwitchUp => s.switching = .None
         .OpenAll(path) => s.open_all(path)
+        .PanelDrop(name, rows) => s.drop_panel(name, rows)
+        .ToggleTalks => s.talks_fold = .Some(!s.talks_open())
         .RenameRow(path) => s.start_rename(path)
         .TreeStep(down) => s.tree_step(down)
         .TreeOpen(open) => s.tree_open(open)
@@ -290,6 +307,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
 fn closes_menu(msg: Msg) -> bool {
     match msg {
         .Menu(_) => false
+        // Escape closes the menu itself and nothing more.
+        .Escape => false
         .FieldOver(_) => false
         // The release of the press that opened a list from the timeline comes after it.
         .Line(_) => false
@@ -372,7 +391,9 @@ pub fn App.take_news(mut s: App) {
 }
 
 fn App.escape(mut s: App) {
+    if s.cancel_area_drag() { return }
     if s.give_up_field() { return }
+    if s.studio.boxing { s.studio.boxing = false; return }
     if s.menu != Menu.Closed { s.menu = Menu.Closed; return }
     if s.canvas.pin_node.len() > 0 { s.finish_pin(); return }
     if s.graph_shown() { s.canvas.chosen = []; return }
@@ -703,6 +724,8 @@ fn App.toggle_shown(mut s: App, n: u32) {
         14u32 => s.studio.shown.pick_lamps = !s.studio.shown.pick_lamps
         15u32 => s.studio.shown.pick_points = !s.studio.shown.pick_points
         16u32 => s.nav_hidden = !s.nav_hidden
+        17u32 => s.studio.shown.triggers = !s.studio.shown.triggers
+        18u32 => s.studio.shown.sounds = !s.studio.shown.sounds
         _ => s.order(deed("blunt"))
     }
 }
@@ -723,7 +746,7 @@ pub fn App.land(mut s: App) {
 // ---- properties ----
 
 fn App.start_typing(mut s: App, move path: str) {
-    let v = if path.starts_with("@last/") { bleed.data.number(s.last_number(path)) } else if path.starts_with("@view/") { bleed.data.number(s.view_number(path)) } else if path.starts_with("@key/") { bleed.data.number(s.key_number(path)) } else { s.studio.value_at(s.file, path) }
+    let v = if path.starts_with("@angle/") { bleed.data.number(s.angle_number(path)) } else if path.starts_with("@line/") { bleed.data.number(s.line_number(path)) } else if path.starts_with("@last/") { bleed.data.number(s.last_number(path)) } else if path.starts_with("@view/") { bleed.data.number(s.view_number(path)) } else if path.starts_with("@key/") { bleed.data.number(s.key_number(path)) } else { s.studio.value_at(s.file, path) }
     s.typed = if v.kind == bleed.data.Kind.Number { bleed.data.number_text(v.x) } else { v.s.clone() }
     s.editing = move path
     s.typing_joins = false
@@ -737,6 +760,14 @@ fn App.type_value(mut s: App, move path: str, move what: str) {
     s.editing = path.clone()
     if path.starts_with("@last/") {
         if bleed.editor.sum_of(what) is .Some(x) { s.set_last_number(path, x) }
+        return
+    }
+    if path.starts_with("@angle/") {
+        if bleed.editor.sum_of(what) is .Some(x) { s.set_angle(path, x) }
+        return
+    }
+    if path.starts_with("@line/") {
+        if bleed.editor.sum_of(what) is .Some(x) { s.set_line_number(path, x) }
         return
     }
     if path.starts_with("@view/") {
@@ -871,7 +902,7 @@ fn App.area_word(mut s: App, node: u64, i: u32) {
     let menu = words[i.to_u64()].1
     s.menu = if s.menu == menu { Menu.Closed } else { menu }
     s.menu_x = x
-    s.menu_y = p.y + HEADER
+    s.menu_y = s.menu_edge(node)
     if menu == Menu.Palette { s.answer = "" }
 }
 

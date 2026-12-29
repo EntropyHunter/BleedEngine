@@ -1,0 +1,103 @@
+namespace bleed.space
+
+// Which way something faces. In files it is three angles in degrees: `turn` around the upright axis, `pitch` around the
+// axis to the side and `roll` around the axis to the front; the roll is done first and the turn last, so a thing that is
+// tilted and then turned keeps its tilt.
+
+/// Where the three directions of a thing point: `xx`, `yx`, `zx` say where its x goes, and so on.
+@derive(Copy)
+pub struct Rotation {
+    pub xx: f64 = 1.0, pub xy: f64 = 0.0, pub xz: f64 = 0.0,
+    pub yx: f64 = 0.0, pub yy: f64 = 1.0, pub yz: f64 = 0.0,
+    pub zx: f64 = 0.0, pub zy: f64 = 0.0, pub zz: f64 = 1.0
+}
+
+const DEGREES: f64 = 57.29577951308232
+
+/// A turn around the upright axis alone, given by its cosine and sine.
+pub fn Rotation.upright(cosine: f64, sine: f64) -> Rotation { Rotation { xx: cosine, xz: sine, zx: -sine, zz: cosine } }
+
+/// The turn, pitch and roll in radians.
+pub fn Rotation.of(turn: f64, pitch: f64, roll: f64) -> Rotation {
+    let upright = Rotation.upright(std.f64.cos(turn), std.f64.sin(turn))
+    if pitch == 0.0 && roll == 0.0 { return upright }
+    let (cp, sp) = (std.f64.cos(pitch), std.f64.sin(pitch))
+    let (cr, sr) = (std.f64.cos(roll), std.f64.sin(roll))
+    let tilt = Rotation { yy: cp, yz: -sp, zy: sp, zz: cp }
+    upright.after(tilt).after(Rotation { xx: cr, xy: -sr, yx: sr, yy: cr })
+}
+
+/// So many radians around an axis of length 1.
+pub fn Rotation.around(axis: Vec3, angle: f64) -> Rotation {
+    let (c, s) = (std.f64.cos(angle), std.f64.sin(angle))
+    // Exact for the upright axis, which is turned around the most.
+    if axis.y == 1.0 { return Rotation.upright(c, s) }
+    let k = 1.0 - c
+    let a = axis
+    Rotation {
+        xx: c + a.x * a.x * k, xy: a.x * a.y * k - a.z * s, xz: a.x * a.z * k + a.y * s,
+        yx: a.y * a.x * k + a.z * s, yy: c + a.y * a.y * k, yz: a.y * a.z * k - a.x * s,
+        zx: a.z * a.x * k - a.y * s, zy: a.z * a.y * k + a.x * s, zz: c + a.z * a.z * k
+    }
+}
+
+/// Does `b` first and `a` after it.
+pub fn Rotation.after(a: Rotation, b: Rotation) -> Rotation {
+    Rotation {
+        xx: a.xx * b.xx + a.xy * b.yx + a.xz * b.zx, xy: a.xx * b.xy + a.xy * b.yy + a.xz * b.zy, xz: a.xx * b.xz + a.xy * b.yz + a.xz * b.zz,
+        yx: a.yx * b.xx + a.yy * b.yx + a.yz * b.zx, yy: a.yx * b.xy + a.yy * b.yy + a.yz * b.zy, yz: a.yx * b.xz + a.yy * b.yz + a.yz * b.zz,
+        zx: a.zx * b.xx + a.zy * b.yx + a.zz * b.zx, zy: a.zx * b.xy + a.zy * b.yy + a.zz * b.zy, zz: a.zx * b.xz + a.zy * b.yz + a.zz * b.zz
+    }
+}
+
+/// The rotation that takes this one back.
+pub fn Rotation.back(r: Rotation) -> Rotation {
+    Rotation { xx: r.xx, xy: r.yx, xz: r.zx, yx: r.xy, yy: r.yy, yz: r.zy, zx: r.xz, zy: r.yz, zz: r.zz }
+}
+
+/// Where a direction of the thing points outside.
+@inline
+pub fn Rotation.way(r: Rotation, v: Vec3) -> Vec3 {
+    Vec3 { x: r.xx * v.x + r.xy * v.y + r.xz * v.z, y: r.yx * v.x + r.yy * v.y + r.yz * v.z, z: r.zx * v.x + r.zy * v.y + r.zz * v.z }
+}
+
+/// Whether the thing stands straight: it is at most turned around the upright axis.
+@inline
+pub fn Rotation.is_upright(r: Rotation) -> bool { r.yy == 1.0 }
+
+/// Whether nothing is turned at all.
+pub fn Rotation.is_none(r: Rotation) -> bool { r.yy == 1.0 && r.xx == 1.0 }
+
+/// The angle around the upright axis in radians.
+pub fn Rotation.turn_angle(r: Rotation) -> f64 { if r.yz.abs() > 0.99999999 { r.angles()[0] / DEGREES } else { std.f64.atan2(r.xz, r.zz) } }
+
+pub fn Rotation.matrix(r: Rotation) -> Matrix {
+    Matrix { m: [r.xx, r.yx, r.zx, 0.0, r.xy, r.yy, r.zy, 0.0, r.xz, r.yz, r.zz, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+/// Degrees from -180 (without it) to 180.
+fn wrapped_angle(degrees: f64) -> f64 { let a = degrees - (degrees / 360.0).round() * 360.0; if a <= -180.0 { a + 360.0 } else { a } }
+
+/// The turn, pitch and roll in degrees, with the pitch from -90 to 90.
+pub fn Rotation.angles(r: Rotation) -> [f64; 3] { r.plain_angles(0.0) }
+
+/// Looking straight up or down the turn and the roll are the same movement; then `roll` is kept.
+fn Rotation.plain_angles(r: Rotation, roll: f64) -> [f64; 3] {
+    let up = (-r.yz).max(-1.0).min(1.0)
+    if up > 0.99999999 { return [wrapped_angle(roll + std.f64.atan2(r.xy, r.xx) * DEGREES), 90.0, roll] }
+    if up < -0.99999999 { return [wrapped_angle(std.f64.atan2(-r.xy, r.xx) * DEGREES - roll), -90.0, roll] }
+    [std.f64.atan2(r.xz, r.zz) * DEGREES, std.f64.asin(up) * DEGREES, std.f64.atan2(r.yx, r.yy) * DEGREES]
+}
+
+/// The same, chosen of the two ways to write it so that the angles change the least from the ones before.
+pub fn Rotation.angles_near(r: Rotation, before: [f64; 3]) -> [f64; 3] {
+    let one = r.plain_angles(before[2])
+    let two: [f64; 3] = [wrapped_angle(one[0] + 180.0), wrapped_angle(180.0 - one[1]), wrapped_angle(one[2] + 180.0)]
+    let far_one = 0.0
+    let far_two = 0.0
+    for k in 0..3 {
+        far_one += wrapped_angle(one[k] - before[k]).abs()
+        far_two += wrapped_angle(two[k] - before[k]).abs()
+    }
+    if far_two < far_one - 1.0e-6 { two } else { one }
+}

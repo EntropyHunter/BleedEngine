@@ -1,0 +1,86 @@
+namespace desk
+
+// What is kept with the shape of the window besides the areas: the order of the panels, and what is hidden or locked
+// in the view. None of it belongs to the game's files.
+
+/// The workspaces and those settings, as text.
+pub fn App.layout_text(s: App) -> str {
+    let (hidden, locked) = s.studio.view_marks()
+    spaces_value(s.spaces, s.space).with("panels", words_value(s.panel_order)).with("hidden", words_value(hidden)).with("locked", words_value(locked)).write_short()
+}
+
+fn words_value(words: [str]) -> bleed.data.Value { bleed.data.list([bleed.data.text(words[i].clone()) for i in 0..words.len()]) }
+
+fn words_in(v: bleed.data.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in (v.find(key) ?? bleed.data.nothing()).items { out.push(one.s.clone()) }
+    out
+}
+
+/// Takes the settings kept beside the workspaces, when the text has them.
+pub fn App.take_view_settings(mut s: App, text: str) {
+    let .Ok(v) = (try bleed.data.parse(std.bytes.of_str(text))) else { return }
+    s.panel_order = words_in(v, "panels")
+    s.studio.set_view_marks(words_in(v, "hidden"), words_in(v, "locked"))
+}
+
+/// Puts the panels of the properties into the order that was chosen; what stands before the first one stays first.
+pub fn ordered_panels(move rows: Vec<PropRow>, order: [str]) -> Vec<PropRow> {
+    if order.len() == 0 { return rows }
+    let starts: Vec<u64> = []
+    for i in 0..rows.len() { if rows[i].kind == PropKind.Section { starts.push(i) } }
+    if starts.len() < 2 { return rows }
+    let blocks: Vec<(u64, u64, u64)> = []
+    for k in 0..starts.len() {
+        let end = if k + 1 < starts.len() { starts[k + 1] } else { rows.len() }
+        let place = place_in_order(order, rows[starts[k]].path) ?? order.len() + k
+        blocks.push((place, starts[k], end))
+    }
+    blocks.sort_by_key { b => b.0 }
+    let out: Vec<PropRow> = []
+    for i in 0..starts[0] { out.push(rows[i].clone()) }
+    for b in blocks { for i in b.1..b.2 { out.push(rows[i].clone()) } }
+    out
+}
+
+fn place_in_order(order: [str], name: str) -> Option<u64> {
+    for i in 0..order.len() { if order[i] == name { return .Some(i) } }
+    .None
+}
+
+/// The order of the panels after `name` was dropped onto `target`: before it when it went up, after it when down.
+pub fn moved_panel(shown: [str], name: str, target: str) -> Vec<str> {
+    let from = place_in_order(shown, name) ?? 0
+    let to = place_in_order(shown, target) ?? 0
+    let out: Vec<str> = []
+    if name == target { return [shown[i].clone() for i in 0..shown.len()] }
+    for i in 0..shown.len() {
+        if shown[i] == name { continue }
+        if shown[i] == target && to < from { out.push(name.clone()) }
+        out.push(shown[i].clone())
+        if shown[i] == target && to > from { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The grip of a panel was let go `rows` rows away from where it was taken.
+pub fn App.drop_panel(mut s: App, name: str, rows: i64) {
+    let shown: Vec<str> = []
+    let from: i64 = -1
+    for i in 0..s.props.len() {
+        if s.props[i].kind != PropKind.Section { continue }
+        shown.push(s.props[i].path.clone())
+        if s.props[i].path == name { from = i.to_i64() }
+    }
+    if from < 0 { return }
+    let at = if from + rows < 0 { 0 } else { from + rows }
+    let target = name.clone()
+    for i in 0..s.props.len() { if s.props[i].kind == PropKind.Section && i.to_i64() <= at { target = s.props[i].path.clone() } }
+    if target == name { return }
+    // Panels that are not on the screen keep their places after the shown ones.
+    let order = moved_panel(shown, name, target)
+    for kept in s.panel_order { if place_in_order(order, kept) is .None { order.push(kept.clone()) } }
+    s.panel_order = move order
+    s.refresh()
+    s.keep_layout()
+}

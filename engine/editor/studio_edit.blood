@@ -19,47 +19,56 @@ pub fn Studio.apply(mut s: Studio, pull: Pull) {
     let title = match pull { .By { .. } => "Move", .Around { .. } => "Rotate", .Times { .. } => "Scale" }
     let nothing_done = match pull {
         .By { way } => way.length() < 1.0e-6
-        .Around { degrees } => degrees.abs() < 1.0e-6
+        .Around { degrees, .. } => degrees.abs() < 1.0e-6
         .Times { by } => by.minus(bleed.space.Vec3.new(1.0, 1.0, 1.0)).length() < 1.0e-6
     }
     let .Some(i) = s.number_of(s.scene) else { return }
     // A change by nothing is remembered too: it can be adjusted, and there is no step to take back first.
-    if nothing_done { s.last = .Some(Last { pull, version: s.documents[i].version, done: false }); return }
+    if nothing_done { s.remember(Operation.Shaped, pull, s.chosen.clone(), false); return }
     s.documents[i].start(title, false)
+    let pivot = s.common_pivot()
     for p in s.chosen_roots() {
         let .Some(node) = s.node(p) else { continue }
-        let new = match pull {
-            .By { way } => shifted(node, way_inside(s.placement(p), way))
-            .Around { degrees } => s.about_its_middle(p, node, turned(node, degrees), degrees, 1.0)
-            .Times { by } => s.about_its_middle(p, node, resized(node, by), 0.0, grown_by(by))
-        }
-        let _ = s.documents[i].put(p, new)
+        let _ = s.documents[i].put(p, s.changed(p, node, pull, pivot))
     }
     s.documents[i].finish()
     s.after_change(i)
-    s.last = .Some(Last { pull, version: s.documents[i].version, done: true })
+    if s.snap_floor && pull is .By { .. } { s.drop_down() }
+    s.remember(Operation.Shaped, pull, s.chosen.clone(), true)
+}
+
+/// The thing at `p` as it is after the change.
+fn Studio.changed(s: Studio, p: str, node: bleed.data.Value, pull: Pull, pivot: Option<bleed.space.Vec3>) -> bleed.data.Value {
+    let orbit = s.way_round(p, pull, pivot)
+    let new = match pull {
+        .By { way } => shifted(node, way_inside(s.placement(p), way))
+        .Around { axis, degrees } => {
+            let around = s.placement(p).rotation
+            let own = around.back().after(bleed.space.Rotation.around(axis, degrees * RADIANS)).after(around)
+            // Inside surroundings that stand straight a turn stays a turn to the last digit.
+            if axis.y.abs() == 1.0 && around.is_upright() { own = bleed.space.Rotation.around(axis, degrees * RADIANS) }
+            s.about_its_middle(p, node, rotated(node, own), own, 1.0)
+        }
+        // A thing with sides of its own grows around its own middle already.
+        .Times { by } => if sides_of(node) is .Some(_) { resized(node, by) } else { s.about_its_middle(p, node, resized(node, by), bleed.space.Rotation {}, grown_by(by)) }
+    }
+    if orbit.length() > 0.0 { shifted(new, way_inside(s.placement(p), orbit)) } else { new }
 }
 
 /// A group turns and grows around its own `at`, which need not be where it is seen: the `at` of the changed group is
-/// moved so that the middle under it stays in place. Other things are left as they are.
-fn Studio.about_its_middle(s: Studio, path: str, was: bleed.data.Value, now: bleed.data.Value, degrees: f64, factor: f64) -> bleed.data.Value {
+/// moved so that its middle stays in place when it is rotated, and the middle under it when it grows. Other things are
+/// left as they are.
+fn Studio.about_its_middle(s: Studio, path: str, was: bleed.data.Value, now: bleed.data.Value, rotation: bleed.space.Rotation, factor: f64) -> bleed.data.Value {
     if kind_of(was) != "group" { return now.clone() }
-    let .Some(seen) = s.world_place(path) else { return now.clone() }
+    let .Some(under) = s.world_place(path) else { return now.clone() }
+    let seen = if rotation.is_none() { under } else { s.turning_middle(path) }
     let placement = s.placement(path)
     let pivot = way_inside(placement, seen.minus(to_world(placement, bleed.space.Vec3.new(0.0, 0.0, 0.0))))
     let at = was.point_or("at", bleed.space.Vec3.new(0.0, 0.0, 0.0))
     let away = at.minus(pivot).times(factor)
-    let (sine, cosine) = (std.f64.sin(degrees * 0.017453292519943295), std.f64.cos(degrees * 0.017453292519943295))
-    let turned_away = bleed.space.Vec3.new(away.x * cosine + away.z * sine, away.y, away.z * cosine - away.x * sine)
     let out = now.clone()
-    let _ = out.put("at", tidy_point(pivot.plus(turned_away)))
+    let _ = out.put("at", tidy_point(pivot.plus(rotation.way(away))))
     out
-}
-
-/// The one factor a group takes of the three: the one that changes the most.
-fn grown_by(by: bleed.space.Vec3) -> f64 {
-    let factor = if (by.x - 1.0).abs() > (by.y - 1.0).abs() { by.x } else { by.y }
-    if (by.z - 1.0).abs() > (factor - 1.0).abs() { by.z } else { factor }
 }
 
 fn Studio.after_change(mut s: Studio, i: u64) {
@@ -145,6 +154,7 @@ pub fn Studio.duplicate(mut s: Studio) {
     s.documents[i].finish()
     s.chosen = copies
     s.after_change(i)
+    s.remember_placed(Operation.Copied)
 }
 
 /// A name that the record does not have yet: "lampa", "lampa2", "lampa3"…
@@ -186,7 +196,7 @@ pub fn Studio.ungroup(mut s: Studio) -> bool {
     let .Some(group) = s.node(path) else { return false }
     let .Some(parts) = group.find("parts") else { return false }
     let at = group.point_or("at", bleed.space.Vec3.new(0.0, 0.0, 0.0))
-    let turn = group.number_or("turn", 0.0)
+    let rotation = bleed.geo.rotation_of(group)
     let scale = group.number_or("scale", 1.0)
     let parent = bleed.data.parent_path(path)
     let first = bleed.data.index_of(bleed.data.last_step(path)).unwrap_or(0)
@@ -195,7 +205,7 @@ pub fn Studio.ungroup(mut s: Studio) -> bool {
     let chosen: Vec<str> = []
     for k in 0..parts.items.len() {
         let spot = bleed.data.join(parent, "${first + k}")
-        if s.documents[i].insert(spot, freed(parts.items[k], at, turn, scale)) { chosen.push(spot) }
+        if s.documents[i].insert(spot, freed(parts.items[k], at, rotation, scale)) { chosen.push(spot) }
     }
     s.documents[i].finish()
     s.chosen = chosen
@@ -203,13 +213,13 @@ pub fn Studio.ungroup(mut s: Studio) -> bool {
     true
 }
 
-/// A thing out of its group: with the place, turn and size it had inside it.
-fn freed(node: bleed.data.Value, at: bleed.space.Vec3, turn: f64, scale: f64) -> bleed.data.Value {
+/// A thing out of its group: with the place, rotation and size it had inside it.
+fn freed(node: bleed.data.Value, at: bleed.space.Vec3, rotation: bleed.space.Rotation, scale: f64) -> bleed.data.Value {
     let v = node.clone()
-    if turn != 0.0 { v = turned(v, turn) }
+    if !rotation.is_none() { v = rotated(v, rotation) }
     if scale != 1.0 { v = resized(v, bleed.space.Vec3.new(scale, scale, scale)) }
     let old = place_of(v).unwrap_or(bleed.space.Vec3.new(0.0, 0.0, 0.0))
-    let new = bleed.space.Matrix.shift(at).times(bleed.space.Matrix.turn_y(turn * 0.017453292519943295)).times(bleed.space.Matrix.scale(scale, scale, scale)).point(old)
+    let new = at.plus(rotation.way(old.times(scale)))
     shifted(v, new.minus(old))
 }
 
@@ -246,7 +256,7 @@ pub fn Studio.make_model(mut s: Studio, name: str) -> bool {
     let at = place_of(node).unwrap_or(bleed.space.Vec3.new(0.0, 0.0, 0.0))
     let place = bleed.data.record().with("name", bleed.data.text(title_of(node))).with("model", bleed.data.text(name.clone())).with("at", tidy_point(at))
     let inside: bleed.data.Value = if node.find("parts") is .Some(parts) && node.has("at") { parts } else { bleed.data.list([shifted(node, at.times(-1.0))]) }
-    for f in ["turn", "scale"] { if node.has("at") && node.find(f) is .Some(x) { place = (move place).with(f, x) } }
+    for f in ["turn", "pitch", "roll", "scale"] { if node.has("at") && node.find(f) is .Some(x) { place = (move place).with(f, x) } }
     s.add_document(file.clone(), Document.new(bleed.data.record().with("parts", inside)))
     let last = s.documents.len() - 1
     s.documents[last].saved = -1
@@ -279,6 +289,7 @@ pub fn Studio.add(mut s: Studio, list: str, name: str, move node: bleed.data.Val
     s.documents[i].finish()
     if done { s.chosen = [path] }
     s.after_change(i)
+    if done { s.remember_placed(Operation.Added) }
     done
 }
 
@@ -314,8 +325,7 @@ fn Studio.placement_of_list(s: Studio, list: str) -> bleed.geo.Placement {
     let owner = bleed.data.parent_path(list)
     if owner.len() == 0 { return bleed.geo.Placement {} }
     let .Some(node) = s.node(owner) else { return bleed.geo.Placement {} }
-    let at = node.point_or("at", bleed.space.Vec3.new(0.0, 0.0, 0.0))
-    s.placement(owner).inside([at.x, at.y, at.z], node.number_or("turn", 0.0) * 0.017453292519943295, node.number_or("scale", 1.0))
+    s.placement(owner).of_node(node)
 }
 
 pub fn Studio.undo(mut s: Studio, file: str) -> bool {

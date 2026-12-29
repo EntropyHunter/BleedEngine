@@ -1,0 +1,134 @@
+namespace bleed.vm
+
+// The global object `Zones` of scripts: the places that notice Tomek, checked once a frame for a whole scene. The
+// geometry is in `engine/world/triggers.blood`; what a trigger does stays in the scripts (engine/triggers.bleed).
+
+@derive(Copy, Eq, Part)
+pub enum ZoneFun {
+    /// watch(triggers, around): One frame: asks `around.ready(trigger)` and `around.fire(trigger)` for those whose place matches. `around` has `tomek`, `dt`, `locked`, `flags` and `find(trigger)`; a trigger that `fire` answers with false is asked again.
+    Watch
+}
+
+/// Feet noticed by a trigger that has a height `y` but no `height`, in metres above it.
+const USUAL_HEIGHT: f64 = 2.2
+const DEGREES: f64 = 0.017453292519943295
+const TRIGGER_MARK: u32 = 0x2ee6c8
+const FIRED_MARK: u32 = 0xffffff
+
+/// Names of the fields read here.
+@derive(Copy)
+struct TriggerNames {
+    x: u32 = 0, y: u32 = 0, z: u32 = 0, height: u32 = 0, radius: u32 = 0, width: u32 = 0, depth: u32 = 0, rotation: u32 = 0,
+    on: u32 = 0, every: u32 = 0, once: u32 = 0, even_locked: u32 = 0, near: u32 = 0, visible: u32 = 0, visit: u32 = 0,
+    spent: u32 = 0, wait: u32 = 0, flash: u32 = 0, dt: u32 = 0, locked: u32 = 0, flags: u32 = 0, tomek: u32 = 0,
+    ready: u32 = 0, fire: u32 = 0, find: u32 = 0, triggers: u32 = 0,
+}
+
+fn Vm.make_triggers(mut vm: Vm) {
+    vm.trigger_names = TriggerNames {
+        x: vm.st.word("x"), y: vm.st.word("y"), z: vm.st.word("z"), height: vm.st.word("height"), radius: vm.st.word("radius"),
+        width: vm.st.word("width"), depth: vm.st.word("depth"), rotation: vm.st.word("rotation"), on: vm.st.word("on"),
+        every: vm.st.word("every"), once: vm.st.word("once"), even_locked: vm.st.word("evenLocked"), near: vm.st.word("near"),
+        visible: vm.st.word("visible"), visit: vm.st.word("visit"), spent: vm.st.word("spent"), wait: vm.st.word("wait"),
+        flash: vm.st.word("flash"), dt: vm.st.word("dt"), locked: vm.st.word("locked"), flags: vm.st.word("flags"),
+        tomek: vm.st.word("tomek"), ready: vm.st.word("ready"), fire: vm.st.word("fire"), find: vm.st.word("find"),
+        triggers: vm.st.word("triggers"),
+    }
+    vm.engine_part("Zones", ZoneFun.descriptions(), [Fun.Zones { f } for f in ZoneFun.functions()])
+}
+
+fn Vm.native_zones(mut vm: Vm, f: ZoneFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    let b = vm.arg(at, n, 1)
+    match f {
+        .Watch => vm.watch_triggers(a, b)?
+    }
+    UNDEF
+}
+
+/// The area a trigger notices now; none when the thing it is fastened to is not there.
+fn Vm.zone_of(mut vm: Vm, trigger: u64, around: u64) -> Option<bleed.world.Zone> needs { Page } fails { Thrown } {
+    let n = vm.trigger_names
+    let origin: [f64; 3] = [0.0, 0.0, 0.0]
+    let near = vm.truthy(vm.bf(trigger, n.near)?)
+    if near {
+        let thing = vm.call(vm.bf(around, n.find)?, around, [trigger])?
+        if !vm.truthy(thing) { return .None }
+        let shown = vm.bf(thing, n.visible)?
+        if shown != UNDEF && !vm.truthy(shown) { return .None }
+        origin = [vm.bn(thing, n.x)?, vm.bor(thing, n.y, 0.0)?, vm.bn(thing, n.z)?]
+    }
+    let zone = bleed.world.Zone {
+        x: origin[0] + vm.bor(trigger, n.x, 0.0)?, z: origin[2] + vm.bor(trigger, n.z, 0.0)?,
+        radius: vm.bor(trigger, n.radius, 0.0)?, half_width: vm.bor(trigger, n.width, 0.0)? / 2.0,
+        half_depth: vm.bor(trigger, n.depth, 0.0)? / 2.0, turn: vm.bor(trigger, n.rotation, 0.0)? * DEGREES,
+    }
+    if vm.bf(trigger, n.y)? != UNDEF {
+        zone.floor = origin[1] + vm.bn(trigger, n.y)?
+        zone.top = zone.floor + vm.bor(trigger, n.height, USUAL_HEIGHT)?
+    }
+    .Some(zone)
+}
+
+fn Vm.fires_on(mut vm: Vm, trigger: u64) -> bleed.world.FiresOn needs { Page } fails { Thrown } {
+    let on = vm.bf(trigger, vm.trigger_names.on)?
+    if vm.same(on, vm.word_value("leave")) { return bleed.world.FiresOn.Leave }
+    if vm.same(on, vm.word_value("inside")) { return bleed.world.FiresOn.Inside }
+    bleed.world.FiresOn.Enter
+}
+
+fn Vm.watch_triggers(mut vm: Vm, list: u64, around: u64) needs { Page } fails { Thrown } {
+    let n = vm.trigger_names
+    let tomek = vm.bf(around, n.tomek)?
+    let at = [vm.bn(tomek, n.x)?, vm.bn(tomek, n.y)?, vm.bn(tomek, n.z)?]
+    let dt = vm.bor(around, n.dt, 0.0)?
+    let flags = vm.bf(around, n.flags)?
+    for i in 0..vm.list_length(list)? {
+        let trigger = vm.bat(list, i)?
+        let flash = vm.bor(trigger, n.flash, 0.0)?
+        if flash > 0.0 { vm.bset(trigger, n.flash, flash - dt)? }
+        // Done for good: the story remembers it.
+        let once = vm.bf(trigger, n.once)?
+        if vm.truthy(once) && vm.truthy(vm.get_index(flags, once)?) { continue }
+        vm.watch_one(trigger, around, at, dt)?
+    }
+}
+
+fn Vm.watch_one(mut vm: Vm, trigger: u64, around: u64, at: [f64; 3], dt: f64) needs { Page } fails { Thrown } {
+    let n = vm.trigger_names
+    let .Some(zone) = vm.zone_of(trigger, around)? else { return }
+    let on = vm.fires_on(trigger)?
+    let watched = bleed.world.Watched { inside: vm.bt(trigger, n.visit)?, spent: vm.bt(trigger, n.spent)?, wait: vm.bor(trigger, n.wait, 0.0)? }
+    if watched.step(on, zone, at[0], at[1], at[2], dt) && (!vm.bt(around, n.locked)? || vm.bt(trigger, n.even_locked)?) {
+        if !vm.truthy(vm.call(vm.bf(around, n.ready)?, around, [trigger])?) {
+            watched.missed(on)
+        } else if vm.call(vm.bf(around, n.fire)?, around, [trigger])? != FALSE {
+            watched.fired(on, vm.bor(trigger, n.every, 0.0)?)
+        }
+    }
+    vm.set(trigger, n.visit, boolean(watched.inside))?
+    vm.set(trigger, n.spent, boolean(watched.spent))?
+    vm.bset(trigger, n.wait, watched.wait)?
+}
+
+// ---------- outlines over the running game ----------
+
+/// The areas of a scene's triggers; one that has just fired is white for a moment.
+fn Vm.mark_triggers(mut vm: Vm, list: u64) needs { Page } fails { Thrown } {
+    if !vm.truthy(list) { return }
+    let n = vm.trigger_names
+    let feet = vm.draw.renderer.view.eye.y - 1.22
+    for i in 0..vm.list_length(list)? {
+        let trigger = vm.bat(list, i)?
+        if vm.truthy(vm.bf(trigger, n.near)?) { continue }
+        let zone = bleed.world.Zone {
+            x: vm.bor(trigger, n.x, 0.0)?, z: vm.bor(trigger, n.z, 0.0)?, radius: vm.bor(trigger, n.radius, 0.0)?,
+            half_width: vm.bor(trigger, n.width, 0.0)? / 2.0, half_depth: vm.bor(trigger, n.depth, 0.0)? / 2.0,
+            turn: vm.bor(trigger, n.rotation, 0.0)? * DEGREES,
+        }
+        if !vm.is_marked_near([zone.x, zone.z, zone.x, zone.z]) { continue }
+        let height = if vm.bf(trigger, n.y)? == UNDEF { feet } else { vm.bn(trigger, n.y)?.max(feet - 1.0) }
+        let colour = if vm.bor(trigger, n.flash, 0.0)? > 0.0 { FIRED_MARK } else { TRIGGER_MARK }
+        for line in zone.outline(height + 0.04) { vm.draw.marks.add(line.0, line.1, colour) }
+    }
+}

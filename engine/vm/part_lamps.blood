@@ -1,0 +1,283 @@
+namespace bleed.vm
+
+// The global object `Lamps` of scripts: what the scene file says about single lamps, done to the built scene. A lamp with
+// `rhythm` blinks, its bulb glass and its glow with it; `lampChanges` alter the lamps that stand at given places, also
+// those that a model or a script has put up. The sums are in `engine/world/lamps.blood`.
+
+@derive(Copy, Eq, Part)
+pub enum LampFun {
+    /// ownRhythms(scene): Gives every lamp of the scene file that has `rhythm` or `blinksWith` its place among the blinking ones.
+    OwnRhythms
+    /// settle(scene, mesh, changes): After the scene is built: lights the bulb glass and glows of blinking lamps and makes the `lampChanges`.
+    Settle
+}
+
+/// Names of the fields read and written here.
+@derive(Copy)
+struct LampNames {
+    lights: u32 = 0
+    halos: u32 = 0
+    flickering: u32 = 0
+    broken: u32 = 0
+    outdoors: u32 = 0
+    vertices: u32 = 0
+    glass: u32 = 0
+    at: u32 = 0
+    radius: u32 = 0
+    out: u32 = 0
+    tint: u32 = 0
+    range: u32 = 0
+    power: u32 = 0
+    rhythm: u32 = 0
+    number: u32 = 0
+    by: u32 = 0
+    crackles: u32 = 0
+    bare: u32 = 0
+    blinks_with: u32 = 0
+    name: u32 = 0
+    color: u32 = 0
+    intensity: u32 = 0
+    brightness: u32 = 0
+    mains: u32 = 0
+    index: u32 = 0
+    without_beam: u32 = 0
+}
+
+fn Vm.make_lamps(mut vm: Vm) {
+    let n = LampNames {
+        lights: vm.st.word("lights"), halos: vm.st.word("halos"), flickering: vm.st.word("flickeringLamps"), broken: vm.st.word("broken"),
+        outdoors: vm.st.word("isOutdoors"), vertices: vm.st.word("vertices"), glass: vm.st.word("transparentOnes"), at: vm.st.word("at"),
+        radius: vm.st.word("radius"), out: vm.st.word("out"), tint: vm.st.word("tint"), range: vm.st.word("range"), power: vm.st.word("power"),
+        rhythm: vm.st.word("rhythm"), number: vm.st.word("number"), by: vm.st.word("by"), crackles: vm.st.word("crackles"),
+        bare: vm.st.word("bare"), blinks_with: vm.st.word("blinksWith"), name: vm.st.word("name"), color: vm.st.word("color"),
+        intensity: vm.st.word("intensity"), brightness: vm.st.word("brightness"), mains: vm.st.word("mainsPowered"),
+        index: vm.st.word("lampIndex"), without_beam: vm.st.word("withoutBeam"),
+    }
+    vm.lamp_names = n
+    vm.engine_part("Lamps", LampFun.descriptions(), [Fun.Lamps { f } for f in LampFun.functions()])
+}
+
+fn Vm.native_lamps(mut vm: Vm, f: LampFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    let scene = vm.arg(at, n, 0)
+    match f {
+        .OwnRhythms => vm.own_rhythms(scene)?
+        .Settle => vm.settle_lamps(scene, vm.arg(at, n, 1), vm.arg(at, n, 2))?
+    }
+    UNDEF
+}
+
+/// The list in a field, made empty when there is none.
+fn Vm.list_in(mut vm: Vm, holder: u64, atom: u32) -> u64 needs { Page } fails { Thrown } {
+    let list = vm.bf(holder, atom)?
+    if vm.truthy(list) { return list }
+    let made = vm.array([])
+    vm.set(holder, atom, made)?
+    made
+}
+
+fn Vm.push_value(mut vm: Vm, list: u64, value: u64) {
+    vm.objs[id_of(list).to_u64()].list.push(value)
+}
+
+/// Adds a blinking lamp that looks like `lamp` and blinks as `how` says, and gives its number.
+fn Vm.add_blinking(mut vm: Vm, scene: u64, lamp: u64, how: u64, place: [f64; 3]) -> u64 needs { Page } fails { Thrown } {
+    let n = vm.lamp_names
+    let list = vm.list_in(scene, n.flickering)?
+    let number = vm.list_length(list)? + 1
+    let o = vm.plain()
+    let entry = obj_value(o)
+    for (atom, x) in [(vm.bind.x, place[0]), (vm.bind.y, place[1]), (vm.bind.z, place[2])] { vm.bset(entry, atom, x)? }
+    vm.set(entry, n.color, vm.bf(lamp, n.color)?)?
+    let rhythm = vm.bf(how, n.rhythm)?
+    if vm.name_of(rhythm) == "script" {
+        vm.bset(entry, n.power, 1.0)?
+    } else {
+        vm.set(entry, n.rhythm, rhythm)?
+        for atom in [n.number, n.by] {
+            let v = vm.bf(how, atom)?
+            if !is_nullish(v) { vm.set(entry, atom, v)? }
+        }
+    }
+    let name = vm.bf(how, n.name)?
+    if !is_nullish(name) { vm.set(entry, n.name, name)? }
+    vm.bset(entry, n.mains, if vm.bt(lamp, n.mains)? { 1.0 } else { 0.0 })?
+    vm.bset(entry, n.brightness, 1.0)?
+    vm.bset(entry, n.index, number.to_f64())?
+    vm.push_value(list, entry)
+    number
+}
+
+fn Vm.blink_as(mut vm: Vm, lamp: u64, number: u64) needs { Page } fails { Thrown } {
+    let n = vm.lamp_names
+    vm.bset(lamp, n.index, number.to_f64())?
+    vm.bset(lamp, n.without_beam, 1.0)?
+}
+
+/// Lamps that share a rhythm, its number and strength, the colour and the power supply blink as one.
+fn Vm.rhythm_words(mut vm: Vm, lamp: u64) -> str needs { Page } fails { Thrown } {
+    let n = vm.lamp_names
+    let colour = vm.triple(vm.bf(lamp, n.color)?)?
+    let phase = vm.bor(lamp, n.number, 0.0)?
+    let strength = vm.bor(lamp, n.by, 0.0)?
+    "${vm.name_of(vm.bf(lamp, n.rhythm)?)} $phase $strength ${colour[0]} ${colour[1]} ${colour[2]} ${vm.bt(lamp, n.mains)?}"
+}
+
+fn Vm.own_rhythms(mut vm: Vm, scene: u64) needs { Page } fails { Thrown } {
+    let n = vm.lamp_names
+    let lights = vm.bf(scene, n.lights)?
+    let groups: Map<str, u64> = Map.new()
+    let named: Map<str, u64> = Map.new()
+    let followers: Vec<u64> = []
+    for i in 0..vm.list_length(lights)? {
+        let lamp = vm.bat(lights, i)?
+        if vm.truthy(vm.bf(lamp, n.index)?) { continue }
+        if vm.truthy(vm.bf(lamp, n.blinks_with)?) { followers.push(lamp); continue }
+        let rhythm = vm.name_of(vm.bf(lamp, n.rhythm)?)
+        if rhythm == "" { continue }
+        let name = vm.name_of(vm.bf(lamp, n.name)?)
+        // A lamp that a script rules is told from the others by its name, so it never shares its place.
+        let words = if rhythm == "script" { "script $name" } else { vm.rhythm_words(lamp)? }
+        let number = if groups.get_cloned(words) is .Some(k) { k } else {
+            let k = vm.add_blinking(scene, lamp, lamp, vm.coords(lamp)?)?
+            groups.insert(words, k)
+            k
+        }
+        if name != "" { named.insert(name, number) }
+        vm.blink_as(lamp, number)?
+    }
+    for lamp in followers {
+        let other = vm.name_of(vm.bf(lamp, n.blinks_with)?)
+        let .Some(number) = named.get_cloned(other) else { fail vm.error("The lamp blinks with \"$other\", but there is no blinking lamp of that name here") }
+        vm.blink_as(lamp, number)?
+    }
+}
+
+/// The places of a change: one [x, y, z] or a list of them.
+fn Vm.places_of(mut vm: Vm, at: u64) -> Vec<[f64; 3]> needs { Page } fails { Thrown } {
+    let first = vm.bat(at, 0)?
+    if is_num(first) { return [vm.point3(at)?] }
+    let out: Vec<[f64; 3]> = []
+    for i in 0..vm.list_length(at)? { out.push(vm.point3(vm.bat(at, i)?)?) }
+    out
+}
+
+/// Changes the glowing vertices near the places: to `number` of a blinking lamp, or dark when there is none.
+fn Vm.change_glass(mut vm: Vm, mesh: u64, places: [[f64; 3]], number: Option<u64>) needs { Page } fails { Thrown } {
+    let n = vm.lamp_names
+    for atom in [n.vertices, n.glass] {
+        let list = vm.bf(mesh, atom)?
+        if !vm.truthy(list) { continue }
+        let count = vm.floats_count(list)?
+        let i: u64 = 0
+        while i + bleed.geo.VERTEX <= count {
+            let glow = vm.batn(list, i + 12)?
+            if glow > 0.0 && (number is .None || glow >= 1.0) {
+                let point = [vm.batn(list, i)?, vm.batn(list, i + 1)?, vm.batn(list, i + 2)?]
+                if bleed.world.near_any(point, places, bleed.world.GLASS_REACH) {
+                    if number is .Some(k) {
+                        vm.bset_at(list, i + 12, bleed.world.blinking_glass(k))?
+                    } else {
+                        let dark = bleed.world.burnt_glass([vm.batn(list, i + 6)?, vm.batn(list, i + 7)?, vm.batn(list, i + 8)?])
+                        vm.bset_at(list, i + 12, 0.0)?
+                        for c in 0..3 { vm.bset_at(list, i + 6 + c, dark[c])? }
+                    }
+                }
+            }
+            i += bleed.geo.VERTEX
+        }
+    }
+}
+
+/// Glows near the places start to blink with lamp `number`.
+fn Vm.blink_glows(mut vm: Vm, scene: u64, places: [[f64; 3]], number: u64) needs { Page } fails { Thrown } {
+    let n = vm.lamp_names
+    let halos = vm.bf(scene, n.halos)?
+    for i in 0..vm.list_length(halos)? {
+        let halo = vm.bat(halos, i)?
+        if bleed.world.near_any(vm.coords(halo)?, places, bleed.world.BLINKING_GLOW_REACH) { vm.bset(halo, n.index, number.to_f64())? }
+    }
+}
+
+/// The sound crackles at this lamp when it dims: at `crackles` itself when that is a place, else at `place`.
+fn Vm.note_crackle(mut vm: Vm, scene: u64, crackles: u64, place: [f64; 3], number: u64) needs { Page } fails { Thrown } {
+    if !vm.truthy(crackles) { return }
+    let spot = if vm.kind_of(crackles) == Kind.Array { vm.point3(crackles)? } else { place }
+    let list = vm.list_in(scene, vm.lamp_names.broken)?
+    let bulb = vm.numbers_value([spot[0], spot[1], spot[2], number.to_f64()])
+    vm.push_value(list, bulb)
+}
+
+/// The elements of a list that are not near the places.
+fn Vm.away_from(mut vm: Vm, list: u64, places: [[f64; 3]], reach: f64) -> u64 needs { Page } fails { Thrown } {
+    let kept: Vec<u64> = []
+    for i in 0..vm.list_length(list)? {
+        let thing = vm.bat(list, i)?
+        if !bleed.world.near_any(vm.coords(thing)?, places, reach) { kept.push(thing) }
+    }
+    vm.array(move kept)
+}
+
+/// The bulbs at the places of the change have burnt out: their light and glow are gone and their glass is dark.
+fn Vm.burn_out(mut vm: Vm, scene: u64, mesh: u64, places: [[f64; 3]], reach: f64) needs { Page } fails { Thrown } {
+    let n = vm.lamp_names
+    let lights = vm.away_from(vm.bf(scene, n.lights)?, places, reach)?
+    vm.set(scene, n.lights, lights)?
+    let halos = vm.away_from(vm.bf(scene, n.halos)?, places, bleed.world.BURNT_GLOW_REACH)?
+    vm.set(scene, n.halos, halos)?
+    vm.change_glass(mesh, places, .None)?
+}
+
+/// One of `lampChanges`.
+fn Vm.change_lamps(mut vm: Vm, scene: u64, mesh: u64, change: u64) needs { Page } fails { Thrown } {
+    let n = vm.lamp_names
+    let at = vm.bf(change, n.at)?
+    if !vm.truthy(at) { fail vm.error("A lamp change has no place \"at\"") }
+    let places = vm.places_of(at)?
+    let burnt = vm.bt(change, n.out)?
+    let reach = vm.bor(change, n.radius, if burnt { bleed.world.BURNT_REACH } else { bleed.world.CHANGE_REACH })?
+    if burnt {
+        vm.burn_out(scene, mesh, places, reach)?
+        return
+    }
+    let lights = vm.bf(scene, n.lights)?
+    let blinking: Vec<u64> = []
+    for i in 0..vm.list_length(lights)? {
+        let lamp = vm.bat(lights, i)?
+        if !bleed.world.near_any(vm.coords(lamp)?, places, reach) { continue }
+        for (from, to) in [(n.tint, n.color), (n.range, n.range), (n.power, n.intensity)] {
+            let v = vm.bf(change, from)?
+            if !is_nullish(v) { vm.set(lamp, to, v)? }
+        }
+        if !vm.truthy(vm.bf(lamp, n.index)?) { blinking.push(lamp) }
+    }
+    if blinking.len() == 0 || !vm.truthy(vm.bf(change, n.rhythm)?) || places.len() == 0 { return }
+    let number = vm.add_blinking(scene, blinking[0], change, places[0])?
+    for lamp in blinking { vm.blink_as(lamp, number)? }
+    if !vm.bt(scene, n.outdoors)? { vm.change_glass(mesh, places, .Some(number))? }
+    vm.blink_glows(scene, places, number)?
+    vm.note_crackle(scene, vm.bf(change, n.crackles)?, places[0], number)?
+}
+
+/// Glass, glows and crackles of the lamps of the scene file that blink by themselves.
+fn Vm.dress_own(mut vm: Vm, scene: u64, mesh: u64) needs { Page } fails { Thrown } {
+    let n = vm.lamp_names
+    let lights = vm.bf(scene, n.lights)?
+    for i in 0..vm.list_length(lights)? {
+        let lamp = vm.bat(lights, i)?
+        let number = vm.bf(lamp, n.index)?
+        if !vm.truthy(number) || !vm.truthy(vm.bf(lamp, n.rhythm)?) || vm.bt(lamp, n.bare)? { continue }
+        let k = vm.number_of(number)?.to_u64()
+        let place = vm.coords(lamp)?
+        if !vm.bt(scene, n.outdoors)? { vm.change_glass(mesh, [place], .Some(k))? }
+        vm.blink_glows(scene, [place], k)?
+        vm.note_crackle(scene, vm.bf(lamp, n.crackles)?, place, k)?
+    }
+}
+
+fn Vm.settle_lamps(mut vm: Vm, scene: u64, mesh: u64, changes: u64) needs { Page } fails { Thrown } {
+    for i in 0..vm.list_length(changes)? {
+        let change = vm.bat(changes, i)?
+        vm.change_lamps(scene, mesh, change)?
+    }
+    vm.dress_own(scene, mesh)?
+}

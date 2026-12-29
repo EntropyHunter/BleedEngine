@@ -16,6 +16,8 @@ pub fn kind_of(node: bleed.data.Value) -> str {
 /// Where the thing stands in its own surroundings (not in the world when it is inside a group).
 pub fn place_of(node: bleed.data.Value) -> Option<bleed.space.Vec3> {
     if node.has("at") { return .Some(node.point_or("at", bleed.space.Vec3.new(0.0, 0.0, 0.0))) }
+    // A source of sound.
+    if node.has("position") { return .Some(node.point_or("position", bleed.space.Vec3.new(0.0, 0.0, 0.0))) }
     if node.has("x") && node.has("z") { return .Some(bleed.space.Vec3.new(node.number_or("x", 0.0), node.number_or("y", 0.0), node.number_or("z", 0.0))) }
     let points = shape_points(node)
     if points.len() == 0 { return if node.has("parts") || node.has("model") { .Some(bleed.space.Vec3.new(0.0, 0.0, 0.0)) } else { .None } }
@@ -59,6 +61,7 @@ fn shift_point(mut v: bleed.data.Value, path: str, by: bleed.space.Vec3) {
 pub fn shifted(node: bleed.data.Value, by: bleed.space.Vec3) -> bleed.data.Value {
     let v = node.clone()
     if v.has("at") { shift_point(mut v, "at", by); return v }
+    if v.has("position") { shift_point(mut v, "position", by); return v }
     if v.has("x") && v.has("z") {
         shift_number(mut v, "x", by.x)
         if by.y != 0.0 && !v.has("y") { let _ = v.put("y", bleed.data.number(0.0)) }
@@ -103,7 +106,8 @@ pub fn turned(node: bleed.data.Value, degrees: f64) -> bleed.data.Value {
     // People and entrances have their own field, and the angle of an entrance is that of the player's eye, so it grows
     // the other way.
     let field = if kind == "point" { "rotation" } else { "turn" }
-    let by = if kind == "point" && !v.has("character") { -degrees } else { degrees }
+    // A box of a trigger turns like a person.
+    let by = if kind == "point" && !v.has("character") && !v.has("width") { -degrees } else { degrees }
     let angle = v.number_or(field, 0.0) + by
     while angle > 180.0 { angle -= 360.0 }
     while angle <= -180.0 { angle += 360.0 }
@@ -111,11 +115,69 @@ pub fn turned(node: bleed.data.Value, degrees: f64) -> bleed.data.Value {
     v
 }
 
+/// The turn, pitch and roll of a thing in degrees; people and entrances have only the first.
+pub fn angles_of(node: bleed.data.Value) -> [f64; 3] {
+    [node.number_or("turn", node.number_or("rotation", 0.0)), node.number_or("pitch", 0.0), node.number_or("roll", 0.0)]
+}
+
+/// The names of the three angles in the file, in the order of `angles_of`.
+pub const ANGLE_NAMES: [str; 3] = ["turn", "pitch", "roll"]
+
+/// The thing with one of its angles set, as typed into a field. An angle of nothing is not written; a bare shape
+/// gets a group of its own, which is what can be turned.
+pub fn with_angle(node: bleed.data.Value, k: u64, degrees: f64) -> bleed.data.Value {
+    let kind = kind_of(node)
+    let name = ANGLE_NAMES[k].clone()
+    if degrees == 0.0 {
+        let v = node.clone()
+        if v.has(name) { let _ = v.take(name) }
+        return v
+    }
+    let v = if kind == "group" || kind == "model" { node.clone() } else { wrapped(node) }
+    let _ = v.put(name, bleed.data.number(tidy(degrees)))
+    v
+}
+
+/// Which way the thing is turned in its own surroundings.
+pub fn facing_of(node: bleed.data.Value) -> bleed.space.Rotation {
+    if kind_of(node) == "point" { bleed.space.Rotation.of(node.number_or("rotation", node.number_or("turn", 0.0)) * RADIANS, 0.0, 0.0) } else { bleed.geo.rotation_of(node) }
+}
+
+/// The thing rotated in its own surroundings. People and entrances always stand straight, so only a turn around the
+/// upright axis changes them.
+pub fn rotated(node: bleed.data.Value, by: bleed.space.Rotation) -> bleed.data.Value {
+    let kind = kind_of(node)
+    let before = angles_of(node)
+    if by.is_upright() && (kind == "point" || (before[1] == 0.0 && before[2] == 0.0)) { return turned(node, by.turn_angle() / RADIANS) }
+    if kind == "point" { return node.clone() }
+    let v = if kind == "group" || kind == "model" { node.clone() } else { wrapped(node) }
+    let now = by.after(bleed.geo.rotation_of(v)).angles_near(before)
+    for k in 0..3 {
+        let angle = tidy(now[k])
+        // An angle of nothing is not written, so that the files stay short.
+        if angle != 0.0 { let _ = v.put(ANGLE_NAMES[k], bleed.data.number(angle)) } else if v.has(ANGLE_NAMES[k]) { let _ = v.take(ANGLE_NAMES[k]) }
+    }
+    v
+}
+
+/// Where in a thing the two corners are that can be resized along single axes: in the thing itself, or in the only
+/// part of a group, which is how a turned box is written.
+pub fn sides_of(node: bleed.data.Value) -> Option<str> {
+    let kind = kind_of(node)
+    if node.find(kind) is .Some(shape) && shape.has("from") && shape.has("to") && kind != "tube" { return .Some(kind.clone()) }
+    if kind != "group" { return .None }
+    let .Some(parts) = node.find("parts") else { return .None }
+    if parts.items.len() != 1 || !bleed.geo.rotation_of(parts.items[0]).is_none() { return .None }
+    let inner = kind_of(parts.items[0])
+    if parts.items[0].find(inner) is .Some(shape) && shape.has("from") && shape.has("to") && inner != "tube" { return .Some("parts/0/$inner") }
+    .None
+}
+
 /// The thing made larger or smaller. A box takes a separate factor for each direction; the rest takes the largest change.
 pub fn resized(node: bleed.data.Value, by: bleed.space.Vec3) -> bleed.data.Value {
     let kind = kind_of(node)
-    if kind == "point" { return node.clone() }
-    if node.find(kind) is .Some(shape) && shape.has("from") && shape.has("to") && kind != "tube" {
+    if kind == "point" { return reaching(node, by) }
+    if sides_of(node) is .Some(at) && node.find(at) is .Some(shape) {
         let zero = bleed.space.Vec3.new(0.0, 0.0, 0.0)
         let a = shape.point_or("from", zero)
         let b = shape.point_or("to", zero)
@@ -123,15 +185,31 @@ pub fn resized(node: bleed.data.Value, by: bleed.space.Vec3) -> bleed.data.Value
         let half = b.minus(a).times(0.5)
         let grown = bleed.space.Vec3.new(half.x * by.x, half.y * by.y, half.z * by.z)
         let v = node.clone()
-        let _ = v.put("$kind/from", tidy_point(middle.minus(grown)))
-        let _ = v.put("$kind/to", tidy_point(middle.plus(grown)))
+        let _ = v.put("$at/from", tidy_point(middle.minus(grown)))
+        let _ = v.put("$at/to", tidy_point(middle.plus(grown)))
         return v
     }
-    let factor = if (by.x - 1.0).abs() > (by.y - 1.0).abs() { by.x } else { by.y }
-    if (by.z - 1.0).abs() > (factor - 1.0).abs() { factor = by.z }
+    let factor = grown_by(by)
     let v = if kind == "group" || kind == "model" { node.clone() } else { wrapped(node) }
     let _ = v.put("scale", bleed.data.number(tidy(v.number_or("scale", 1.0) * factor)))
     v
+}
+
+/// A lamp, a sound or a trigger has no body: what grows is how far it reaches or the area it covers.
+fn reaching(node: bleed.data.Value, by: bleed.space.Vec3) -> bleed.data.Value {
+    let v = node.clone()
+    if v.has("character") { return v }
+    let fields: [(str, f64); 5] = [("radius", grown_by(by)), ("range", grown_by(by)), ("width", by.x), ("height", by.y), ("depth", by.z)]
+    for (name, factor) in fields {
+        if v.find(name) is .Some(old) && old.kind == bleed.data.Kind.Number && factor != 1.0 { let _ = v.put(name, bleed.data.number(tidy(old.x * factor.abs()))) }
+    }
+    v
+}
+
+/// The one factor of the three for what has only one: the one that changes the most.
+fn grown_by(by: bleed.space.Vec3) -> f64 {
+    let factor = if (by.x - 1.0).abs() > (by.y - 1.0).abs() { by.x } else { by.y }
+    if (by.z - 1.0).abs() > (factor - 1.0).abs() { by.z } else { factor }
 }
 
 /// A name for a list: the thing's own name or what it is.

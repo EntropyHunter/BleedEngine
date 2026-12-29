@@ -1,0 +1,149 @@
+namespace bleed.editor
+
+// Areas of the things of a scene, drawn on the ground: where a trigger fires and how far a source of sound is heard.
+
+const TRIGGER_COLOUR: u32 = 0x2EE6C8
+const SOUND_COLOUR: u32 = 0xFFB74D
+/// How high a trigger with a floor height reaches when it doesn't say.
+const USUAL_HEIGHT: f64 = 2.2
+
+/// The ground a thing covers: it is drawn at the height `y`; above `y` it may go on up to `top`. The chosen one is
+/// striped when it is `filled`, which the range of a sound is not.
+@derive(Copy)
+struct Area { zone: bleed.world.Zone, y: f64, top: f64, filled: bool = true }
+
+/// The colour of the marks of a list whose things cover an area.
+fn area_colour(list: str) -> Option<u32> {
+    match list {
+        "triggers" => .Some(TRIGGER_COLOUR)
+        "sounds" => .Some(SOUND_COLOUR)
+        _ => .None
+    }
+}
+
+/// The area of the thing at `path` of the scene, nothing when it covers none.
+fn area_of(scene: bleed.data.Value, path: str) -> Option<Area> {
+    let .Some(node) = scene.find(path) else { return .None }
+    area_of_node(scene, path, node)
+}
+
+fn area_of_node(scene: bleed.data.Value, path: str, node: bleed.data.Value) -> Option<Area> {
+    let zero = bleed.space.Vec3.new(0.0, 0.0, 0.0)
+    if path.starts_with("sounds/") {
+        if !node.has("position") { return .None }
+        let at = node.point_or("position", zero)
+        return .Some(Area { zone: bleed.world.Zone { x: at.x, z: at.z, radius: node.number_or("range", 0.0) }, y: at.y, top: at.y, filled: false })
+    }
+    if !path.starts_with("triggers/") { return .None }
+    // One fastened to a person or a thing says how far from it the area lies.
+    let from = if node.has("near") { place_named(scene, node.text_or("near", "")) ?? zero } else { zero }
+    let zone = bleed.world.Zone {
+        x: from.x + node.number_or("x", 0.0), z: from.z + node.number_or("z", 0.0), radius: node.number_or("radius", 0.0),
+        half_width: node.number_or("width", 0.0) / 2.0, half_depth: node.number_or("depth", 0.0) / 2.0,
+        turn: node.number_or("rotation", 0.0) * 0.017453292519943295
+    }
+    let low = from.y + node.number_or("y", 0.0)
+    if !node.has("y") { return .Some(Area { zone, y: low, top: low }) }
+    let top = low + node.number_or("height", USUAL_HEIGHT)
+    // One that reaches below the ground to be sure of the feet is still drawn on the ground.
+    .Some(Area { zone, y: low.max(top.min(0.0)), top })
+}
+
+/// Where the person, place, thing or solid of this name stands.
+fn place_named(scene: bleed.data.Value, name: str) -> Option<bleed.space.Vec3> {
+    for list in ["persons", "places", "things"] {
+        if scene.find("$list/$name") is .Some(node) { return place_of(node) }
+    }
+    if scene.find("actors") is .Some(actors) {
+        for a in actors.items { if a.text_or("name", "") == name { return place_of(a) } }
+    }
+    .None
+}
+
+/// The outlines: of every trigger while they are shown, of sources of sound when chosen or all are asked for.
+fn Studio.add_areas(mut s: Studio) {
+    let .Some(i) = s.number_of(s.scene) else { return }
+    let scene = s.documents[i].value
+    for m in s.marks {
+        let .Some(colour) = area_colour(list_of(m.path)) else { continue }
+        let chosen = s.chosen.contains(m.path)
+        let wanted = if m.path.starts_with("sounds/") { chosen || s.shown.sounds } else { s.shown.triggers }
+        if !wanted { continue }
+        let now: Option<bleed.data.Value> = if chosen { s.being_changed(m.path) } else { .None }
+        let area = if now is .Some(node) { area_of_node(scene, m.path, node) } else { area_of(scene, m.path) }
+        let .Some(area) = area else { continue }
+        s.add_area(area, if chosen { CHOSEN_COLOUR } else { colour }, chosen)
+    }
+}
+
+/// The chosen thing as it would be if the change under the mouse ended now.
+fn Studio.being_changed(s: Studio, path: str) -> Option<bleed.data.Value> {
+    let .Some(d) = s.drag else { return .None }
+    let .Some(node) = s.node(path) else { return .None }
+    .Some(s.changed(path, node, d.last, s.common_pivot()))
+}
+
+/// The first step of a path: the list a thing is in.
+fn list_of(path: str) -> str {
+    let steps = bleed.data.steps(path)
+    if steps.len() > 0 { steps[0].clone() } else { "" }
+}
+
+fn Studio.add_area(mut s: Studio, a: Area, colour: u32, chosen: bool) {
+    let z = a.zone
+    if z.radius <= 0.0 && (z.half_width <= 0.0 || z.half_depth <= 0.0) { return }
+    let floor = a.y + 0.04
+    for line in z.outline(floor) { s.lines.add(line.0, line.1, colour) }
+    if !chosen || !a.filled { return }
+    s.add_hatch(z, floor, colour)
+    if a.top <= floor { return }
+    let top = a.top.min(a.y + 20.0)
+    for line in z.outline(top) { s.lines.add(line.0, line.1, colour) }
+    let corners = z.corners(floor)
+    let step = corners.len() / 4
+    let k: u64 = 0
+    while k < corners.len() {
+        s.lines.add(corners[k], bleed.space.Vec3.new(corners[k].x, top, corners[k].z), colour)
+        k += step
+    }
+}
+
+/// Stripes across the area stand for a filling.
+fn Studio.add_hatch(mut s: Studio, z: bleed.world.Zone, y: f64, colour: u32) {
+    let half = if z.radius > 0.0 { z.radius } else { z.half_width }
+    let step = (half / 16.0).max(0.4)
+    let turn = if z.radius > 0.0 { 0.0 } else { z.turn }
+    let (c, sine) = (std.f64.cos(turn), std.f64.sin(turn))
+    let u = step / 2.0 - half
+    while u < half {
+        let v = if z.radius > 0.0 { (z.radius * z.radius - u * u).max(0.0).sqrt() } else { z.half_depth }
+        let a = bleed.space.Vec3.new(z.x + u * c - v * sine, y, z.z - u * sine - v * c)
+        let b = bleed.space.Vec3.new(z.x + u * c + v * sine, y, z.z - u * sine + v * c)
+        s.lines.add(a, b, colour)
+        u += step
+    }
+}
+
+/// The box around the area of the thing, for a look at the whole of it.
+fn Studio.ground_of(s: Studio, path: str) -> Option<bleed.space.Bounds> {
+    let .Some(i) = s.number_of(s.scene) else { return .None }
+    let .Some(area) = area_of(s.documents[i].value, path) else { return .None }
+    let b = bleed.space.Bounds.nothing()
+    for corner in area.zone.corners(area.y) { b.add(corner) }
+    b.add(bleed.space.Vec3.new(area.zone.x, area.y + 1.0, area.zone.z))
+    .Some(b)
+}
+
+/// The name of the chosen trigger or source of sound and where on the view to write it: parts of its width and height.
+pub fn Studio.area_label(s: Studio) -> Option<(str, f64, f64)> {
+    if s.chosen.len() != 1 || s.renderer.width == 0 || !s.shown.overlays { return .None }
+    let path = s.chosen[0].clone()
+    if area_colour(list_of(path)) is .None || path.starts_with("triggers/") && !s.shown.triggers { return .None }
+    for m in s.marks {
+        if m.path != path { continue }
+        let p = s.viewer.lens().view(s.renderer.width, s.renderer.height).place(m.at.plus(bleed.space.Vec3.new(0.0, 0.3, 0.0)))
+        if p.z <= 0.0 || p.x.abs() > 1.0 || p.y.abs() > 1.0 { return .None }
+        return .Some((bleed.data.steps(path)[1].clone(), (p.x + 1.0) / 2.0, (1.0 - p.y) / 2.0))
+    }
+    .None
+}

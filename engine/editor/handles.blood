@@ -13,17 +13,27 @@ pub enum Tool {
 @derive(Copy, Eq)
 pub enum Grip { None, X, Y, Z, PlaneX, PlaneY, PlaneZ, All }
 
+const RING_PARTS: u64 = 64
+/// The ring around the way one looks is a little larger than the three of the axes.
+const EDGE_ON: f64 = 0.2
+const OUTER_RING: f64 = 1.18
+const WHITE: u32 = 0xD8D8D8
+const TURNING_RINGS: [Grip; 4] = [Grip.X, Grip.Y, Grip.Z, Grip.All]
+
 /// What a drag has done so far, since it began.
 @derive(Copy)
 pub enum Pull {
     By { way: bleed.space.Vec3 }
-    Around { degrees: f64 }
+    /// The axis has length 1.
+    Around { axis: bleed.space.Vec3, degrees: f64 }
     Times { by: bleed.space.Vec3 }
 }
 
 pub struct Handles {
     pub tool: Tool = Tool.Move,
     pub at: bleed.space.Vec3,
+    /// What turning goes around, which for a group is higher than the floor under it.
+    pub middle: bleed.space.Vec3,
     /// Shown only when something is chosen.
     pub shown: bool = false,
     pub hover: Grip = Grip.None,
@@ -31,6 +41,8 @@ pub struct Handles {
     /// Steps: metres, degrees and parts of the size; 0 moves smoothly.
     pub step: f64 = 0.0,
     pub turn_step: f64 = 0.0,
+    /// How the axes of the handles are turned; not at all for those of the world.
+    pub own: bleed.space.Rotation,
     start: bleed.space.Vec3,
     start_at: bleed.space.Vec3
 }
@@ -44,7 +56,7 @@ const PLANE_TO: f64 = 0.48
 
 pub fn Handles.new() -> Handles {
     let zero = bleed.space.Vec3.new(0.0, 0.0, 0.0)
-    Handles { at: zero, start: zero, start_at: zero }
+    Handles { at: zero, middle: zero, own: bleed.space.Rotation {}, start: zero, start_at: zero }
 }
 
 fn axis_of(g: Grip) -> bleed.space.Vec3 {
@@ -55,10 +67,58 @@ fn axis_of(g: Grip) -> bleed.space.Vec3 {
     }
 }
 
+/// An axis of the handles in the world.
+fn Handles.axis(h: Handles, g: Grip) -> bleed.space.Vec3 { h.own.way(axis_of(g)) }
+
 fn colour_of(g: Grip) -> u32 { match g { .X | .PlaneX => RED, .Y | .PlaneY => GREEN, .Z | .PlaneZ => BLUE, _ => YELLOW } }
 
+/// Where the handles are drawn.
+fn Handles.centre(h: Handles) -> bleed.space.Vec3 { if h.tool == Tool.Turn { h.middle } else { h.at } }
+
+/// The axis a ring turns around; the outer one turns around the way one looks, so that the picture turns with the mouse.
+fn Handles.ring_axis(h: Handles, g: Grip, view: bleed.draw.View) -> bleed.space.Vec3 { if g == Grip.All { view.ahead.times(-1.0) } else { h.axis(g) } }
+
+/// Point number `i` of a circle that begins at `side` and goes through `other`.
+fn round_from(side: bleed.space.Vec3, other: bleed.space.Vec3, i: u64) -> bleed.space.Vec3 {
+    let angle = i.to_f64() * 6.283185307179586 / RING_PARTS.to_f64()
+    side.times(std.f64.cos(angle)).plus(other.times(std.f64.sin(angle)))
+}
+
+/// The points of a ring that are not on the far side of the ball, in pairs of ends of short lines.
+fn Handles.ring(h: Handles, g: Grip, view: bleed.draw.View) -> Vec<(bleed.space.Vec3, bleed.space.Vec3)> {
+    let axis = h.ring_axis(g, view)
+    let side = axis.cross(if axis.y.abs() < 0.9 { bleed.space.Vec3.new(0.0, 1.0, 0.0) } else { bleed.space.Vec3.new(1.0, 0.0, 0.0) }).unit()
+    let other = axis.cross(side)
+    let radius = h.size(view) * if g == Grip.All { OUTER_RING } else { 1.0 }
+    let to_eye = view.eye.minus(h.middle).unit()
+    let out: Vec<(bleed.space.Vec3, bleed.space.Vec3)> = []
+    for i in 0..RING_PARTS {
+        let a = round_from(side, other, i)
+        let b = round_from(side, other, i + 1)
+        if g != Grip.All && a.plus(b).dot(to_eye) < -0.05 { continue }
+        out.push((h.middle.plus(a.times(radius)), h.middle.plus(b.times(radius))))
+    }
+    out
+}
+
+/// The ring under the ray: the one whose line is the nearest.
+fn Handles.find_ring(h: Handles, view: bleed.draw.View, way: bleed.space.Vec3) -> Grip {
+    let least = h.size(view) * 0.08
+    let best = Grip.None
+    for g in TURNING_RINGS {
+        for (a, b) in h.ring(g, view) {
+            let p = a.plus(b).times(0.5)
+            let ahead = p.minus(view.eye).dot(way)
+            if ahead <= 0.0 { continue }
+            let miss = p.minus(view.eye.plus(way.times(ahead))).length()
+            if miss < least { least = miss; best = g }
+        }
+    }
+    best
+}
+
 /// Handles look equally big from near and from far.
-fn Handles.size(h: Handles, view: bleed.draw.View) -> f64 { (h.at.minus(view.eye).length() * view.half_height * 0.28).max(0.02) }
+fn Handles.size(h: Handles, view: bleed.draw.View) -> f64 { (h.centre().minus(view.eye).length() * view.half_height * 0.28).max(0.02) }
 
 fn close_to_line(from: bleed.space.Vec3, way: bleed.space.Vec3, at: bleed.space.Vec3, axis: bleed.space.Vec3, length: f64, near: f64) -> Option<f64> {
     let t = along_line(from, way, at, axis)
@@ -77,19 +137,16 @@ pub fn Handles.find(h: Handles, view: bleed.draw.View, way: bleed.space.Vec3) ->
     let best = Grip.None
     let least = size * 0.09
     let axes: [Grip; 3] = [Grip.X, Grip.Y, Grip.Z]
-    if h.tool == Tool.Turn {
-        let .Some(p) = ray_to_plane(view.eye, way, h.at, bleed.space.Vec3.new(0.0, 1.0, 0.0)) else { return Grip.None }
-        return if (p.minus(h.at).length() - size).abs() < size * 0.12 { Grip.Y } else { Grip.None }
-    }
+    if h.tool == Tool.Turn { return h.find_ring(view, way) }
     for g in axes {
-        if close_to_line(view.eye, way, h.at, axis_of(g), size, least) is .Some(miss) { least = miss; best = g }
+        if close_to_line(view.eye, way, h.at, h.axis(g), size, least) is .Some(miss) { least = miss; best = g }
     }
     if best != Grip.None { return best }
     if h.tool == Tool.Resize { return if h.at.minus(view.eye).cross(way).length() < size * 0.12 { Grip.All } else { Grip.None } }
     let planes: [Grip; 3] = [Grip.PlaneX, Grip.PlaneY, Grip.PlaneZ]
     for g in planes {
-        if ray_to_plane(view.eye, way, h.at, axis_of(g)) is .Some(p) {
-            let d = p.minus(h.at).times(1.0 / size)
+        if ray_to_plane(view.eye, way, h.at, h.axis(g)) is .Some(p) {
+            let d = h.own.back().way(p.minus(h.at)).times(1.0 / size)
             let a = if g == Grip.PlaneX { d.y } else { d.x }
             let b = if g == Grip.PlaneZ { d.y } else { d.z }
             if a > PLANE_FROM && a < PLANE_TO && b > PLANE_FROM && b < PLANE_TO { return g }
@@ -98,19 +155,38 @@ pub fn Handles.find(h: Handles, view: bleed.draw.View, way: bleed.space.Vec3) ->
     Grip.None
 }
 
+/// The plane the mouse goes over while a ring is held: that of the ring, or of the picture when the ring is seen edge on.
+fn Handles.turning_plane(h: Handles, view: bleed.draw.View) -> bleed.space.Vec3 {
+    let axis = h.ring_axis(h.held, view)
+    if h.start_at.minus(view.eye).unit().dot(axis).abs() < EDGE_ON { view.ahead } else { axis }
+}
+
+/// Degrees between where the ring was taken and where the mouse is now.
+fn Handles.turned_by(h: Handles, view: bleed.draw.View, now: bleed.space.Vec3) -> f64 {
+    let axis = h.ring_axis(h.held, view)
+    let a = h.start.minus(h.start_at)
+    let b = now.minus(h.start_at)
+    if h.start_at.minus(view.eye).unit().dot(axis).abs() < EDGE_ON {
+        // Edge on the ring is a line: going along it by its radius is one radian.
+        let along = axis.cross(view.ahead.times(-1.0)).unit()
+        return b.minus(a).dot(along) / h.size(view) * 57.29577951308232
+    }
+    std.f64.atan2(axis.dot(a.cross(b)), a.dot(b)) * 57.29577951308232
+}
+
 /// The place on the held grip under the mouse.
 fn Handles.touch(h: Handles, view: bleed.draw.View, way: bleed.space.Vec3) -> bleed.space.Vec3 {
     let g = h.held
-    let across = if h.tool == Tool.Turn { axis_of(Grip.Y) } else if g == Grip.All { view.ahead } else { axis_of(g) }
+    let across = if h.tool == Tool.Turn { h.turning_plane(view) } else if g == Grip.All { view.ahead } else { h.axis(g) }
     if h.tool == Tool.Turn || g is .PlaneX | .PlaneY | .PlaneZ | .All { return ray_to_plane(view.eye, way, h.start_at, across).unwrap_or(h.start) }
-    h.start_at.plus(axis_of(g).times(along_line(view.eye, way, h.start_at, axis_of(g))))
+    h.start_at.plus(h.axis(g).times(along_line(view.eye, way, h.start_at, h.axis(g))))
 }
 
 /// Takes hold of a grip. `false`: there is none under the ray.
 pub fn Handles.grab(mut h: Handles, view: bleed.draw.View, way: bleed.space.Vec3) -> bool {
     h.held = h.find(view, way)
     if h.held == Grip.None { return false }
-    h.start_at = h.at
+    h.start_at = h.centre()
     h.start = h.touch(view, way)
     true
 }
@@ -123,20 +199,21 @@ fn stepped(x: f64, step: f64) -> f64 { if step > 0.0 { (x / step).round() * step
 pub fn Handles.pull(h: Handles, view: bleed.draw.View, way: bleed.space.Vec3, smooth: bool) -> Pull {
     let now = h.touch(view, way)
     if h.tool == Tool.Turn {
-        let a = h.start.minus(h.start_at)
-        let b = now.minus(h.start_at)
-        let degrees = (std.f64.atan2(a.z, a.x) - std.f64.atan2(b.z, b.x)) * 57.29577951308232
-        return Pull.Around { degrees: stepped(degrees, if smooth { 0.0 } else { h.turn_step }) }
+        return Pull.Around { axis: h.ring_axis(h.held, view), degrees: stepped(h.turned_by(view, now), if smooth { 0.0 } else { h.turn_step }) }
     }
     let by = now.minus(h.start)
     let step = if smooth { 0.0 } else { h.step }
-    if h.tool == Tool.Move { return Pull.By { way: bleed.space.Vec3.new(stepped(by.x, step), stepped(by.y, step), stepped(by.z, step)) } }
+    // The steps are counted along the axes of the handles.
+    if h.tool == Tool.Move {
+        let along = h.own.back().way(by)
+        return Pull.By { way: h.own.way(bleed.space.Vec3.new(stepped(along.x, step), stepped(along.y, step), stepped(along.z, step))) }
+    }
     let size = h.size(view)
     if h.held == Grip.All {
         let k = (1.0 + (by.dot(view.right) + by.dot(view.up)) / size).max(0.02)
         return Pull.Times { by: bleed.space.Vec3.new(k, k, k) }
     }
-    let k = (1.0 + by.dot(axis_of(h.held)) / size).max(0.02)
+    let k = (1.0 + by.dot(h.axis(h.held)) / size).max(0.02)
     Pull.Times { by: bleed.space.Vec3.new(if h.held == Grip.X { k } else { 1.0 }, if h.held == Grip.Y { k } else { 1.0 }, if h.held == Grip.Z { k } else { 1.0 }) }
 }
 
@@ -145,14 +222,16 @@ pub fn Handles.draw(h: Handles, view: bleed.draw.View, mut lines: bleed.draw.Lin
     let size = h.size(view)
     let lit = if h.held != Grip.None { h.held } else { h.hover }
     if h.tool == Tool.Turn {
-        lines.add_circle(h.at, axis_of(Grip.Y), size, if lit == Grip.Y { YELLOW } else { GREEN })
-        lines.add_circle(h.at, axis_of(Grip.Y), size * 0.97, if lit == Grip.Y { YELLOW } else { GREEN })
+        for g in TURNING_RINGS {
+            let colour = if lit == g { YELLOW } else if g == Grip.All { WHITE } else { colour_of(g) }
+            for (a, b) in h.ring(g, view) { lines.add(a, b, colour) }
+        }
         return
     }
     let axes: [Grip; 3] = [Grip.X, Grip.Y, Grip.Z]
     for g in axes {
         let colour = if lit == g || lit == Grip.All { YELLOW } else { colour_of(g) }
-        let axis = axis_of(g)
+        let axis = h.axis(g)
         let end = h.at.plus(axis.times(size))
         lines.add(h.at, end, colour)
         if h.tool == Tool.Move { arrow_head(mut lines, end, axis, size * 0.14, colour) } else {
@@ -163,8 +242,8 @@ pub fn Handles.draw(h: Handles, view: bleed.draw.View, mut lines: bleed.draw.Lin
     if h.tool != Tool.Move { return }
     let planes: [Grip; 3] = [Grip.PlaneX, Grip.PlaneY, Grip.PlaneZ]
     for g in planes {
-        let a = axis_of(if g == Grip.PlaneX { Grip.Y } else { Grip.X }).times(size)
-        let b = axis_of(if g == Grip.PlaneZ { Grip.Y } else { Grip.Z }).times(size)
+        let a = h.axis(if g == Grip.PlaneX { Grip.Y } else { Grip.X }).times(size)
+        let b = h.axis(if g == Grip.PlaneZ { Grip.Y } else { Grip.Z }).times(size)
         let corner = h.at.plus(a.times(PLANE_TO)).plus(b.times(PLANE_TO))
         let colour = if lit == g { YELLOW } else { colour_of(g) }
         lines.add(h.at.plus(a.times(PLANE_TO)).plus(b.times(PLANE_FROM)), corner, colour)
@@ -173,7 +252,8 @@ pub fn Handles.draw(h: Handles, view: bleed.draw.View, mut lines: bleed.draw.Lin
 }
 
 fn arrow_head(mut lines: bleed.draw.Lines, end: bleed.space.Vec3, axis: bleed.space.Vec3, size: f64, colour: u32) {
-    let side = if axis.y > 0.5 { bleed.space.Vec3.new(1.0, 0.0, 0.0) } else { bleed.space.Vec3.new(0.0, 1.0, 0.0) }
+    let near = if axis.y.abs() > 0.5 { bleed.space.Vec3.new(1.0, 0.0, 0.0) } else { bleed.space.Vec3.new(0.0, 1.0, 0.0) }
+    let side = near.minus(axis.times(near.dot(axis))).unit()
     let other = axis.cross(side)
     let back = end.minus(axis.times(size))
     let ways: [bleed.space.Vec3; 4] = [side, side.times(-1.0), other, other.times(-1.0)]

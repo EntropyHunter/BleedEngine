@@ -3,7 +3,7 @@ namespace desk
 // The properties of the chosen thing as flat rows: any JSON value can be shown and changed.
 
 @derive(Copy, Eq)
-pub enum PropKind { Crumbs, Actions, Number, Colour, Text, Truth, Texture, Model, Pose, Nothing, Parts, Group, Add, Section, Looks, Steps, Button }
+pub enum PropKind { Crumbs, Actions, Number, Colour, Text, Truth, Texture, Model, Pose, Rhythm, Nothing, Parts, Group, Add, Section, Looks, Steps, Button }
 
 /// Where a row stands in a panel: its heading, a row inside, or the last one, with the round bottom.
 pub const PART_NONE: u32 = 0
@@ -117,7 +117,7 @@ pub fn App.property_rows(s: App) -> Vec<PropRow> {
     if !s.in_scene() { s.file_rows(mut out); return s.searched(move out) }
     let tab = s.shown_prop_tab()
     if tab == PROP_TOOL { s.tool_rows(mut out); return out }
-    if tab == PROP_SCENE { s.scene_rows(mut out); return s.searched(move out) }
+    if tab == PROP_SCENE { s.scene_rows(mut out); return s.searched(ordered_panels(out, s.panel_order)) }
     let path = s.prop_path()
     let node = s.studio.value_at(s.file, path)
     let many = s.pinned.len() == 0 && s.chosen().len() > 1
@@ -140,7 +140,7 @@ pub fn App.property_rows(s: App) -> Vec<PropRow> {
         }
         end_panel(mut out, from)
     }
-    s.searched(move out)
+    s.searched(ordered_panels(out, s.panel_order))
 }
 
 /// The place of a thing as words: the scene, the groups it is in and its own name.
@@ -196,10 +196,18 @@ fn App.object_rows(s: App, node: bleed.data.Value, path: str, mut out: Vec<PropR
     }
     if s.section("place", "Transform", mut out) {
         let from = out.len()
+        let turns = turns_all_ways(node, path)
+        let written = false
+        let apart = placed_apart(node)
+        if apart { place_rows(node, path, 0, mut out) }
         for i in 0..node.items.len() {
             let name = node.names[i].clone()
+            if apart && is_axis(name) { continue }
+            if turns && (name == "turn" || name == "pitch" || name == "roll") { continue }
             if is_placing(name) { s.value_row(node.items[i], bleed.data.join(path, name), path_label(name), name, 0, mut out) }
+            if turns && name == "at" { angle_rows(node, path, mut out); written = true }
         }
+        if turns && !written { angle_rows(node, path, mut out) }
         end_panel(mut out, from)
     }
     if node.has("parts") && s.section("parts", "Contents", mut out) {
@@ -220,7 +228,7 @@ fn App.motion_rows(s: App, node: bleed.data.Value, path: str, mut out: Vec<PropR
 }
 
 fn App.data_rows(s: App, node: bleed.data.Value, path: str, mut out: Vec<PropRow>) {
-    let title = if path.starts_with("lights/") { "Light" } else if path.starts_with("persons/") { "Person" } else if path.starts_with("entrances/") { "Entrance" } else { "Data" }
+    let title = if path.starts_with("lights/") { "Light" } else if path.starts_with("lampChanges/") { "Lamp change" } else if path.starts_with("shafts/") { "Window shaft" } else if path.starts_with("persons/") { "Person" } else if path.starts_with("entrances/") { "Entrance" } else { "Data" }
     if !s.section("data", title, mut out) { return }
     let from = out.len()
     for i in 0..node.items.len() {
@@ -233,6 +241,10 @@ fn App.data_rows(s: App, node: bleed.data.Value, path: str, mut out: Vec<PropRow
         let posture = row(PropKind.Pose, "$path/posture", "Posture")
         posture.text = "standing"
         out.push(move posture)
+    }
+    // A steady lamp has no rhythm written, and still has to be able to be given one.
+    if (path.starts_with("lights/") || path.starts_with("lampChanges/")) && !node.has("rhythm") {
+        out.push(row(PropKind.Rhythm, "$path/rhythm", "blinks"))
     }
     end_panel(mut out, from)
 }
@@ -303,8 +315,54 @@ pub fn App.only_section(mut s: App, name: str) {
     }
 }
 
+/// Solids, groups and models turn around all three axes; people, entrances and lamps do not.
+pub fn turns_all_ways(node: bleed.data.Value, path: str) -> bool { path.starts_with("actors/") && bleed.editor.kind_of(node) != "point" }
+
+/// The axes in the order they are shown, each with the number of its angle: X is pitch, Y turn and Z roll.
+pub fn shown_angles() -> [(str, u64); 3] { [("X", 1u64), ("Y", 0u64), ("Z", 2u64)] }
+
+fn angle_rows(node: bleed.data.Value, path: str, mut out: Vec<PropRow>) {
+    let angles = bleed.editor.angles_of(node)
+    for i in 0..3u64 {
+        let (axis, k) = shown_angles()[i]
+        let one = row(PropKind.Number, "@angle/$k#$path", if i == 0 { "Rotation $axis" } else { axis })
+        one.n[0] = angles[k]
+        one.text = "turn"
+        one.glue = if i == 0 { GLUE_DOWN } else if i == 1 { GLUE_UP | GLUE_DOWN } else { GLUE_UP }
+        out.push(move one)
+    }
+}
+
+/// Whether the thing keeps its place in fields x, y and z of its own instead of one list.
+pub fn placed_apart(node: bleed.data.Value) -> bool {
+    if node.kind != bleed.data.Kind.Record { return false }
+    node.find("x") is .Some(x) && node.find("z") is .Some(z) && x.kind == bleed.data.Kind.Number && z.kind == bleed.data.Kind.Number
+}
+
+pub fn is_axis(name: str) -> bool { name == "x" || name == "y" || name == "z" }
+
+/// The axes such a thing shows. One without a height stands on the ground, but a trigger without one works at every height.
+pub fn axes_of(node: bleed.data.Value, path: str) -> Vec<str> {
+    let axes: Vec<str> = if path.starts_with("triggers/") && !node.has("y") { ["x", "z"] } else { ["x", "y", "z"] }
+    axes
+}
+
+/// Fields x, y and z look like the place of any other thing: one block of Position X, Y, Z.
+fn place_rows(node: bleed.data.Value, path: str, depth: u64, mut out: Vec<PropRow>) {
+    let axes = axes_of(node, path)
+    for i in 0..axes.len() {
+        let axis = path_label(axes[i])
+        let one = row(PropKind.Number, bleed.data.join(path, axes[i]), if i == 0 { "Position $axis" } else { axis })
+        one.depth = depth
+        one.n[0] = node.number_or(axes[i], 0.0)
+        one.text = axes[i].clone()
+        one.glue = if i == 0 { GLUE_DOWN } else if i + 1 < axes.len() { GLUE_UP | GLUE_DOWN } else { GLUE_UP }
+        out.push(move one)
+    }
+}
+
 fn is_placing(name: str) -> bool {
-    for one in ["at", "x", "y", "z", "rotation", "turn", "tilt", "size", "from", "to", "scale", "position"] { if name == one { return true } }
+    for one in ["at", "x", "y", "z", "rotation", "turn", "pitch", "roll", "tilt", "size", "from", "to", "scale", "position"] { if name == one { return true } }
     false
 }
 
@@ -340,6 +398,7 @@ fn title_for(node: bleed.data.Value, path: str) -> str {
     let step = bleed.data.last_step(path)
     if path.starts_with("lights/") { return "Lamp" }
     // A solid without a name is called by what it is, not by its number in the list.
+    if is_number(step) && path.starts_with("actors/") && node.kind == bleed.data.Kind.Record { return bleed.editor.title_of(node) }
     if is_number(step) && node.kind == bleed.data.Kind.Record && node.names.len() > 0 {
         return path_label(node.names[0])
     }
@@ -356,8 +415,11 @@ fn is_point(v: bleed.data.Value) -> bool {
 }
 
 fn App.field_rows(s: App, node: bleed.data.Value, path: str, depth: u64, mut out: Vec<PropRow>) {
+    let apart = placed_apart(node)
+    if apart { place_rows(node, path, depth, mut out) }
     for i in 0..node.items.len() {
         let name = if node.kind == bleed.data.Kind.Record { node.names[i].clone() } else { "$i" }
+        if apart && is_axis(name) { continue }
         // Moving has its own switch above the fields.
         if name == "moving" && path.starts_with("actors/") { continue }
         if name == "name" && depth == 0 && path.starts_with("actors/") { continue }
@@ -379,7 +441,7 @@ fn App.value_row(s: App, v: bleed.data.Value, path: str, label: str, name: str, 
         .Number => { r.kind = PropKind.Number; r.n[0] = v.x; r.text = name.clone() }
         .Truth => { r.kind = PropKind.Truth; r.n[0] = v.x }
         .Text => {
-            r.kind = if name == "texture" || path.contains("/texture/") { PropKind.Texture } else if name == "model" { PropKind.Model } else if name == "posture" { PropKind.Pose } else { PropKind.Text }
+            r.kind = if name == "texture" || path.contains("/texture/") { PropKind.Texture } else if name == "model" { PropKind.Model } else if name == "posture" { PropKind.Pose } else if name == "rhythm" { PropKind.Rhythm } else { PropKind.Text }
             r.text = v.s.clone()
         }
         .Nothing => { r.kind = PropKind.Nothing; r.text = "none" }

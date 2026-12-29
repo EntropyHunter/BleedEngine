@@ -1,0 +1,110 @@
+namespace desk
+
+// What the mouse does with wires themselves: cutting them with a stroke and dropping a node on one.
+
+const SAMPLES: u64 = 16
+
+/// A point of the view.
+@derive(Copy)
+struct Spot { x: f32, y: f32 }
+
+fn spot(x: f32, y: f32) -> Spot { Spot { x, y } }
+
+/// Which side of the line through `a` and `b` the point `p` is on, by its sign.
+fn which_side(a: Spot, b: Spot, p: Spot) -> f32 { (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) }
+
+/// True when the piece from `a` to `b` crosses the piece from `c` to `d`.
+pub fn crosses(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> bool {
+    let (p, q, r, t) = (spot(a.0, a.1), spot(b.0, b.1), spot(c.0, c.1), spot(d.0, d.1))
+    which_side(p, q, r) * which_side(p, q, t) < 0.0 && which_side(r, t, p) * which_side(r, t, q) < 0.0
+}
+
+/// Points along the curve a wire is drawn as.
+fn along(l: Line, zoom: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    if l.back {
+        let (left, right) = (l.x1 - 24.0 * zoom, l.x0 + 20.0 * zoom)
+        for p in [(l.x0, l.y0), (right, l.y0), (right, l.lane), (left, l.lane), (left, l.y1), (l.x1, l.y1)] { out.push(p) }
+        return out
+    }
+    let pull = ((l.x1 - l.x0).abs() / 2.0).max(40.0 * zoom).min(160.0 * zoom)
+    for i in 0..SAMPLES + 1 {
+        let t = i.to_f32() / SAMPLES.to_f32()
+        let u = 1.0 - t
+        let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        out.push((a * l.x0 + b * (l.x0 + pull) + c * (l.x1 - pull) + d * l.x1, (a + b) * l.y0 + (c + d) * l.y1))
+    }
+    out
+}
+
+/// The wire of the graph with this number as it lies in the view.
+fn App.wire_points(s: App, number: u64) -> Vec<(f32, f32)> {
+    let eye = s.eye()
+    let w = s.boards[0].graph.wires[number].clone()
+    let .Some(a) = s.boards[0].graph.number_of(w.from) else { return [] }
+    let .Some(b) = s.boards[0].graph.number_of(w.to) else { return [] }
+    let (x0, y0) = s.pin_place(eye, a, w.out, true)
+    let (x1, y1) = s.pin_place(eye, b, w.pin, false)
+    let back = w.pin == "in" && x1 < x0 - 4.0
+    let lane = if back { s.lane_of(eye, a, b) } else { y0 }
+    along(Line { colour: 0u32, x0, y0, x1, y1, flow: true, back, lane, lit: false }, eye.zoom.to_f32())
+}
+
+/// Cuts every wire that the stroke from where the button went down to `x`, `y` went across.
+pub fn App.cut_stroke(mut s: App, x: f32, y: f32) {
+    let from = (s.canvas.down_x, s.canvas.down_y)
+    let hit: Vec<u64> = []
+    for k in 0..s.boards[0].graph.wires.len() {
+        let points = s.wire_points(k)
+        for i in 1..points.len() {
+            if crosses(from, (x, y), points[i - 1], points[i]) { hit.push(k); break }
+        }
+    }
+    if hit.len() == 0 { return }
+    s.boards[0].cut(hit, s.catalog)
+    s.graph_changed()
+}
+
+/// True when the piece from `a` to `b` runs through the box from `low` to `high`.
+pub fn runs_through(a: (f32, f32), b: (f32, f32), low: (f32, f32), high: (f32, f32)) -> bool {
+    let inside = a.0 >= low.0 && a.0 <= high.0 && a.1 >= low.1 && a.1 <= high.1
+    let corners = [(low.0, low.1), (high.0, low.1), (high.0, high.1), (low.0, high.1)]
+    let across = false
+    for i in 0..4u64 { if crosses(a, b, corners[i], corners[(i + 1) % 4]) { across = true } }
+    inside || across
+}
+
+/// A single dragged node let go over a wire goes into it: the wire it covers, a white one before any other.
+pub fn App.drop_on_wire(mut s: App) {
+    if s.canvas.chosen.len() != 1 { return }
+    let id = s.canvas.chosen[0].clone()
+    let .Some(i) = s.boards[0].graph.number_of(id) else { return }
+    let eye = s.eye()
+    let (nx, ny) = (s.boards[0].graph.nodes[i].x, s.boards[0].graph.nodes[i].y)
+    let low = eye.to_view(nx, ny)
+    let high = eye.to_view(nx + s.boards[0].looks[i].wide, ny + s.boards[0].looks[i].high)
+    for white in [true, false] {
+        for k in 0..s.boards[0].graph.wires.len() {
+            if (s.boards[0].graph.wires[k].pin == "in") != white { continue }
+            let points = s.wire_points(k)
+            for p in 1..points.len() {
+                if !runs_through(points[p - 1], points[p], low, high) { continue }
+                if s.boards[0].insert_on(id, k, s.catalog) { s.graph_changed() }
+                return
+            }
+        }
+    }
+}
+
+/// Joins the two chosen nodes along the white wire, the one to the left first. False with any other choice.
+pub fn App.join_chosen(mut s: App) -> bool {
+    if s.canvas.chosen.len() != 2 { return false }
+    let .Some(a) = s.boards[0].graph.number_of(s.canvas.chosen[0]) else { return false }
+    let .Some(b) = s.boards[0].graph.number_of(s.canvas.chosen[1]) else { return false }
+    let (first, second) = if s.boards[0].graph.nodes[a].x <= s.boards[0].graph.nodes[b].x { (a, b) } else { (b, a) }
+    let from = s.boards[0].graph.nodes[first].id.clone()
+    let to = s.boards[0].graph.nodes[second].id.clone()
+    let wrong = s.boards[0].connect(from, "next", to, "in", s.catalog)
+    if wrong.len() > 0 { s.say(wrong, true) } else { s.graph_changed() }
+    true
+}
