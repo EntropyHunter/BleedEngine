@@ -1,0 +1,108 @@
+namespace bleed.vm
+
+// `World.flock`: one frame of a flock of birds (engine/world/flock.blood). `how` is the flock's description
+// (data/flocks.json), a bird an object of the script.
+
+/// Moves every bird. One whose `off` is nothing sits and pecks; `off` below 0 is the time it waits before taking off; from
+/// 0 on it is how long it has flown.
+fn Vm.fly_flock(mut vm: Vm, birds: u64, how: u64, dt: f64, moment: f64) needs { Page } fails { Thrown } {
+    for i in 0..vm.list_length(birds)? {
+        let bird = vm.bat(birds, i)?
+        let off = vm.bf(bird, vm.st.word("off"))?
+        if is_nullish(off) {
+            vm.peck(bird, how, moment)?
+            continue
+        }
+        let time = vm.number_of(off)? + dt
+        vm.bset(bird, vm.st.word("off"), time)?
+        vm.beat_wings(bird, how, time)?
+        if time < 0.0 { continue }
+        if vm.truthy(vm.bf(how, vm.st.word("circle"))?) { vm.circle_bird(bird, how, time)? } else { vm.send_away(bird, how, time, dt)? }
+    }
+}
+
+/// A bird that sits bows its head now and then.
+fn Vm.peck(mut vm: Vm, bird: u64, how: u64, moment: f64) needs { Page } fails { Thrown } {
+    let peck = vm.bf(how, vm.st.word("peck"))?
+    if !vm.truthy(peck) { return }
+    let thing = vm.bf(bird, vm.st.word("thing"))?
+    let stands = vm.bf(bird, vm.st.word("stands"))?
+    if vm.truthy(stands) { vm.set(thing, vm.st.word("geometry"), stands)? }
+    let phase = vm.bor(bird, vm.st.word("phase"), 0.0)?
+    let wave = std.f64.sin(moment * vm.bn(peck, vm.st.word("speed"))? + phase * vm.bor(peck, vm.st.word("phaseBy"), 0.0)?)
+    vm.bset(thing, vm.st.word("rx"), wave.max(0.0) * vm.bn(peck, vm.st.word("by"))?)?
+}
+
+/// Wings that are things of their own swing up and down (`flap`); a bird of two shapes changes between them (`beat`).
+fn Vm.beat_wings(mut vm: Vm, bird: u64, how: u64, time: f64) needs { Page } fails { Thrown } {
+    let phase = vm.bor(bird, vm.st.word("phase"), 0.0)?
+    let flap = vm.bf(how, vm.st.word("flap"))?
+    if vm.truthy(flap) {
+        let turn = if time > 0.0 { std.f64.sin(time * vm.bn(flap, vm.st.word("speed"))? + phase) * vm.bn(flap, vm.st.word("by"))? } else {
+            vm.bn(flap, vm.st.word("folded"))?
+        }
+        let wings = vm.bf(bird, vm.st.word("wings"))?
+        for k in 0..2 {
+            let wing = vm.bat(wings, k)?
+            vm.bset(wing, vm.st.word("rz"), if k == 0 { turn } else { 0.0 - turn })?
+            for name in ["x", "y", "z"] {
+                let atom = vm.st.word(name)
+                let at = vm.bn(bird, atom)?
+                vm.bset(wing, atom, at)?
+            }
+            let heading = vm.bn(bird, vm.st.word("heading"))?
+            vm.bset(wing, vm.st.word("ry"), heading)?
+        }
+    }
+    let beat = vm.bf(how, vm.st.word("beat"))?
+    if vm.truthy(beat) && time >= 0.0 {
+        let frames = vm.bf(bird, vm.st.word("frames"))?
+        let turns = time * vm.bn(beat, vm.st.word("speed"))? + phase * vm.bor(beat, vm.st.word("phaseBy"), 0.0)?
+        let shape = vm.bat(frames, turns.to_u64() % 2)?
+        let thing = vm.bf(bird, vm.st.word("thing"))?
+        vm.set(thing, vm.st.word("geometry"), shape)?
+    }
+}
+
+fn Vm.send_away(mut vm: Vm, bird: u64, how: u64, time: f64, dt: f64) needs { Page } fails { Thrown } {
+    let away = vm.bf(how, vm.st.word("away"))?
+    let climb = vm.bf(away, vm.st.word("climb"))?
+    let course = bleed.world.Away {
+        climb: vm.batn(climb, 0)?, later: vm.batn(climb, 1)?, climb_for: vm.bn(away, vm.st.word("climbFor"))?, turn: vm.bn(away, vm.st.word("turn"))?,
+    }
+    let names = ["x", "y", "z", "heading"]
+    let now: [f64; 4] = [0.0; 4]
+    for k in 0..4 { now[k] = vm.bn(bird, vm.st.word(names[k]))? }
+    let next = course.step(now, vm.bn(bird, vm.st.word("speed"))?, time, dt)
+    for k in 0..4 { vm.bset(bird, vm.st.word(names[k]), next[k])? }
+    let thing = vm.bf(bird, vm.st.word("thing"))?
+    for k in 0..3 { vm.bset(thing, vm.st.word(names[k]), next[k])? }
+    vm.bset(thing, vm.st.word("ry"), next[3])?
+    let pitch = vm.bor(how, vm.st.word("pitch"), 0.0)?
+    vm.bset(thing, vm.st.word("rx"), pitch)?
+}
+
+fn Vm.circle_bird(mut vm: Vm, bird: u64, how: u64, time: f64) needs { Page } fails { Thrown } {
+    let circle = vm.bf(how, vm.st.word("circle"))?
+    let radius = vm.bf(circle, vm.st.word("radius"))?
+    let stretch = vm.bf(circle, vm.st.word("stretch"))?
+    let course = bleed.world.Circle {
+        over: vm.triple(vm.bf(circle, vm.st.word("over"))?)?, radius: [vm.batn(radius, 0)?, vm.batn(radius, 1)?],
+        stretch: [vm.batn(stretch, 0)?, vm.batn(stretch, 1)?], turn: vm.bn(circle, vm.st.word("turn"))?,
+        bob: vm.triple(vm.bf(circle, vm.st.word("bob"))?)?, spread: vm.bor(circle, vm.st.word("spread"), 0.0)?,
+        take_off: vm.bor(how, vm.st.word("takeOff"), 0.0)?,
+    }
+    let perch = [vm.bn(bird, vm.st.word("x"))?, vm.bn(bird, vm.st.word("y"))?, vm.bn(bird, vm.st.word("z"))?]
+    let at = course.at(perch, vm.bor(bird, vm.st.word("phase"), 0.0)?, vm.bor(bird, vm.st.word("angle"), 0.0)?, time)
+    let thing = vm.bf(bird, vm.st.word("thing"))?
+    let before = [vm.bn(thing, vm.st.word("x"))?, vm.bn(thing, vm.st.word("z"))?]
+    let names = ["x", "y", "z"]
+    for k in 0..3 { vm.bset(thing, vm.st.word(names[k]), at[k])? }
+    vm.bset(thing, vm.st.word("rx"), 0.0)?
+    let moved = [at[0] - before[0], at[2] - before[1]]
+    if std.f64.hypot(moved[0], moved[1]) > 0.001 { vm.bset(thing, vm.st.word("ry"), std.f64.atan2(moved[0], moved[1]))? }
+    let size = vm.bor(how, vm.st.word("size"), 0.0)?
+    if size > 0.0 { vm.bset(thing, vm.st.word("scaling"), size)? }
+    // Its light is counted anew wherever it flies.
+    vm.set(thing, vm.st.word("rememberedLight"), NULL)?
+}

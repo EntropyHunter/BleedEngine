@@ -1,0 +1,72 @@
+namespace bleed.world
+
+// A picture that trembles: a shake is data, waves of time added to the camera. It never changes where anybody looks, so
+// it cannot add up.
+
+/// One wave: a sine of `speed · time + phase`, `by` as large. With `above` only what rises over that line counts (a short
+/// knock now and then).
+@derive(Copy)
+struct Jitter { by: f64, speed: f64, phase: f64 = 0.0, above: Option<f64> }
+
+/// What a shake moves, in this order: along x, up, along z, the turn, the tilt and the roll.
+pub const SHAKEN: u64 = 6
+
+pub struct Shake {
+    /// How long one that ends by itself lasts; 0 is held for as long as somebody keeps it going.
+    pub seconds: f64 = 0.0
+    /// For how long at its end it dies down.
+    fade: f64 = 0.0
+    waves: Vec<Vec<Jitter>>
+}
+
+/// Whether a shake that began `age` seconds ago is over.
+pub fn Shake.is_over(shake: Shake, age: f64) -> bool { shake.seconds > 0.0 && (age >= shake.seconds || age < 0.0) }
+
+/// What to add to the camera at a moment, `strength` times the sizes of the data; `age` is used for the fading.
+pub fn Shake.at(shake: Shake, moment: f64, strength: f64, age: f64) -> [f64; 6] {
+    let strength_now = if shake.fade > 0.0 && shake.seconds > 0.0 { strength * ((shake.seconds - age) / shake.fade).max(0.0).min(1.0) } else { strength }
+    let out = [0.0; 6]
+    for k in 0..shake.waves.len() {
+        let sum: f64 = 0.0
+        for w in shake.waves[k] {
+            let value = std.f64.sin(moment * w.speed + w.phase)
+            sum += w.by * (if w.above is .Some(line) { (value - line).max(0.0) } else { value })
+        }
+        out[k] = sum * strength_now
+    }
+    out
+}
+
+/// A shake as the data file says it: `seconds`, `fade` and for each of `side`, `lift`, `along`, `turn`, `tilt` and `roll` a list
+/// of waves [size, speed, phase, above]. The error names what is wrong.
+pub fn read_shake(data: bleed.data.Value) -> Shake fails { BadRhythm } {
+    known(data, ["label", "seconds", "fade", "side", "lift", "along", "turn", "tilt", "roll"])?
+    let out = Shake { seconds: data.number_or("seconds", 0.0), fade: data.number_or("fade", 0.0), waves: [] }
+    for name in ["side", "lift", "along", "turn", "tilt", "roll"] {
+        let waves: Vec<Jitter> = []
+        if data.find(name) is .Some(list) {
+            for k in 0..list.items.len() {
+                let w = list.items[k]
+                if w.items.len() < 2 || w.items.len() > 4 { fail BadRhythm { message: "a wave of a shake is [size, speed, phase, above]" } }
+                let third = if w.items.len() > 2 { w.items[2].x } else { 0.0 }
+                let line: Option<f64> = if w.items.len() > 3 { .Some(w.items[3].x) } else { .None }
+                waves.push(Jitter { by: w.items[0].x, speed: w.items[1].x, phase: third, above: line })
+            }
+        }
+        out.waves.push(move waves)
+    }
+    out
+}
+
+test "a shake adds its waves and dies down at the end" {
+    let s = Shake { seconds: 2.0, fade: 1.0, waves: [[Jitter { by: 0.5, speed: 0.0, phase: bleed.people.HALF_TURN / 2.0, above: .None }]] }
+    assert (s.at(0.0, 2.0, 0.0)[0] - 1.0).abs() < 1.0e-9
+    assert (s.at(0.0, 2.0, 1.5)[0] - 0.5).abs() < 1.0e-9
+    assert !s.is_over(1.9) && s.is_over(2.0) && s.is_over(-0.1)
+}
+
+test "a knock counts only above its line" {
+    let s = Shake { waves: [[Jitter { by: 1.0, speed: 1.0, above: .Some(0.9) }]] }
+    assert s.at(0.0, 1.0, 0.0)[0] == 0.0
+    assert (s.at(bleed.people.HALF_TURN / 2.0, 1.0, 0.0)[0] - 0.1).abs() < 1.0e-9
+}

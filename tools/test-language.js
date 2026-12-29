@@ -10,10 +10,120 @@ const path = require('path');
 const assert = require('assert');
 const Bleed = require('../web/host.js');
 
+/** The lights on time switches of the game. */
+const TIMED_LIGHTS = `const TimedLights = ${fs.readFileSync(path.join(__dirname, '../game/data/timedLights.json'), 'utf8')}
+` + fs.readFileSync(path.join(__dirname, '../game/scripts/engine/timedLight.bleed'), 'utf8');
+
+/** The walks of the game and a plain step for them. */
+const WALKS = fs.readFileSync(path.join(__dirname, '../game/scripts/engine/walks.bleed'), 'utf8') + `
+function stride(person, x, z, speed, dt, turnSpeed) {
+    let away = Math.hypot(x - person.x, z - person.z)
+    if away < 0.1 { return true }
+    person.pose = "isWalking"
+    person.x += (x - person.x) / away * Math.min(away, speed * dt)
+    person.z += (z - person.z) / away * Math.min(away, speed * dt)
+    return false
+}
+`;
+
 /** The rhythms of lamps of the game, as code. */
 const RHYTHMS = JSON.stringify(JSON.parse(fs.readFileSync(path.join(__dirname, '../game/data/lampRhythms.json'), 'utf8')));
 
 const TESTS = {
+    'approaching a goal gets as far at any number of frames a second': {
+        code: `let fast = 0
+            for i in 0..60 { fast = Math.approach(fast, 10, 2.45, 1 / 60) }
+            let slow = 0
+            for i in 0..20 { slow = Math.approach(slow, 10, 2.45, 1 / 20) }
+            log(Math.round(fast * 100) / 100)
+            log(Math.abs(fast - slow) < 0.0001)
+            log(Math.round(Math.approach(1, 0, -60 * Math.log(0.9), 1 / 60) * 100) / 100)
+            log(Math.approach(5, 9, 6, 0))`,
+        expect: [9.14, true, 0.9, 5],
+    },
+    'a light on a time switch comes on, shines, stutters before the end and goes out once': {
+        code: `${TIMED_LIGHTS}
+            World.learnRhythms(${RHYTHMS})
+            let scene = { time: 5, lampBrightness: 1 }
+            log(TimedLight.brightness("tube", -0.1, 5))
+            log(TimedLight.brightness("tube", 0.06, 5))
+            log(TimedLight.brightness("tube", 0.2, 5))
+            log(TimedLight.brightness("tube", 3, 5))
+            log(TimedLight.show(scene, "cellarStairs"))
+            let seen = []
+            for left in [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1] {
+                scene.time = left
+                TimedLight.show(scene, "cellarStairs")
+                if not seen.includes(scene.lampBrightness) { seen.push(scene.lampBrightness) }
+            }
+            log(seen.length)
+            scene.time = 0
+            log(TimedLight.show(scene, "cellarStairs"))
+            log(TimedLight.show(scene, "cellarStairs"))`,
+        expect: [0, 0.75, 0.05, 1, false, 2, true, false],
+    },
+    'a walk goes along its points by the time of the frames, waits when held and turns at the end': {
+        code: `${WALKS}
+            let steps = 0
+            let waiting = true
+            let person = { x: 0, z: 0, yaw: 0, pose: "standing" }
+            let walk = walking(person, [[1, 0], [1, 1]], {
+                speed: 1, stepLength: 0.5, stepped: () => (steps += 1), hold: () => waiting, face: [0, 1],
+            })
+            walk.next()
+            walk.next(0.5)
+            log(person.x)
+            waiting = false
+            walk.next(0.5)
+            log(person.x)
+            log(person.pose)
+            let frames = 1
+            while not walk.next(0.1).done { frames += 1 }
+            log(person.pose)
+            log(Math.round(person.yaw * 10))
+            log(steps)`,
+        expect: [0, 0.5, 'isWalking', 'standing', -16, 3],
+    },
+    'a flock pecks, waits to take off and flies away as its description says': {
+        code: `
+            let how = { away: { climb: [2, 0], climbFor: 1, turn: 0 }, flap: { speed: 0, by: 1, folded: -0.5 } }
+            let bird = { thing: {}, wings: [{}, {}], x: 0, y: 1, z: 0, heading: 0, speed: 3, phase: Math.PI / 2, off: -0.5 }
+            World.flock([bird], how, 0.25, 0)
+            log(bird.z)
+            log(bird.wings[0].rz)
+            World.flock([bird], how, 0.75, 0)
+            log(bird.thing.z)
+            log(bird.thing.y)
+            log(bird.wings[1].rz)`,
+        expect: [0, -0.5, 2.25, 2.5, -1],
+    },
+    'what rides with a carrier stays beside it and turns with it': {
+        code: `
+            let car = { x: 10, y: 1, z: 5, ry: Math.PI / 2 }
+            let lamp = { carriedBy: car, carriedAt: [2, 0.5, 1], blows: [-1, 0.2, 0], carriedTurn: 0 }
+            let person = { x: 0, z: 0, yaw: 0, motionState: { yaw: Math.PI } }
+            let bag = { carriedBy: person, carriedAt: [1, 0.7, 0] }
+            World.carry([lamp, bag, { x: 3 }])
+            for x in [lamp.x, lamp.y, lamp.z, lamp.motion[0], lamp.motion[2], lamp.ry - Math.PI / 2, bag.x, bag.y, bag.z] {
+                log(Math.round(x * 100) / 100 + 0)
+            }`,
+        expect: [12, 1.5, 4, -1, 0, 0, 0, 0.7, -1],
+    },
+    'a camera shake adds waves of data to the camera, never turns it for good and ends by itself': {
+        code: `
+            World.learnShakes({ knock: { seconds: 2, fade: 1, side: [[1, 0, Math.PI / 2]], turn: [[0.5, 0, Math.PI / 2]] } })
+            let camera = { position: [1, 2, 3], yaw: 1 }
+            log(World.shakeCamera(camera, "knock", 2, 0, 0))
+            log(camera.position[0])
+            log(camera.yaw)
+            let held = { x: 0, pitch: 0 }
+            World.shakeCamera(held, "knock", 1, 0, 1.5)
+            log(held.x)
+            log(held.pitch)
+            log(World.shakeCamera(held, "knock", 1, 0, 2))
+            try { World.shakeCamera(held, "nothing", 1, 0, 0) } catch problem { log(problem.message) }`,
+        expect: [true, 3, 2, 0.5, 0, false, 'There is no camera shake “nothing”'],
+    },
     'Glides take numbers to where they are to be': {
         code: `
             let thing = { x: 0, yaw: 3 }
