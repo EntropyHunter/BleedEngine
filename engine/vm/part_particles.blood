@@ -27,6 +27,7 @@ struct Effects {
     clock: f64 = 0.0
     wind: [f64; 3] = [0.0; 3]
     effect: u32 = 0
+    like: u32 = 0
     floor_y: u32 = 0
     scene: u32 = 0
     /// Kept in a source: when its next piece comes.
@@ -39,6 +40,7 @@ fn Effects.new() -> Effects { Effects { names: Map.new(), pieces: bleed.draw.Pie
 
 fn Vm.make_particles(mut vm: Vm) {
     vm.effects.effect = vm.st.word("effect")
+    vm.effects.like = vm.st.word("like")
     vm.effects.floor_y = vm.st.word("floorY")
     vm.effects.scene = vm.st.word("scene")
     vm.effects.comes_at = vm.st.word("comesAt")
@@ -69,9 +71,14 @@ fn Vm.native_particles(mut vm: Vm, f: ParticlesFun, at: u64, n: u64) -> u64 need
     UNDEF
 }
 
+/// Reads the descriptions in the order of the file. One that says `like` starts from the effect of that name, which has to
+/// stand before it, and changes only what it tells itself.
 fn Vm.describe_effects(mut vm: Vm, all: u64, textures: u64) needs { Page } fails { Thrown } {
     for name in vm.bkeys(all) {
-        let effect = vm.changed_effect(bleed.particles.Effect {}, vm.bf(all, name)?, textures)?
+        let description = vm.bf(all, name)?
+        let base = vm.bf(description, vm.effects.like)?
+        let before = if is_nullish(base) { bleed.particles.Effect {} } else { vm.effect_named(base)? }
+        let effect = vm.changed_effect(before, description, textures)?
         vm.effects.names.insert(name, effect)
     }
 }
@@ -115,6 +122,8 @@ fn Vm.changed_effect(mut vm: Vm, before: bleed.particles.Effect, changes: u64, t
             "fades" => e.fades = vm.number_of(v)?
             "every" => e.every = vm.range_of(v)?
             "far" => e.far = vm.truthy(v)
+            // taken by `describe_effects`
+            "like" => {}
             _ => if textures != UNDEF { fail vm.error("Effects know no field “${name}”") }
         }
     }
@@ -155,9 +164,13 @@ fn Vm.floor_below(mut vm: Vm, at: [f64; 2], height: f64) -> Option<f64> needs { 
 }
 
 /// A source that goes on: lets out the pieces whose time has come. One that has been away for long starts with the pieces
-/// it would have let out meanwhile, so that a chimney smokes at once.
+/// it would have let out meanwhile, so that a chimney smokes at once. One whose condition does not hold starts afresh when
+/// it holds again: a fire that has just been lit begins with its first puff.
 fn Vm.run_source(mut vm: Vm, source: u64) needs { Page } fails { Thrown } {
-    if !vm.allows(source)? { return }
+    if !vm.allows(source)? {
+        vm.bset(source, vm.effects.comes_at, vm.effects.clock)?
+        return
+    }
     let name = vm.bf(source, vm.effects.effect)?
     let effect = vm.changed_effect(vm.effect_named(name)?, source, UNDEF)?
     let now = vm.effects.clock

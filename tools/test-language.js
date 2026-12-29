@@ -10,6 +10,9 @@ const path = require('path');
 const assert = require('assert');
 const Bleed = require('../web/host.js');
 
+/** The rhythms of lamps of the game, as code. */
+const RHYTHMS = JSON.stringify(JSON.parse(fs.readFileSync(path.join(__dirname, '../game/data/lampRhythms.json'), 'utf8')));
+
 const TESTS = {
     'Glides take numbers to where they are to be': {
         code: `
@@ -28,6 +31,28 @@ const TESTS = {
             Glides.step(0.25)
             Glides.step(1)`,
         expect: [2, 1, 0, 0, 'x true', '0.25,1'],
+    },
+    'a body falls, slides, bounces off a box, rolls and is pulled by a cord': {
+        code: `
+            let ball = { x: 0, y: 1, z: 0, vx: 2, vz: 0, matter: { radius: 0.1, rub: 0.5, bounce: 0.5, rolls: 1 } }
+            let around = { ground: 0, boxes: [{ x0: 1, x1: 2, y0: 0, y1: 2, z0: -1, z1: 1 }] }
+            let strength = 0
+            let landed = 0
+            for i in 0..300 {
+                strength = Math.max(strength, Bodies.step(ball, none, 0.01, around))
+                landed = Math.max(landed, ball.landed)
+            }
+            log(ball.y)
+            log(Math.round(strength * 10))
+            log(Math.round(landed * 10))
+            log(ball.x < 0.9 and ball.vx == 0)
+            log(ball.rx != 0)
+            let sled = { x: 0, z: 0, matter: { rub: 5, grip: 3 } }
+            let hand = { x: 3, z: 0, vx: 0, vz: 0 }
+            for i in 0..200 { Bodies.step(sled, none, 0.01, { ground: 0, cord: { length: 1 }, holder: hand }) }
+            log(Math.round(sled.x))
+            log(sled.taut < 0.25)`,
+        expect: [0, 20, 44, true, true, 2, true],
     },
     'a draw with a seed always gives the same numbers, and two draws do not disturb each other': {
         code: `let a = Math.randomFrom(1978)
@@ -303,6 +328,7 @@ const TESTS = {
             let edge = { builder: { obstacles: [], floors: [{ x0: -9, x1: 9, z0: -9, z1: 0.55, y: 0, y2: 0, surface: "wood" }] }, characters: [] }
             let body = { x: 2, y: 0, z: 0.3 }
             log([World.walk(body, edge, 0, 0.1), World.walk(body, edge, 0, 0.5), World.walk(body, edge, 0, -0.1, () => 1), round(body.z)])
+            World.learnRhythms(${RHYTHMS})
             log(round(World.brightness({ rhythm: "weak", number: 1 }, 0)))`,
         expect: [[2, 2.3], [2, 0.76], [2, 1.02], [2, 2.3], ["wood", "wood", undefined, 0.5], 0.834],
     },
@@ -323,7 +349,7 @@ const TESTS = {
             for i in 0..60 { player.z -= 1.4 / 60; World.swing(seat, around) }
             log([events.filter((one) => one == "touch").length, seat.swinging.speed > 0, around.last.impact > 0.35, player.z > 0.1])
             let round = { x: 0, z: 0, ry: 0, momentum: 1 }
-            World.spin(round, { dt: 0.1, radius: 1, slowsDown: true, playerPushes: false })
+            World.spin(round, { dt: 0.1, radius: 1, playerPushes: false })
             log([round.ry == 0.1, round.momentum < 1])`,
         expect: [[true, true, true], [1, true, true, true], [true, true]],
     },
@@ -333,6 +359,7 @@ const TESTS = {
                 { color: [1, 0.5, 0], rhythm: "television", number: 2, mainsPowered: 1 },
                 { color: [1, 1, 1], power: (moment) => moment / 10 }] }
             let around = { lampsTint: [1, 1, 1], surroundTint: [0.5, 0.5, 0.5], lampBrightnesses: new Float32Array(48) }
+            World.learnRhythms(${RHYTHMS})
             World.blinkLamps(scene, around, 4)
             let b = scene.flickeringLamps.map((lamp) => round(lamp.brightness))
             let shot = Math.floor(4 * 0.55 + 2)

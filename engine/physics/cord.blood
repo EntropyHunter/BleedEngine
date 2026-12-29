@@ -1,0 +1,89 @@
+namespace bleed.physics
+
+// A body on a cord whose other end somebody holds. The cord is a bit springy: the body moves only when it goes taut, takes
+// the pace over with a delay and turns its front towards the one who pulls.
+
+@derive(Copy)
+pub struct Cord {
+    /// From the hand to the middle of the body, in metres.
+    length: f64 = 1.0
+    /// How hard a taut cord pulls, and how it damps the difference of paces.
+    spring: f64 = 75.0
+    damping: f64 = 7.0
+    /// How fast the body makes up for what the cord has been stretched by.
+    catch_up: f64 = 1.6
+    /// Longer than by this much it doesn't stretch.
+    stretch: f64 = 0.2
+    /// The fastest pace the body takes over from an end that goes away, and what part of the difference in one step.
+    most_taken: f64 = 4.6
+    take_over: f64 = 0.6
+    /// How fast the front turns towards the holder, the speed from which it turns fully, how soon that sets in and goes out.
+    turning: f64 = 7.0
+    turning_speed: f64 = 0.6
+    turning_rate: f64 = 9.0
+    turn_fade: f64 = 5.0
+    most_turn: f64 = 5.0
+    /// An end faster than this has been moved somewhere else at once, which jerks nothing.
+    jump: f64 = 12.0
+}
+
+/// The end of a cord that somebody holds.
+@derive(Copy)
+pub struct Holder {
+    at: [f64; 2] = [0.0, 0.0]
+    pace: [f64; 2] = [0.0, 0.0]
+}
+
+/// The turn from one angle to another, the shorter way: from -PI to PI.
+pub fn angle_gap(to: f64, from: f64) -> f64 { ((((to - from + PI * 5.0) % (PI * 2.0)) + PI * 2.0) % (PI * 2.0)) - PI }
+
+const PI: f64 = 3.141592653589793
+
+/// Where the holder is from the body, and how far.
+fn Holder.from(h: Holder, b: Body) -> (f64, f64, f64) {
+    let dx = h.at[0] - b.x
+    let dz = h.at[1] - b.z
+    let away = hypot(dx, dz)
+    if away == 0.0 { (0.0, 1.0, 0.0) } else { (dx / away, dz / away, away) }
+}
+
+/// Before the move: a taut cord pulls. Gives back the force, for the sound and the arm. `mass` is 1 for the body itself and
+/// more with a load.
+pub fn Body.tug(mut b: Body, c: Cord, h: Holder, mass: f64, dt: f64) -> f64 {
+    let (dx, dz, away) = h.from(b)
+    if away <= c.length || hypot(h.pace[0], h.pace[1]) > c.jump { return 0.0 }
+    let pace = b.vx * dx + b.vz * dz
+    let wanted = h.pace[0] * dx + h.pace[1] * dz
+    let force = larger(0.0, (away - c.length) * c.spring + (wanted - pace) * c.damping) / mass
+    let gain = smaller(force * dt, larger(0.0, wanted + (away - c.length) * c.catch_up - pace))
+    b.vx += dx * gain
+    b.vz += dz * gain
+    force
+}
+
+/// After the move: the cord stretches no further and turns the front. `started` is the speed before the step. Gives back by
+/// how much the cord is too short, 0 when it hangs loose.
+pub fn Body.hold_back(mut b: Body, c: Cord, h: Holder, started: f64, dt: f64) -> f64 {
+    let (dx, dz, away) = h.from(b)
+    let taut = away - c.length
+    if taut <= 0.0 {
+        b.spin *= std.f64.exp(-dt * c.turn_fade)
+        b.spin = clamp(b.spin, -c.most_turn, c.most_turn)
+        return 0.0
+    }
+    let excess = taut - c.stretch
+    if excess > 0.0 {
+        b.x += dx * excess
+        b.z += dz * excess
+        let pace = b.vx * dx + b.vz * dz
+        let wanted = clamp(h.pace[0] * dx + h.pace[1] * dz, 0.0, c.most_taken)
+        if pace < wanted && hypot(h.pace[0], h.pace[1]) <= c.jump {
+            b.vx += dx * (wanted - pace) * c.take_over
+            b.vz += dz * (wanted - pace) * c.take_over
+        }
+    }
+    let steer = angle_gap(std.f64.atan2(dx, dz), b.turn) * c.turning * smaller(1.0, started / c.turning_speed)
+    b.spin += (steer - b.spin) * smaller(1.0, dt * c.turning_rate)
+    b.spin = clamp(b.spin, -c.most_turn, c.most_turn)
+    taut
+}

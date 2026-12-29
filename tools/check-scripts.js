@@ -3,14 +3,83 @@
  *
  *   node check-scripts.js <game folder>
  *
- * Also checks that every script on the list in scripts.json is there.
+ * Also checks that every script on the list in scripts.json is there, that a sequence or cue named literally in a script
+ * exists and is on its list, and that no sequence or cue file is left off the lists (such a file is never read, and
+ * playing its name does nothing).
  */
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const Bleed = require('../web/host.js');
 
-/** The scripts of a game folder that the engine refuses or that are missing, as lines of text. */
+/** The kinds of named files: where they lie, and the script that lists those the game reads. */
+const NAMED = {
+    sequences: { folder: 'data/sequences', list: 'sequence_data' },
+    cues: { folder: 'data/cues', list: 'cue_data' },
+};
+/** Where a script names one: the text that goes before the name, and which kind the name may be. */
+const USES = [
+    { before: /(?:\.|\b)(?:animation|work)\s*(?:=(?!=)|:)/g, kinds: ['sequences'] },
+    { before: /\bSequences\.shot\(/g, kinds: ['sequences'] },
+    { before: /\bSequence\.play\(/g, kinds: ['sequences', 'cues'] },
+    { before: /\bSequence\.cue\(/g, kinds: ['cues'] },
+];
+/** A name alone, or the names a condition chooses between: `busy ? "a" : "b"`. */
+const GIVEN = /^\s*(?:"([\w-]+)"|[^"\n,;{}()]*(?:\n\s*)?\?\s*(?:"([\w-]+)"|[\w.]+)\s*:\s*(?:"([\w-]+)")?)/;
+
+/** The helpers of the game that are given a movement as an argument. */
+const HELPERS = /\bRuch\.work(?:UntilTalking)?\(/g;
+
+/** The names given alone as arguments of the call whose "(" ends right before `from`. */
+function argumentsNamed(text, from) {
+    const names = [];
+    for (let at = from, depth = 0; at < text.length && depth >= 0; at++) {
+        if ('([{'.includes(text[at])) depth++;
+        else if (')]}'.includes(text[at])) depth--;
+        else if (text[at] === ',' && depth === 0) {
+            const given = /^\s*"([\w-]+)"\s*[,)]/.exec(text.slice(at + 1));
+            if (given) names.push(given[1]);
+        } else if (text[at] === '"') at = text.indexOf('"', at + 1);
+        if (at < 0) break;
+    }
+    return names;
+}
+
+/** Names used in scripts that no list reads, and files that are on no list, as lines of text. */
+function nameProblems(game, files) {
+    const source = (file) => fs.readFileSync(path.join(game, 'scripts', file), 'utf8');
+    const known = {};
+    const problems = [];
+    for (const [kind, { folder, list }] of Object.entries(NAMED)) {
+        const there = fs.existsSync(path.join(game, folder))
+            ? fs.readdirSync(path.join(game, folder)).filter((file) => file.endsWith('.json')).map((file) => file.slice(0, -5))
+            : [];
+        const read = new Set(files.includes(`${list}.bleed`) ? [...source(`${list}.bleed`).matchAll(/"([\w-]+)"/g)].map((found) => found[1]) : []);
+        known[kind] = new Set(there.filter((name) => read.has(name)));
+        for (const name of there) if (!read.has(name)) problems.push(`Plik ${folder}/${name}.json nie jest na żadnej liście (${list}.bleed)`);
+    }
+    for (const file of files) {
+        const text = source(file).replace(/^\s*\/\/.*$/gm, '');
+        const named = [];
+        for (const { before, kinds } of USES) {
+            for (const use of text.matchAll(before)) {
+                const given = GIVEN.exec(text.slice(use.index + use[0].length));
+                for (const name of given ? given.slice(1).filter(Boolean) : []) named.push({ at: use.index, name, kinds });
+            }
+        }
+        for (const use of text.matchAll(HELPERS)) {
+            for (const name of argumentsNamed(text, use.index + use[0].length)) named.push({ at: use.index, name, kinds: ['sequences'] });
+        }
+        for (const { at, name, kinds } of named) {
+            if (kinds.some((kind) => known[kind].has(name))) continue;
+            const line = text.slice(0, at).split('\n').length;
+            problems.push(`${file}:${line}: nieznana nazwa "${name}" (${kinds.map((kind) => NAMED[kind].folder).join(', ')})`);
+        }
+    }
+    return problems;
+}
+
+/** What is wrong with the scripts of a game folder: refused or missing ones and bad names, as lines of text. */
 async function problemsOf(game) {
     const module = await WebAssembly.compile(fs.readFileSync(path.join(__dirname, '../web/bleed.wasm')));
     const machine = new Bleed.Machine(module);
@@ -27,7 +96,7 @@ async function problemsOf(game) {
         }
     });
     console.log(`Skompilowane skrypty: ${files.length - refused.length} z ${files.length}, na liście ${listed.length}.`);
-    return [...missing, ...refused];
+    return [...missing, ...refused, ...nameProblems(game, files)];
 }
 
 async function main(game) {

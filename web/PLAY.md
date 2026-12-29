@@ -6,7 +6,7 @@ repeats it as `re`. Orders are done one after another. The sound starts only aft
 keys reach the game while the iframe has the focus.
 
 The code: `web/play.js` (the page: clock, restart, messages), `web/editorPlay.bleed` (what needs the scripts).
-`tools/convert.sh` puts both into the converted game.
+`tools/pack-game.sh` copies both into the game folder.
 
 ## Editor → game
 

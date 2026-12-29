@@ -7,7 +7,7 @@ cd "$here/engine"
 export PATH="$HOME/.blood/bin:$PATH"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-for part in "${@:-space data gl draw geo people motion particles world weather ride shade sound pack editor picture graph project timeline}"; do
+for part in "${@:-space data gl draw geo people motion physics particles world weather ride shade sound pack editor picture graph project timeline}"; do
   for folder in $part; do
     [ -d "$folder" ] && cp -r "$folder" "$out/"
     # A recipe for a sound is data.
