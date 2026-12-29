@@ -1,0 +1,211 @@
+namespace desk
+
+// The map of the story: the stages with what moves them on and the side matters, or one flag or thing with who sets it
+// and who reads it. It is read only; a click opens the file where the node was found.
+
+const NODE_WIDE: f64 = 300.0
+const NODE_HIGH: f64 = 76.0
+/// Letters of a line of a node.
+const LETTERS: u64 = 44
+
+pub struct MapState {
+    /// The map stands in the middle of the window.
+    pub open: bool,
+    pub story: krew.project.StoryMap,
+    /// The flag or thing in the middle; empty: the whole story.
+    pub around: str,
+    pub sort: krew.project.Sort,
+    /// The map was made before all files were read.
+    pub early: bool,
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+    pub held: bool,
+    pub from_x: f32,
+    pub from_y: f32,
+    pub moved: bool
+}
+
+pub fn MapState.new() -> MapState {
+    MapState { open: false, story: krew.project.StoryMap { nodes: [], wires: [], left_out: 0 }, around: "", sort: krew.project.Sort.Flag, early: false, x: -60.0, y: -60.0, zoom: 0.8, held: false, from_x: 0.0, from_y: 0.0, moved: false }
+}
+
+/// Opens the map of the whole story, or around one name when `around` isn't empty.
+pub fn App.open_map(mut s: App, sort: krew.project.Sort, move around: str) {
+    s.menu = Menu.Closed
+    s.map.sort = sort
+    s.map.around = move around
+    s.map.open = true
+    s.make_map()
+}
+
+fn App.make_map(mut s: App) {
+    s.map.early = s.whole.busy
+    let story = if s.map.around.len() == 0 { s.whole.index.story_overview() } else { s.whole.index.story_around(s.map.sort, s.map.around) }
+    s.map.story = move story
+    let (left, top) = (0.0f64, 0.0f64)
+    for n in s.map.story.nodes { if n.x < left { left = n.x }; if n.y < top { top = n.y } }
+    s.map.x = left - 60.0
+    s.map.y = top - 60.0
+    s.map.zoom = 0.8
+    if s.map.around.len() > 0 {
+        // The thing asked about is in the middle of what is seen.
+        s.map.x = NODE_WIDE / 2.0 - s.board_width().to_f64() / 2.0 / s.map.zoom
+        s.map.y = NODE_HIGH / 2.0 - s.board_height().to_f64() / 2.0 / s.map.zoom
+    }
+}
+
+/// Makes the map again when it was made before the files were read.
+pub fn App.finish_map(mut s: App) {
+    if s.map.open && s.map.early && !s.whole.busy { s.make_map() }
+}
+
+pub fn App.map_down(mut s: App, x: f32, y: f32) {
+    s.map.held = true
+    s.map.moved = false
+    s.map.from_x = x
+    s.map.from_y = y
+}
+
+pub fn App.map_move(mut s: App, x: f32, y: f32) {
+    if !s.map.held { return }
+    if (x - s.map.from_x).abs() + (y - s.map.from_y).abs() > 3.0 { s.map.moved = true }
+    if !s.map.moved { return }
+    s.map.x -= (x - s.map.from_x).to_f64() / s.map.zoom
+    s.map.y -= (y - s.map.from_y).to_f64() / s.map.zoom
+    s.map.from_x = x
+    s.map.from_y = y
+}
+
+fn App.map_node_at(s: App, x: f32, y: f32) -> u64 {
+    let bx = s.map.x + x.to_f64() / s.map.zoom
+    let by = s.map.y + y.to_f64() / s.map.zoom
+    for i in 0..s.map.story.nodes.len() {
+        let n = s.map.story.nodes[i]
+        if bx >= n.x && by >= n.y && bx <= n.x + NODE_WIDE && by <= n.y + NODE_HIGH { return i }
+    }
+    s.map.story.nodes.len()
+}
+
+/// A click opens the file; with the other button a stage, flag or thing moves to the middle.
+pub fn App.map_up(mut s: App, x: f32, y: f32, other: bool) needs { krew.gl.Gl } {
+    let was = s.map.held
+    s.map.held = false
+    if !was || s.map.moved { return }
+    let i = s.map_node_at(x, y)
+    if i >= s.map.story.nodes.len() { return }
+    let kind = s.map.story.nodes[i].kind
+    let file = s.map.story.nodes[i].file.clone()
+    if other || file.len() == 0 {
+        let id = s.map.story.nodes[i].id.clone()
+        let words = id.split(" ")
+        if words.len() < 2 { return }
+        if kind == krew.project.MapKind.Stage { s.open_map(krew.project.Sort.Stage, words[1].clone()) }
+        else if kind == krew.project.MapKind.Flag { s.open_map(krew.project.Sort.Flag, id["flag ".len()..id.len()].clone()) }
+        else if kind == krew.project.MapKind.Thing { s.open_map(krew.project.Sort.Thing, id["thing ".len()..id.len()].clone()) }
+        return
+    }
+    let path = s.map.story.nodes[i].path.clone()
+    let line = s.map.story.nodes[i].line
+    s.map.open = false
+    s.go_to(file, path, line, "")
+}
+
+pub fn App.map_wheel(mut s: App, x: f32, y: f32, down: f32) {
+    let bx = s.map.x + x.to_f64() / s.map.zoom
+    let by = s.map.y + y.to_f64() / s.map.zoom
+    s.map.zoom = (s.map.zoom * if down > 0.0 { 1.0 / 1.15 } else { 1.15 }).max(0.2).min(1.6)
+    s.map.x = bx - x.to_f64() / s.map.zoom
+    s.map.y = by - y.to_f64() / s.map.zoom
+}
+
+fn kind_colour(k: krew.project.MapKind) -> u32 {
+    match k { .Stage => 0x7A5410, .Matter => 0x4A3A6B, .Flag => 0x2F5D46, .Thing => 0x5D4A2F, .Talk => 0x2C4A72, .Scene => 0x3D5A5E, .Script => 0x5A3340 }
+}
+
+/// The first line of a text, cut to fit a node.
+fn first_line(text: str) -> str {
+    let line = text.split("\n")[0].clone()
+    let letters: u64 = 0
+    for i in 0..line.len() {
+        if (line.byte(i) & 0xC0u8) != 0x80u8 {
+            if letters == LETTERS { return "${line[0..i]}…" }
+            letters += 1
+        }
+    }
+    line
+}
+
+pub fn map_area(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let bar = v.style(ui.Style { bg: .Some(rgb(BACK)), pad: ui.Insets.xy(6.0, 2.0), clip_children: true })
+    v.row("map-bar", ui.Box { style: bar, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: GRAPH_BAR }, gap: 8.0, align: ui.Align.Center }) { mut v =>
+        if s.map.around.len() > 0 { small(mut v, "whole", "◀ Cała historia", false, Msg.MapOpen) }
+        text(mut v, "what", if s.map.around.len() == 0 { "Etapy historii: co je przesuwa i sprawy poboczne" } else { "Wokół „${s.map.around}”: z lewej kto ustawia, z prawej kto pyta" }, AMBER)
+        text(mut v, "how", "klik: otwórz plik · prawy przycisk: kto to ustawia i czyta", DIM)
+        if s.map.story.left_out > 0 { text(mut v, "left", "pominięte: ${s.map.story.left_out}", DIM) }
+    }
+    let high = height - GRAPH_BAR
+    let style = v.style(ui.Style { bg: .Some(rgb(BOARD_BACK)), clip_children: true })
+    v.stack("map", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        if s.map.story.nodes.len() == 0 { text(mut v, "none", if s.whole.busy { "  Czytam pliki…" } else { "  Nic tu nie ma." }, DIM) }
+        map_wires(s, mut v, width, high)
+        v.stack("nodes", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+            map_nodes(s, mut v, width, high)
+        }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.MapDown(ev.x, ev.y))
+            .Move => .Send(Msg.MapMove(ev.x, ev.y))
+            .Up { button } => .Send(Msg.MapUp(ev.x, ev.y, button == .Right))
+            .Wheel { dx, dy, precise } => .Send(Msg.MapWheel(ev.x, ev.y, dy))
+            _ => .Pass
+        }
+    })
+}
+
+fn map_wires(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let z = s.map.zoom
+    let at: Map<str, u64> = Map.new()
+    for i in 0..s.map.story.nodes.len() { let _ = at.insert(s.map.story.nodes[i].id.clone(), i) }
+    let lines: Vec<(f32, f32, f32, f32)> = []
+    for w in s.map.story.wires {
+        let (Ok(a), Ok(b)) = (try at.get(w.from), try at.get(w.to)) else { continue }
+        let x0 = ((s.map.story.nodes[a].x + NODE_WIDE - s.map.x) * z).to_f32()
+        let y0 = ((s.map.story.nodes[a].y + NODE_HIGH / 2.0 - s.map.y) * z).to_f32()
+        let x1 = ((s.map.story.nodes[b].x - s.map.x) * z).to_f32()
+        let y1 = ((s.map.story.nodes[b].y + NODE_HIGH / 2.0 - s.map.y) * z).to_f32()
+        if x0.max(x1) < 0.0 || x0.min(x1) > width || y0.max(y1) < 0.0 || y0.min(y1) > height { continue }
+        lines.push((x0, y0, x1, y1))
+    }
+    let zoom = z.to_f32()
+    v.canvas("wires", ui.Size.new(width, height)) { mut c, t =>
+        for l in lines {
+            let (x0, y0, x1, y1) = l
+            let pull = ((x1 - x0).abs() / 2.0).max(40.0 * zoom).min(160.0 * zoom)
+            c.cubic_bezier(ui.canvas.Pt { x: x0, y: y0 }, ui.canvas.Pt { x: x0 + pull, y: y0 }, ui.canvas.Pt { x: x1 - pull, y: y1 },
+                ui.canvas.Pt { x: x1, y: y1 }, ui.canvas.StrokeStyle { width: 2.0 * zoom.max(0.5), ink: rgb(0x8A929C) })
+        }
+    }
+}
+
+fn map_nodes(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let z = s.map.zoom.to_f32()
+    for i in 0..s.map.story.nodes.len() {
+        let x = ((s.map.story.nodes[i].x - s.map.x) * s.map.zoom).to_f32()
+        let y = ((s.map.story.nodes[i].y - s.map.y) * s.map.zoom).to_f32()
+        let w = NODE_WIDE.to_f32() * z
+        let h = NODE_HIGH.to_f32() * z
+        if !seen(x, y, w, h, width, height) { continue }
+        line_mark(mut v, x, y, w, h, rgb(NODE_BACK), 6.0 * z, rgb(0x3A4048), 1.0)
+        box_mark(mut v, x + 1.0, y + 1.0, w - 2.0, 24.0 * z, rgb(kind_colour(s.map.story.nodes[i].kind)), 5.0 * z)
+        if z < 0.35 { continue }
+        words(mut v, first_line(s.map.story.nodes[i].title), x + 8.0 * z, y + 5.0 * z, w - 12.0 * z, 12.0 * z, rgb(INK), .Left, true)
+        let note = s.map.story.nodes[i].note.split("\n")
+        for k in 0..note.len() {
+            if k >= 3 { break }
+            words(mut v, first_line(note[k]), x + 8.0 * z, y + (29.0 + k.to_f32() * 15.0) * z, w - 12.0 * z, 11.0 * z, rgb(DIM), .Left, false)
+        }
+        if note.len() == 1 && note[0].len() == 0 { words(mut v, first_line(s.map.story.nodes[i].file), x + 8.0 * z, y + 29.0 * z, w - 12.0 * z, 11.0 * z, rgb(DIM), .Left, false) }
+    }
+}

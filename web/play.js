@@ -1,0 +1,595 @@
+/*
+ * The game's side of the editor's play mode, loaded by game.js only when the page is opened with ?play.
+ * The editor shows the page in an iframe and talks to it with postMessage (same origin only); the messages are
+ * listed in PLAY.md. This file owns the machine: it builds it again for every start, gives the scripts their own
+ * clock (so the game can stand, step and change speed), and passes orders to the script editorPlay.krew.
+ */
+'use strict';
+
+const Play = (() => {
+  const FRAME = 1000 / 60;
+  /** The longest step of the game's clock between two frames; the game itself never takes more. */
+  const LONGEST = 50;
+  const ORIGIN = location.origin;
+
+  const listen = EventTarget.prototype.addEventListener;
+
+  /** Baked light by key, kept between starts while the page lives. */
+  const bakes = new Map();
+
+  /** A short key for numbers and settings (two 32-bit FNV hashes over all of them). */
+  function hashOf(numbers, text) {
+    const words = new Uint32Array(numbers.buffer, numbers.byteOffset, numbers.length);
+    let a = 0x811c9dc5;
+    let b = 0x1000193;
+    const mix = (value) => {
+      a = Math.imul(a ^ value, 0x01000193);
+      b = Math.imul(b ^ value, 0x85ebca6b) ^ (b >>> 13);
+    };
+    for (let i = 0; i < words.length; i++) mix(words[i]);
+    for (let i = 0; i < text.length; i++) mix(text.charCodeAt(i));
+    return `${words.length}:${a >>> 0}:${b >>> 0}`;
+  }
+
+  /** An object that scripts see as a thing of the page, not as a copy (plain objects are copied into the machine). */
+  class Hooks {
+    api = null;
+    started = false;
+    failed = false;
+
+    offer(api) {
+      this.api = api;
+    }
+
+    bakeKey(vertices, settings) {
+      return hashOf(vertices, JSON.stringify(settings) + Game.sources.get('engine/graphics'));
+    }
+
+    baked(key) {
+      return bakes.get(key) ?? null;
+    }
+
+    keepBaked(key, { light, lampIndex, textureBrightnesses }) {
+      bakes.set(key, { light: light.slice(), lampIndex: lampIndex.slice(), textureBrightnesses: textureBrightnesses.slice() });
+    }
+
+    enter(part) {
+      profiler.enter(part);
+    }
+
+    leave() {
+      profiler.leave();
+    }
+  }
+  /** Listeners that scripts hang on the window and the document; elements are thrown away with the page's body. */
+  let listeners = [];
+  let sounds = [];
+  let module = null;
+  let machine = null;
+  /** What editorPlay.krew gives: functions under `api`, and the calls it makes back. */
+  let script = null;
+  let firstPage = null;
+  let order = null;
+  let starts = 0;
+
+  // ---- messages ----
+
+  function send(message) {
+    if (window.parent !== window) window.parent.postMessage(message, ORIGIN);
+  }
+
+  /** Errors that repeat every frame are sent once a second with their count. */
+  const seenErrors = new Map();
+
+  function report(error) {
+    const stack = String(error?.krew ?? error?.stack ?? error?.message ?? error);
+    const place = /\(([^()\n]+\.(?:krew|json)):(\d+)\)/.exec(stack);
+    const message = {
+      type: 'error',
+      text: String(error?.text ?? error?.message ?? stack.split('\n')[0]),
+      file: error?.file ?? place?.[1] ?? null,
+      line: error?.line ?? (place ? Number(place[2]) : null),
+      column: error?.column ?? null,
+      stack,
+    };
+    const key = `${message.file}:${message.line}:${message.text}`;
+    const known = seenErrors.get(key);
+    if (known && performance.now() - known.sent < 1000) {
+      known.count++;
+      return;
+    }
+    message.count = (known?.count ?? 0) + 1;
+    seenErrors.set(key, { sent: performance.now(), count: 0 });
+    console.warn(`[play] ${message.file}:${message.line} ${message.text}`);
+    send(message);
+  }
+
+  // ---- profile ----
+
+  /** Time of the parts of a frame, draw calls and triangles; sent once a second while on. */
+  const profiler = {
+    on: false,
+    since: 0,
+    frames: 0,
+    total: 0,
+    parts: {},
+    open: [],
+    calls: 0,
+    triangles: 0,
+
+    start() {
+      this.since = performance.now();
+      this.frames = this.total = this.calls = this.triangles = 0;
+      this.parts = { drawing: 0, people: 0, shadows: 0, sound: 0 };
+      this.open = [];
+    },
+
+    /** A part inside a part takes its time out of the outer one. */
+    enter(part) {
+      this.open.push({ part, at: performance.now(), inner: 0 });
+    },
+
+    leave() {
+      const done = this.open.pop();
+      if (!done) return;
+      const time = performance.now() - done.at;
+      this.parts[done.part] += time - done.inner;
+      if (this.open.length) this.open.at(-1).inner += time;
+    },
+
+    frame(work) {
+      if (!this.on) return work();
+      const at = performance.now();
+      work();
+      this.total += performance.now() - at;
+      this.frames++;
+    },
+
+    report() {
+      if (!this.on || performance.now() - this.since < 1000) return;
+      const each = (time) => Math.round((time / Math.max(1, this.frames)) * 100) / 100;
+      const parts = Object.fromEntries(Object.entries(this.parts).map(([part, time]) => [part, each(time)]));
+      const rest = this.total - Object.values(this.parts).reduce((sum, time) => sum + time, 0);
+      send({
+        type: 'profile',
+        frames: this.frames,
+        frame: { ms: each(this.total), scripts: each(rest), ...parts },
+        drawCalls: Math.round(this.calls / Math.max(1, this.frames)),
+        triangles: Math.round(this.triangles / Math.max(1, this.frames)),
+        objects: machine.count(0),
+        ...machine.trace({ profile: true, most: 100 }).profile,
+      });
+      this.start();
+    },
+
+    /** Counts what goes to the graphics card. */
+    watchDrawing() {
+      const gl = window.WebGL2RenderingContext?.prototype;
+      for (const name of ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced']) {
+        const draw = gl?.[name];
+        if (!draw) continue;
+        const profile = this;
+        gl[name] = function (mode, ...args) {
+          if (profile.on) {
+            const count = name.startsWith('drawArrays') ? args[1] : args[0];
+            const times = name.endsWith('Instanced') ? args.at(-1) : 1;
+            profile.calls++;
+            profile.triangles += (mode === 4 ? count / 3 : mode >= 5 ? count - 2 : 0) * times;
+          }
+          return draw.call(this, mode, ...args);
+        };
+      }
+    },
+  };
+
+  // ---- the clock of the scripts ----
+
+  const clock = {
+    now: 0,
+    held: false,
+    speed: 1,
+    /** Frames still to run while held. */
+    steps: 0,
+    timers: new Map(),
+    frames: [],
+    number: 0,
+
+    reset() {
+      this.timers.clear();
+      this.frames = [];
+      this.held = false;
+      this.steps = 0;
+    },
+
+    timer(run, ms, args, every) {
+      const id = ++this.number;
+      const wait = Math.max(0, Number(ms) || 0);
+      this.timers.set(id, { at: this.now + wait, every: every ? Math.max(1, wait) : 0, run, args });
+      return id;
+    },
+
+    /** Moves the time to `to` and runs, in order, every timer that falls due on the way. */
+    pass(to) {
+      for (let count = 0; count < 5000; count++) {
+        let next = null;
+        for (const [id, timer] of this.timers) if (timer.at <= to && (!next || timer.at < next[1].at)) next = [id, timer];
+        if (!next) break;
+        const [id, timer] = next;
+        this.now = Math.max(this.now, timer.at);
+        if (timer.every) timer.at += timer.every;
+        else this.timers.delete(id);
+        guarded(() => timer.run(...timer.args));
+      }
+      this.now = to;
+    },
+
+    /** Runs the frames that scripts asked for. */
+    draw() {
+      const frames = this.frames;
+      this.frames = [];
+      profiler.frame(() => {
+        for (const frame of frames) guarded(() => frame.run(this.now));
+      });
+    },
+
+    /** Names that the scripts see instead of the page's. */
+    globals() {
+      return {
+        setTimeout: (run, ms, ...args) => this.timer(run, ms, args, false),
+        setInterval: (run, ms, ...args) => this.timer(run, ms, args, true),
+        clearTimeout: (id) => void this.timers.delete(id),
+        clearInterval: (id) => void this.timers.delete(id),
+        requestAnimationFrame: (run) => {
+          const id = ++this.number;
+          this.frames.push({ id, run });
+          return id;
+        },
+        cancelAnimationFrame: (id) => void (this.frames = this.frames.filter((frame) => frame.id !== id)),
+        performance: { now: () => this.now },
+      };
+    },
+  };
+
+  function guarded(work) {
+    try {
+      work();
+    } catch (error) {
+      report(error);
+    }
+  }
+
+  // ---- one frame of the page ----
+
+  let previous = null;
+  let lastHits = 0;
+  let waitingHits = [];
+  let watching = false;
+  let shownScene = null;
+
+  function tick(real) {
+    requestAnimationFrame(tick);
+    const passed = previous === null ? 0 : Math.min(100, real - previous);
+    previous = real;
+    if (!script?.api || !script.started) return;
+    if (!clock.held) advance(passed);
+    else if (clock.steps > 0) oneFrame();
+    else guarded(() => clock.draw());
+    watchNodes(real);
+    watchScene();
+    guarded(() => profiler.report());
+  }
+
+  /** One frame of the game for each frame of the page; faster than normal takes several, so no step gets too long. */
+  function advance(passed) {
+    const parts = Math.max(1, Math.ceil(clock.speed));
+    for (let i = 0; i < parts && !(clock.held && i); i++) {
+      clock.pass(clock.now + Math.min(LONGEST, (passed * clock.speed) / parts));
+      clock.draw();
+      if (caught()) return;
+    }
+  }
+
+  /** While the game stands: lets exactly one frame of the game happen. */
+  function oneFrame() {
+    clock.steps--;
+    guarded(() => script.api.stand(false));
+    clock.pass(clock.now + FRAME);
+    clock.draw();
+    caught();
+    guarded(() => script.api.stand(true));
+  }
+
+  function hold(on) {
+    if (clock.held === on) return;
+    clock.held = on;
+    clock.steps = 0;
+    guarded(() => script.api.stand(on));
+    for (const context of sounds) on ? context.suspend() : context.resume();
+    sendStatus();
+  }
+
+  function sendStatus(re) {
+    send({ type: 'status', re, held: clock.held, speed: clock.speed, ejected: !!script?.api?.isEjected(), scene: shownScene });
+  }
+
+  function watchScene() {
+    let scene = null;
+    guarded(() => (scene = script.api.scene()));
+    if (scene === shownScene) return;
+    shownScene = scene;
+    sendStatus();
+  }
+
+  // ---- watching nodes ----
+
+  /** Holds the game when a stop was reached in the frame that just ran. */
+  function caught() {
+    if (!watching) return false;
+    const answer = machine.trace({ hits: true });
+    waitingHits.push(...answer.hits);
+    if (!answer.caught) return false;
+    const { steps, cut } = machine.trace({ steps: true });
+    flushHits();
+    hold(true);
+    send({ type: 'caught', steps, cut });
+    return true;
+  }
+
+  function watchNodes(real) {
+    if (!watching) return;
+    waitingHits.push(...machine.trace({ hits: true }).hits);
+    if (real - lastHits >= 100) flushHits();
+  }
+
+  function flushHits() {
+    if (!waitingHits.length) return;
+    lastHits = previous;
+    send({ type: 'hits', hits: waitingHits });
+    waitingHits = [];
+  }
+
+  // ---- starting ----
+
+  /** Takes the old game off the page: nothing of it runs or sounds any more. */
+  function dispose() {
+    if (!machine) return;
+    machine.enter = () => undefined;
+    machine = null;
+    script = null;
+    clock.reset();
+    for (const [target, type, run, options] of listeners) target.removeEventListener(type, run, options);
+    listeners = [];
+    for (const context of sounds) context.close().catch(() => {});
+    sounds = [];
+    if (document.pointerLockElement) document.exitPointerLock();
+    const screen = document.getElementById('screenView');
+    screen?.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
+    document.body.innerHTML = firstPage.body;
+    document.body.className = firstPage.bodyClass;
+    while (document.head.children.length > firstPage.head) document.head.lastElementChild.remove();
+    seenErrors.clear();
+    waitingHits = [];
+    watching = false;
+    profiler.on = false;
+    shownScene = null;
+  }
+
+  /** The editor's unsaved files stand in for the packed and served ones. */
+  function fileOf(files, address) {
+    const path = String(address).replace(/^\.?\//, '').split('?')[0];
+    return Object.hasOwn(files, path) ? files[path] : undefined;
+  }
+
+  /** A copy of the browser's storage that is forgotten: play never touches the player's saves. */
+  function forgetfulStorage() {
+    const kept = new Map();
+    const settings = localStorage.getItem('niespodziewany-gosc-ust');
+    if (settings) kept.set('niespodziewany-gosc-ust', settings);
+    return {
+      getItem: (key) => kept.get(String(key)) ?? null,
+      setItem: (key, value) => void kept.set(String(key), String(value)),
+      removeItem: (key) => void kept.delete(String(key)),
+    };
+  }
+
+  function prepare(files) {
+    machine = new Krew.Machine(module);
+    Game.machine = machine;
+    Game.sources.clear();
+    Game.files = files;
+    script = new Hooks();
+    machine.onError = (text) => report(text);
+    Object.assign(machine.globals, clock.globals());
+    machine.globals.localStorage = forgetfulStorage();
+    machine.globals.console = {
+      log: console.log.bind(console),
+      info: console.info.bind(console),
+      warn: console.warn.bind(console),
+      error: (...parts) => {
+        // what stopped the loading is already reported, with its place
+        if (script?.failed) return;
+        report(parts.length === 1 ? parts[0] : parts.join(' '));
+        if (script && !script.started) script.failed = true;
+      },
+    };
+    machine.globals.fetch = (address, options) => {
+      const text = fileOf(files, address);
+      return text === undefined ? fetch(address, options) : Promise.resolve(new Response(text));
+    };
+    machine.globals.editorPlay = script;
+    machine.globals.runScripts = async (names) => {
+      try {
+        await Game.runScripts([...names, 'engine/editorPlay']);
+      } catch (error) {
+        report(error);
+        script.failed = true;
+        throw error;
+      }
+    };
+    Game.givePacks(machine);
+  }
+
+  /** Waits for a call from the scripts, passing through their timers at once instead of waiting them out. */
+  function hurry(work, what) {
+    return new Promise((done, fail) => {
+      const mine = machine;
+      const since = performance.now();
+      let finished = false;
+      const step = () => {
+        if (machine !== mine) return fail(new Error('Przerwano start'));
+        if (finished) return done();
+        if (script.failed) return fail(new Error('Błąd w skryptach albo w plikach gry'));
+        if (performance.now() - since > 180000) return fail(new Error(`Gra nie skończyła: ${what}`));
+        clock.pass(clock.now + 250);
+        setTimeout(step, 4);
+      };
+      work(() => (finished = true));
+      step();
+    });
+  }
+
+  async function start(message) {
+    const began = performance.now();
+    const restart = starts++ > 0;
+    dispose();
+    order = message;
+    prepare(message.files ?? {});
+    const stages = {};
+    const mark = (name) => (stages[name] = Math.round(performance.now() - began));
+    try {
+      if (message.marks) machine.trace({ on: true });
+      send({ type: 'progress', re: message.id, part: 'scripts' });
+      await hurry(async (done) => {
+        script.launched = done;
+        try {
+          await Game.runScripts(['start']);
+        } catch (error) {
+          report(error);
+        }
+      }, 'wczytywanie skryptów');
+      mark('loaded');
+      send({ type: 'progress', re: message.id, part: 'scene' });
+      await hurry((done) => {
+        script.placed = done;
+        script.api.place(message);
+      }, 'ustawianie sceny');
+      mark('placed');
+      script.started = true;
+      send({ type: 'started', re: message.id, restart, ms: Math.round(performance.now() - began), stages });
+    } catch (error) {
+      // a mistake in the files is reported already, with its place
+      if (!script?.failed) report(error);
+      send({ type: 'startFailed', re: message.id, text: error.message });
+    }
+  }
+
+  // ---- orders ----
+
+  const ORDERS = {
+    hold: () => hold(true),
+    resume: () => {
+      hold(false);
+      guarded(() => script.api.closePause());
+    },
+    step: (message) => {
+      hold(true);
+      clock.steps += message.frames ?? 1;
+    },
+    speed: (message) => {
+      clock.speed = Math.min(4, Math.max(0.05, Number(message.value) || 1));
+      sendStatus(message.id);
+    },
+    eject: (message) => {
+      script.api.eject(message.on !== false);
+      window.focus();
+      sendStatus(message.id);
+    },
+    focus: () => window.focus(),
+    state: (message) => send({ type: 'state', re: message.id, state: script.api.readState() }),
+    setState: async (message) => {
+      await hurry((done) => {
+        script.placed = done;
+        script.api.setState(message.state);
+      }, 'zmiana stanu');
+      if (clock.held) script.api.stand(true);
+      send({ type: 'state', re: message.id, state: script.api.readState() });
+    },
+    watch: (message) => {
+      const { type, id, ...watch } = message;
+      machine.trace(watch);
+      watching = true;
+    },
+    go: () => {
+      machine.trace({ go: true });
+      hold(false);
+    },
+    changes: (message) => send({ type: 'changes', re: message.id, list: script.api.changes() }),
+    people: (message) => send({ type: 'people', re: message.id, ...script.api.people() }),
+    sounds: (message) => send({ type: 'sounds', re: message.id, ...script.api.sounds() }),
+    light: (message) => send({ type: 'light', re: message.id, ...script.api.light(message.at ?? null) }),
+    director: (message) => send({ type: 'director', re: message.id, ...script.api.director() }),
+    scare: (message) => send({ type: 'scared', re: message.id, ...script.api.scare(message) }),
+    glass: (message) => script.api.glass(message.on !== false),
+    profile: (message) => {
+      profiler.on = message.on !== false;
+      profiler.start();
+      script.api.measure(profiler.on);
+      machine.trace({ profile: profiler.on });
+    },
+    stop: () => dispose(),
+  };
+
+  let queue = Promise.resolve();
+
+  /** Orders are done one after another, so that nothing reaches a game that is still starting. */
+  function take(event) {
+    if (event.origin !== ORIGIN || event.source !== window.parent) return;
+    const message = event.data;
+    if (!message || typeof message.type !== 'string') return;
+    queue = queue.then(async () => {
+      try {
+        if (message.type === 'start') return await start(message);
+        if (!Object.hasOwn(ORDERS, message.type)) return send({ type: 'refused', re: message.id, text: `Nieznane polecenie „${message.type}”` });
+        if (!script?.started) return send({ type: 'refused', re: message.id, text: 'Gra jeszcze nie wystartowała' });
+        await ORDERS[message.type](message);
+      } catch (error) {
+        report(error);
+        send({ type: 'refused', re: message.id, text: String(error.message ?? error) });
+      }
+    });
+  }
+
+  /** Watches what has to be taken off the page at the next start. */
+  function watchPage() {
+    EventTarget.prototype.addEventListener = function (type, run, options) {
+      if (this === window || this === document) listeners.push([this, type, run, options]);
+      return listen.call(this, type, run, options);
+    };
+    const Context = window.AudioContext;
+    if (Context)
+      window.AudioContext = class extends Context {
+        constructor(...args) {
+          super(...args);
+          sounds.push(this);
+        }
+      };
+  }
+
+  async function open(engine) {
+    module = await Krew.load(engine);
+    await Packs.open(Game.packs, { engine: module });
+    firstPage = {
+      body: document.body.innerHTML,
+      bodyClass: document.body.className,
+      head: document.head.children.length,
+    };
+    listen.call(window, 'message', take);
+    watchPage();
+    profiler.watchDrawing();
+    Game.keptPictures = new Map();
+    requestAnimationFrame(tick);
+    send({ type: 'ready' });
+  }
+
+  return { open };
+})();

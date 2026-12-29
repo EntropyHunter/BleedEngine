@@ -1,0 +1,190 @@
+namespace desk
+
+// The tools of building above the properties: lining up, the side of a wall, scattering and a copy of a model.
+
+const LINE_HIGH: f32 = 26.0
+const PARTS_SHOWN: u64 = 6
+const CHANGES_SHOWN: u64 = 5
+
+fn App.building(s: App) -> bool { !s.graph_shown() && s.in_scene() }
+
+fn App.walls_on(s: App) -> bool { s.studio.handles.tool == krew.editor.Tool.Walls }
+
+/// How many lines the tools take.
+fn App.build_lines(s: App) -> u64 {
+    if !s.building() { return 0 }
+    let n: u64 = 0
+    if s.walls_on() { n += if s.build.wall.len() > 0 { 6 } else { 2 } }
+    if s.build.scatter { n += 9 }
+    else if s.studio.chosen.len() > 0 && !s.walls_on() { n += 1 }
+    if s.studio.chosen.len() > 1 { n += 3 }
+    let path = s.chosen_instance()
+    if path.len() > 0 && !s.build.scatter {
+        let parts = s.instance_parts(path).len()
+        let changes = s.studio.changes_of(path).items.len()
+        n += 2 + (if parts < PARTS_SHOWN { parts } else { PARTS_SHOWN }) + (if changes < CHANGES_SHOWN { changes } else { CHANGES_SHOWN })
+    }
+    n
+}
+
+pub fn App.build_high(s: App) -> f32 {
+    let n = s.build_lines()
+    if n == 0 { 0.0 } else { (n.to_f32() * LINE_HIGH + 8.0).min(s.height - BAR - FOOT - 80.0) }
+}
+
+pub fn build_panel(s: App, mut v: ui.View<Msg>) {
+    let high = s.build_high()
+    if high == 0.0 { return }
+    let style = v.style(ui.Style { bg: .Some(rgb(BACK)), pad: ui.Insets.xy(8.0, 4.0), clip_children: true })
+    v.col("build", ui.Box { style, w: ui.Sizing.Fixed { pt: s.right_width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        if s.walls_on() { wall_part(s, mut v) }
+        if s.studio.chosen.len() > 1 { arrange_part(s, mut v) }
+        if s.build.scatter { scatter_part(s, mut v) }
+        else {
+            if s.studio.chosen.len() > 0 && !s.walls_on() {
+                tool_line(s, mut v, "more") { mut v => small(mut v, "scatter", "Rozsyp po zaznaczonym…", false, Msg.OpenScatter) }
+            }
+            let path = s.chosen_instance()
+            if path.len() > 0 { instance_part(s, mut v, path) }
+        }
+    }
+}
+
+fn tool_line(s: App, mut v: ui.View<Msg>, key: str, inside: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: ui.Sizing.Fixed { pt: s.right_width - 16.0 }, h: ui.Sizing.Fixed { pt: LINE_HIGH }, gap: 4.0, align: ui.Align.Center }) { mut v => inside(mut v) }
+}
+
+fn label(mut v: ui.View<Msg>, key: str, words: str, width: f32, colour: u32) {
+    let style = v.style(ui.Style { color: .Some(rgb(colour)), font: face(12.5, false), clip_children: true })
+    v.text_box(key, words, ui.Sizing.Fixed { pt: width }, ui.Sizing.Hug, style)
+}
+
+/// What one step of a stepper does.
+fn step_msg(which: u32, by: f64) -> Msg {
+    match which {
+        100u32 => Msg.Tile(by * 0.25)
+        101u32 => Msg.Shift(0, by * 0.125)
+        102u32 => Msg.Shift(1, by * 0.125)
+        _ => Msg.ScatterStep(which, by)
+    }
+}
+
+/// A name, the value and buttons for one step down and up.
+fn stepper(s: App, mut v: ui.View<Msg>, key: str, name: str, value: str, which: u32) {
+    tool_line(s, mut v, key) { mut v =>
+        label(mut v, "name", name, 120.0, DIM)
+        button(mut v, "less", "−", 24.0, false, step_msg(which, -1.0))
+        label(mut v, "value", value, 56.0, INK)
+        button(mut v, "more", "+", 24.0, false, step_msg(which, 1.0))
+    }
+}
+
+fn side_name(side: str) -> str {
+    match side { "px" => "prawy bok", "nx" => "lewy bok", "py" => "góra", "ny" => "spód", "pz" => "przód", "nz" => "tył", _ => side.clone() }
+}
+
+fn wall_part(s: App, mut v: ui.View<Msg>) {
+    if s.build.wall.len() == 0 {
+        tool_line(s, mut v, "hint") { mut v => label(mut v, "a", "Ściany: kliknij bok bryły.", 260.0, AMBER) }
+        tool_line(s, mut v, "hint2") { mut v => label(mut v, "b", "Przeciągnięcie boku go przesuwa.", 260.0, DIM) }
+        return
+    }
+    tool_line(s, mut v, "side") { mut v => label(mut v, "a", "Ściana: ${side_name(s.build.side)}", 260.0, AMBER) }
+    tool_line(s, mut v, "texture") { mut v =>
+        label(mut v, "name", "tekstura", 120.0, DIM)
+        if s.menu == Menu.Closed { v.surface("picture", picture_slot(3u32, layer_named(s, s.wall_texture())), ui.Sizing.Fixed { pt: 22.0 }, ui.Sizing.Fixed { pt: 22.0 }) }
+        label(mut v, "value", s.wall_texture(), 130.0, INK)
+    }
+    let tile = s.wall_tile()
+    stepper(s, mut v, "tile", "kafel (m)", if tile == 0.0 { "–" } else { "$tile" }, 100u32)
+    stepper(s, mut v, "su", "przesuń w bok", "${s.wall_shift(0)}", 101u32)
+    stepper(s, mut v, "sv", "przesuń w górę", "${s.wall_shift(1)}", 102u32)
+    tool_line(s, mut v, "plain") { mut v =>
+        small(mut v, "plain", "Bez kafla i przesunięcia", false, Msg.PlainWall)
+        small(mut v, "shelf", "Półka tekstur", false, Msg.Left(Tab.Textures))
+    }
+}
+
+fn layer_named(s: App, name: str) -> u64 {
+    for t in s.textures { if t.name == name { return t.layer } }
+    0
+}
+
+fn arrange_part(s: App, mut v: ui.View<Msg>) {
+    tool_line(s, mut v, "edge") { mut v =>
+        label(mut v, "name", "wyrównuj do", 90.0, DIM)
+        small(mut v, "low", "początku", s.build.edge == "low", Msg.Edge("low"))
+        small(mut v, "middle", "środka", s.build.edge == "middle", Msg.Edge("middle"))
+        small(mut v, "high", "końca", s.build.edge == "high", Msg.Edge("high"))
+    }
+    tool_line(s, mut v, "lineup") { mut v =>
+        label(mut v, "name", "w linii", 90.0, DIM)
+        button(mut v, "x", "X", 34.0, false, Msg.LineUp("x"))
+        button(mut v, "y", "Y", 34.0, false, Msg.LineUp("y"))
+        button(mut v, "z", "Z", 34.0, false, Msg.LineUp("z"))
+    }
+    tool_line(s, mut v, "spread") { mut v =>
+        label(mut v, "name", "równe odstępy", 90.0, DIM)
+        button(mut v, "x", "X", 34.0, false, Msg.Spread("x"))
+        button(mut v, "y", "Y", 34.0, false, Msg.Spread("y"))
+        button(mut v, "z", "Z", 34.0, false, Msg.Spread("z"))
+    }
+}
+
+fn scatter_part(s: App, mut v: ui.View<Msg>) {
+    let chosen = ""
+    for m in s.build.models { if chosen.len() > 0 { chosen.push(", ") }; chosen.push(m.clone()) }
+    tool_line(s, mut v, "title") { mut v => label(mut v, "a", "Rozsyp po zaznaczonym", 260.0, AMBER) }
+    tool_line(s, mut v, "models") { mut v => label(mut v, "a", if chosen.len() == 0 { "kliknij modele po lewej" } else { chosen.clone() }, s.right_width - 20.0, INK) }
+    stepper(s, mut v, "count", "ile", "${s.build.count}", 0u32)
+    stepper(s, mut v, "apart", "odstęp (m)", "${s.build.apart}", 1u32)
+    stepper(s, mut v, "room", "luz od przeszkód", "${s.build.room}", 2u32)
+    stepper(s, mut v, "small", "wielkość od", "${s.build.small}", 3u32)
+    stepper(s, mut v, "big", "wielkość do", "${s.build.big}", 4u32)
+    stepper(s, mut v, "seed", "układ nr", "${s.build.seed}", 5u32)
+    tool_line(s, mut v, "go") { mut v =>
+        small(mut v, "go", "Rozsyp", true, Msg.ScatterNow)
+        small(mut v, "close", "Zamknij", false, Msg.OpenScatter)
+    }
+}
+
+fn instance_part(s: App, mut v: ui.View<Msg>, path: str) {
+    let node = s.studio.value_at(s.studio.scene, path)
+    let changes = s.studio.changes_of(path)
+    let parts = s.instance_parts(path)
+    tool_line(s, mut v, "of") { mut v => label(mut v, "a", "Kopia modelu „${node.text_or("model", "")}” – własne zmiany: ${changes.items.len()}", s.right_width - 20.0, AMBER) }
+    tool_line(s, mut v, "all") { mut v =>
+        small(mut v, "revert", "Cofnij do wzoru", false, Msg.Revert(""))
+        small(mut v, "keep", "Przenieś do wzoru", false, Msg.ToModel(""))
+    }
+    let most = if parts.len() > PARTS_SHOWN { parts.len() - PARTS_SHOWN } else { 0 }
+    let first = if s.build.part_first < most { s.build.part_first } else { most }
+    v.col("parts", ui.Box { w: ui.Sizing.Fixed { pt: s.right_width - 16.0 }, h: ui.Sizing.Hug }) { mut v =>
+        for k in first..parts.len() {
+            if k >= first + PARTS_SHOWN { break }
+            let (inner, what) = parts[k].clone()
+            let changed = false
+            for c in changes.items { if c.text_or("path", "").starts_with(inner) { changed = true } }
+            v.row_ix(k, ui.Box { w: ui.Sizing.Fixed { pt: s.right_width - 16.0 }, h: ui.Sizing.Fixed { pt: LINE_HIGH }, align: ui.Align.Center }) { mut v =>
+                button(mut v, "part", "część $k – $what${if changed { "  •" } else { "" }}", s.right_width - 20.0, s.build.part == k.to_i64(), Msg.Part(k.to_i64()))
+            }
+        }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Wheel { dx, dy, precise } => .Send(Msg.PartScroll(dy > 0.0))
+            _ => .Pass
+        }
+    })
+    for k in 0..changes.items.len() {
+        if k >= CHANGES_SHOWN { break }
+        let c = changes.items[k].clone()
+        let where = c.text_or("path", "")
+        let now = c.find("now") ?? krew.data.nothing()
+        v.row_ix(1000 + k, ui.Box { w: ui.Sizing.Fixed { pt: s.right_width - 16.0 }, h: ui.Sizing.Fixed { pt: LINE_HIGH }, gap: 4.0, align: ui.Align.Center }) { mut v =>
+            label(mut v, "what", "• ${krew.data.last_step(where)} = ${now.write_short()}", s.right_width - 130.0, INK)
+            small(mut v, "back", "cofnij", false, Msg.Revert(where.clone()))
+            small(mut v, "up", "do wzoru", false, Msg.ToModel(where.clone()))
+        }
+    }
+}

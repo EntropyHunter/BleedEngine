@@ -44,6 +44,8 @@ export class Files {
   async save() {
     await Packs.save();
     for (const name of this.pending) this.saved.add(name);
+    const changed = new Set([...(await this.changedBefore()), ...this.pending]);
+    (await this.store('readwrite')).put([...changed], 'changed');
     this.pending.clear();
   }
 
@@ -78,6 +80,25 @@ export class Files {
     return files.size + 1;
   }
 
+  /** Names of the files that were ever saved in this browser. */
+  async changedBefore() {
+    const store = await this.store('readonly');
+    return new Promise((done) => {
+      const get = store.get('changed');
+      get.onsuccess = () => done(get.result ?? []);
+      get.onerror = () => done([]);
+    });
+  }
+
+  /** Saved changes as the game wants them: the served files are replaced by these. */
+  async forGame() {
+    const texts = {};
+    for (const name of await this.changedBefore()) {
+      if ((name.endsWith('.json') || name.endsWith('.krew')) && Packs.info(name)) texts[name] = new TextDecoder().decode(await this.read(name));
+    }
+    return inGame(texts);
+  }
+
   /** A text of the editor itself, kept in this browser and not among the game's files. */
   async keep(text) {
     const store = await this.store('readwrite');
@@ -105,6 +126,7 @@ export class Files {
 
   async reset() {
     await Packs.reset();
+    (await this.store('readwrite')).delete('changed');
   }
 
   async play(name) {
@@ -141,4 +163,13 @@ export class Files {
     await Packs.save();
     return name;
   }
+}
+
+/** The editor's names of files as paths in the game folder. */
+export function inGame(texts) {
+  const paths = {};
+  for (const [name, text] of Object.entries(texts)) {
+    paths[name.startsWith('scripts/') || name.startsWith('data/') ? name : `data/${name}`] = text;
+  }
+  return paths;
 }

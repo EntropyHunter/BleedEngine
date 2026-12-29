@@ -1,0 +1,519 @@
+namespace desk
+
+// What the requests of the timeline do.
+
+/// Messages of the rest of the window that the timeline takes over while it has the keys. True: nothing more to do.
+pub fn App.line_takes(mut s: App, msg: Msg) -> bool needs { krew.gl.Gl } {
+    match msg {
+        .Press(_, _, _, _, _, _) => { s.line.focused = false; s.line.released = false }
+        .RowDown(_, _, _, _, _, _, _) => s.line.focused = false
+        .Release(_, _, _, _, _, _) => s.line.released = true
+        .Land => s.line.released = true
+        .Sound(file) => { s.line.sound = file.clone(); s.ask_wave(file) }
+        _ => ()
+    }
+    if !s.line_shown() || !s.line.focused || s.line.file.len() == 0 { return false }
+    match msg {
+        .Undo => s.line_act(.Undo)
+        .Redo => s.line_act(.Redo)
+        .Take => s.line_act(.Delete)
+        .Escape => { s.line.menu = []; s.line.trimming = false; s.line.picks = []; s.line.focused = false }
+        _ => return false
+    }
+    true
+}
+
+/// After any message: auto key, and the view follows the timeline.
+pub fn App.line_after(mut s: App) needs { krew.gl.Gl } {
+    if s.line.released {
+        s.line.released = false
+        if s.line_shown() && s.line.auto_key && s.line.file.len() > 0 { s.auto_key() }
+    }
+    s.line.scene_seen = s.studio.version_of(s.studio.scene)
+    s.line_preview()
+}
+
+/// Whether the timeline is the panel under the view.
+pub fn App.line_shown(s: App) -> bool { s.dock == Dock.Timeline }
+
+/// The sequence shown, read from its file.
+pub fn App.sequence(s: App) -> krew.timeline.Sequence { krew.timeline.read_sequence(s.studio.value_at(s.line.file, "")) }
+
+/// Height of the row of buttons above the timeline.
+pub const LINE_BAR: f32 = 60.0
+
+pub fn App.line_update(mut s: App, msg: LineMsg) needs { krew.gl.Gl } {
+    s.line.focused = true
+    match msg {
+        .Down(button, x, y, shift, ctrl, clicks) => s.line_down(button, x.to_f64(), y.to_f64(), shift, ctrl, clicks)
+        .Move(x, y) => s.line_move(x.to_f64(), y.to_f64())
+        .Up => s.line_up()
+        .Wheel(x, dx, dy, ctrl) => s.line_wheel(x.to_f64(), dx.to_f64(), dy.to_f64(), ctrl)
+        _ => s.line_act(msg)
+    }
+}
+
+fn App.line_act(mut s: App, msg: LineMsg) needs { krew.gl.Gl } {
+    match msg {
+        .Files => s.line_file_menu()
+        .NewSequence => s.new_sequence(false)
+        .NewCue => s.new_sequence(true)
+        .Convert => s.convert_steps()
+        _ => ()
+    }
+    match msg {
+        .Choose(code) => { s.line.menu = []; s.line_choose(code) }
+        _ => ()
+    }
+    if s.line.file.len() == 0 || !s.studio.has_file(s.line.file) { return }
+    match msg {
+        .Play => if s.line.playing { s.line_stop() } else { s.line_play() }
+        .Stop => { s.line_stop(); s.line.position = 0.0 }
+        .Loop => s.line.looping = !s.line.looping
+        .Auto => s.line.auto_key = !s.line.auto_key
+        .Snap => s.line.snapping = !s.line.snapping
+        .Camera => { s.line.through_camera = !s.line.through_camera; s.line.shown = "" }
+        .Curves => { s.line.curves = !s.line.curves; s.line.trimming = false }
+        .Key => s.key_here()
+        .Split => s.split_here()
+        .Delete => s.delete_chosen()
+        .Copy => s.line.clipboard = s.copy_chosen()
+        .Paste => s.paste_at(s.line.position)
+        .Undo => { let _ = s.studio.undo(s.line.file); s.line.picks = [] }
+        .Redo => { let _ = s.studio.redo(s.line.file); s.line.picks = [] }
+        .Add => s.line_add_menu()
+        .Fields => s.show_file(s.line.file.clone())
+        _ => ()
+    }
+}
+
+// ---- files ----
+
+/// Shows a sequence or a cue on the timeline, reading it first when needed.
+pub fn App.line_open(mut s: App, file: str) needs { krew.gl.Gl } {
+    s.line_stop()
+    s.line.file = file.clone()
+    s.line.position = 0.0
+    s.line.picks = []
+    s.line.open = []
+    s.line.scroll = 0.0
+    s.line.span = krew.timeline.Span { from: 0.0, zoom: 80.0 }
+    s.line.trimming = false
+    s.line.curves = false
+    s.line.shown = ""
+    s.line.focused = true
+    if s.studio.has_file(file) { s.ask_waves(); return }
+    let .Some(i) = s.file_number(file) else { return }
+    if !s.files[i].loaded {
+        s.waiting += 1
+        s.order(file_deed("read", file))
+    }
+}
+
+fn App.line_file_menu(mut s: App) {
+    let menu: Vec<Choice> = []
+    let names: Vec<str> = []
+    for f in s.files {
+        if !f.name.starts_with("sequences/") && !f.name.starts_with("cues/") { continue }
+        menu.push(Choice { label: f.name.clone(), code: 1000u32 + names.len().to_u32() })
+        names.push(f.name.clone())
+    }
+    if menu.len() == 0 { menu.push(Choice { label: "Nie ma jeszcze żadnej sekwencji", code: 0u32 }) }
+    s.line.menu = move menu
+    s.line.menu_files = move names
+    s.line.menu_x = 4.0
+    s.line.menu_y = 0.0
+}
+
+fn App.free_name(s: App, folder: str, stem: str) -> str {
+    let n: u64 = 1
+    while s.file_number("$folder/$stem-$n.json") is .Some(_) { n += 1 }
+    "$folder/$stem-$n.json"
+}
+
+fn App.create_file(mut s: App, file: str, move value: krew.data.Value) needs { krew.gl.Gl } {
+    s.studio.create(file, move value)
+    s.files.push(File { name: file.clone(), size: 0, loaded: true })
+    s.line_open(file)
+}
+
+fn new_track(kind: str, name: str) -> krew.data.Value {
+    krew.data.record().with("kind", krew.data.text(kind.clone())).with("name", krew.data.text(name.clone()))
+}
+
+fn App.new_sequence(mut s: App, cue: bool) needs { krew.gl.Gl } {
+    let scene = short_name(s.studio.scene)
+    let file = if cue { s.free_name("cues", "dzwiek") } else { s.free_name("sequences", scene) }
+    let tracks: Vec<krew.data.Value> = []
+    let value = krew.data.record()
+    if cue {
+        tracks.push(new_track("sound", "Dźwięk"))
+    } else {
+        tracks.push(new_track("camera", "Kamera"))
+        value = value.with("scene", krew.data.text(scene)).with("length", krew.data.number(10.0))
+    }
+    s.create_file(file, value.with("tracks", krew.data.list(move tracks)))
+}
+
+/// The chosen list of steps of a talk becomes a new sequence.
+fn App.convert_steps(mut s: App) needs { krew.gl.Gl } {
+    let chosen = s.chosen()
+    if chosen.len() == 0 { s.say("Zaznacz w drzewie listę kroków scenki", true); return }
+    let steps = s.studio.value_at(s.file, chosen[0])
+    if steps.kind != krew.data.Kind.List { s.say("To nie jest lista kroków", true); return }
+    let result = krew.timeline.sequence_of_steps(steps, short_name(s.studio.scene))
+    let notes = result.notes.len()
+    let file = s.free_name("sequences", "${short_name(s.file)}-kroki")
+    if notes > 0 { s.say("Przeniesione; do sprawdzenia: ${result.notes[0]} (uwag: $notes)", false) }
+    s.create_file(file, result.sequence.clone())
+}
+
+// ---- keys, clips ----
+
+/// Runs a change on the sequence as one step of undo.
+fn App.lend_line(mut s: App, title: str) -> Option<krew.editor.Document> {
+    let .Some(d) = s.studio.lend(s.line.file) else { return .None }
+    d.start(title, false)
+    .Some(d)
+}
+
+fn App.give_line(mut s: App, move d: krew.editor.Document) {
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+    s.line.shown = ""
+}
+
+pub fn App.delete_chosen(mut s: App) {
+    if s.line.picks.len() == 0 { return }
+    let .Some(d) = s.lend_line("Usuń z osi") else { return }
+    krew.timeline.delete_picks(mut d, s.line.picks)
+    s.give_line(move d)
+    s.line.picks = []
+}
+
+fn App.copy_chosen(mut s: App) -> krew.data.Value {
+    let .Some(d) = s.studio.lend(s.line.file) else { return krew.data.list([]) }
+    let out = krew.timeline.copy_picks(d, s.line.picks)
+    s.studio.give_back(s.line.file, move d)
+    out
+}
+
+fn App.paste_at(mut s: App, time: f64) {
+    if s.line.clipboard.items.len() == 0 { return }
+    let .Some(d) = s.lend_line("Wklej na oś") else { return }
+    s.line.picks = krew.timeline.paste(mut d, s.line.clipboard, time, .None)
+    s.give_line(move d)
+}
+
+fn App.split_here(mut s: App) {
+    let time = s.line.position
+    let .Some(d) = s.lend_line("Podziel klip") else { return }
+    let q = s.sequence_of(d)
+    let cut = false
+    for t in 0..q.tracks.len() {
+        let i = q.tracks[t].clips.len()
+        while i > 0 {
+            i -= 1
+            let p = krew.timeline.pick(t, "clips", i)
+            if s.line.picks.len() > 0 && !krew.timeline.holds(s.line.picks, p) { continue }
+            if krew.timeline.split_clip(mut d, t, i, time) { cut = true }
+        }
+    }
+    s.give_line(move d)
+    s.line.picks = []
+    if !cut { s.say("Pod głowicą nie ma klipu do podzielenia", false) }
+}
+
+fn App.sequence_of(s: App, d: krew.editor.Document) -> krew.timeline.Sequence { krew.timeline.read_sequence(d.value) }
+
+fn number_in(v: krew.data.Value, name: str, otherwise: f64) -> f64 { v.number_or(name, otherwise) }
+
+/// The number of the track that moves this thing, making one when there is none.
+fn App.track_for(mut s: App, mut d: krew.editor.Document, kind: str, target: str, name: str) -> u64 {
+    let q = s.sequence_of(d)
+    for t in 0..q.tracks.len() { if q.tracks[t].kind == kind && q.tracks[t].target == target { return t } }
+    krew.timeline.add_track(mut d, kind, name, target)
+}
+
+fn point3(x: f64, y: f64, z: f64) -> krew.data.Value { krew.data.point(krew.space.Vec3.new(x, y, z)) }
+
+fn rounded(x: f64) -> f64 { std.f64.floor(x * 1000.0 + 0.5) / 1000.0 }
+
+/// Stores where the chosen thing is, or else the view's camera, as keys at the playhead.
+pub fn App.key_here(mut s: App) {
+    if s.in_scene() && s.studio.chosen.len() > 0 { s.key_thing(s.studio.chosen[0]) } else { s.key_camera() }
+}
+
+fn App.key_camera(mut s: App) {
+    let eye = s.studio.viewer.camera
+    let .Some(d) = s.lend_line("Klucz kamery") else { return }
+    let t = s.track_for(mut d, "camera", "", "Kamera")
+    let time = s.line.position
+    let degrees = 57.29577951308232
+    let _ = krew.timeline.add_key(mut d, t, "at", time, point3(rounded(eye.at.x), rounded(eye.at.y), rounded(eye.at.z)), "inOut")
+    // A camera that looks at a point keeps doing so: the point moves to two metres ahead of the eye.
+    let q = s.sequence_of(d)
+    if q.tracks[t].at("lookAt", time) is .Some(_) {
+        let ahead = eye.at.plus(eye.ahead().times(2.0))
+        let _ = krew.timeline.add_key(mut d, t, "lookAt", time, point3(rounded(ahead.x), rounded(ahead.y), rounded(ahead.z)), "inOut")
+    } else {
+        let _ = krew.timeline.add_key(mut d, t, "turn", time, krew.data.number(rounded(eye.turn * degrees)), "inOut")
+        let _ = krew.timeline.add_key(mut d, t, "pitch", time, krew.data.number(rounded(eye.tilt * degrees)), "inOut")
+    }
+    let _ = krew.timeline.add_key(mut d, t, "angle", time, krew.data.number(rounded(eye.angle * degrees)), "inOut")
+    s.give_line(move d)
+}
+
+fn App.key_thing(mut s: App, path: str) {
+    let node = s.studio.value_at(s.studio.scene, path)
+    let lamp = path.starts_with("lights/")
+    let person = path.starts_with("persons/")
+    let id = krew.editor.track_id(node)
+    if person && id.len() == 0 { id = path[8..].clone() }
+    if id.len() == 0 { s.say("Tego nie da się animować: wybierz osobę, lampę albo bryłę z numerem", true); return }
+    let name = node.text_or("name", node.text_or("firstName", id))
+    let .Some(d) = s.lend_line("Klucz obiektu") else { return }
+    let t = s.track_for(mut d, if lamp { "lamp" } else if person { "person" } else { "actor" }, id, name)
+    let time = s.line.position
+    if lamp {
+        let _ = krew.timeline.add_key(mut d, t, "power", time, krew.data.number(number_in(node, "power", 1.0)), "line")
+        if node.find("tint") is .Some(tint) { let _ = krew.timeline.add_key(mut d, t, "tint", time, tint.clone(), "line") }
+    } else {
+        // People stand at x, y, z and turn by "rotation"; solids have "at" and "turn".
+        let at = if node.find("at") is .Some(a) { a.clone() }
+            else { point3(number_in(node, "x", 0.0), number_in(node, "y", 0.0), number_in(node, "z", 0.0)) }
+        let _ = krew.timeline.add_key(mut d, t, "at", time, move at, "inOut")
+        let turn = number_in(node, if person { "rotation" } else { "turn" }, 0.0)
+        let _ = krew.timeline.add_key(mut d, t, "turn", time, krew.data.number(turn), "inOut")
+        if node.find("scale") is .Some(scale) { let _ = krew.timeline.add_key(mut d, t, "scale", time, scale.clone(), "inOut") }
+    }
+    s.give_line(move d)
+}
+
+/// Auto key: what was just moved in the view (or where the camera was flown) becomes a key, and the scene itself stays
+/// as it was.
+fn App.auto_key(mut s: App) {
+    if !s.in_scene() && s.studio.chosen.len() == 0 { return }
+    let now = s.studio.version_of(s.studio.scene)
+    if s.studio.chosen.len() > 0 && now != s.line.scene_seen {
+        s.key_thing(s.studio.chosen[0])
+        let _ = s.studio.undo(s.studio.scene)
+        s.line.shown = ""
+    }
+}
+
+// ---- the view ----
+
+/// Shows the scene and the camera as they are at the playhead.
+pub fn App.line_preview(mut s: App) needs { krew.gl.Gl } {
+    let on = s.line_shown() && s.line.file.len() > 0 && s.studio.has_file(s.line.file)
+    let stamp = if on { "${s.line.file} ${s.line.position} ${s.studio.version_of(s.line.file)}" } else { "" }
+    if stamp == s.line.shown { return }
+    s.line.shown = stamp.clone()
+    if !on {
+        if s.line.previewing { s.studio.preview([]) }
+        s.line.previewing = false
+        return
+    }
+    let q = s.sequence()
+    if s.line.through_camera && krew.timeline.view_at(q, s.line.position) is .Some(v) {
+        s.studio.viewer.camera.at = krew.space.Vec3.new(v.x, v.y, v.z)
+        s.studio.viewer.camera.turn = v.yaw
+        s.studio.viewer.camera.tilt = v.pitch
+        s.studio.viewer.camera.lean = v.roll
+        if v.fov > 0.0 { s.studio.viewer.camera.angle = v.fov }
+        s.view_changed = true
+    }
+    let changes = s.scene_changes(q)
+    if changes.len() > 0 || s.line.previewing {
+        s.line.previewing = changes.len() > 0
+        s.studio.preview(changes)
+        s.view_changed = true
+    }
+}
+
+fn App.scene_changes(s: App, q: krew.timeline.Sequence) -> Vec<(str, krew.data.Value)> {
+    let out: Vec<(str, krew.data.Value)> = []
+    let scene = s.studio.value_at(s.studio.scene, "")
+    for t in 0..q.tracks.len() {
+        let kind = q.tracks[t].kind.clone()
+        if !krew.timeline.track_plays(q, t) || (kind != "actor" && kind != "person" && kind != "lamp" && kind != "property") { continue }
+        let path = if kind == "property" { q.tracks[t].target.clone() } else {
+            let .Some(found) = krew.editor.path_of_id(scene, q.tracks[t].target) else { continue }
+            found
+        }
+        for c in 0..q.tracks[t].channels.len() {
+            let name = q.tracks[t].channels[c].name.clone()
+            let .Some(v) = q.tracks[t].at(name, s.line.position) else { continue }
+            let value = if v.numbers.len() == 1 { krew.data.number(v.numbers[0]) }
+                else if v.numbers.len() > 1 { krew.data.list([krew.data.number(x) for x in v.numbers]) }
+                else { krew.data.text(v.word.clone()) }
+            if kind == "property" { out.push((path.clone(), move value)) }
+            else if path.starts_with("persons/") { put_person(mut out, path, name, value) }
+            else { out.push(("$path/$name", move value)) }
+        }
+    }
+    out
+}
+
+/// A track speaks of "at" and "turn"; a person of the scene has x, y, z, "rotation" and "posture".
+fn put_person(mut out: Vec<(str, krew.data.Value)>, path: str, channel: str, value: krew.data.Value) {
+    if channel == "at" && value.items.len() == 3 {
+        out.push(("$path/x", value.items[0].clone()))
+        out.push(("$path/y", value.items[1].clone()))
+        out.push(("$path/z", value.items[2].clone()))
+        return
+    }
+    let field = if channel == "turn" { "rotation" } else if channel == "pose" { "posture" } else { channel.clone() }
+    out.push(("$path/$field", value.clone()))
+}
+
+// ---- playing ----
+
+pub fn App.line_play(mut s: App) {
+    let q = s.sequence()
+    if s.line.position >= q.length - 0.001 { s.line.position = 0.0 }
+    s.line.playing = true
+    s.line.running.clear()
+    s.line.running.push(krew.timeline.Running.new(move q, s.line.position))
+    s.line.playing_version = s.studio.version_of(s.line.file)
+    s.line_sounds(0.0)
+    s.order(deed("rolling"))
+}
+
+pub fn App.line_stop(mut s: App) {
+    if !s.line.playing { return }
+    s.line.playing = false
+    s.line.running.clear()
+    s.order(deed("hush"))
+}
+
+fn sound_order(a: krew.timeline.Audible) -> krew.data.Value {
+    let points: Vec<krew.data.Value> = []
+    for p in a.envelope {
+        let (time, gain) = p
+        points.push(krew.data.list([krew.data.number(time), krew.data.number(gain)]))
+    }
+    krew.data.record().with("name", krew.data.text(a.name.clone())).with("delay", krew.data.number(a.delay))
+        .with("offset", krew.data.number(a.offset)).with("length", krew.data.number(a.length))
+        .with("speed", krew.data.number(a.speed)).with("side", krew.data.number(a.side))
+        .with("loop", krew.data.truth(a.looped)).with("envelope", krew.data.list(move points))
+}
+
+/// Moves the playback on and sends the sounds that are due to the page.
+fn App.line_sounds(mut s: App, passed: f64) {
+    if s.line.running.len() == 0 { return }
+    let to = s.line.running[0].position + passed
+    let due = s.line.running[0].advance(to)
+    if due.sounds.len() == 0 { return }
+    let list: Vec<krew.data.Value> = []
+    for i in 0..due.sounds.len() { list.push(sound_order(due.sounds[i])) }
+    s.order(deed("mix").with("sounds", krew.data.list(move list)))
+}
+
+/// A step of the editor's playback; true while it goes on.
+pub fn App.line_frame(mut s: App, passed: f64) -> bool needs { krew.gl.Gl } {
+    if !s.line.playing || s.line.running.len() == 0 { return false }
+    if s.studio.version_of(s.line.file) != s.line.playing_version {
+        s.line_stop()
+        s.line_play()
+    }
+    s.line_sounds(passed)
+    let q = s.sequence()
+    let time = s.line.running[0].position
+    let ranged = q.loop_to > q.loop_from
+    let end = if s.line.looping && ranged { q.loop_to } else { q.length }
+    s.line.position = time.min(end)
+    if time >= end {
+        if s.line.looping {
+            s.line.position = if ranged { q.loop_from } else { 0.0 }
+            s.line.playing = false
+            s.order(deed("hush"))
+            s.line_play()
+        } else {
+            s.line.playing = false
+            s.line.running.clear()
+        }
+    }
+    s.line_preview()
+    true
+}
+
+/// A short piece of every sound under the playhead, while it is dragged.
+pub fn App.line_scrub_sound(mut s: App) {
+    if (s.line.position - s.line.heard_at).abs() < 0.06 { return }
+    s.line.heard_at = s.line.position
+    let r = krew.timeline.Running.new(s.sequence(), s.line.position)
+    let due = r.advance(s.line.position)
+    let list: Vec<krew.data.Value> = []
+    for i in 0..due.sounds.len() {
+        if due.sounds[i].delay > 0.0 { continue }
+        let order = sound_order(due.sounds[i])
+        let _ = order.put("length", krew.data.number(0.09))
+        list.push(move order)
+    }
+    if list.len() > 0 { s.order(deed("mix").with("sounds", krew.data.list(move list))) }
+}
+
+// ---- waveforms ----
+
+pub fn App.wave_number(s: App, name: str) -> Option<u64> {
+    for i in 0..s.line.waves.len() { if s.line.waves[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn App.ask_wave(mut s: App, name: str) {
+    if has_text(s.line.asked, name) || s.file_number(name) is .None { return }
+    s.line.asked.push(name.clone())
+    s.order(file_deed("wave", name))
+}
+
+/// Asks the page for the samples of every recording of the sequence.
+pub fn App.ask_waves(mut s: App) {
+    let q = s.sequence()
+    for t in 0..q.tracks.len() {
+        for c in 0..q.tracks[t].clips.len() {
+            for name in q.tracks[t].clips[c].sounds { s.ask_wave(name) }
+        }
+    }
+}
+
+/// The samples of a recording, sent by the page as "wave:<rate>:<name>": 16 bit numbers, low byte first. Also notes
+/// that a sequence has come. True when it was such a file.
+pub fn App.line_arrived(mut s: App, name: str, content: [u8]) -> bool {
+    if !name.starts_with("wave:") { return false }
+    let rest = name[5..].clone()
+    let at: u64 = 0
+    while at < rest.len() && rest.byte(at) != ':' { at += 1 }
+    if at >= rest.len() { return true }
+    let rate: f64 = 0.0
+    for i in 0..at { rate = rate * 10.0 + (rest.byte(i) - '0').to_f64() }
+    let file = rest[at + 1..].clone()
+    let samples: Vec<f32> = Vec.with_capacity(content.len() / 2)
+    let i: u64 = 0
+    while i + 1 < content.len() {
+        let low = content[i].to_i64()
+        let high = content[i + 1].to_i64()
+        let x = high * 256 + low
+        if x >= 32768 { x -= 65536 }
+        samples.push((x.to_f64() / 32768.0).to_f32())
+        i += 2
+    }
+    let seconds = if rate > 0.0 { samples.len().to_f64() / rate } else { 0.0 }
+    s.line.waves.push(Wave { name: file, rate, seconds, peaks: krew.timeline.build_peaks(samples) })
+    true
+}
+
+/// The folder and the file of a recording, enough to tell it from its neighbours.
+pub fn clip_name(name: str) -> str {
+    let slashes: u64 = 0
+    let at = name.len()
+    while at > 0 {
+        if name.byte(at - 1) == '/' {
+            slashes += 1
+            if slashes == 2 { break }
+        }
+        at -= 1
+    }
+    name[at..].clone()
+}

@@ -1,0 +1,498 @@
+namespace desk
+
+// The mouse on the timeline: choosing, dragging keys and clips with snapping, the popups.
+
+pub const CHOICE_HIGH: f64 = 21.0
+pub const CHOICE_WIDE: f64 = 250.0
+
+/// Where a popup of the panel stands: inside the painted area.
+pub fn App.menu_place(s: App) -> (f64, f64) {
+    let high = s.line.menu.len().to_f64() * CHOICE_HIGH
+    let x = s.line.menu_x.min(s.line.width - CHOICE_WIDE).max(0.0)
+    let y = s.line.menu_y.min(s.line.height - high).max(0.0)
+    (x, y)
+}
+
+/// The rows of the shown sequence, where they are drawn now.
+pub fn App.line_rows(s: App, q: krew.timeline.Sequence) -> Vec<krew.timeline.Row> {
+    krew.timeline.rows(q, s.line.open, krew.timeline.RULER - s.line.scroll)
+}
+
+fn App.hold(mut s: App, what: LineGrab, x: f64, y: f64) {
+    s.line.held = Held { what, x0: x, y0: y, x, y, time: s.line.span.time(x), picks: [] }
+    for i in 0..s.line.picks.len() {
+        s.line.held.picks.push(krew.timeline.pick(s.line.picks[i].track, s.line.picks[i].list, s.line.picks[i].index))
+    }
+}
+
+fn App.put_playhead(mut s: App, x: f64) {
+    let time = s.line.span.time(x).max(0.0)
+    if s.line.snapping {
+        let q = s.sequence()
+        let none: Vec<krew.timeline.Pick> = []
+        time = krew.timeline.snap(time, krew.timeline.snap_targets(q, none), 0.0, 6.0 / s.line.span.zoom)
+    }
+    s.line.position = time
+    s.line_stop()
+    s.line_scrub_sound()
+}
+
+/// Button: 0 left, 1 middle, 2 right.
+pub fn App.line_down(mut s: App, button: u32, x: f64, y: f64, shift: bool, ctrl: bool, clicks: u32) needs { krew.gl.Gl } {
+    if s.line.menu.len() > 0 {
+        let (mx, my) = s.menu_place()
+        if x >= mx && x < mx + CHOICE_WIDE && y >= my {
+            let i = ((y - my) / CHOICE_HIGH).trunc().to_u64()
+            if i < s.line.menu.len() {
+                let code = s.line.menu[i].code
+                s.line.menu = []
+                s.line_choose(code)
+                return
+            }
+        }
+        s.line.menu = []
+        return
+    }
+    if s.line.file.len() == 0 || !s.studio.has_file(s.line.file) { return }
+    if button == 1u32 { s.hold(LineGrab.Pan, x, y); return }
+    if s.line.trimming { s.trim_down(x, y); return }
+    let q = s.sequence()
+    if s.line.curves && y >= krew.timeline.RULER && x >= krew.timeline.NAMES { s.curve_down(button, x, y); return }
+    let rows = s.line_rows(q)
+    let span = s.line.span
+    let hit = krew.timeline.hit(q, rows, span, x, y)
+    if button == 2u32 { s.context_menu(q, rows, hit, x, y); return }
+    match hit {
+        .Ruler => { s.hold(LineGrab.Playhead, x, y); s.put_playhead(x) }
+        .Marker { index } => { s.line.position = q.markers[index].time; s.hold(LineGrab.Marker, x, y); s.line.held.index = index }
+        .Name { track } => { s.line.curve_track = track; s.line.menu_track = track }
+        .Switch { track, which } => s.line_switch(q, track, which)
+        .Key { row, time } => {
+            s.line.curve_track = rows[row].track
+            let found = krew.timeline.keys_at(q, rows[row], time)
+            s.choose_on_line(move found, shift || ctrl)
+            s.hold(LineGrab.Items, x, y)
+            s.line.held.time = time
+        }
+        .Event { track, index } => {
+            let found: Vec<krew.timeline.Pick> = [krew.timeline.pick(track, "events", index)]
+            s.choose_on_line(move found, shift || ctrl)
+            s.hold(LineGrab.Items, x, y)
+            s.line.held.time = q.tracks[track].events[index].time
+        }
+        .Clip { track, index, part } => {
+            let found: Vec<krew.timeline.Pick> = [krew.timeline.pick(track, "clips", index)]
+            s.choose_on_line(move found, shift || ctrl)
+            if clicks >= 2u32 && q.tracks[track].clips[index].sounds.len() > 0 {
+                s.open_trim(track, index)
+                return
+            }
+            let what = if part == 0 { LineGrab.Items } else if part == 1 { LineGrab.LeftEdge } else if part == 2 { LineGrab.RightEdge }
+                else if part == 3 { LineGrab.FadeIn } else { LineGrab.FadeOut }
+            s.hold(what, x, y)
+            s.line.held.track = track
+            s.line.held.index = index
+            s.line.held.time = q.tracks[track].clips[index].start
+        }
+        .Space { row } => {
+            s.line.curve_track = rows[row].track
+            if !shift && !ctrl { s.line.picks = [] }
+            s.hold(LineGrab.Box, x, y)
+        }
+        .Nothing => s.line.picks = []
+    }
+}
+
+/// A click chooses what it hits; with Shift or Ctrl adds to the choice or takes away. What is chosen already stays
+/// chosen, so that several things can be dragged together.
+fn App.choose_on_line(mut s: App, move found: Vec<krew.timeline.Pick>, more: bool) {
+    if found.len() == 0 { return }
+    let chosen = true
+    for i in 0..found.len() { if !krew.timeline.holds(s.line.picks, found[i]) { chosen = false } }
+    if !more {
+        if !chosen { s.line.picks = move found }
+        return
+    }
+    if chosen {
+        let rest: Vec<krew.timeline.Pick> = []
+        for i in 0..s.line.picks.len() {
+            if !krew.timeline.holds(found, s.line.picks[i]) {
+                rest.push(krew.timeline.pick(s.line.picks[i].track, s.line.picks[i].list, s.line.picks[i].index))
+            }
+        }
+        s.line.picks = move rest
+    } else {
+        for i in 0..found.len() {
+            krew.timeline.add_pick(mut s.line.picks, krew.timeline.pick(found[i].track, found[i].list, found[i].index))
+        }
+    }
+}
+
+fn App.line_switch(mut s: App, q: krew.timeline.Sequence, track: u64, which: u64) {
+    if which == 0 {
+        let rest: Vec<u64> = []
+        let was = false
+        for o in s.line.open { if o == track { was = true } else { rest.push(o) } }
+        if !was { rest.push(track) }
+        s.line.open = move rest
+        return
+    }
+    let flag = if which == 1 { "mute" } else if which == 2 { "solo" } else { "lock" }
+    let now = if which == 1 { q.tracks[track].mute } else if which == 2 { q.tracks[track].solo } else { q.tracks[track].lock }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Przełącznik ścieżki", false)
+    let _ = krew.timeline.set_flag(mut d, track, flag, !now)
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+/// Takes back what this drag has done so far, so that it can be done again from the start.
+fn App.drag_again(mut s: App) {
+    if s.line.held.applied { let _ = s.studio.undo(s.line.file) }
+    s.line.held.applied = false
+}
+
+/// The time the dragged edge or record should go to.
+fn App.snapped(s: App, time: f64, q: krew.timeline.Sequence) -> f64 {
+    if !s.line.snapping { return time.max(0.0) }
+    let targets = krew.timeline.snap_targets(q, s.line.held.picks)
+    targets.push(s.line.position)
+    let grid = krew.timeline.ruler_step(s.line.span.zoom) / 5.0
+    krew.timeline.snap(time, targets, grid, 7.0 / s.line.span.zoom).max(0.0)
+}
+
+pub fn App.line_move(mut s: App, x: f64, y: f64) {
+    if s.line.held.what == LineGrab.Nothing { return }
+    let dx = x - s.line.held.x
+    let dy = y - s.line.held.y
+    s.line.held.x = x
+    s.line.held.y = y
+    // A click that only trembles changes nothing.
+    let far = (x - s.line.held.x0).abs() + (y - s.line.held.y0).abs() > 2.0
+    match s.line.held.what {
+        .Playhead => s.put_playhead(x)
+        .Pan => {
+            s.line.span.from = (s.line.span.from - dx / s.line.span.zoom).max(0.0)
+            s.line.scroll = (s.line.scroll - dy).max(0.0)
+        }
+        .Box => {
+            let q = s.sequence()
+            s.line.picks = krew.timeline.picks_in(q, s.line_rows(q), s.line.span, s.line.held.x0, s.line.held.y0, x, y)
+            for i in 0..s.line.held.picks.len() {
+                krew.timeline.add_pick(mut s.line.picks, krew.timeline.pick(s.line.held.picks[i].track, s.line.held.picks[i].list, s.line.held.picks[i].index))
+            }
+        }
+        .Items => if far || s.line.held.applied { s.drag_items(x) }
+        .LeftEdge => if far || s.line.held.applied { s.drag_clip(x) }
+        .RightEdge => if far || s.line.held.applied { s.drag_clip(x) }
+        .FadeIn => if far || s.line.held.applied { s.drag_clip(x) }
+        .FadeOut => if far || s.line.held.applied { s.drag_clip(x) }
+        .Marker => if far { s.drag_marker(x) }
+        .CurvePoint => if far || s.line.held.applied { s.drag_point(x, y) }
+        .Handle => if far || s.line.held.applied { s.drag_handle(x, y) }
+        .TrimStart => s.drag_trim(x)
+        .TrimEnd => s.drag_trim(x)
+        .Nothing => ()
+    }
+}
+
+fn App.drag_items(mut s: App, x: f64) {
+    s.drag_again()
+    let q = s.sequence()
+    let time = s.line.held.time
+    let delta = s.snapped(time + (x - s.line.held.x0) / s.line.span.zoom, q) - time
+    s.line.picks = []
+    if delta.abs() < 0.0005 {
+        for i in 0..s.line.held.picks.len() {
+            s.line.picks.push(krew.timeline.pick(s.line.held.picks[i].track, s.line.held.picks[i].list, s.line.held.picks[i].index))
+        }
+        return
+    }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Przesuń na osi", false)
+    let before = d.version
+    s.line.picks = krew.timeline.move_picks(mut d, s.line.held.picks, delta)
+    s.line.held.applied = d.version != before
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+fn App.drag_clip(mut s: App, x: f64) {
+    s.drag_again()
+    let q = s.sequence()
+    let t = s.line.held.track
+    let i = s.line.held.index
+    if t >= q.tracks.len() || i >= q.tracks[t].clips.len() { return }
+    let start = q.tracks[t].clips[i].start
+    let length = q.tracks[t].clips[i].length
+    let time = s.line.span.time(x)
+    let recording: f64 = 0.0
+    if q.tracks[t].clips[i].sounds.len() > 0 && s.wave_number(q.tracks[t].clips[i].sounds[0]) is .Some(w) { recording = s.line.waves[w].seconds }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Zmień klip", false)
+    let before = d.version
+    match s.line.held.what {
+        .LeftEdge => { let _ = krew.timeline.trim_start(mut d, t, i, s.snapped(time, q)) }
+        .RightEdge => { let _ = krew.timeline.trim_end(mut d, t, i, s.snapped(time, q), recording) }
+        .FadeIn => { if !krew.timeline.is_locked(d, t) { let _ = d.put("tracks/$t/clips/$i/fadeIn", krew.data.number(rounded((time - start).max(0.0).min(length)))) } }
+        .FadeOut => { if !krew.timeline.is_locked(d, t) { let _ = d.put("tracks/$t/clips/$i/fadeOut", krew.data.number(rounded((start + length - time).max(0.0).min(length)))) } }
+        _ => ()
+    }
+    s.line.held.applied = d.version != before
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+fn App.drag_marker(mut s: App, x: f64) {
+    s.drag_again()
+    let i = s.line.held.index
+    let time = rounded(s.line.span.time(x).max(0.0))
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Przesuń znacznik", false)
+    let before = d.version
+    let _ = d.put("markers/$i/time", krew.data.number(time))
+    s.line.held.applied = d.version != before
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+pub fn App.line_up(mut s: App) {
+    s.line.held.what = LineGrab.Nothing
+    s.line.heard_at = -1.0
+}
+
+pub fn App.line_wheel(mut s: App, x: f64, dx: f64, dy: f64, ctrl: bool) {
+    if s.line.file.len() == 0 { return }
+    if ctrl {
+        s.line.span.zoom_at(x.max(krew.timeline.NAMES), if dy > 0.0 { 0.85 } else { 1.0 / 0.85 })
+        return
+    }
+    if dx.abs() > 0.0 { s.line.span.from = (s.line.span.from + dx / s.line.span.zoom).max(0.0) }
+    if x < krew.timeline.NAMES { s.line.scroll = (s.line.scroll + dy).max(0.0); return }
+    s.line.span.from = (s.line.span.from + dy / s.line.span.zoom).max(0.0)
+}
+
+// ---- popups ----
+
+fn choice(mut menu: Vec<Choice>, label: str, code: u32) { menu.push(Choice { label: label.clone(), code }) }
+
+fn App.context_menu(mut s: App, q: krew.timeline.Sequence, rows: Vec<krew.timeline.Row>, hit: krew.timeline.Hit, x: f64, y: f64) {
+    let menu: Vec<Choice> = []
+    s.line.menu_time = rounded(s.line.span.time(x).max(0.0))
+    s.line.menu_x = x
+    s.line.menu_y = y
+    let keys = false
+    match hit {
+        .Ruler => {
+            choice(mut menu, "Dodaj znacznik", 20u32)
+            choice(mut menu, "Pętla od tego miejsca", 22u32)
+            choice(mut menu, "Pętla do tego miejsca", 23u32)
+            choice(mut menu, "Bez pętli", 24u32)
+            choice(mut menu, "Koniec sekwencji tutaj", 25u32)
+        }
+        .Marker { index } => { s.line.held.index = index; choice(mut menu, "Usuń znacznik", 21u32) }
+        .Name { track } => { s.line.menu_track = track; choice(mut menu, "Usuń ścieżkę", 40u32) }
+        .Switch { track, which } => { s.line.menu_track = track; choice(mut menu, "Usuń ścieżkę", 40u32) }
+        .Key { row, time } => {
+            s.line.menu_track = rows[row].track
+            s.choose_on_line(krew.timeline.keys_at(q, rows[row], time), false)
+            keys = true
+        }
+        .Event { track, index } => {
+            let found: Vec<krew.timeline.Pick> = [krew.timeline.pick(track, "events", index)]
+            s.choose_on_line(move found, false)
+        }
+        .Clip { track, index, part } => {
+            s.line.menu_track = track
+            let found: Vec<krew.timeline.Pick> = [krew.timeline.pick(track, "clips", index)]
+            s.choose_on_line(move found, false)
+            choice(mut menu, "Podziel pod głowicą", 3u32)
+            if q.tracks[track].clips[index].sounds.len() > 0 { choice(mut menu, "Przytnij w nagraniu", 41u32) }
+        }
+        .Space { row } => {
+            let t = rows[row].track
+            s.line.menu_track = t
+            let kind = q.tracks[t].kind.clone()
+            if rows[row].kind == krew.timeline.RowKind.Clips {
+                if kind == "subtitle" { choice(mut menu, "Dodaj napis", 31u32) } else {
+                    if s.line.sound.len() > 0 { choice(mut menu, "Dodaj: ${clip_name(s.line.sound)}", 30u32) }
+                    else { choice(mut menu, "Najpierw odsłuchaj nagranie (Dźwięki)", 0u32) }
+                    if kind == "voice" { choice(mut menu, "Dodaj kwestię (sam tekst)", 32u32) }
+                }
+            } else if rows[row].kind == krew.timeline.RowKind.Events {
+                choice(mut menu, "Dodaj wywołanie", 33u32)
+            } else {
+                choice(mut menu, "Klucz tutaj", 1u32)
+            }
+            choice(mut menu, "Usuń ścieżkę", 40u32)
+        }
+        .Nothing => ()
+    }
+    if keys {
+        choice(mut menu, "Skok (bez przejścia)", 10u32)
+        choice(mut menu, "Liniowo", 11u32)
+        choice(mut menu, "Gładko", 12u32)
+        choice(mut menu, "Łagodny start", 13u32)
+        choice(mut menu, "Łagodny koniec", 14u32)
+        choice(mut menu, "Łagodnie", 15u32)
+        choice(mut menu, "Własna krzywa", 16u32)
+        choice(mut menu, "Cięcie (włącz/wyłącz)", 17u32)
+    }
+    if s.line.picks.len() > 0 {
+        choice(mut menu, "Kopiuj", 4u32)
+        choice(mut menu, "Usuń", 2u32)
+    }
+    if s.line.clipboard.items.len() > 0 { choice(mut menu, "Wklej tutaj", 5u32) }
+    s.line.menu = move menu
+}
+
+pub fn App.line_add_menu(mut s: App) {
+    let menu: Vec<Choice> = []
+    if s.in_scene() && s.studio.chosen.len() > 0 { choice(mut menu, "Zaznaczony obiekt", 57u32) }
+    choice(mut menu, "Kamera", 50u32)
+    choice(mut menu, "Ściemnienie", 51u32)
+    choice(mut menu, "Dźwięk", 52u32)
+    choice(mut menu, "Kwestie", 53u32)
+    choice(mut menu, "Muzyka", 54u32)
+    choice(mut menu, "Napisy", 55u32)
+    choice(mut menu, "Wywołania", 56u32)
+    s.line.menu = move menu
+    s.line.menu_x = 4.0
+    s.line.menu_y = 0.0
+}
+
+pub fn App.line_choose(mut s: App, code: u32) needs { krew.gl.Gl } {
+    if code >= 1000u32 {
+        let i = (code - 1000u32).to_u64()
+        if i < s.line.menu_files.len() { s.line_open(s.line.menu_files[i].clone()) }
+        return
+    }
+    if code == 57u32 {
+        // Its first key is where it stands now.
+        if s.studio.chosen.len() > 0 { s.key_thing(s.studio.chosen[0]) }
+        return
+    }
+    match code {
+        1u32 => s.key_row()
+        2u32 => s.delete_chosen()
+        3u32 => s.line_update(.Split)
+        4u32 => s.line_update(.Copy)
+        5u32 => s.line_update_paste()
+        41u32 => { if s.line.picks.len() > 0 { s.open_trim(s.line.picks[0].track, s.line.picks[0].index) } }
+        50u32 => s.key_camera()
+        _ => s.line_change(code)
+    }
+}
+
+fn App.line_update_paste(mut s: App) needs { krew.gl.Gl } {
+    let at = s.line.position
+    s.line.position = s.line.menu_time
+    s.line_update(.Paste)
+    s.line.position = at
+}
+
+/// "Key here" on an empty place of a row: the camera or the chosen object as they are, other tracks with the values
+/// they already have.
+fn App.key_row(mut s: App) {
+    let q = s.sequence()
+    let t = s.line.menu_track
+    if t >= q.tracks.len() { return }
+    s.line.position = s.line.menu_time
+    let kind = q.tracks[t].kind.clone()
+    if kind == "camera" { s.key_camera(); return }
+    if (kind == "actor" || kind == "lamp") && s.studio.chosen.len() > 0 { s.key_thing(s.studio.chosen[0]); return }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Klucz", false)
+    for c in 0..q.tracks[t].channels.len() {
+        let name = q.tracks[t].channels[c].name.clone()
+        let .Some(v) = q.tracks[t].at(name, s.line.position) else { continue }
+        let value = if v.numbers.len() == 1 { krew.data.number(v.numbers[0]) }
+            else if v.numbers.len() > 1 { krew.data.list([krew.data.number(x) for x in v.numbers]) }
+            else { krew.data.text(v.word.clone()) }
+        let _ = krew.timeline.add_key(mut d, t, name, s.line.position, move value, "line")
+    }
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+/// The choices that are one change of the file.
+fn App.line_change(mut s: App, code: u32) {
+    let q = s.sequence()
+    let t = s.line.menu_track
+    let time = s.line.menu_time
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Oś czasu", false)
+    if code >= 10u32 && code <= 17u32 {
+        for i in 0..s.line.picks.len() {
+            let track = s.line.picks[i].track
+            let list = s.line.picks[i].list.clone()
+            if !list.starts_with("channels/") || krew.timeline.is_locked(d, track) { continue }
+            let path = "tracks/$track/$list/${s.line.picks[i].index}"
+            if code == 17u32 {
+                let cut = q.tracks[track].channels.len() > 0 && d.value.find("$path/cut") is .Some(c) && c.x != 0.0
+                let _ = d.put("$path/cut", krew.data.truth(!cut))
+            } else {
+                let ease = krew.timeline.ease_name(ease_number(code - 10u32))
+                let _ = d.put("$path/ease", krew.data.text(ease))
+                if code == 16u32 && d.value.find("$path/handles") is .None {
+                    let _ = d.put("$path/handles", krew.data.list([krew.data.number(0.42), krew.data.number(0.0), krew.data.number(0.58), krew.data.number(1.0)]))
+                }
+            }
+        }
+    }
+    match code {
+        20u32 => { let _ = krew.timeline.add_marker(mut d, time, "Znacznik ${q.markers.len() + 1}") }
+        21u32 => { let _ = d.take("markers/${s.line.held.index}") }
+        22u32 => put_loop(mut d, time, if q.loop_to > time { q.loop_to } else { q.length })
+        23u32 => put_loop(mut d, if q.loop_from < time { q.loop_from } else { 0.0 }, time)
+        24u32 => { let _ = d.take("loop") }
+        25u32 => { let _ = d.put("length", krew.data.number(time.max(0.1))) }
+        30u32 => {
+            let length: f64 = 1.0
+            if s.wave_number(s.line.sound) is .Some(w) { length = rounded(s.line.waves[w].seconds) }
+            let clip = krew.data.record().with("start", krew.data.number(time)).with("length", krew.data.number(length)).with("sound", krew.data.text(s.line.sound.clone()))
+            let _ = krew.timeline.add_item(mut d, t, "clips", move clip)
+        }
+        31u32 => add_words(mut d, t, time, "Napis")
+        32u32 => add_words(mut d, t, time, "Kwestia")
+        33u32 => {
+            let call = krew.data.record().with("time", krew.data.number(time)).with("call", krew.data.text("nazwa"))
+            let _ = krew.timeline.add_item(mut d, t, "events", move call)
+        }
+        40u32 => { let _ = krew.timeline.remove_track(mut d, t) }
+        51u32 => {
+            let n = krew.timeline.add_track(mut d, "fade", "Ściemnienie", "")
+            let _ = krew.timeline.add_key(mut d, n, "level", s.line.position, krew.data.number(0.0), "line")
+        }
+        52u32 => { let _ = krew.timeline.add_track(mut d, "sound", "Dźwięk", "") }
+        53u32 => { let _ = krew.timeline.add_track(mut d, "voice", "Kwestie", "") }
+        54u32 => { let _ = krew.timeline.add_track(mut d, "music", "Muzyka", "") }
+        55u32 => { let _ = krew.timeline.add_track(mut d, "subtitle", "Napisy", "") }
+        56u32 => { let _ = krew.timeline.add_track(mut d, "events", "Wywołania", "") }
+        _ => ()
+    }
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+    if code == 40u32 { s.line.picks = []; s.line.open = [] }
+}
+
+fn ease_number(n: u32) -> krew.timeline.Ease {
+    match n {
+        0u32 => krew.timeline.Ease.Hold
+        1u32 => krew.timeline.Ease.Line
+        2u32 => krew.timeline.Ease.Smooth
+        3u32 => krew.timeline.Ease.In
+        4u32 => krew.timeline.Ease.Out
+        5u32 => krew.timeline.Ease.InOut
+        _ => krew.timeline.Ease.Curve
+    }
+}
+
+fn put_loop(mut d: krew.editor.Document, from: f64, to: f64) {
+    let _ = d.put("loop", krew.data.list([krew.data.number(from), krew.data.number(to)]))
+}
+
+fn add_words(mut d: krew.editor.Document, track: u64, time: f64, text: str) {
+    let clip = krew.data.record().with("start", krew.data.number(time)).with("length", krew.data.number(2.0)).with("text", krew.data.text(text.clone()))
+    let _ = krew.timeline.add_item(mut d, track, "clips", move clip)
+}

@@ -1,0 +1,237 @@
+namespace desk
+
+// Building a scene: the side of a box that was clicked, the form of scattering, the inside of a model used in the scene,
+// the measure, and the small pictures of the catalogue.
+
+pub struct Build {
+    /// The side of a box chosen with the tool of walls: its path and name; empty when none.
+    pub wall: str,
+    pub side: str,
+    pub scatter: bool,
+    pub models: Vec<str>,
+    pub count: f64,
+    pub apart: f64,
+    pub room: f64,
+    pub small: f64,
+    pub big: f64,
+    pub seed: f64,
+    /// The part of the chosen instance whose texture the shelf changes; -1 when none.
+    pub part: i64,
+    /// The first part shown in the list.
+    pub part_first: u64,
+    pub measuring: bool,
+    /// Which edges line up: "low", "middle" or "high".
+    pub edge: str,
+    /// Numbers of the files of the models that are on screen, and of those already drawn.
+    pub shown: Vec<u64>,
+    pub drawn: Map<u64, bool>
+}
+
+pub fn Build.new() -> Build {
+    Build { wall: "", side: "", scatter: false, models: [], count: 20.0, apart: 0.6, room: 0.2, small: 1.0, big: 1.0, seed: 1.0, part: -1i64, part_first: 0,
+        measuring: false, edge: "middle", shown: [], drawn: Map.new() }
+}
+
+/// Slot numbers of the pictures of models begin here.
+pub const PORTRAIT_SLOT: u64 = 2000000
+
+/// Draws the next model that is on screen and has no picture yet; its slot, or 0 when all have one.
+pub fn App.next_portrait(mut s: App) -> u64 needs { krew.gl.Gl } {
+    if s.tab != Tab.Models || s.playing || !s.ready { return 0 }
+    for i in s.build.shown {
+        if i >= s.files.len() || !s.files[i].loaded && !s.studio.has(s.files[i].name) || s.build.drawn.contains(i) { continue }
+        s.build.drawn.insert(i, true)
+        let node = krew.data.record().with("model", krew.data.text(krew.editor.model_name(s.files[i].name)))
+        s.studio.portrait(node)
+        s.view_changed = true
+        return PORTRAIT_SLOT + i
+    }
+    0
+}
+
+/// The thing chosen in the scene when it is one copy of a model.
+pub fn App.chosen_instance(s: App) -> str {
+    if !s.in_scene() || s.studio.chosen.len() != 1 { return "" }
+    let path = s.studio.chosen[0].clone()
+    let node = s.studio.value_at(s.studio.scene, path)
+    if node.has("model") { path } else { "" }
+}
+
+// ---- walls ----
+
+/// Remembers the side under the mouse, after a click with the tool of walls.
+pub fn App.take_wall(mut s: App, x: f64, y: f64) {
+    let found = s.studio.wall_at(x, y)
+    if !found.truth_or("ok", false) { s.build.wall = ""; return }
+    s.build.wall = found.text_or("path", "")
+    s.build.side = found.text_or("side", "")
+    s.right_moved()
+}
+
+fn App.right_moved(mut s: App) { s.scroll[1] = 0.0 }
+
+fn App.wall_box(s: App) -> krew.data.Value { s.studio.value_at(s.studio.scene, "${s.build.wall}/box") }
+
+/// The texture of the chosen side.
+pub fn App.wall_texture(s: App) -> str {
+    let texture = s.wall_box().find("texture") ?? krew.data.nothing()
+    if texture.kind == krew.data.Kind.Text { texture.s.clone() } else { texture.text_or(s.build.side, texture.text_or("all", "")) }
+}
+
+fn App.face(s: App) -> krew.data.Value { s.wall_box().find("faces/${s.build.side}") ?? krew.data.record() }
+
+/// The size of a tile of the side in metres; 0 when it has no own one.
+pub fn App.wall_tile(s: App) -> f64 { s.face().number_or("tile", 0.0) }
+
+pub fn App.wall_shift(s: App, k: u64) -> f64 {
+    let shift = s.face().find("shift") ?? krew.data.nothing()
+    if k < shift.items.len() { shift.items[k].x } else { 0.0 }
+}
+
+pub fn App.change_tile(mut s: App, by: f64) {
+    let now = s.wall_tile()
+    let next = ((if now == 0.0 { 1.0 } else { now } + by) * 100.0).round() / 100.0
+    if next <= 0.0 { return }
+    let _ = s.studio.set_side(s.build.wall, s.build.side, "tile", krew.data.number(next))
+}
+
+pub fn App.change_shift(mut s: App, k: u64, by: f64) {
+    let at = [s.wall_shift(0), s.wall_shift(1)]
+    let u = ((at[0] + if k == 0 { by } else { 0.0 }) * 100.0).round() / 100.0
+    let w = ((at[1] + if k == 1 { by } else { 0.0 }) * 100.0).round() / 100.0
+    let _ = s.studio.set_side(s.build.wall, s.build.side, "shift", krew.data.list([krew.data.number(u), krew.data.number(w)]))
+}
+
+pub fn App.plain_wall(mut s: App) {
+    let _ = s.studio.set_side(s.build.wall, s.build.side, "tile", krew.data.nothing())
+    let _ = s.studio.set_side(s.build.wall, s.build.side, "shift", krew.data.nothing())
+}
+
+/// A texture picked from the shelf goes on the chosen side, or on the chosen part of a copy; false when neither waits.
+pub fn App.shelf_texture(mut s: App, name: str) -> bool {
+    if s.studio.handles.tool == krew.editor.Tool.Walls && s.in_scene() {
+        if s.build.wall.len() == 0 { s.say("Najpierw kliknij bok bryły.", false) } else { let _ = s.studio.paint_side(s.build.wall, s.build.side, name) }
+        return true
+    }
+    let path = s.chosen_instance()
+    if path.len() == 0 || s.build.part < 0i64 { return false }
+    let parts = s.instance_parts(path)
+    let k = s.build.part.to_u64()
+    if k >= parts.len() { return false }
+    let _ = s.studio.change_instance(path, "${parts[k].0}/texture", krew.data.text(name.clone()))
+    true
+}
+
+// ---- a model used in the scene ----
+
+/// The shapes of the model as this copy has them: the way to each inside the model, and what to call it.
+pub fn App.instance_parts(s: App, path: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    collect_parts(s.studio.inside_instance(path, ""), "", mut out)
+    out
+}
+
+const PARTS_MOST: u64 = 40
+
+fn collect_parts(node: krew.data.Value, way: str, mut out: Vec<(str, str)>) {
+    let parts = node.find("parts") ?? krew.data.nothing()
+    for i in 0..parts.items.len() {
+        if out.len() >= PARTS_MOST { return }
+        let inner = krew.data.join(way, "parts/$i")
+        for key in ["box", "quad", "lathe", "tube", "cross"] {
+            if parts.items[i].find(key) is .Some(x) {
+                let t = x.find("texture") ?? krew.data.nothing()
+                let texture = if t.kind == krew.data.Kind.Text { t.s.clone() } else { t.text_or("all", "różne") }
+                out.push((krew.data.join(inner, key), "$key: $texture"))
+            }
+        }
+        collect_parts(parts.items[i], inner, mut out)
+    }
+}
+
+// ---- arranging and scattering ----
+
+pub fn App.align_chosen(mut s: App, axis: str) { if !s.studio.line_up_chosen(axis, s.build.edge) { s.say("Nie ma czego wyrównywać.", false) } }
+
+pub fn App.spread(mut s: App, axis: str) { if !s.studio.spread_chosen(axis) { s.say("Odstępy można wyrównać trzem i więcej rzeczom.", false) } }
+
+pub fn App.open_scatter(mut s: App) {
+    s.build.scatter = !s.build.scatter
+    if s.build.scatter { s.tab = Tab.Models; s.search = ""; s.scroll[0] = 0.0; s.say("Zaznaczony jest teren. Kliknij po lewej modele do rozsypania.", false) }
+}
+
+pub fn App.toggle_model(mut s: App, move name: str) {
+    let rest: Vec<str> = []
+    for m in s.build.models { if m != name { rest.push(m.clone()) } }
+    if rest.len() == s.build.models.len() { rest.push(name) }
+    s.build.models = rest
+}
+
+pub fn App.scatter_now(mut s: App) {
+    let models = krew.data.list([krew.data.text(m.clone()) for m in s.build.models])
+    let ask = krew.data.record().with("models", models).with("count", krew.data.number(s.build.count)).with("apart", krew.data.number(s.build.apart))
+        .with("room", krew.data.number(s.build.room)).with("seed", krew.data.number(s.build.seed))
+        .with("scale", krew.data.list([krew.data.number(s.build.small), krew.data.number(s.build.big)]))
+    let answer = s.studio.scatter(ask)
+    if answer.truth_or("ok", false) {
+        s.build.scatter = false
+        s.say("Rozsypane: ${answer.number_or("count", 0.0).to_u64()}. Cofnij, jeśli ma być inaczej.", false)
+    } else { s.say(answer.text_or("error", "Nie udało się."), true) }
+}
+
+fn stepped(x: f64, by: f64, least: f64) -> f64 { ((x + by) * 100.0).round().max(least * 100.0) / 100.0 }
+
+/// The − and + of the form of scattering.
+pub fn App.scatter_step(mut s: App, which: u32, by: f64) {
+    match which {
+        0u32 => s.build.count = stepped(s.build.count, by * 5.0, 1.0)
+        1u32 => s.build.apart = stepped(s.build.apart, by * 0.1, 0.0)
+        2u32 => s.build.room = stepped(s.build.room, by * 0.1, 0.0)
+        3u32 => s.build.small = stepped(s.build.small, by * 0.05, 0.1)
+        4u32 => s.build.big = stepped(s.build.big, by * 0.05, 0.1)
+        _ => s.build.seed = stepped(s.build.seed, by, 1.0)
+    }
+}
+
+// ---- measuring ----
+
+pub fn App.measure_click(mut s: App, x: f64, y: f64) {
+    let answer = s.studio.measure_at(x, y)
+    s.view_changed = true
+    if !answer.truth_or("ok", false) { s.say("Tu nie ma powierzchni.", false); return }
+    if answer.find("distance") is .Some(d) {
+        let by = answer.point_or("by", krew.space.Vec3.new(0.0, 0.0, 0.0))
+        s.say("Odległość: ${d.x} m (wzdłuż ${by.x.abs()}, w górę ${by.y.abs()}, w głąb ${by.z.abs()})", false)
+    } else { s.say("Kliknij drugi koniec miarki.", false) }
+}
+
+pub fn App.toggle_measure(mut s: App) {
+    s.build.measuring = !s.build.measuring
+    if s.build.measuring { s.say("Kliknij pierwszy koniec miarki.", false) } else { s.studio.measure = []; s.view_changed = true; s.say("", false) }
+}
+
+// ---- dragging from the catalogue ----
+
+/// Where the 3D view is in the window: left, top, width, height.
+pub fn App.view_rect(s: App) -> (f32, f32, f32, f32) {
+    let dock = s.dock_high(s.height - BAR - FOOT)
+    let left = s.left_width + 4.0
+    let top = BAR + TABS
+    (left, top, s.width - s.right_width - 4.0 - left, s.height - FOOT - top - if dock > 0.0 { dock + 4.0 } else { 0.0 })
+}
+
+pub fn App.model_up(mut s: App, x: f32, y: f32) needs { krew.gl.Gl } {
+    if s.dragging != Dragging.Model { return }
+    s.dragging = Dragging.Nothing
+    let file = s.drag_from.clone()
+    let moved = (x - s.drag_x).abs() + (y - s.drag_y).abs() > 6.0
+    if !moved {
+        if s.build.scatter { s.toggle_model(krew.editor.model_name(file)) } else { s.show_file(file) }
+        return
+    }
+    let (left, top, wide_part, high) = s.view_rect()
+    if !s.in_scene() || s.graph_shown() || x < left || y < top || x > left + wide_part || y > top + high { return }
+    let node = krew.data.record().with("name", krew.data.text(short_name(file))).with("model", krew.data.text(krew.editor.model_name(file)))
+    let path = s.studio.place(node, ((x - left) / wide_part).to_f64(), ((y - top) / high).to_f64())
+    if path.len() == 0 { s.say("Nie udało się postawić.", true) }
+}

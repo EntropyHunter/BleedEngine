@@ -1,0 +1,457 @@
+namespace krew.vm
+
+// The global object `Sequence` of scripts: sequences of the timeline and sound cues. The timing is worked out in
+// `engine/timeline/`; what it means for this game (the camera, the people, the speakers) is done by the "stage", an
+// object the scripts give once (see game/scripts/sequence_stage.krew).
+
+@derive(Copy, Eq, Part)
+pub enum SequenceFun {
+    /// stage(object): The object that shows and sounds what a sequence does: now, sound, silence, camera and more.
+    Stage,
+    /// load(name, data): Keeps a sequence read from game/sequences under its name.
+    Load,
+    /// loadCue(name, data): Keeps a sound cue read from game/cues under its name.
+    LoadCue,
+    /// play(name, options): Plays a sequence and waits to its end; true when watched, false when skipped or not played.
+    Play,
+    /// cue(name, options): Plays a sound cue, with its recordings and volume picked anew.
+    Cue,
+    /// update(): Moves everything that plays on by the time of the stage; call it every frame.
+    Update,
+    /// skip(): Jumps to the end of what plays and can be skipped.
+    Skip,
+    /// stop(name): Ends a sequence or cue at once.
+    Stop,
+    /// playing(name): Whether it is playing now.
+    Playing,
+    /// length(name): How long it is, in seconds.
+    Length,
+    /// convert(steps, scene): A sequence with the times of the steps of a cut scene, and notes on what was left out.
+    Convert
+}
+
+/// One sequence or cue that is playing.
+struct Playback {
+    handle: u64,
+    name: str,
+    running: krew.timeline.Running,
+    cue: bool,
+    camera: bool,
+    skippable: bool,
+    /// The stage's clock at the last step.
+    clock: f64,
+    paused: bool,
+    volume: f64
+}
+
+/// What the part remembers: the global object (its hidden fields keep the stage, the files and the promises from the
+/// collector) and what plays.
+struct Shelf {
+    home: u32 = 0,
+    next: u64 = 0,
+    playing: Vec<Playback> = []
+}
+
+/// What a step of a playback asks of the stage, gathered before any script runs.
+struct SequenceStep {
+    handle: u64,
+    due: krew.timeline.Due,
+    view: Option<krew.timeline.View>,
+    shown: Vec<krew.timeline.Shown>,
+    lines: Vec<Line>,
+    calls: Vec<(str, str)>,
+    volume: f64
+}
+
+/// A spoken line or a subtitle that starts.
+struct Line { spoken: bool, who: str, text: str, length: f64 }
+
+fn Vm.make_sequence(mut vm: Vm) {
+    vm.engine_part("Sequence", SequenceFun.descriptions(), [Fun.Sequence { f } for f in SequenceFun.functions()])
+    let slot = vm.global_of(vm.st.word("Sequence"))
+    vm.shelf.home = id_of(vm.globals[slot.to_u64()])
+    let files = obj_value(vm.plain())
+    vm.keep("files", files)
+    let promises = obj_value(vm.plain())
+    vm.keep("promises", promises)
+}
+
+fn Vm.keep(mut vm: Vm, name: str, v: u64) {
+    let atom = vm.st.word(name)
+    vm.put_flagged(vm.shelf.home, atom, v, SLOT_HIDDEN)
+}
+
+fn Vm.kept(mut vm: Vm, name: str) -> u64 needs { Js } fails { Thrown } {
+    let atom = vm.st.word(name)
+    vm.get(obj_value(vm.shelf.home), atom)?
+}
+
+fn Vm.field(mut vm: Vm, v: u64, name: str) -> u64 needs { Js } fails { Thrown } {
+    if !is_obj(v) { return UNDEF }
+    let atom = vm.st.word(name)
+    vm.get(v, atom)?
+}
+
+fn Vm.give(mut vm: Vm, o: u32, name: str, v: u64) {
+    let atom = vm.st.word(name)
+    vm.put_own(o, atom, v)
+}
+
+/// Calls a method of the stage; a stage may leave out what its game has no use for.
+fn Vm.on_stage(mut vm: Vm, name: str, args: [u64]) -> u64 needs { Js } fails { Thrown } {
+    let stage = vm.kept("stage")?
+    let f = vm.field(stage, name)?
+    if !vm.callable(f) { return UNDEF }
+    vm.call(f, stage, args)?
+}
+
+fn Vm.native_sequence(mut vm: Vm, f: SequenceFun, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+    let first = vm.arg(at, n, 0)
+    let second = vm.arg(at, n, 1)
+    match f {
+        .Stage => vm.keep("stage", first)
+        .Load => vm.load_file(first, second, false)?
+        .LoadCue => vm.load_file(first, second, true)?
+        .Play => return vm.start_playback(first, second, false)?
+        .Cue => return vm.start_playback(first, second, true)?
+        .Update => vm.update_playbacks()?
+        .Skip => vm.skip_playbacks()?
+        .Stop => vm.stop_playbacks(first)?
+        .Playing => return boolean(vm.playing_under(vm.name_of(first)) is .Some(_))
+        .Length => {
+            let (sequence, _) = vm.read_file(vm.name_of(first))?
+            return num(sequence.length)
+        }
+        .Convert => return vm.convert_steps(first, second)?
+    }
+    UNDEF
+}
+
+fn Vm.name_of(vm: Vm, v: u64) -> str { if is_str(v) { vm.string_text(v) } else { "" } }
+
+/// A script value as data: an object, or the text of a JSON file.
+fn Vm.data_of(mut vm: Vm, v: u64) -> krew.data.Value needs { Js } fails { Thrown } {
+    let text = if is_str(v) { v } else { vm.json_text(v, UNDEF, UNDEF)? }
+    if !is_str(text) { fail vm.error("To nie są dane sekwencji") }
+    let source = vm.string_text(text)
+    match try krew.data.parse(std.bytes.of_str(source)) {
+        .Ok(data) => data
+        .Err(e) => fail vm.error("Błąd w danych sekwencji: ${e.message}")
+    }
+}
+
+/// Data as a script value.
+fn Vm.object_of(mut vm: Vm, data: krew.data.Value) -> u64 needs { Js } fails { Thrown } {
+    let source = data.write_short()
+    vm.json_bytes(std.bytes.of_str(source))?
+}
+
+fn Vm.load_file(mut vm: Vm, name: u64, data: u64, cue: bool) needs { Js } fails { Thrown } {
+    let entry = vm.plain()
+    vm.give(entry, "data", data)
+    vm.give(entry, "cue", boolean(cue))
+    let files = vm.kept("files")?
+    let atom = vm.st.word(vm.name_of(name))
+    vm.set(files, atom, obj_value(entry))?
+}
+
+/// The loaded sequence or cue of this name, and whether it is a cue.
+fn Vm.read_file(mut vm: Vm, name: str) -> (krew.timeline.Sequence, bool) needs { Js } fails { Thrown } {
+    let files = vm.kept("files")?
+    let entry = vm.field(files, name)?
+    if !is_obj(entry) { fail vm.error("Nie ma sekwencji ani dźwięku o nazwie „$name”") }
+    let raw = vm.field(entry, "data")?
+    let data = vm.data_of(raw)?
+    let cue = vm.field(entry, "cue")?
+    (krew.timeline.read_sequence(data), vm.truthy(cue))
+}
+
+fn Vm.playing_under(vm: Vm, name: str) -> Option<u64> {
+    for i in 0..vm.shelf.playing.len() { if vm.shelf.playing[i].name == name { return .Some(vm.shelf.playing[i].handle) } }
+    .None
+}
+
+fn Vm.place_of(vm: Vm, handle: u64) -> Option<u64> {
+    for i in 0..vm.shelf.playing.len() { if vm.shelf.playing[i].handle == handle { return .Some(i) } }
+    .None
+}
+
+fn Vm.promise_of(mut vm: Vm, handle: u64) -> u64 needs { Js } fails { Thrown } {
+    let promises = vm.kept("promises")?
+    vm.get_index(promises, int(handle))?
+}
+
+fn Vm.settled(mut vm: Vm, value: u64) -> u64 needs { Js } fails { Thrown } {
+    let p = vm.new_promise()
+    vm.settle(p, true, value)
+    obj_value(p)
+}
+
+/// A sequence with the camera cannot start while another has it, a sequence already playing is not started again, and
+/// one marked "once" plays once in a game.
+fn Vm.start_playback(mut vm: Vm, name_value: u64, options: u64, as_cue: bool) -> u64 needs { Js } fails { Thrown } {
+    let name = vm.name_of(name_value)
+    let (sequence, cue) = vm.read_file(name)?
+    if !cue && !as_cue && vm.playing_under(name) is .Some(handle) { return vm.promise_of(handle)? }
+    let camera = krew.timeline.has_camera(sequence)
+    if camera && vm.camera_taken() { return vm.settled(FALSE)? }
+    if sequence.once {
+        let seen = vm.on_stage("wasPlayed", [name_value])?
+        if vm.truthy(seen) { return vm.settled(FALSE)? }
+        let _ = vm.on_stage("markPlayed", [name_value])?
+    }
+    if cue {
+        let seed = (vm.random() * 4_000_000_000_000.0).to_u64()
+        krew.timeline.roll(mut sequence, mut seed)
+    }
+    let skippable = vm.field(options, "skippable")?
+    let volume_value = vm.field(options, "volume")?
+    let volume = if is_num(volume_value) { as_num(volume_value) } else { 1.0 }
+    let from_value = vm.field(options, "from")?
+    let from = if is_num(from_value) { as_num(from_value) } else { 0.0 }
+    let clock_value = vm.on_stage("now", [])?
+    let clock = if is_num(clock_value) { as_num(clock_value) } else { 0.0 }
+    vm.shelf.next += 1
+    let handle = vm.shelf.next
+    let promise = vm.new_promise()
+    let promises = vm.kept("promises")?
+    vm.set_index(promises, int(handle), obj_value(promise))?
+    let entry = Playback {
+        handle, name: name.clone(), running: krew.timeline.Running.new(move sequence, from), cue,
+        camera, skippable: skippable == UNDEF || vm.truthy(skippable), clock, paused: false, volume
+    }
+    let can_skip = entry.skippable && !cue
+    vm.shelf.playing.push(move entry)
+    let about = vm.plain()
+    vm.give(about, "camera", boolean(camera))
+    vm.give(about, "skippable", boolean(can_skip))
+    vm.give(about, "cue", boolean(cue))
+    let _ = vm.on_stage("began", [name_value, obj_value(about)])?
+    // The first step at once: spoken lines and sounds at the start do not wait for the next frame.
+    vm.step_playback(handle, 0.0)?
+    obj_value(promise)
+}
+
+fn Vm.camera_taken(vm: Vm) -> bool {
+    for i in 0..vm.shelf.playing.len() { if vm.shelf.playing[i].camera { return true } }
+    false
+}
+
+fn Vm.handles(vm: Vm) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..vm.shelf.playing.len() { out.push(vm.shelf.playing[i].handle) }
+    out
+}
+
+fn Vm.update_playbacks(mut vm: Vm) needs { Js } fails { Thrown } {
+    if vm.shelf.playing.len() == 0 { return }
+    let clock_value = vm.on_stage("now", [])?
+    let clock = vm.number_of(clock_value)?
+    let pause = vm.on_stage("paused", [])?
+    let paused = vm.truthy(pause)
+    for handle in vm.handles() {
+        let .Some(i) = vm.place_of(handle) else { continue }
+        if paused {
+            if !vm.shelf.playing[i].paused {
+                vm.shelf.playing[i].paused = true
+                vm.shelf.playing[i].running.hush()
+                let _ = vm.on_stage("silence", [num(handle.to_f64()), num(0.05)])?
+            }
+            if vm.place_of(handle) is .Some(k) { vm.shelf.playing[k].clock = clock }
+            continue
+        }
+        let passed = (clock - vm.shelf.playing[i].clock).max(0.0)
+        vm.shelf.playing[i].paused = false
+        vm.shelf.playing[i].clock = clock
+        vm.step_playback(handle, passed)?
+    }
+    vm.duck_music()?
+}
+
+/// Tells the stage how loud the music may be, looking a moment ahead so that it is down when a line starts.
+fn Vm.duck_music(mut vm: Vm) needs { Js } fails { Thrown } {
+    let level: f64 = 1.0
+    for i in 0..vm.shelf.playing.len() {
+        level = level.min(krew.timeline.duck_at(vm.shelf.playing[i].running.sequence, vm.shelf.playing[i].running.position + 0.1))
+    }
+    let _ = vm.on_stage("duck", [num(level)])?
+}
+
+/// Moves one playback on and passes to the stage what that brings; ends it at its end.
+fn Vm.step_playback(mut vm: Vm, handle: u64, passed: f64) needs { Js } fails { Thrown } {
+    let .Some(i) = vm.place_of(handle) else { return }
+    let to = vm.shelf.playing[i].running.position + passed
+    let due = vm.shelf.playing[i].running.advance(to)
+    let step = vm.gather(i, handle, move due)
+    let finished = step.due.finished
+    vm.perform(step)?
+    if finished { vm.end_playback(handle, false)? }
+}
+
+fn Vm.gather(vm: Vm, i: u64, handle: u64, move due: krew.timeline.Due) -> SequenceStep {
+    let position = vm.shelf.playing[i].running.position
+    let lines: Vec<Line> = []
+    let calls: Vec<(str, str)> = []
+    for h in due.happenings {
+        if h.what == krew.timeline.What.ClipStart {
+            let text = vm.shelf.playing[i].running.sequence.tracks[h.track].clips[h.index].text.clone()
+            if text.len() == 0 { continue }
+            lines.push(Line {
+                spoken: vm.shelf.playing[i].running.sequence.tracks[h.track].kind == "voice",
+                who: vm.shelf.playing[i].running.sequence.tracks[h.track].clips[h.index].who.clone(), text: move text,
+                length: vm.shelf.playing[i].running.sequence.tracks[h.track].clips[h.index].length
+            })
+        } else if h.what == krew.timeline.What.Call {
+            let name = vm.shelf.playing[i].running.sequence.tracks[h.track].events[h.index].call.clone()
+            calls.push((name, vm.shelf.playing[i].running.sequence.tracks[h.track].events[h.index].arguments.write_short()))
+        }
+    }
+    SequenceStep {
+        handle, view: krew.timeline.view_at(vm.shelf.playing[i].running.sequence, position),
+        shown: krew.timeline.shown_at(vm.shelf.playing[i].running.sequence, position), lines: move lines, calls: move calls,
+        volume: vm.shelf.playing[i].volume, due: move due
+    }
+}
+
+fn Vm.perform(mut vm: Vm, step: SequenceStep) needs { Js } fails { Thrown } {
+    for k in 0..step.due.sounds.len() { vm.sound_out(step.handle, step.due.sounds[k], step.volume)? }
+    for k in 0..step.shown.len() { vm.show_out(step.shown[k])? }
+    if step.view is .Some(v) { vm.camera_out(v)? }
+    for k in 0..step.lines.len() {
+        let who = vm.text(step.lines[k].who)
+        let words = vm.text(step.lines[k].text)
+        let _ = vm.on_stage(if step.lines[k].spoken { "line" } else { "subtitle" }, [who, words, num(step.lines[k].length)])?
+    }
+    for k in 0..step.calls.len() { vm.call_out(step.calls[k].0, step.calls[k].1)? }
+}
+
+fn Vm.call_out(mut vm: Vm, name: str, arguments: str) needs { Js } fails { Thrown } {
+    let called = vm.text(name)
+    let given = if arguments == "null" { UNDEF } else { vm.json_bytes(std.bytes.of_str(arguments))? }
+    let _ = vm.on_stage("call", [called, given])?
+}
+
+fn Vm.sound_out(mut vm: Vm, handle: u64, sound: krew.timeline.Audible, volume: f64) needs { Js } fails { Thrown } {
+    let o = vm.plain()
+    let name = vm.text(sound.name)
+    vm.give(o, "name", name)
+    let kind = vm.text(sound.kind)
+    vm.give(o, "kind", kind)
+    vm.give(o, "delay", num(sound.delay))
+    vm.give(o, "offset", num(sound.offset))
+    vm.give(o, "length", num(sound.length))
+    vm.give(o, "speed", num(sound.speed))
+    vm.give(o, "side", num(sound.side))
+    vm.give(o, "loop", boolean(sound.looped))
+    let points: Vec<u64> = []
+    for p in sound.envelope {
+        let (time, gain) = p
+        points.push(vm.blist([time, gain * volume]))
+    }
+    let envelope = vm.array(move points)
+    vm.give(o, "envelope", envelope)
+    let _ = vm.on_stage("sound", [num(handle.to_f64()), obj_value(o)])?
+}
+
+fn Vm.sample_value(mut vm: Vm, sample: krew.timeline.Sample) -> u64 {
+    if sample.numbers.len() == 0 { return vm.text(sample.word) }
+    if sample.numbers.len() == 1 { return num(sample.numbers[0]) }
+    let numbers: Vec<f64> = [x for x in sample.numbers]
+    vm.blist(numbers)
+}
+
+fn Vm.show_out(mut vm: Vm, shown: krew.timeline.Shown) needs { Js } fails { Thrown } {
+    if shown.kind == "fade" {
+        for i in 0..shown.names.len() {
+            if shown.names[i] == "level" { let _ = vm.on_stage("fade", [vm.sample_value(shown.values[i])])? }
+        }
+        return
+    }
+    let o = vm.plain()
+    for i in 0..shown.names.len() {
+        let v = vm.sample_value(shown.values[i])
+        vm.give(o, shown.names[i], v)
+    }
+    let kind = vm.text(shown.kind)
+    let target = vm.text(shown.target)
+    let _ = vm.on_stage("apply", [kind, target, obj_value(o)])?
+}
+
+/// The camera goes to the stage, kept out of Tomek's face when the stage says where that is.
+fn Vm.camera_out(mut vm: Vm, view: krew.timeline.View) needs { Js } fails { Thrown } {
+    let face = vm.on_stage("face", [])?
+    let seen = view
+    if is_obj(face) {
+        let x = vm.get_index(face, int(0))?
+        let y = vm.get_index(face, int(1))?
+        let z = vm.get_index(face, int(2))?
+        let fx = vm.number_of(x)?
+        let fy = vm.number_of(y)?
+        let fz = vm.number_of(z)?
+        krew.timeline.clear_of_face(mut seen, fx, fy, fz)
+    }
+    let o = vm.plain()
+    vm.give(o, "x", num(seen.x))
+    vm.give(o, "y", num(seen.y))
+    vm.give(o, "z", num(seen.z))
+    vm.give(o, "yaw", num(seen.yaw))
+    vm.give(o, "pitch", num(seen.pitch))
+    vm.give(o, "roll", num(seen.roll))
+    if seen.fov > 0.0 { vm.give(o, "fov", num(seen.fov)) }
+    let _ = vm.on_stage("camera", [obj_value(o)])?
+}
+
+/// Takes the playback off, tells the stage and wakes whoever waits.
+fn Vm.end_playback(mut vm: Vm, handle: u64, skipped: bool) needs { Js } fails { Thrown } {
+    let .Some(i) = vm.place_of(handle) else { return }
+    let name = vm.shelf.playing[i].name.clone()
+    let camera = vm.shelf.playing[i].camera
+    let _ = try vm.shelf.playing.remove(i)
+    let promise = vm.promise_of(handle)?
+    let promises = vm.kept("promises")?
+    vm.set_index(promises, int(handle), UNDEF)?
+    let about = vm.plain()
+    vm.give(about, "camera", boolean(camera))
+    vm.give(about, "skipped", boolean(skipped))
+    let name_value = vm.text(name)
+    let _ = vm.on_stage("ended", [name_value, obj_value(about)])?
+    if vm.kind_of(promise) == Kind.Promise { vm.settle(id_of(promise), true, boolean(!skipped)) }
+    if vm.shelf.playing.len() == 0 { let _ = vm.on_stage("duck", [num(1.0)])? }
+}
+
+/// Jumps to the end: the last picture is shown, calls that had not come yet still happen, sounds stop.
+fn Vm.skip_playbacks(mut vm: Vm) needs { Js } fails { Thrown } {
+    for handle in vm.handles() {
+        let .Some(i) = vm.place_of(handle) else { continue }
+        if !vm.shelf.playing[i].skippable || vm.shelf.playing[i].cue { continue }
+        let calls = vm.shelf.playing[i].running.skip()
+        let due = krew.timeline.Due { sounds: [], happenings: move calls, finished: true }
+        let step = vm.gather(i, handle, move due)
+        let _ = vm.on_stage("silence", [num(handle.to_f64()), num(0.3)])?
+        vm.perform(step)?
+        vm.end_playback(handle, true)?
+    }
+}
+
+fn Vm.stop_playbacks(mut vm: Vm, name_value: u64) needs { Js } fails { Thrown } {
+    let name = vm.name_of(name_value)
+    for handle in vm.handles() {
+        let .Some(i) = vm.place_of(handle) else { continue }
+        if vm.shelf.playing[i].name != name { continue }
+        let _ = vm.on_stage("silence", [num(handle.to_f64()), num(0.1)])?
+        vm.end_playback(handle, true)?
+    }
+}
+
+fn Vm.convert_steps(mut vm: Vm, steps: u64, scene: u64) -> u64 needs { Js } fails { Thrown } {
+    let data = vm.data_of(steps)?
+    let result = krew.timeline.sequence_of_steps(data, vm.name_of(scene))
+    let sequence = vm.object_of(result.sequence)?
+    let notes: Vec<u64> = []
+    for note in result.notes { notes.push(vm.text(note)) }
+    let o = vm.plain()
+    vm.give(o, "sequence", sequence)
+    let list = vm.array(move notes)
+    vm.give(o, "notes", list)
+    obj_value(o)
+}

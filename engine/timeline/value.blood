@@ -1,0 +1,118 @@
+namespace krew.timeline
+
+// The value of a channel at a moment.
+
+/// Channels with these names are angles in degrees: they turn the short way round.
+pub fn is_angle(name: str) -> bool { name == "turn" || name == "pitch" || name == "roll" || name == "yaw" }
+
+/// The shorter turn from `from` to `to`, in degrees, from -180 to 180.
+pub fn short_turn(from: f64, to: f64) -> f64 {
+    let d = (to - from + 180.0) % 360.0
+    if d < 0.0 { d + 180.0 } else { d - 180.0 }
+}
+
+/// The value of the keys at the time; nothing when there are no keys. Before the first key and after the last one
+/// their values stay.
+pub fn value_at(keys: Vec<Key>, time: f64, angle: bool) -> Option<Sample> {
+    let n = keys.len()
+    if n == 0 { return .None }
+    if time < keys[0].time { return .Some(keys[0].value.clone()) }
+    let i = last_key_before(keys, time)
+    if i + 1 == n || keys[i].ease == Ease.Hold || keys[i + 1].cut || keys[i].value.numbers.len() == 0 {
+        return .Some(keys[i].value.clone())
+    }
+    let span = keys[i + 1].time - keys[i].time
+    let share: f64 = 0.0
+    if span > 0.0 { share = (time - keys[i].time) / span }
+    let numbers: Vec<f64> = []
+    for c in 0..keys[i].value.numbers.len() {
+        if keys[i].ease == Ease.Smooth {
+            numbers.push(spline(keys, i, c, share, angle))
+        } else {
+            let a = keys[i].value.numbers[c]
+            let b = number_of(keys[i + 1], c, a)
+            let d = if angle { short_turn(a, b) } else { b - a }
+            numbers.push(a + d * eased(keys[i].ease, keys[i].handles, share))
+        }
+    }
+    .Some(Sample { numbers: move numbers })
+}
+
+/// The number of the last key that is not after the time; the time is not before the first key.
+fn last_key_before(keys: Vec<Key>, time: f64) -> u64 {
+    let low: u64 = 0
+    let high = keys.len()
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if keys[middle].time <= time { low = middle } else { high = middle }
+    }
+    low
+}
+
+fn number_of(k: Key, c: u64, otherwise: f64) -> f64 { if c < k.value.numbers.len() { k.value.numbers[c] } else { otherwise } }
+
+/// The share of the way done after the share `u` of the time.
+pub fn eased(ease: Ease, handles: Vec<f64>, u: f64) -> f64 {
+    match ease {
+        .Hold => 0.0
+        .Line | .Smooth => u
+        .In => u * u
+        .Out => u * (2.0 - u)
+        .InOut => u * u * (3.0 - 2.0 * u)
+        .Curve => if handles.len() == 4 { bezier(handles[0], handles[1], handles[2], handles[3], u) } else { u }
+    }
+}
+
+/// The curve from (0, 0) to (1, 1) with two handles: the height above the point whose place across is `x`.
+pub fn bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let left = x1.max(0.0).min(1.0)
+    let right = x2.max(0.0).min(1.0)
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    // Across the curve only grows, so halving finds the place.
+    for _ in 0..40 {
+        let middle = (low + high) * 0.5
+        if axis(left, right, middle) < x { low = middle } else { high = middle }
+    }
+    axis(y1, y2, (low + high) * 0.5)
+}
+
+fn axis(first: f64, second: f64, t: f64) -> f64 {
+    let rest = 1.0 - t
+    3.0 * rest * rest * t * first + 3.0 * rest * t * t * second + t * t * t
+}
+
+/// A smooth way through the keys: the speed at a key follows from the keys on both sides, and is zero at the ends
+/// and next to a cut.
+fn spline(keys: Vec<Key>, i: u64, c: u64, u: f64, angle: bool) -> f64 {
+    let a = keys[i].value.numbers[c]
+    let b = number_of(keys[i + 1], c, a)
+    let d = if angle { short_turn(a, b) } else { b - a }
+    let span = keys[i + 1].time - keys[i].time
+    let first = speed_at(keys, i, c, angle) * span
+    let second = speed_at(keys, i + 1, c, angle) * span
+    let u2 = u * u
+    let u3 = u2 * u
+    a + (u3 - 2.0 * u2 + u) * first + (-2.0 * u3 + 3.0 * u2) * d + (u3 - u2) * second
+}
+
+/// The change per second of number `c` at key `i`.
+fn speed_at(keys: Vec<Key>, i: u64, c: u64, angle: bool) -> f64 {
+    if i == 0 || i + 1 >= keys.len() || keys[i].cut || keys[i + 1].cut { return 0.0 }
+    let here = keys[i].value.numbers[c]
+    let before = number_of(keys[i - 1], c, here)
+    let after = number_of(keys[i + 1], c, here)
+    let change = if angle { short_turn(before, here) + short_turn(here, after) } else { after - before }
+    let span = keys[i + 1].time - keys[i - 1].time
+    if span > 0.0 { change / span } else { 0.0 }
+}
+
+/// The value of the track's channel with this name.
+pub fn Track.at(t: Track, name: str, time: f64) -> Option<Sample> {
+    for i in 0..t.channels.len() {
+        if t.channels[i].name == name { return value_at(t.channels[i].keys, time, is_angle(name)) }
+    }
+    .None
+}

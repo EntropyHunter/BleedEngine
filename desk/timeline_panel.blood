@@ -1,9 +1,399 @@
 namespace desk
 
-// The panel under the 3D view. The timeline takes this function over; it gets the room it is given.
+// The panel under the 3D view: a row of buttons and the painted timeline (ruler, tracks, curves or the trim view).
+
+const RULER_BACK: u32 = 0x20242A
+const ROW_BACK: u32 = 0x171A1E
+const ROW_OTHER: u32 = 0x1B1F24
+const CLIP_BACK: u32 = 0x2B4257
+const CLIP_VOICE: u32 = 0x4A3A57
+const CLIP_MUSIC: u32 = 0x2F5045
+const WAVE: u32 = 0x7FB2E0
+const PLAYHEAD: u32 = 0xFF6B6B
+const PAINTS_A_CANVAS: u64 = 24
+
+/// A straight piece of line, drawn on the canvas layer.
+@derive(Copy)
+struct LineStroke { x0: f32, y0: f32, x1: f32, y1: f32, color: u32 }
 
 /// What stands under the view.
 pub fn timeline_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
-    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(10.0, 8.0), clip_children: true })
-    v.col("empty", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => text(mut v, "label", "Oś czasu", DIM) }
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    v.col("timeline", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        line_bar(s, mut v, width)
+        line_area(s, mut v, width, height - LINE_BAR)
+    }
+    line_keys(s, mut v)
+}
+
+fn line_keys(s: App, mut v: ui.View<Msg>) {
+    if !s.line.focused { return }
+    v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Line(LineMsg.Play))
+    if s.editing.len() > 0 || s.menu != Menu.Closed { return }
+    v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods {}, Msg.Line(LineMsg.Key))
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods {}, Msg.Line(LineMsg.Split))
+    v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { cmd: true }, Msg.Line(LineMsg.Copy))
+    v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, Msg.Line(LineMsg.Paste))
+}
+
+fn line_button(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: LineMsg) { small(mut v, key, label, on, Msg.Line(msg)) }
+
+fn line_bar(s: App, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(BACK)), pad: ui.Insets.xy(6.0, 2.0), clip_children: true })
+    let open = s.line.file.len() > 0
+    v.row("line-files", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: LINE_BAR / 2.0 }, gap: 4.0, align: ui.Align.Center }) { mut v =>
+        let name = if !open { "Wybierz sekwencję ▾" } else {
+            let mark = if s.studio.is_changed(s.line.file) { " •" } else { "" }
+            "${short_name(s.line.file)}$mark ▾"
+        }
+        line_button(mut v, "files", name, false, .Files)
+        line_button(mut v, "new", "+ Sekwencja", false, .NewSequence)
+        line_button(mut v, "cue", "+ Dźwięk", false, .NewCue)
+        line_button(mut v, "convert", "Ze scenki", false, .Convert)
+        if open {
+            line_button(mut v, "track", "+ Ścieżka", false, .Add)
+            line_button(mut v, "fields", "Pola", false, .Fields)
+        }
+    }
+    v.row("line-transport", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: LINE_BAR / 2.0 }, gap: 4.0, align: ui.Align.Center }) { mut v =>
+        if open {
+            line_button(mut v, "play", if s.line.playing { "Pauza" } else { "Graj" }, s.line.playing, .Play)
+            line_button(mut v, "stop", "Stop", false, .Stop)
+            line_button(mut v, "loop", "Pętla", s.line.looping, .Loop)
+            line_button(mut v, "key", "Klucz (K)", false, .Key)
+            line_button(mut v, "auto", "Auto klucz", s.line.auto_key, .Auto)
+            line_button(mut v, "snap", "Przyciąganie", s.line.snapping, .Snap)
+            line_button(mut v, "camera", "Z kamery", s.line.through_camera, .Camera)
+            line_button(mut v, "curves", "Krzywe", s.line.curves, .Curves)
+            text(mut v, "time", "${clock(s.line.position)}", AMBER)
+        }
+    }
+}
+
+/// Seconds as "m:ss.hh".
+fn clock(time: f64) -> str {
+    let hundredths = (time.max(0.0) * 100.0 + 0.5).trunc().to_u64()
+    let minutes = hundredths / 6000
+    let seconds = (hundredths / 100) % 60
+    let rest = hundredths % 100
+    "$minutes:${seconds / 10}${seconds % 10}.${rest / 10}${rest % 10}"
+}
+
+fn tl_box(mut v: ui.View<Msg>, x: f64, y: f64, w: f64, h: f64, color: u32, radius: f32) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32()), fill: rgb(color), radius })
+}
+
+fn tl_text(mut v: ui.View<Msg>, what: str, x: f64, y: f64, w: f64, color: u32) {
+    if w < 8.0 { return }
+    let font = ui.Font.aligned(11.5, 0u8, .Left)
+    let _ = v.paint_text(what, ui.PaintText { at: ui.Rect.new(x.to_f32(), y.to_f32(), w.to_f32(), 16.0), color: rgb(color), font })
+}
+
+fn stroke(mut lines: Vec<LineStroke>, x0: f64, y0: f64, x1: f64, y1: f64, color: u32) {
+    lines.push(LineStroke { x0: x0.to_f32(), y0: y0.to_f32(), x1: x1.to_f32(), y1: y1.to_f32(), color })
+}
+
+/// The painted part: layers one over another, so that the ruler and the popup cover the rows.
+fn line_area(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let ready = s.line.file.len() > 0 && s.studio.has_file(s.line.file)
+    let style = v.style(ui.Style { bg: .Some(rgb(ROW_BACK)), clip_children: true })
+    v.stack("line-area", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let lines: Vec<LineStroke> = []
+        let q = if ready { s.sequence() } else { krew.timeline.read_sequence(krew.data.record()) }
+        v.stack("rows", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+            if !ready {
+                tl_text(mut v, if s.line.file.len() == 0 { "Wybierz albo utwórz sekwencję." } else { "Wczytuję…" }, 12.0, 12.0, 300.0, DIM)
+            } else if s.line.trimming { paint_trim(s, mut v, mut lines, q, w, h) }
+            else if s.line.curves { paint_curves(s, mut v, mut lines, q, w, h) }
+            else { paint_rows(s, mut v, mut lines, q, w, h) }
+        }
+        line_layer(s, mut v, lines, width, height)
+        v.stack("top", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+            if ready && !s.line.trimming { paint_ruler(s, mut v, q, w, h) }
+            paint_menu(s, mut v)
+        }
+        line_input(s, mut v)
+    }
+}
+
+fn line_layer(s: App, mut v: ui.View<Msg>, lines: Vec<LineStroke>, width: f32, height: f32) {
+    let parts = (lines.len() + PAINTS_A_CANVAS - 1) / PAINTS_A_CANVAS
+    for p in 0..parts {
+        v.col_ix(p, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+            v.canvas("lines", ui.Size.new(width, height)) { mut c, t =>
+                for i in p * PAINTS_A_CANVAS..(p + 1) * PAINTS_A_CANVAS {
+                    if i >= lines.len() { break }
+                    let l = lines[i]
+                    c.line(ui.canvas.Pt { x: l.x0, y: l.y0 }, ui.canvas.Pt { x: l.x1, y: l.y1 }, ui.canvas.StrokeStyle { width: 1.4, ink: rgb(l.color) })
+                }
+            }
+        }
+    }
+}
+
+fn paint_names(s: App, mut v: ui.View<Msg>, q: krew.timeline.Sequence, r: krew.timeline.Row) {
+    let t = r.track
+    let names = krew.timeline.NAMES
+    tl_box(mut v, 0.0, r.top, names - 1.0, r.high - 1.0, if t == s.line.curve_track { RAISED } else { PANEL }, 0.0)
+    if r.kind == krew.timeline.RowKind.Channel { tl_text(mut v, r.channel, 34.0, r.top + 4.0, 110.0, DIM); return }
+    if !r.first { return }
+    let unfolded = false
+    for o in s.line.open { if o == t { unfolded = true } }
+    tl_text(mut v, if unfolded { "▾" } else { "▸" }, 5.0, r.top + 4.0, 12.0, DIM)
+    tl_text(mut v, q.tracks[t].name, 20.0, r.top + 4.0, names - 20.0 - 3.0 * krew.timeline.SWITCH, INK)
+    let flags: Vec<bool> = [q.tracks[t].mute, q.tracks[t].solo, q.tracks[t].lock]
+    let letters: Vec<str> = ["M", "S", "L"]
+    for i in 0..3 {
+        let x = names - 3.0 * krew.timeline.SWITCH + i.to_f64() * krew.timeline.SWITCH
+        tl_box(mut v, x + 1.0, r.top + 3.0, krew.timeline.SWITCH - 3.0, 15.0, if flags[i] { CHOSEN } else { RAISED }, 3.0)
+        tl_text(mut v, letters[i], x + 4.0, r.top + 3.0, 12.0, if flags[i] { AMBER } else { DIM })
+    }
+}
+
+fn paint_rows(s: App, mut v: ui.View<Msg>, mut lines: Vec<LineStroke>, q: krew.timeline.Sequence, w: f64, h: f64) {
+    let span = s.line.span
+    let rows = s.line_rows(q)
+    for n in 0..rows.len() {
+        let r_top = rows[n].top
+        if r_top > h || r_top + rows[n].high < krew.timeline.RULER { continue }
+        let t = rows[n].track
+        tl_box(mut v, krew.timeline.NAMES, r_top, w - krew.timeline.NAMES, rows[n].high - 1.0, if n % 2 == 0 { ROW_OTHER } else { ROW_BACK }, 0.0)
+        match rows[n].kind {
+            .Clips => for i in 0..q.tracks[t].clips.len() { paint_clip(s, mut v, mut lines, q, rows[n], i, w) }
+            .Events => for i in 0..q.tracks[t].events.len() {
+                let x = span.x(q.tracks[t].events[i].time)
+                if x < krew.timeline.NAMES || x > w { continue }
+                let chosen = krew.timeline.holds(s.line.picks, krew.timeline.pick(t, "events", i))
+                tl_box(mut v, x - 4.0, r_top + 4.0, 8.0, 14.0, if chosen { AMBER } else { GREEN }, 2.0)
+                tl_text(mut v, q.tracks[t].events[i].call, x + 8.0, r_top + 4.0, 120.0, INK)
+            }
+            _ => for time in krew.timeline.key_times(q, rows[n]) {
+                let x = span.x(time)
+                if x < krew.timeline.NAMES - 1.0 || x > w { continue }
+                let chosen = false
+                for p in krew.timeline.keys_at(q, rows[n], time) { if krew.timeline.holds(s.line.picks, p) { chosen = true } }
+                tl_box(mut v, x - 5.0, r_top + 6.0, 10.0, 10.0, if chosen { AMBER } else { INK }, 5.0)
+            }
+        }
+        paint_names(s, mut v, q, rows[n])
+    }
+    if s.line.held.what == LineGrab.Box {
+        let x0 = s.line.held.x0
+        let y0 = s.line.held.y0
+        let x1 = s.line.held.x
+        let y1 = s.line.held.y
+        stroke(mut lines, x0, y0, x1, y0, AMBER)
+        stroke(mut lines, x1, y0, x1, y1, AMBER)
+        stroke(mut lines, x1, y1, x0, y1, AMBER)
+        stroke(mut lines, x0, y1, x0, y0, AMBER)
+    }
+}
+
+/// The waveform between two places across, `tall` high around `middle`.
+fn paint_wave(mut v: ui.View<Msg>, peaks: Vec<krew.timeline.Peak>, left: f64, step: f64, middle: f64, tall: f64, color: u32) {
+    for i in 0..peaks.len() {
+        let high = peaks[i].high.to_f64()
+        let low = peaks[i].low.to_f64()
+        if high == 0.0 && low == 0.0 { continue }
+        tl_box(mut v, left + i.to_f64() * step, middle - high * tall, step - 0.5, ((high - low) * tall).max(1.0), color, 0.0)
+    }
+}
+
+fn paint_clip(s: App, mut v: ui.View<Msg>, mut lines: Vec<LineStroke>, q: krew.timeline.Sequence, r: krew.timeline.Row, i: u64, w: f64) {
+    let t = r.track
+    let span = s.line.span
+    let start = q.tracks[t].clips[i].start
+    let length = q.tracks[t].clips[i].length
+    let left = span.x(start)
+    let right = span.x(start + length)
+    if right < krew.timeline.NAMES || left > w { return }
+    let seen_left = left.max(krew.timeline.NAMES)
+    let seen_right = right.min(w)
+    let kind = q.tracks[t].kind.clone()
+    let chosen = krew.timeline.holds(s.line.picks, krew.timeline.pick(t, "clips", i))
+    if chosen { tl_box(mut v, seen_left - 1.0, r.top + 1.0, seen_right - seen_left + 2.0, r.high - 3.0, AMBER, 4.0) }
+    let color = if kind == "voice" { CLIP_VOICE } else if kind == "music" { CLIP_MUSIC } else { CLIP_BACK }
+    tl_box(mut v, seen_left + 1.0, r.top + 3.0, seen_right - seen_left - 2.0, r.high - 7.0, color, 3.0)
+    let title = q.tracks[t].clips[i].text.clone()
+    if q.tracks[t].clips[i].sounds.len() > 0 {
+        let name = q.tracks[t].clips[i].sounds[0].clone()
+        if s.wave_number(name) is .Some(n) {
+            let columns = ((seen_right - seen_left) / 3.0).max(1.0).trunc().to_u64()
+            let peaks = krew.timeline.clip_peaks(s.line.waves[n].peaks, s.line.waves[n].rate, q.tracks[t].clips[i], span.time(seen_left), span.time(seen_right), columns)
+            paint_wave(mut v, peaks, seen_left, (seen_right - seen_left) / columns.to_f64(), r.top + r.high / 2.0 + 3.0, r.high / 2.0 - 7.0, WAVE)
+        }
+        if title.len() == 0 { title = clip_name(name) }
+        // The fades, their handles and the volume line.
+        let fade_in = span.x(start + q.tracks[t].clips[i].fade_in)
+        let fade_out = span.x(start + length - q.tracks[t].clips[i].fade_out)
+        let top = r.top + 4.0
+        let bottom = r.top + r.high - 5.0
+        if q.tracks[t].clips[i].fade_in > 0.0 { stroke(mut lines, left, bottom, fade_in, top, INK) }
+        if q.tracks[t].clips[i].fade_out > 0.0 { stroke(mut lines, fade_out, top, right, bottom, INK) }
+        if fade_in >= krew.timeline.NAMES && fade_in <= w { tl_box(mut v, fade_in - 3.0, top - 1.0, 6.0, 6.0, INK, 3.0) }
+        if fade_out >= krew.timeline.NAMES && fade_out <= w { tl_box(mut v, fade_out - 3.0, top - 1.0, 6.0, 6.0, INK, 3.0) }
+        if q.tracks[t].clips[i].volume_keys.len() > 0 {
+            let steps = ((seen_right - seen_left) / 12.0).max(1.0).trunc().to_u64()
+            let before_x = seen_left
+            let before_y: f64 = -1.0
+            for k in 0..steps + 1 {
+                let x = seen_left + (seen_right - seen_left) * k.to_f64() / steps.to_f64()
+                let level = krew.timeline.clip_gain(q.tracks[t].clips[i], span.time(x) - start).min(1.0)
+                let y = bottom - (bottom - top) * level
+                if before_y >= 0.0 { stroke(mut lines, before_x, before_y, x, y, AMBER) }
+                before_x = x
+                before_y = y
+            }
+        }
+    }
+    tl_text(mut v, title, seen_left + 5.0, r.top + 4.0, seen_right - seen_left - 8.0, INK)
+}
+
+fn paint_ruler(s: App, mut v: ui.View<Msg>, q: krew.timeline.Sequence, w: f64, h: f64) {
+    let span = s.line.span
+    let names = krew.timeline.NAMES
+    let ruler = krew.timeline.RULER
+    tl_box(mut v, 0.0, 0.0, w, ruler - 1.0, RULER_BACK, 0.0)
+    tl_text(mut v, if s.line.curves && s.line.curve_track < q.tracks.len() { "Krzywe: ${q.tracks[s.line.curve_track].name}" } else { "Ścieżki" }, 8.0, 3.0, names - 12.0, DIM)
+    if q.loop_to > q.loop_from {
+        let a = span.x(q.loop_from).max(names)
+        let b = span.x(q.loop_to).min(w)
+        tl_box(mut v, a, 0.0, b - a, 4.0, GREEN, 0.0)
+    }
+    let step = krew.timeline.ruler_step(span.zoom)
+    let tick = std.f64.floor(span.from / step) * step
+    while span.x(tick) < w {
+        let x = span.x(tick)
+        if x >= names {
+            tl_box(mut v, x, 12.0, 1.0, ruler - 13.0, DIM, 0.0)
+            tl_text(mut v, clock(tick), x + 3.0, 3.0, 50.0, DIM)
+        }
+        tick += step
+    }
+    for i in 0..q.markers.len() {
+        let x = span.x(q.markers[i].time)
+        if x < names || x > w { continue }
+        tl_box(mut v, x - 3.0, 12.0, 6.0, 8.0, AMBER, 2.0)
+        tl_text(mut v, q.markers[i].name, x + 6.0, 6.0, 90.0, AMBER)
+    }
+    let end = span.x(q.length)
+    if end >= names && end <= w { tl_box(mut v, end, 0.0, 2.0, h, LINE, 0.0) }
+    let x = span.x(s.line.position)
+    if x >= names - 1.0 && x <= w {
+        tl_box(mut v, x - 0.5, 0.0, 1.5, h, PLAYHEAD, 0.0)
+        tl_box(mut v, x - 5.0, 0.0, 10.0, 9.0, PLAYHEAD, 3.0)
+    }
+}
+
+fn paint_menu(s: App, mut v: ui.View<Msg>) {
+    if s.line.menu.len() == 0 { return }
+    let (x, y) = s.menu_place()
+    let high = s.line.menu.len().to_f64() * CHOICE_HIGH
+    tl_box(mut v, x - 1.0, y - 1.0, CHOICE_WIDE + 2.0, high + 2.0, AMBER, 4.0)
+    tl_box(mut v, x, y, CHOICE_WIDE, high, RAISED, 4.0)
+    for i in 0..s.line.menu.len() {
+        tl_text(mut v, s.line.menu[i].label, x + 10.0, y + i.to_f64() * CHOICE_HIGH + 3.0, CHOICE_WIDE - 14.0, INK)
+    }
+}
+
+fn channel_color(c: u64, part: u64) -> u32 {
+    let n = (c + part) % 6
+    if n == 0 { 0xFF8A8A } else if n == 1 { 0x8AE08A } else if n == 2 { 0x8AB8FF } else if n == 3 { 0xFFD27A } else if n == 4 { 0xD79BFF } else { 0x7FE0E0 }
+}
+
+fn paint_curves(s: App, mut v: ui.View<Msg>, mut lines: Vec<LineStroke>, q: krew.timeline.Sequence, w: f64, h: f64) {
+    let t = s.line.curve_track
+    if t >= q.tracks.len() || q.tracks[t].channels.len() == 0 {
+        tl_text(mut v, "Wybierz ścieżkę z kluczami (kliknij jej nazwę w widoku ścieżek).", 12.0, krew.timeline.RULER + 8.0, 420.0, DIM)
+        return
+    }
+    let scale = s.curve_scale(q)
+    let span = s.line.span
+    let names = krew.timeline.NAMES
+    for i in 0..5 {
+        let value = scale.low + (scale.high - scale.low) * i.to_f64() / 4.0
+        tl_box(mut v, names, scale.y(value), w - names, 1.0, LINE, 0.0)
+        tl_text(mut v, "${rounded(value)}", names - 52.0, scale.y(value) - 8.0, 50.0, DIM)
+    }
+    let row: u64 = 0
+    for c in 0..q.tracks[t].channels.len() {
+        let name = q.tracks[t].channels[c].name.clone()
+        let parts = if q.tracks[t].channels[c].keys.len() > 0 { q.tracks[t].channels[c].keys[0].value.numbers.len() } else { 0 }
+        for part in 0..parts {
+            let color = channel_color(c, part)
+            tl_text(mut v, if parts > 1 { "$name ${part + 1}" } else { name.clone() }, 8.0, krew.timeline.RULER + 6.0 + row.to_f64() * 16.0, 110.0, color)
+            row += 1
+            let steps = ((w - names) / 6.0).max(1.0).trunc().to_u64()
+            let before_x: f64 = -1.0
+            let before_y: f64 = 0.0
+            for k in 0..steps + 1 {
+                let x = names + (w - names) * k.to_f64() / steps.to_f64()
+                let .Some(sample) = q.tracks[t].at(name, span.time(x)) else { continue }
+                if part >= sample.numbers.len() { continue }
+                let y = scale.y(sample.numbers[part])
+                if before_x >= 0.0 { stroke(mut lines, before_x, before_y, x, y, color) }
+                before_x = x
+                before_y = y
+            }
+        }
+        for i in 0..q.tracks[t].channels[c].keys.len() {
+            let x = span.x(q.tracks[t].channels[c].keys[i].time)
+            if x < names || x > w { continue }
+            let chosen = krew.timeline.holds(s.line.picks, krew.timeline.pick(t, "channels/$name", i))
+            for part in 0..q.tracks[t].channels[c].keys[i].value.numbers.len() {
+                tl_box(mut v, x - 4.0, scale.y(q.tracks[t].channels[c].keys[i].value.numbers[part]) - 4.0, 8.0, 8.0, if chosen { AMBER } else { channel_color(c, part) }, 4.0)
+            }
+            let handles = s.handle_places(q, c, i, scale)
+            for n in 0..handles.len() {
+                let (hx, hy) = handles[n]
+                let from = if n == 0 { i } else { i + 1 }
+                stroke(mut lines, span.x(q.tracks[t].channels[c].keys[from].time), scale.y(q.tracks[t].channels[c].keys[from].value.numbers[0]), hx, hy, DIM)
+                tl_box(mut v, hx - 4.0, hy - 4.0, 8.0, 8.0, INK, 1.0)
+            }
+        }
+    }
+}
+
+fn paint_trim(s: App, mut v: ui.View<Msg>, mut lines: Vec<LineStroke>, q: krew.timeline.Sequence, w: f64, h: f64) {
+    tl_box(mut v, 6.0, 6.0, 80.0, 20.0, RAISED, 4.0)
+    tl_text(mut v, "← Wróć", 16.0, 8.0, 70.0, INK)
+    let .Some(n) = s.trim_wave(q) else { tl_text(mut v, "Dekoduję nagranie…", krew.timeline.NAMES, 8.0, 300.0, DIM); return }
+    let t = s.line.trim_track
+    let i = s.line.trim_index
+    let whole = s.line.waves[n].seconds
+    let from = q.tracks[t].clips[i].from
+    let to = from + q.tracks[t].clips[i].length * q.tracks[t].clips[i].speed_low
+    let left = s.trim_x(from, whole)
+    let right = s.trim_x(to, whole)
+    tl_text(mut v, clip_name(s.line.waves[n].name), 8.0, 34.0, 180.0, INK)
+    tl_text(mut v, "od ${clock(from)} do ${clock(to)}", 8.0, 52.0, 180.0, DIM)
+    tl_text(mut v, "całość ${clock(whole)}", 8.0, 70.0, 180.0, DIM)
+    tl_box(mut v, left, 4.0, right - left, h - 8.0, CLIP_BACK, 3.0)
+    let all = krew.timeline.Clip { start: 0.0, length: whole, sounds: [] }
+    let columns = ((w - krew.timeline.NAMES - 8.0) / 3.0).max(1.0).trunc().to_u64()
+    let peaks = krew.timeline.clip_peaks(s.line.waves[n].peaks, s.line.waves[n].rate, all, 0.0, whole, columns)
+    paint_wave(mut v, peaks, krew.timeline.NAMES, (w - krew.timeline.NAMES - 8.0) / columns.to_f64(), h / 2.0, h / 2.0 - 8.0, WAVE)
+    tl_box(mut v, left - 2.0, 4.0, 4.0, h - 8.0, AMBER, 1.0)
+    tl_box(mut v, right - 2.0, 4.0, 4.0, h - 8.0, AMBER, 1.0)
+}
+
+fn line_input(s: App, mut v: ui.View<Msg>) {
+    let held = s.line.held.what != LineGrab.Nothing
+    v.on_input({ move ev =>
+        let ctrl = ev.mods.cmd || ev.mods.ctrl
+        match ev.kind {
+            .Down { button, clicks } => {
+                let b: u32 = match button { .Left => 0u32, .Middle => 1u32, .Right => 2u32 }
+                .Send(Msg.Line(LineMsg.Down(b, ev.x, ev.y, ev.mods.shift, ctrl, clicks)))
+            }
+            .Move => if held { .Send(Msg.Line(LineMsg.Move(ev.x, ev.y))) } else { .Pass }
+            .Up { button } => .Send(Msg.Line(LineMsg.Up))
+            .Cancel => .Send(Msg.Line(LineMsg.Up))
+            .Wheel { dx, dy, precise } => .Send(Msg.Line(LineMsg.Wheel(ev.x, dx, dy, ctrl)))
+            _ => .Pass
+        }
+    })
 }

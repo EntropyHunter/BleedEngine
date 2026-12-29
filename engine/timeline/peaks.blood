@@ -1,0 +1,114 @@
+namespace krew.timeline
+
+// The waveform of a recording for drawing at any zoom: lowest, highest and root mean square of blocks of samples, in
+// blocks that grow four times from level to level.
+
+@derive(Copy, Eq)
+pub struct Peak {
+    pub low: f32,
+    pub high: f32,
+    pub rms: f32
+}
+
+/// The number of samples in a block of the finest level.
+pub const BLOCK: u64 = 128
+
+pub struct Peaks {
+    pub samples: u64,
+    levels: Vec<Vec<Peak>>
+}
+
+fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn most(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+fn peak_of_samples(samples: [f32], from: u64, to: u64) -> Peak {
+    let low: f32 = samples[from]
+    let high: f32 = samples[from]
+    let squares: f64 = 0.0
+    for i in from..to {
+        let x = samples[i]
+        if x < low { low = x }
+        if x > high { high = x }
+        squares += x.to_f64() * x.to_f64()
+    }
+    Peak { low, high, rms: std.f64.sqrt(squares / (to - from).to_f64()).to_f32() }
+}
+
+/// Joins blocks; `rms` of the whole is weighed as if the blocks were equally long.
+fn peak_of_blocks(blocks: Vec<Peak>, from: u64, to: u64) -> Peak {
+    let out = blocks[from]
+    let squares: f64 = 0.0
+    for i in from..to {
+        let p = blocks[i]
+        if p.low < out.low { out.low = p.low }
+        if p.high > out.high { out.high = p.high }
+        squares += p.rms.to_f64() * p.rms.to_f64()
+    }
+    out.rms = std.f64.sqrt(squares / (to - from).to_f64()).to_f32()
+    out
+}
+
+/// The pyramid of a recording given as one channel of samples from -1 to 1.
+pub fn build_peaks(samples: [f32]) -> Peaks {
+    let levels: Vec<Vec<Peak>> = []
+    let finest: Vec<Peak> = []
+    let at: u64 = 0
+    while at < samples.len() {
+        finest.push(peak_of_samples(samples, at, least(at + BLOCK, samples.len())))
+        at += BLOCK
+    }
+    levels.push(move finest)
+    while levels[levels.len() - 1].len() > 4 {
+        let below = levels.len() - 1
+        let next: Vec<Peak> = []
+        let i: u64 = 0
+        while i < levels[below].len() {
+            next.push(peak_of_blocks(levels[below], i, least(i + 4, levels[below].len())))
+            i += 4
+        }
+        levels.push(move next)
+    }
+    Peaks { samples: samples.len(), levels: move levels }
+}
+
+/// The peak of the samples from `from` up to `to`, taken from the coarsest level that is still fine enough. Ranges
+/// shorter than a block are read from the block they lie in.
+pub fn Peaks.between(p: Peaks, from: u64, to: u64) -> Peak {
+    if from >= p.samples { return Peak { low: 0.0, high: 0.0, rms: 0.0 } }
+    let end = most(least(to, p.samples), from + 1)
+    let level: u64 = 0
+    let size = BLOCK
+    while level + 1 < p.levels.len() && size * 4 <= end - from {
+        level += 1
+        size *= 4
+    }
+    let first = from / size
+    let last = least((end + size - 1) / size, p.levels[level].len())
+    peak_of_blocks(p.levels[level], first, last)
+}
+
+/// `columns` peaks showing a clip between the times `left` and `right` of the timeline; `rate` is samples per second.
+/// Columns outside the clip, or past the end of a recording that is not looped, are flat.
+pub fn clip_peaks(p: Peaks, rate: f64, c: Clip, left: f64, right: f64, columns: u64) -> Vec<Peak> {
+    let out: Vec<Peak> = []
+    let step = (right - left) / most(columns, 1).to_f64()
+    let flat = Peak { low: 0.0, high: 0.0, rms: 0.0 }
+    let loop_start = c.from * rate
+    for i in 0..columns {
+        let time = left + i.to_f64() * step
+        let local = time - c.start
+        if local + step <= 0.0 || local >= c.length { out.push(flat); continue }
+        let from = recording_time(c, local.max(0.0)) * rate
+        let to = recording_time(c, (local + step).min(c.length)) * rate
+        if c.looped && from >= p.samples.to_f64() && p.samples.to_f64() > loop_start {
+            let span = p.samples.to_f64() - loop_start
+            let back = std.f64.floor((from - loop_start) / span) * span
+            from -= back
+            to -= back
+        }
+        if from >= p.samples.to_f64() { out.push(flat); continue }
+        out.push(p.between(from.max(0.0).to_u64(), to.max(0.0).to_u64()))
+    }
+    out
+}

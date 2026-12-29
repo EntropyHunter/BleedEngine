@@ -1,0 +1,148 @@
+namespace krew.timeline
+
+// Playing a sequence: what has to be done as its time goes by. Sounds are given out a little ahead, so that they can
+// be laid on the audio clock; everything else when its moment has passed. Nothing is given out twice.
+
+/// How far ahead sounds are scheduled, in seconds.
+pub const AHEAD: f64 = 0.25
+
+/// A sound for the speaker.
+pub struct Audible {
+    pub track: u64,
+    pub index: u64,
+    pub name: str,
+    pub kind: str,
+    /// Seconds from now until it starts, and where in the recording it starts.
+    pub delay: f64,
+    pub offset: f64,
+    /// How long it plays.
+    pub length: f64,
+    pub speed: f64,
+    pub side: f64,
+    pub looped: bool,
+    /// The volume line: (seconds from the start of this sound, volume), joined by straight lines.
+    pub envelope: Vec<(f64, f64)>
+}
+
+pub struct Due {
+    pub sounds: Vec<Audible>,
+    pub happenings: Vec<Happening>,
+    pub finished: bool
+}
+
+/// A sequence that is playing.
+pub struct Running {
+    pub sequence: Sequence,
+    pub position: f64,
+    /// Happenings before this moment are done.
+    done_to: f64,
+    /// The sound clips already given out: (track, clip).
+    given: Vec<(u64, u64)>
+}
+
+/// Starts at the given moment; what is before it does not happen.
+pub fn Running.new(move sequence: Sequence, from: f64) -> Running {
+    Running { sequence: move sequence, position: from, done_to: from, given: [] }
+}
+
+/// Moves on to the moment `to`.
+pub fn Running.advance(mut r: Running, to: f64) -> Due {
+    r.position = to.max(r.position)
+    let finished = r.position >= r.sequence.length
+    // At the end everything that is left happens, also what stands exactly at the end.
+    let limit = if finished { 1.0e18 } else { r.position }
+    let happenings: Vec<Happening> = []
+    for h in between(r.sequence, r.done_to, limit) {
+        if track_plays(r.sequence, h.track) { happenings.push(h) }
+    }
+    r.done_to = limit
+    let sounds: Vec<Audible> = []
+    for t in 0..r.sequence.tracks.len() {
+        if !track_plays(r.sequence, t) { continue }
+        for i in 0..r.sequence.tracks[t].clips.len() {
+            if r.sequence.tracks[t].clips[i].sounds.len() == 0 || r.was_given(t, i) { continue }
+            let start = r.sequence.tracks[t].clips[i].start
+            if start >= r.position + AHEAD || start >= r.sequence.length { continue }
+            r.given.push((t, i))
+            if start + r.sequence.tracks[t].clips[i].length <= r.position { continue }
+            sounds.push(audible(r.sequence.tracks[t], t, i, r.position))
+        }
+    }
+    Due { sounds: move sounds, happenings: move happenings, finished }
+}
+
+fn Running.was_given(r: Running, track: u64, clip: u64) -> bool {
+    for i in 0..r.given.len() { if r.given[i].0 == track && r.given[i].1 == clip { return true } }
+    false
+}
+
+/// After the sounds were stopped (a pause): the ones still going are given out again, from where they are.
+pub fn Running.hush(mut r: Running) { r.given.clear() }
+
+/// Jumps to the end. Returns the calls that had not happened yet, because they may change the state of the game;
+/// sounds and lines of the skipped part do not happen.
+pub fn Running.skip(mut r: Running) -> Vec<Happening> {
+    let out: Vec<Happening> = []
+    for h in between(r.sequence, r.done_to, 1.0e18) {
+        if h.what == What.Call && track_plays(r.sequence, h.track) { out.push(h) }
+    }
+    r.position = r.sequence.length
+    r.done_to = 1.0e18
+    r.given.clear()
+    for t in 0..r.sequence.tracks.len() {
+        for i in 0..r.sequence.tracks[t].clips.len() { r.given.push((t, i)) }
+    }
+    out
+}
+
+fn audible(t: Track, track: u64, index: u64, position: f64) -> Audible {
+    let start = t.clips[index].start
+    let passed = (position - start).max(0.0)
+    let speed = t.clips[index].speed_low
+    let length = t.clips[index].length - passed
+    Audible {
+        track, index, name: t.clips[index].sounds[0].clone(), kind: t.kind.clone(), delay: (start - position).max(0.0),
+        offset: recording_time(t.clips[index], passed), length, speed, side: t.clips[index].side,
+        looped: t.clips[index].looped, envelope: envelope(t, index, passed)
+    }
+}
+
+fn gain_at(t: Track, index: u64, local: f64) -> f64 {
+    clip_gain(t.clips[index], local) * track_gain(t, t.clips[index].start + local)
+}
+
+/// The volume of the clip from `passed` seconds into it to its end, as points joined by straight lines.
+pub fn envelope(t: Track, index: u64, passed: f64) -> Vec<(f64, f64)> {
+    let length = t.clips[index].length
+    let out: Vec<(f64, f64)> = [(0.0, gain_at(t, index, passed))]
+    let local = passed
+    while local < length {
+        let next = (local + 0.05).min(length)
+        // The ends of the fades are corners; they must not fall between two samples.
+        let fade_in = t.clips[index].fade_in
+        let fade_out = length - t.clips[index].fade_out
+        if fade_in > local && fade_in < next { next = fade_in }
+        if fade_out > local && fade_out < next { next = fade_out }
+        local = next
+        add_point(mut out, local - passed, gain_at(t, index, local))
+    }
+    out
+}
+
+/// Adds a point, dropping the one before when it lies on the straight line to the new one.
+fn add_point(mut line: Vec<(f64, f64)>, time: f64, value: f64) {
+    let n = line.len()
+    if n >= 2 {
+        let (t0, v0) = line[n - 2]
+        let (t1, v1) = line[n - 1]
+        let straight = v0 + (value - v0) * (t1 - t0) / (time - t0)
+        if (straight - v1).abs() < 0.001 {
+            line[n - 1] = (time, value)
+            return
+        }
+    }
+    line.push((time, value))
+}
+
+/// Whether the track is locked against changes.
+pub fn is_locked_track(s: Sequence, track: u64) -> bool { track >= s.tracks.len() || s.tracks[track].lock }

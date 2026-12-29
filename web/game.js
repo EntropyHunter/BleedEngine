@@ -7,11 +7,18 @@
 
 const Game = {
   scripts: document.currentScript.dataset.scripts,
-  packs: document.currentScript.dataset.packs ?? 'packs/packs.json',
+  // The editor's play mode reads the same packs as the editor.
+  packs: new URLSearchParams(location.search).get('packs') ?? document.currentScript.dataset.packs ?? 'packs/packs.json',
   /** Texts of the scripts by name, as they were compiled. */
   sources: new Map(),
+  /** Files that stand in for the served ones, by path; the editor's play mode gives them. */
+  files: {},
+  /** In play mode: decoded textures, kept for the next start. */
+  keptPictures: null,
 
   async read(name) {
+    const given = Game.files[`${Game.scripts}${name}.krew`];
+    if (given !== undefined) return given;
     const answer = await fetch(`${Game.scripts}${name}.krew`);
     if (!answer.ok) throw new Error(`Nie ma skryptu ${name}.krew (${answer.status})`);
     return answer.text();
@@ -36,11 +43,12 @@ const Game = {
       pen.fillRect(0, 0, 128, 128);
       return canvas;
     }
-    const picture = await Packs.image(entry.name);
+    const picture = Game.keptPictures?.get(entry.name) ?? (await Packs.image(entry.name));
     canvas.width = picture.width;
     canvas.height = picture.height;
     pen.drawImage(picture, 0, 0);
-    picture.close();
+    if (Game.keptPictures) Game.keptPictures.set(entry.name, picture);
+    else picture.close();
     return canvas;
   },
 
@@ -80,6 +88,7 @@ const Game = {
   },
 
   async start(engine) {
+    if (new URLSearchParams(location.search).has('play')) return Game.startPlay(engine);
     const module = await Krew.load(engine);
     await Packs.open(Game.packs, { engine: module });
     const machine = new Krew.Machine(module);
@@ -87,5 +96,17 @@ const Game = {
     machine.globals.runScripts = Game.runScripts;
     Game.givePacks(machine);
     await Game.runScripts(['start']);
+  },
+
+  /** The page inside the editor: play.js waits for its orders instead of showing the menu. */
+  async startPlay(engine) {
+    await new Promise((done, fail) => {
+      const tag = document.createElement('script');
+      tag.src = 'play.js';
+      tag.onload = done;
+      tag.onerror = () => fail(new Error('Nie ma pliku play.js'));
+      document.head.append(tag);
+    });
+    await Play.open(engine);
   },
 };

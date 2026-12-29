@@ -5,8 +5,9 @@ import { renderer } from '../ui/render.js';
 import { semantics, ensureOverlayCanvases, ensureHostStyle } from '../ui/host.js';
 import { Editor } from './wasm.js';
 import { listen } from './input.js';
-import { Files } from './files.js';
+import { Files, inGame } from './files.js';
 import { Places } from './places.js';
+import { TimelineAudio } from './timeline.js';
 
 const byId = (id) => document.getElementById(id);
 const query = new URLSearchParams(location.search);
@@ -17,10 +18,20 @@ const access = byId('access');
 const view3d = byId('view3d');
 const labels = byId('labels');
 
+/** Ready situations to start the game from, when the game folder has them. */
+async function situations() {
+  for (const address of ['data/situations.json', '../game/data/situations.json']) {
+    const answer = await fetch(address).catch(() => null);
+    if (answer?.ok) return answer.json();
+  }
+  return [];
+}
+
 async function start() {
   const { overlayBack, overlayLabels, accessOverlay } = ensureOverlayCanvases(surface, access);
   ensureHostStyle();
   const files = new Files();
+  const audio = new TimelineAudio(files);
   const gl = view3d.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
   if (!gl) throw new Error('Ta przeglądarka nie ma WebGL2.');
   const module = await Editor.load('editor.wasm');
@@ -66,6 +77,9 @@ async function start() {
     if (viewing) return;
     viewing = requestAnimationFrame((now) => {
       viewing = 0;
+      // Pictures of the catalogue are drawn in the same view and copied before the scene is drawn over them.
+      let pictured = 0;
+      for (let slot; pictured < 4 && (slot = editor.wasm.desk_portrait(editor.handle)); pictured++) places.portrait(slot);
       const passed = last ? Math.min((now - last) / 1000, 0.1) : 0.016;
       const from = performance.now();
       const state = editor.wasm.desk_frame(editor.handle, passed);
@@ -75,9 +89,27 @@ async function start() {
       }
       last = state & 1 ? now : 0;
       if (state & 2) step();
-      if (state & 1) look();
+      if (state & 1 || pictured) look();
     });
   }
+
+  // ---- the running game (see web/PLAY.md) ----
+
+  /** The order to start, waiting until the game's page is ready for it. */
+  let starting = null;
+  addEventListener('message', async (event) => {
+    const game = byId('game');
+    if (event.origin !== location.origin || event.source !== game.contentWindow || !event.data) return;
+    if (event.data.type === 'ready' && starting) {
+      const { message, files: unsaved } = starting;
+      starting = null;
+      message.files = { ...(await files.forGame()), ...inGame(unsaved) };
+      game.contentWindow.postMessage(message, location.origin);
+    } else {
+      hear({ do: 'game', message: event.data });
+    }
+  });
+  setInterval(() => byId('game').hasAttribute('src') && hear({ do: 'tick' }), 500);
 
   // One deed after another, so that files arrive in the order they were asked for.
   const deeds = [];
@@ -140,6 +172,14 @@ async function start() {
       unsaved = false;
       await files.reset();
       location.reload();
+    } else if (name === 'mix') {
+      await audio.mix(order.sounds);
+    } else if (name === 'hush') {
+      audio.hush();
+    } else if (name === 'wave') {
+      const { rate, bytes } = await audio.samples(file);
+      editor.file(`wave:${rate}:${file}`, bytes);
+      step();
     } else if (name === 'sound') {
       const seconds = await files.play(file);
       if (!order.quiet) tell(`${file} – ${seconds.toFixed(1)} s`);
@@ -147,8 +187,12 @@ async function start() {
       const texture = await files.importPicture();
       if (texture) tell(`Tekstura „${texture}” jest w paczce. Wczytaj edytor ponownie, żeby ją zobaczyć.`);
     } else if (name === 'play') {
-      byId('game').src = `index.html?packs=${encodeURIComponent(PACKS)}&scene=${encodeURIComponent(order.scene)}`;
+      starting = order;
+      byId('game').src = `index.html?play&packs=${encodeURIComponent(PACKS)}&start=${Date.now()}`;
+    } else if (name === 'tell') {
+      byId('game').contentWindow?.postMessage(order.message, location.origin);
     } else if (name === 'stop') {
+      starting = null;
       byId('game').removeAttribute('src');
       surface.focus();
     } else if (name === 'blunt') {
@@ -193,7 +237,7 @@ async function start() {
     if (unsaved) e.preventDefault();
   });
   resize();
-  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '', history: await files.recall() });
+  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '', history: await files.recall(), situations: await situations() });
   byId('start').hidden = true;
   surface.focus();
   // For tests of the page.

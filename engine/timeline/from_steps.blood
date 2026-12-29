@@ -1,0 +1,212 @@
+namespace krew.timeline
+
+// Turns the timed steps of a cut scene written as data (the steps of talks: shot, ride or dolly, closeUp, halt or hold,
+// delay or pause, fadeOut, fadeIn, sound, backdrop, showLabel or subtitle, lines) into a sequence with the same times,
+// so that it can be opened on the timeline. The steps themselves are not changed.
+
+/// What came out: the sequence as a tree, and what could not be carried over exactly, for the author.
+pub struct Converted {
+    pub sequence: krew.data.Value,
+    pub notes: Vec<str>
+}
+
+/// The tracks being filled, one list of records per channel.
+struct Builder {
+    time: f64 = 0.0,
+    at: Vec<krew.data.Value> = [],
+    look_at: Vec<krew.data.Value> = [],
+    angle: Vec<krew.data.Value> = [],
+    roll: Vec<krew.data.Value> = [],
+    fade: Vec<krew.data.Value> = [],
+    sounds: Vec<krew.data.Value> = [],
+    backdrops: Vec<krew.data.Value> = [],
+    subtitles: Vec<krew.data.Value> = [],
+    lines: Vec<krew.data.Value> = [],
+    brightness: f64 = 0.0,
+    notes: Vec<str> = []
+}
+
+/// Seconds a line of this many letters stays when the game moves on by itself: written out at 46 letters a second,
+/// then read.
+pub fn reading_time(letters: u64) -> f64 { letters.to_f64() / 46.0 + 0.9 + letters.to_f64() * 0.045 }
+
+/// Letters, not bytes: bytes that continue a letter are not counted.
+fn letters_in(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 128 || c >= 192 { n += 1 }
+    }
+    n
+}
+
+/// Adds a key, replacing one at the same moment unless that one is what a cut jumps from.
+fn key_at(mut keys: Vec<krew.data.Value>, time: f64, move value: krew.data.Value, ease: str, cut: bool) {
+    let n = keys.len()
+    let jumps = cut
+    if n > 0 && (keys[n - 1].number_or("time", 0.0) - time).abs() < 0.0005 {
+        // A cut followed by a move from the same moment is still a cut.
+        jumps = cut || keys[n - 1].truth_or("cut", false)
+        let _ = keys.try_pop()
+    }
+    let key = krew.data.record().with("time", krew.data.number(time)).with("value", move value).with("ease", krew.data.text(ease.clone()))
+    if jumps { key = key.with("cut", krew.data.truth(true)) }
+    keys.push(move key)
+}
+
+/// Before a move: the value holds until now, then eases towards what comes next.
+fn leave_from(mut keys: Vec<krew.data.Value>, time: f64) {
+    let n = keys.len()
+    if n == 0 { return }
+    let value = keys[n - 1].find("value").unwrap_or(krew.data.nothing())
+    key_at(mut keys, time, move value, "inOut", false)
+}
+
+fn has_point(v: krew.data.Value, name: str) -> bool {
+    let .Some(p) = v.find(name) else { return false }
+    p.items.len() == 3
+}
+
+fn point_of(v: krew.data.Value, name: str) -> krew.data.Value { v.find(name).unwrap_or(krew.data.nothing()) }
+
+/// A hard cut: `shot: { z, na, angle, tiltSideways }`.
+fn add_shot(mut b: Builder, s: krew.data.Value) {
+    if has_point(s, "z") { key_at(mut b.at, b.time, point_of(s, "z"), "hold", true) }
+    if has_point(s, "na") { key_at(mut b.look_at, b.time, point_of(s, "na"), "hold", true) }
+    key_at(mut b.angle, b.time, krew.data.number(s.number_or("angle", 57.29577951308232)), "hold", true)
+    key_at(mut b.roll, b.time, krew.data.number(s.number_or("tiltSideways", 0.0)), "hold", true)
+}
+
+/// A move of the camera that eases in and out: to another place (`ride`), or only its gaze and angle (`closeUp`).
+fn add_move(mut b: Builder, s: krew.data.Value, seconds: f64, angle: Option<f64>, roll: Option<f64>) {
+    let end = b.time + seconds
+    if has_point(s, "z") {
+        if b.at.len() == 0 { b.notes.push("Przejazd od oczu gracza: w sekwencji kamera startuje od razu w miejscu docelowym.") }
+        leave_from(mut b.at, b.time)
+        key_at(mut b.at, end, point_of(s, "z"), "hold", false)
+    }
+    if has_point(s, "na") {
+        if b.look_at.len() == 0 { b.notes.push("Ruch bez wcześniejszego ujęcia: kamera od początku patrzy na cel.") }
+        leave_from(mut b.look_at, b.time)
+        key_at(mut b.look_at, end, point_of(s, "na"), "hold", false)
+    }
+    if angle is .Some(a) {
+        leave_from(mut b.angle, b.time)
+        key_at(mut b.angle, end, krew.data.number(a), "hold", false)
+    }
+    if roll is .Some(r) {
+        leave_from(mut b.roll, b.time)
+        key_at(mut b.roll, end, krew.data.number(r), "hold", false)
+    }
+    b.time = end
+}
+
+/// The screen darkens (level 1) or clears (level 0) evenly.
+fn add_fade(mut b: Builder, level: f64, seconds: f64) {
+    key_at(mut b.fade, b.time, krew.data.number(b.brightness), "line", false)
+    b.time += seconds
+    key_at(mut b.fade, b.time, krew.data.number(level), "hold", false)
+    b.brightness = level
+}
+
+/// A sound started and left to play: its length is filled in by `fit_lengths` once the recording is known.
+fn add_sound(mut clips: Vec<krew.data.Value>, time: f64, name: str, s: krew.data.Value) {
+    let c = krew.data.record().with("start", krew.data.number(time)).with("length", krew.data.number(1.0)).with("sound", krew.data.text(name.clone()))
+    if s.find("volume") is .Some(v) && v.kind == krew.data.Kind.Number { c = c.with("volume", v.clone()) }
+    if s.find("tempo") is .Some(v) { c = c.with("speed", v.clone()) }
+    if s.find("attackTime") is .Some(v) { c = c.with("fadeIn", v.clone()) }
+    if s.find("fadingOut") is .Some(v) { c = c.with("fadeOut", v.clone()) }
+    if s.find("lasts") is .Some(v) { let _ = c.put("length", v.clone()) }
+    clips.push(move c)
+}
+
+fn add_text(mut clips: Vec<krew.data.Value>, time: f64, seconds: f64, who: str, text: str) {
+    let c = krew.data.record().with("start", krew.data.number(time)).with("length", krew.data.number(seconds))
+    if who.len() > 0 { c = c.with("who", krew.data.text(who.clone())) }
+    clips.push(c.with("text", krew.data.text(text.clone())))
+}
+
+/// One step; `false` when it is not one the timeline can hold.
+fn add_step(mut b: Builder, s: krew.data.Value) -> bool {
+    let degrees_of_half: f64 = 28.64788975654116
+    if s.find("shot") is .Some(x) { add_shot(mut b, x) }
+    else if s.find("ride") is .Some(x) { add_ride(mut b, x) }
+    else if s.find("dolly") is .Some(x) { add_ride(mut b, x) }
+    else if s.find("closeUp") is .Some(x) {
+        let angle = x.number_or("angle", degrees_of_half)
+        add_move(mut b, x, x.number_or("seconds", 1.2), .Some(angle), .None)
+    }
+    else if s.has("halt") { b.time += s.number_or("halt", 0.0) }
+    else if s.has("hold") { b.time += s.number_or("hold", 0.0) }
+    else if s.has("delay") { b.time += s.number_or("delay", 0.0) }
+    else if s.has("pause") { b.time += s.number_or("pause", 0.0) }
+    else if s.has("fadeOut") && !s.has("sound") { add_fade(mut b, 1.0, s.number_or("fadeOut", 0.45)) }
+    else if s.has("fadeIn") { add_fade(mut b, 0.0, s.number_or("fadeIn", 0.45)) }
+    else if s.has("sound") { add_sound(mut b.sounds, b.time, s.text_or("sound", ""), s) }
+    else if s.has("backdrop") { add_sound(mut b.backdrops, b.time, s.text_or("backdrop", ""), s) }
+    else if s.has("showLabel") { add_text(mut b.subtitles, b.time, s.number_or("seconds", 4.0), "", s.text_or("showLabel", "")) }
+    else if s.has("subtitle") { add_text(mut b.subtitles, b.time, s.number_or("seconds", 4.0), "", s.text_or("subtitle", "")) }
+    else if s.has("text") || s.has("narration") {
+        let words = if s.has("narration") { s.text_or("narration", "") } else { s.text_or("text", "") }
+        let seconds = reading_time(letters_in(words))
+        add_text(mut b.lines, b.time, seconds, s.text_or("who", ""), words)
+        b.time += seconds
+    }
+    else { return false }
+    true
+}
+
+fn add_ride(mut b: Builder, x: krew.data.Value) {
+    let angle: Option<f64> = .None
+    if x.find("angle") is .Some(a) { angle = .Some(a.x) }
+    add_move(mut b, x, x.number_or("seconds", 2.0), angle, .Some(x.number_or("tiltSideways", 0.0)))
+}
+
+fn track(kind: str, name: str) -> krew.data.Value {
+    krew.data.record().with("kind", krew.data.text(kind.clone())).with("name", krew.data.text(name.clone()))
+}
+
+fn add_channel_track(mut tracks: Vec<krew.data.Value>, kind: str, name: str, move channels: krew.data.Value) {
+    if channels.names.len() > 0 { tracks.push(track(kind, name).with("channels", move channels)) }
+}
+
+fn with_channel(move channels: krew.data.Value, name: str, keys: Vec<krew.data.Value>) -> krew.data.Value {
+    if keys.len() == 0 { return channels }
+    let copy: Vec<krew.data.Value> = [k.clone() for k in keys]
+    channels.with(name, krew.data.list(move copy))
+}
+
+fn add_clip_track(mut tracks: Vec<krew.data.Value>, kind: str, name: str, clips: Vec<krew.data.Value>) {
+    if clips.len() == 0 { return }
+    let copy: Vec<krew.data.Value> = [c.clone() for c in clips]
+    tracks.push(track(kind, name).with("clips", krew.data.list(move copy)))
+}
+
+/// The sequence for a list of steps in the scene. Steps that depend on a condition or change the state of the game are
+/// reported in the notes and left to the script.
+pub fn sequence_of_steps(steps: krew.data.Value, scene: str) -> Converted {
+    let b = Builder {}
+    for i in 0..steps.items.len() {
+        let s = steps.items[i].clone()
+        let number = i + 1
+        if s.has("atMoment") { b.notes.push("Krok $number ma warunek: w sekwencji dzieje się zawsze.") }
+        if !add_step(mut b, s) {
+            let name = if s.names.len() > 0 { s.names[0].clone() } else { "?" }
+            b.notes.push("Krok $number („$name”) nie należy do osi czasu i zostaje w skrypcie.")
+        }
+    }
+    let tracks: Vec<krew.data.Value> = []
+    let camera = with_channel(with_channel(with_channel(with_channel(krew.data.record(), "at", b.at), "lookAt", b.look_at), "angle", b.angle), "roll", b.roll)
+    add_channel_track(mut tracks, "camera", "Kamera", move camera)
+    add_channel_track(mut tracks, "fade", "Ściemnienie", with_channel(krew.data.record(), "level", b.fade))
+    add_clip_track(mut tracks, "voice", "Kwestie", b.lines)
+    add_clip_track(mut tracks, "subtitle", "Napisy", b.subtitles)
+    add_clip_track(mut tracks, "sound", "Dźwięki", b.sounds)
+    add_clip_track(mut tracks, "music", "Podkład", b.backdrops)
+    let length = b.time
+    for i in 0..b.subtitles.len() {
+        length = length.max(b.subtitles[i].number_or("start", 0.0) + b.subtitles[i].number_or("length", 0.0))
+    }
+    let sequence = krew.data.record().with("scene", krew.data.text(scene.clone())).with("length", krew.data.number(length)).with("tracks", krew.data.list(move tracks))
+    Converted { sequence: move sequence, notes: move b.notes }
+}

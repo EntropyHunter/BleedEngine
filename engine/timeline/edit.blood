@@ -1,0 +1,331 @@
+namespace krew.timeline
+
+// Editing a sequence as a JSON tree held in an editor document, so that everything can be taken back. Every change
+// here goes into the move started by the caller with `Document.start` (dragging: `start(title, true)` each step).
+//
+// Keys, clips and events are records in lists. A `Pick` names one of them; after a change that reorders a list the
+// functions return the new picks. Locked tracks are left alone.
+
+/// Element `index` of the list `list` ("channels/at", "clips" or "events") of track `track`.
+pub struct Pick {
+    pub track: u64,
+    pub list: str,
+    pub index: u64
+}
+
+/// The shortest a clip can be made.
+pub const SHORTEST: f64 = 0.02
+
+pub fn pick(track: u64, list: str, index: u64) -> Pick { Pick { track, list: list.clone(), index } }
+
+pub fn list_path(track: u64, list: str) -> str { "tracks/$track/$list" }
+
+/// The field that places a record of the list on the timeline.
+pub fn time_field(list: str) -> str { if list == "clips" { "start" } else { "time" } }
+
+pub fn is_locked(d: krew.editor.Document, track: u64) -> bool {
+    let .Some(t) = d.value.find("tracks/$track") else { return true }
+    t.truth_or("lock", false)
+}
+
+/// A copy of the list; empty when there is none.
+pub fn list_of(d: krew.editor.Document, track: u64, list: str) -> krew.data.Value {
+    d.value.find(list_path(track, list)).unwrap_or(krew.data.list([]))
+}
+
+/// Puts the whole list back, making the records on the way to it.
+fn set_list(mut d: krew.editor.Document, track: u64, list: str, move items: krew.data.Value) -> bool {
+    let steps = krew.data.steps(list)
+    let path = "tracks/$track"
+    for i in 0..steps.len() - 1 {
+        path = krew.data.join(path, steps[i])
+        if d.value.find(path) is .None { let _ = d.put(path, krew.data.record()) }
+    }
+    d.put(list_path(track, list), move items)
+}
+
+/// The place of the record among records ordered by time.
+fn sorted_place(items: krew.data.Value, field: str, time: f64) -> u64 {
+    let i: u64 = 0
+    while i < items.items.len() && items.items[i].number_or(field, 0.0) <= time { i += 1 }
+    i
+}
+
+/// The number of the record at exactly this time (to a thousandth of a second).
+fn same_time(items: krew.data.Value, field: str, time: f64) -> Option<u64> {
+    for i in 0..items.items.len() {
+        if (items.items[i].number_or(field, 0.0) - time).abs() < 0.001 { return .Some(i) }
+    }
+    .None
+}
+
+fn with_number(move item: krew.data.Value, name: str, x: f64) -> krew.data.Value {
+    let _ = item.put(name, krew.data.number(x))
+    item
+}
+
+/// Adds a clip, an event or a key, keeping the order. A key replaces the one at the same time.
+pub fn add_item(mut d: krew.editor.Document, track: u64, list: str, move item: krew.data.Value) -> Option<Pick> {
+    if is_locked(d, track) { return .None }
+    let items = list_of(d, track, list)
+    let field = time_field(list)
+    let time = item.number_or(field, 0.0).max(0.0)
+    let changed = with_number(move item, field, time)
+    let place: u64 = 0
+    if list != "clips" && list != "events" && same_time(items, field, time) is .Some(i) {
+        place = i
+        items.items[i] = move changed
+    } else {
+        place = sorted_place(items, field, time)
+        if (try items.items.insert(place, move changed)) is .Err(_) { return .None }
+    }
+    if !set_list(mut d, track, list, move items) { return .None }
+    .Some(pick(track, list, place))
+}
+
+/// A new key. `ease` is the way to the next one ("hold", "line", "smooth", "in", "out", "inOut", "curve").
+pub fn add_key(mut d: krew.editor.Document, track: u64, channel: str, time: f64, move value: krew.data.Value, ease: str) -> Option<Pick> {
+    let key = krew.data.record().with("time", krew.data.number(time)).with("value", move value).with("ease", krew.data.text(ease.clone()))
+    add_item(mut d, track, "channels/$channel", move key)
+}
+
+/// The picks of one list, without doubles, in the order of their numbers; and the other picks.
+fn group_of(picks: Vec<Pick>, first: Pick, items: u64) -> Vec<bool> {
+    let chosen: Vec<bool> = [false for _ in 0..items]
+    for p in picks { if p.track == first.track && p.list == first.list && p.index < items { chosen[p.index] = true } }
+    chosen
+}
+
+/// Whether an earlier pick names the same list.
+fn seen_list(picks: Vec<Pick>, n: u64) -> bool {
+    for i in 0..n { if picks[i].track == picks[n].track && picks[i].list == picks[n].list { return true } }
+    false
+}
+
+/// Takes out everything picked.
+pub fn delete_picks(mut d: krew.editor.Document, picks: Vec<Pick>) {
+    for n in 0..picks.len() {
+        if seen_list(picks, n) || is_locked(d, picks[n].track) { continue }
+        let items = list_of(d, picks[n].track, picks[n].list)
+        let chosen = group_of(picks, picks[n], items.items.len())
+        let kept: Vec<krew.data.Value> = []
+        for i in 0..items.items.len() { if !chosen[i] { kept.push(items.items[i].clone()) } }
+        let _ = set_list(mut d, picks[n].track, picks[n].list, krew.data.list(move kept))
+    }
+}
+
+/// The earliest time among the picks of unlocked tracks.
+pub fn earliest(d: krew.editor.Document, picks: Vec<Pick>) -> f64 {
+    let first: f64 = 1.0e18
+    for p in picks {
+        let items = list_of(d, p.track, p.list)
+        if p.index < items.items.len() { first = first.min(items.items[p.index].number_or(time_field(p.list), 0.0)) }
+    }
+    if first == 1.0e18 { 0.0 } else { first }
+}
+
+/// Changes the times of the picked records to `origin + (time - origin) * factor + delta` and puts them back in order.
+/// With `lengths` the clips without a recording (subtitles) get longer by the factor too.
+fn retime(mut d: krew.editor.Document, picks: Vec<Pick>, origin: f64, factor: f64, delta: f64, lengths: bool) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for n in 0..picks.len() {
+        if seen_list(picks, n) { continue }
+        let track = picks[n].track
+        let list = picks[n].list.clone()
+        let items = list_of(d, track, list)
+        let chosen = group_of(picks, picks[n], items.items.len())
+        if is_locked(d, track) {
+            for i in 0..items.items.len() { if chosen[i] { out.push(pick(track, list, i)) } }
+            continue
+        }
+        let field = time_field(list)
+        let kept: Vec<krew.data.Value> = []
+        let moved: Vec<krew.data.Value> = []
+        for i in 0..items.items.len() {
+            if !chosen[i] { kept.push(items.items[i].clone()); continue }
+            let time = items.items[i].number_or(field, 0.0)
+            let item = with_number(items.items[i].clone(), field, (origin + (time - origin) * factor + delta).max(0.0))
+            if lengths && list == "clips" && !item.has("sound") {
+                let length = (item.number_or("length", 0.0) * factor).max(SHORTEST)
+                item = with_number(move item, "length", length)
+            }
+            moved.push(move item)
+        }
+        let result = krew.data.list(move kept)
+        let keys = list != "clips" && list != "events"
+        let places: Vec<u64> = []
+        for i in 0..moved.len() {
+            let time = moved[i].number_or(field, 0.0)
+            // A key moved onto another one takes its place.
+            if keys && same_time(result, field, time) is .Some(old) {
+                result.items[old] = moved[i].clone()
+                places.push(old)
+                continue
+            }
+            let place = sorted_place(result, field, time)
+            if (try result.items.insert(place, moved[i].clone())) is .Err(_) { continue }
+            for k in 0..places.len() { if places[k] >= place { places[k] += 1 } }
+            places.push(place)
+        }
+        for place in places { out.push(pick(track, list, place)) }
+        let _ = set_list(mut d, track, list, move result)
+    }
+    out
+}
+
+/// Drags the picked records in time; none goes before the start.
+pub fn move_picks(mut d: krew.editor.Document, picks: Vec<Pick>, delta: f64) -> Vec<Pick> {
+    let limit = delta.max(-earliest(d, picks))
+    retime(mut d, picks, 0.0, 1.0, limit, false)
+}
+
+/// Stretches or squeezes the picked records in time around `origin`.
+pub fn scale_picks(mut d: krew.editor.Document, picks: Vec<Pick>, origin: f64, factor: f64) -> Vec<Pick> {
+    retime(mut d, picks, origin, factor.max(0.01), 0.0, true)
+}
+
+/// The picked records for the clipboard, with times counted from the earliest one.
+pub fn copy_picks(d: krew.editor.Document, picks: Vec<Pick>) -> krew.data.Value {
+    let first = earliest(d, picks)
+    let out: Vec<krew.data.Value> = []
+    for p in picks {
+        let items = list_of(d, p.track, p.list)
+        if p.index >= items.items.len() { continue }
+        let field = time_field(p.list)
+        let time = items.items[p.index].number_or(field, 0.0)
+        let item = with_number(items.items[p.index].clone(), field, time - first)
+        out.push(krew.data.record().with("track", krew.data.number(p.track.to_f64())).with("list", krew.data.text(p.list.clone())).with("item", move item))
+    }
+    krew.data.list(move out)
+}
+
+/// Pastes the clipboard so that its earliest record is at `time`, on the tracks it came from, or all on `onto`.
+pub fn paste(mut d: krew.editor.Document, clipboard: krew.data.Value, time: f64, onto: Option<u64>) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for i in 0..clipboard.items.len() {
+        let entry = clipboard.items[i].clone()
+        let track = onto.unwrap_or(entry.number_or("track", 0.0).to_u64())
+        let list = entry.text_or("list", "clips")
+        let .Some(item) = entry.find("item") else { continue }
+        let field = time_field(list)
+        let moved = with_number(item.clone(), field, item.number_or(field, 0.0) + time)
+        if add_item(mut d, track, list, move moved) is .Some(p) {
+            // Later insertions push the earlier picks of the same list further.
+            for k in 0..out.len() {
+                if out[k].track == p.track && out[k].list == p.list && out[k].index >= p.index && (list == "clips" || list == "events") {
+                    out[k].index += 1
+                }
+            }
+            out.push(move p)
+        }
+    }
+    out
+}
+
+fn clip_of(d: krew.editor.Document, track: u64, index: u64) -> Option<krew.data.Value> {
+    if is_locked(d, track) { return .None }
+    d.value.find("tracks/$track/clips/$index")
+}
+
+/// The keys of a clip's volume line, shifted by `shift`; the ones outside the clip are cut off, keeping the value at
+/// the new edges.
+fn trimmed_volume(c: krew.data.Value, shift: f64, length: f64) -> krew.data.Value {
+    let old = c.find("volumeKeys").unwrap_or(krew.data.list([]))
+    let keys = read_keys(old)
+    let out: Vec<krew.data.Value> = []
+    let cut_front = keys.len() > 0 && keys[0].time + shift < 0.0
+    if cut_front && value_at(keys, -shift, false) is .Some(v) { out.push(volume_key(0.0, v.numbers[0])) }
+    let cut_back = keys.len() > 0 && keys[keys.len() - 1].time + shift > length
+    for i in 0..old.items.len() {
+        let time = old.items[i].number_or("time", 0.0) + shift
+        if time < 0.0 || time > length || (cut_front && time < 0.001) { continue }
+        out.push(with_number(old.items[i].clone(), "time", time))
+    }
+    if cut_back && value_at(keys, length - shift, false) is .Some(v) { out.push(volume_key(length, v.numbers[0])) }
+    krew.data.list(move out)
+}
+
+fn volume_key(time: f64, value: f64) -> krew.data.Value {
+    krew.data.record().with("time", krew.data.number(time)).with("value", krew.data.number(value))
+}
+
+/// The clip cut down to the part from `head` to `tail`, both counted on the timeline. The recording is not touched:
+/// only where the clip starts in it changes.
+fn cut_clip(c: krew.data.Value, head: f64, tail: f64) -> krew.data.Value {
+    let start = c.number_or("start", 0.0)
+    let shift = start - head
+    let out = c.clone()
+    if c.has("volumeKeys") { let _ = out.put("volumeKeys", trimmed_volume(c, shift, tail - head)) }
+    if c.has("sound") {
+        let speed = c.number_or("speed", 1.0)
+        out = with_number(move out, "from", (c.number_or("from", 0.0) - shift * speed).max(0.0))
+    }
+    out = with_number(move out, "start", head)
+    with_number(move out, "length", tail - head)
+}
+
+/// Moves the left edge of a clip. It cannot go before the start of the recording.
+pub fn trim_start(mut d: krew.editor.Document, track: u64, index: u64, to: f64) -> bool {
+    let .Some(c) = clip_of(d, track, index) else { return false }
+    let start = c.number_or("start", 0.0)
+    let end = start + c.number_or("length", 0.0)
+    let lowest: f64 = 0.0
+    if c.has("sound") && !c.truth_or("loop", false) { lowest = (start - c.number_or("from", 0.0) / c.number_or("speed", 1.0)).max(0.0) }
+    let head = to.max(lowest).min(end - SHORTEST)
+    d.put("tracks/$track/clips/$index", cut_clip(c, head, end))
+}
+
+/// Moves the right edge of a clip; `recording` is the length of the recording in seconds, or 0 when not known.
+pub fn trim_end(mut d: krew.editor.Document, track: u64, index: u64, to: f64, recording: f64) -> bool {
+    let .Some(c) = clip_of(d, track, index) else { return false }
+    let start = c.number_or("start", 0.0)
+    let highest: f64 = 1.0e9
+    if recording > 0.0 && c.has("sound") && !c.truth_or("loop", false) {
+        highest = start + (recording - c.number_or("from", 0.0)) / c.number_or("speed", 1.0)
+    }
+    let tail = to.min(highest).max(start + SHORTEST)
+    d.put("tracks/$track/clips/$index", cut_clip(c, start, tail))
+}
+
+/// Cuts a clip in two at the time (the playhead). The first half loses the fade out, the second the fade in.
+pub fn split_clip(mut d: krew.editor.Document, track: u64, index: u64, time: f64) -> bool {
+    let .Some(c) = clip_of(d, track, index) else { return false }
+    let start = c.number_or("start", 0.0)
+    let end = start + c.number_or("length", 0.0)
+    if time < start + SHORTEST || time > end - SHORTEST { return false }
+    let first = cut_clip(c, start, time)
+    let second = cut_clip(c, time, end)
+    let _ = first.take("fadeOut")
+    let _ = second.take("fadeIn")
+    let next = index + 1
+    d.put("tracks/$track/clips/$index", move first) && d.insert("tracks/$track/clips/$next", move second)
+}
+
+/// Sets "mute", "solo" or "lock" of a track.
+pub fn set_flag(mut d: krew.editor.Document, track: u64, flag: str, on: bool) -> bool {
+    d.put("tracks/$track/$flag", krew.data.truth(on))
+}
+
+/// A new track at the end; returns its number.
+pub fn add_track(mut d: krew.editor.Document, kind: str, name: str, target: str) -> u64 {
+    if d.value.find("tracks") is .None { let _ = d.put("tracks", krew.data.list([])) }
+    let n = d.value.find("tracks").unwrap_or(krew.data.list([])).items.len()
+    let t = krew.data.record().with("kind", krew.data.text(kind.clone())).with("name", krew.data.text(name.clone()))
+    if target.len() > 0 { t = t.with("target", krew.data.text(target.clone())) }
+    let _ = d.insert("tracks/$n", move t)
+    n
+}
+
+pub fn remove_track(mut d: krew.editor.Document, track: u64) -> bool {
+    if is_locked(d, track) { return false }
+    d.take("tracks/$track") is .Some(_)
+}
+
+/// A named marker on the ruler.
+pub fn add_marker(mut d: krew.editor.Document, time: f64, name: str) -> bool {
+    let marks = d.value.find("markers").unwrap_or(krew.data.list([]))
+    let mark = krew.data.record().with("time", krew.data.number(time.max(0.0))).with("name", krew.data.text(name.clone()))
+    let place = sorted_place(marks, "time", time)
+    if (try marks.items.insert(place, move mark)) is .Err(_) { return false }
+    d.put("markers", move marks)
+}

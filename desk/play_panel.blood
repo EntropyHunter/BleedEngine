@@ -1,0 +1,252 @@
+namespace desk
+
+// The panel of the running game, in place of the properties.
+
+const PLAY_ROW: f32 = 20.0
+
+pub fn play_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), pad: ui.Insets.xy(6.0, 4.0), clip_children: true })
+    // While a board or the map fills the middle, the game is seen here.
+    let small_view = !s.game_in_middle()
+    let picture = if small_view { (width - 12.0) * 0.625 } else { 0.0 }
+    v.col("play", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, gap: 3.0 }) { mut v =>
+        if small_view { v.surface("game-small", 2u32, ui.Sizing.Fixed { pt: width - 12.0 }, ui.Sizing.Fixed { pt: picture }) }
+        play_bar(s, mut v)
+        if s.play.caught { step_bar(s, mut v) }
+        if s.play.note.len() > 0 { text(mut v, "note", s.play.note, AMBER) }
+        side_tabs(s, mut v)
+        let room = height - picture - if s.play.caught { 210.0 } else { 120.0 }
+        v.col("body", ui.Box { w: ui.Sizing.Fixed { pt: width - 12.0 }, h: ui.Sizing.Fixed { pt: room }, gap: 1.0 }) { mut v =>
+            if s.play.caught { step_list(s, mut v, width - 12.0, room) } else {
+                match s.play.side {
+                    .State => state_tab(s, mut v, width - 12.0, room)
+                    .Profile => profile_tab(s, mut v, width - 12.0, room)
+                    _ => rows_of(s, mut v, width - 12.0, room)
+                }
+            }
+        }
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Wheel { dx, dy, precise } => .Send(Msg.PlayScroll(dy > 0.0))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+fn play_bar(s: App, mut v: ui.View<Msg>) {
+    v.row("bar1", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 3.0 }) { mut v =>
+        small(mut v, "pause", if s.play.held { "▶ Dalej" } else { "❚❚ Pauza" }, s.play.held, Msg.PlayOrder("pause"))
+        small(mut v, "step", "Krok", false, Msg.PlayOrder("step"))
+        small(mut v, "slower", "−", false, Msg.PlayOrder("slower"))
+        text(mut v, "speed", "×${s.play.speed}", INK)
+        small(mut v, "faster", "+", false, Msg.PlayOrder("faster"))
+    }
+    v.row("bar2", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 3.0 }) { mut v =>
+        small(mut v, "eject", if s.play.ejected { "Wróć w Tomka" } else { "Wyjdź kamerą" }, s.play.ejected, Msg.PlayOrder("eject"))
+        small(mut v, "glass", "Szkiełko", s.play.glass, Msg.PlayOrder("glass"))
+        small(mut v, "focus", "Klawisze do gry", false, Msg.PlayOrder("focus"))
+    }
+    if s.play.errors.len() > 0 {
+        v.row("error", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+            small(mut v, "open", "Błędy: ${s.play.errors.len()} – pokaż", false, Msg.ErrorOpen(s.play.errors.len() - 1))
+            small(mut v, "clear", "Wyczyść", false, Msg.PlayOrder("clear"))
+        }
+    }
+}
+
+fn side_tabs(s: App, mut v: ui.View<Msg>) {
+    v.row("sides1", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 2.0 }) { mut v =>
+        small(mut v, "state", "Stan", s.play.side == Side.State, Msg.PickSide(Side.State))
+        small(mut v, "people", "Ludzie", s.play.side == Side.People, Msg.PickSide(Side.People))
+        small(mut v, "sounds", "Dźwięki", s.play.side == Side.Sounds, Msg.PickSide(Side.Sounds))
+        small(mut v, "light", "Lampy", s.play.side == Side.Light, Msg.PickSide(Side.Light))
+    }
+    v.row("sides2", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 2.0 }) { mut v =>
+        small(mut v, "director", "Strach", s.play.side == Side.Director, Msg.PickSide(Side.Director))
+        small(mut v, "changes", "Zmiany", s.play.side == Side.Changes, Msg.PickSide(Side.Changes))
+        small(mut v, "profile", "Profiler", s.play.side == Side.Profile, Msg.PickSide(Side.Profile))
+    }
+}
+
+fn step_bar(s: App, mut v: ui.View<Msg>) {
+    v.row("walk", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 3.0 }) { mut v =>
+        small(mut v, "back", "◀ Krok w tył", false, Msg.Walk(false))
+        small(mut v, "forward", "Krok w przód ▶", false, Msg.Walk(true))
+        small(mut v, "go", "Puść", false, Msg.GoOn)
+    }
+}
+
+/// The values of the variables at the step that is looked at.
+fn step_list(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.play.step >= s.play.steps.len() { return }
+    let step = s.play.steps[s.play.step].clone()
+    text(mut v, "where", "Krok ${s.play.step + 1} z ${s.play.steps.len()}: ${step.text_or("function", "")}(), linia ${step.number_or("line", 0.0).to_u64()}", AMBER)
+    let values = step.find("values") ?? krew.data.record()
+    for i in 0..values.names.len() {
+        if i.to_f32() * PLAY_ROW > height - 2.0 * PLAY_ROW { break }
+        row_text(mut v, i, "${values.names[i]} = ${values.items[i].s}", width, INK)
+    }
+}
+
+fn row_text(mut v: ui.View<Msg>, k: u64, what: str, width: f32, colour: u32) {
+    let style = v.style(ui.Style { color: .Some(rgb(colour)), font: face(12.0, false), clip_children: true })
+    v.row_ix(k, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: PLAY_ROW } }) { mut v =>
+        v.text_box("t", what, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: PLAY_ROW }, style)
+    }
+}
+
+// ---- the state of the story ----
+
+fn state_tab(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let state = s.play.state.clone()
+    if state.names.len() == 0 { text(mut v, "none", "Czekam na stan gry…", DIM); return }
+    number_line(s, mut v, "stage", "etap", 0.5)
+    number_line(s, mut v, "chapter", "rozdział", 1.0)
+    number_line(s, mut v, "money", "pieniądze", 500.0)
+    let weather = state.text_or("weatherNow", "")
+    v.row("weather", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+        text(mut v, "name", "pogoda: $weather", DIM)
+        small(mut v, "next", "następna", false, Msg.Weather)
+    }
+    v.field("words", "Szukaj flagi lub rzeczy", s.play.words, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 24.0 }, font: .Some(face(12.0, false)) }, { move t => Msg.PlayWords(t.clone()) })
+    let rows = state_rows(s)
+    let room = ((height - 140.0) / PLAY_ROW).max(1.0).to_u64()
+    let first = if s.play.row < rows.len() { s.play.row } else { 0 }
+    for i in first..rows.len() {
+        if i >= first + room { break }
+        let (record, name, on, changed) = rows[i].clone()
+        let label = "${if on { "✓" } else { "  " }} ${if record == "flags" { "flaga" } else { "rzecz" }} ${name}"
+        let style = v.style(ui.Style { color: .Some(rgb(if changed { AMBER } else if on { INK } else { DIM })), font: face(12.0, false), hover_bg: .Some(rgb(HOVER)), clip_children: true })
+        v.row_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: PLAY_ROW } }) { mut v =>
+            v.button_box("flip", label, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: PLAY_ROW }, style, Msg.FlipFact(record.clone(), name.clone()))
+        }
+    }
+}
+
+fn number_line(s: App, mut v: ui.View<Msg>, name: str, label: str, by: f64) {
+    let x = s.play.state.number_or(name, 0.0)
+    let changed = s.play.first.number_or(name, 0.0) != x
+    v.row(name, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+        let dim = ink(mut v, if changed { AMBER } else { DIM })
+        v.text_box("name", label, ui.Sizing.Fixed { pt: 80.0 }, ui.Sizing.Hug, dim)
+        button(mut v, "less", "−", 24.0, false, Msg.SetNumber(name.clone(), x - by))
+        text(mut v, "value", "$x", INK)
+        button(mut v, "more", "+", 24.0, false, Msg.SetNumber(name.clone(), x + by))
+    }
+}
+
+/// Flags and things: those the game has now or had at the start, and the names the project knows that fit the words.
+fn state_rows(s: App) -> Vec<(str, str, bool, bool)> {
+    let out: Vec<(str, str, bool, bool)> = []
+    let words = s.play.words
+    for record in ["things", "flags"] {
+        let now = s.play.state.find(record) ?? krew.data.record()
+        let then = s.play.first.find(record) ?? krew.data.record()
+        for name in now.names { if name.contains(words) { out.push((record.clone(), name.clone(), true, then.find(name) is .None)) } }
+        for name in then.names { if now.find(name) is .None && name.contains(words) { out.push((record.clone(), name.clone(), false, true)) } }
+        if words.len() < 2 { continue }
+        let sort = if record == "flags" { krew.project.Sort.Flag } else { krew.project.Sort.Thing }
+        for (hit, _) in s.whole.index.names_of(sort) { if hit.contains(words) && now.find(hit) is .None && then.find(hit) is .None { out.push((record.clone(), hit.clone(), false, false)) } }
+    }
+    out
+}
+
+// ---- the other tabs ----
+
+/// The lines of the people, sounds, light, director and changes tabs.
+fn side_lines(s: App) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    match s.play.side {
+        .People => {
+            out.push(("scena: ${s.play.people.text_or("scene", "")}", DIM))
+            for p in (s.play.people.find("list") ?? krew.data.nothing()).items {
+                let here = p.truth_or("present", true)
+                out.push(("${p.text_or("name", "")} – ${p.text_or("pose", "")}${if here { "" } else { " (nieobecny)" }}", if here { INK } else { DIM }))
+                if p.find("sees") is .Some(see) { out.push(("    zauważa do ${see.number_or("reach", 0.0)} m, głowa ${see.number_or("headTurn", 0.0)}°", DIM)) }
+            }
+        }
+        .Sounds => {
+            out.push(("stałe źródła w zasięgu:", DIM))
+            for x in (s.play.sounds.find("sources") ?? krew.data.nothing()).items { out.push(("${x.text_or("name", "")} – ${percent(x.number_or("loudness", 0.0))}, zasięg ${x.number_or("range", 0.0)} m", INK)) }
+            out.push(("ostatnie 2 s:", DIM))
+            for x in (s.play.sounds.find("recent") ?? krew.data.nothing()).items { out.push(("${x.text_or("name", "")} – ${percent(x.number_or("loudness", 0.0))}", INK)) }
+        }
+        .Light => {
+            out.push(("przy wybranej rzeczy, inaczej przy Tomku", DIM))
+            out.push(("ciemność: ${percent(s.play.light.number_or("darkness", 0.0))}", INK))
+            let c = s.play.light.find("color") ?? krew.data.nothing()
+            if c.items.len() == 3 { out.push(("światło: ${round2(c.items[0].x)}  ${round2(c.items[1].x)}  ${round2(c.items[2].x)}", INK)) }
+        }
+        .Director => {
+            let d = s.play.director.clone()
+            out.push(("faza: ${d.text_or("phase", "")} (${d.number_or("phaseTime", 0.0).to_u64()} / ${d.number_or("phaseLength", 0.0).to_u64()} s)", INK))
+            out.push(("napięcie: ${round2(d.number_or("tension", 0.0))} z ${round2(d.number_or("ceiling", 0.0))}", INK))
+            out.push(("wolno tutaj: ${if d.truth_or("allowedHere", false) { "tak" } else { "nie" }}", DIM))
+            for t in (d.find("threads") ?? krew.data.nothing()).items {
+                out.push(("${t.text_or("name", "")} – waga ${round2(t.number_or("weight", 0.0))}, razy ${t.number_or("times", 0.0).to_u64()}", if t.truth_or("here", false) { INK } else { DIM }))
+            }
+        }
+        _ => {
+            let list = s.play.changes.find("list") ?? krew.data.nothing()
+            if list.items.len() == 0 { out.push(("Nic się jeszcze nie przesunęło.", DIM)) }
+            for c in list.items { out.push(("${c.text_or("scene", "")}: ${c.text_or("name", "")} (${c.text_or("kind", "")})", INK)) }
+        }
+    }
+    out
+}
+
+fn percent(x: f64) -> str { "${(x * 100.0).round().to_i64()}%" }
+
+fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+fn rows_of(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.play.side == Side.Director {
+        v.row("show", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 3.0 }) { mut v =>
+            small(mut v, "thread", "Pokaż wątek", false, Msg.Scare("thread"))
+            small(mut v, "apparition", "Zjawę", false, Msg.Scare("apparition"))
+            small(mut v, "vision", "Przywidzenie", false, Msg.Scare("vision"))
+        }
+    }
+    if s.play.side == Side.Changes {
+        v.row("keep", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 } }) { mut v => small(mut v, "keep", "Zachowaj zmiany w scenie", false, Msg.KeepChanges) }
+    }
+    let lines = side_lines(s)
+    let room = ((height - 30.0) / PLAY_ROW).max(1.0).to_u64()
+    let first = if s.play.row < lines.len() { s.play.row } else { 0 }
+    for i in first..lines.len() {
+        if i >= first + room { break }
+        let (what, colour) = lines[i].clone()
+        row_text(mut v, i, what, width, colour)
+    }
+}
+
+// ---- the profiler ----
+
+fn profile_tab(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let p = s.play.profile.clone()
+    if p.find("functions") is .None { text(mut v, "none", "Mierzę… (raz na sekundę)", DIM); return }
+    let frame = p.find("frame") ?? krew.data.nothing()
+    text(mut v, "f1", "${p.number_or("frames", 0.0).to_u64()} klatek/s · ${round2(frame.number_or("ms", 0.0))} ms · skrypty ${round2(frame.number_or("scripts", 0.0))}", INK)
+    text(mut v, "f2", "rysowanie ${round2(frame.number_or("drawing", 0.0))} · ludzie ${round2(frame.number_or("people", 0.0))} · cienie ${round2(frame.number_or("shadows", 0.0))}", DIM)
+    text(mut v, "f3", "wywołań ${p.number_or("drawCalls", 0.0).to_u64()} · trójkątów ${p.number_or("triangles", 0.0).to_u64()}", DIM)
+    text(mut v, "head", "własny ms · cały ms · wywołań · funkcja", AMBER)
+    let rows = (p.find("functions") ?? krew.data.nothing()).items.clone()
+    rows.sort_by_key { x => -(x.number_or("own", 0.0) * 1000.0).round().to_i64() }
+    let room = ((height - 90.0) / PLAY_ROW).max(1.0).to_u64()
+    let first = if s.play.row < rows.len() { s.play.row } else { 0 }
+    for i in first..rows.len() {
+        if i >= first + room { break }
+        let r = rows[i].clone()
+        let label = "${round2(r.number_or("own", 0.0))} · ${round2(r.number_or("whole", 0.0))} · ${r.number_or("calls", 0.0).to_u64()} · ${r.text_or("function", "")}"
+        let style = v.style(ui.Style { color: .Some(rgb(INK)), font: face(12.0, false), hover_bg: .Some(rgb(HOVER)), clip_children: true })
+        let file = r.text_or("file", "")
+        let line = r.number_or("line", 0.0).to_u64()
+        v.row_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: PLAY_ROW } }) { mut v =>
+            v.button_box("fn", label, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: PLAY_ROW }, style, Msg.OpenLine(file.clone(), line))
+        }
+    }
+}
+
+/// The game fills the middle unless a board or the map is there.
+pub fn App.game_in_middle(s: App) -> bool { !s.graph_shown() && !s.map.open }

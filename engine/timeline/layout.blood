@@ -1,0 +1,236 @@
+namespace krew.timeline
+
+// Where things stand on the timeline panel and what is under the mouse. Pure geometry: the editor draws from it and
+// asks it about clicks. Across is time, from the right edge of the names column; down are the rows of the tracks.
+
+/// Width of the column with the names, height of the ruler and of the rows.
+pub const NAMES: f64 = 196.0
+pub const RULER: f64 = 22.0
+pub const KEY_ROW: f64 = 22.0
+pub const CLIP_ROW: f64 = 40.0
+/// How near the mouse has to be, in pixels.
+pub const GRIP: f64 = 6.0
+
+/// What part of time is seen.
+@derive(Copy)
+pub struct Span {
+    /// The time at the left edge of the time area.
+    pub from: f64,
+    /// Pixels per second.
+    pub zoom: f64
+}
+
+pub fn Span.x(s: Span, time: f64) -> f64 { NAMES + (time - s.from) * s.zoom }
+
+pub fn Span.time(s: Span, x: f64) -> f64 { s.from + (x - NAMES) / s.zoom }
+
+/// Zooms keeping the time under `x` where it is.
+pub fn Span.zoom_at(mut s: Span, x: f64, factor: f64) {
+    let time = s.time(x)
+    s.zoom = (s.zoom * factor).max(4.0).min(2000.0)
+    s.from = (time - (x - NAMES) / s.zoom).max(0.0)
+}
+
+@derive(Copy, Eq)
+pub enum RowKind { Keys, Clips, Events, Channel }
+
+pub struct Row {
+    pub track: u64,
+    pub kind: RowKind,
+    /// The channel of a `Channel` row.
+    pub channel: str,
+    pub top: f64,
+    pub high: f64,
+    /// The first row of its track carries its name and switches.
+    pub first: bool
+}
+
+fn holds_clips(kind: str) -> bool { kind == "sound" || kind == "voice" || kind == "music" || kind == "subtitle" }
+
+/// The rows from `top` down; `open` tells which tracks show every channel.
+pub fn rows(s: Sequence, open: Vec<u64>, top: f64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let y = top
+    for t in 0..s.tracks.len() {
+        let before = out.len()
+        let unfolded = false
+        for o in open { if o == t { unfolded = true } }
+        if s.tracks[t].clips.len() > 0 || holds_clips(s.tracks[t].kind) { add_row(mut out, mut y, t, RowKind.Clips, "", CLIP_ROW) }
+        if s.tracks[t].events.len() > 0 || s.tracks[t].kind == "events" { add_row(mut out, mut y, t, RowKind.Events, "", KEY_ROW) }
+        if s.tracks[t].channels.len() > 0 || out.len() == before { add_row(mut out, mut y, t, RowKind.Keys, "", KEY_ROW) }
+        if unfolded {
+            for c in 0..s.tracks[t].channels.len() { add_row(mut out, mut y, t, RowKind.Channel, s.tracks[t].channels[c].name, KEY_ROW) }
+        }
+        out[before].first = true
+    }
+    out
+}
+
+fn add_row(mut out: Vec<Row>, mut y: f64, track: u64, kind: RowKind, channel: str, high: f64) {
+    out.push(Row { track, kind, channel: channel.clone(), top: y, high, first: false })
+    y += high
+}
+
+/// The times of the keys a row shows, each once: of one channel, or of all of the track.
+pub fn key_times(s: Sequence, r: Row) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if r.kind != RowKind.Keys && r.kind != RowKind.Channel { return out }
+    for c in 0..s.tracks[r.track].channels.len() {
+        if r.kind == RowKind.Channel && s.tracks[r.track].channels[c].name != r.channel { continue }
+        for i in 0..s.tracks[r.track].channels[c].keys.len() {
+            let time = s.tracks[r.track].channels[c].keys[i].time
+            let known = false
+            for k in 0..out.len() { if (out[k] - time).abs() < 0.001 { known = true } }
+            if !known { out.push(time) }
+        }
+    }
+    out
+}
+
+/// The picks of the keys of a row at a time: in the summary row, of every channel that has one there.
+pub fn keys_at(s: Sequence, r: Row, time: f64) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for c in 0..s.tracks[r.track].channels.len() {
+        let name = s.tracks[r.track].channels[c].name.clone()
+        if r.kind == RowKind.Channel && name != r.channel { continue }
+        for i in 0..s.tracks[r.track].channels[c].keys.len() {
+            if (s.tracks[r.track].channels[c].keys[i].time - time).abs() < 0.001 { out.push(pick(r.track, "channels/$name", i)) }
+        }
+    }
+    out
+}
+
+/// What the mouse is over.
+pub enum Hit {
+    Nothing,
+    Ruler,
+    Marker { index: u64 },
+    /// The name of a track, or one of its switches: 0 unfold, 1 mute, 2 solo, 3 lock.
+    Name { track: u64 },
+    Switch { track: u64, which: u64 },
+    Key { row: u64, time: f64 },
+    Event { track: u64, index: u64 },
+    /// A clip: 0 its middle, 1 the left edge, 2 the right edge, 3 the fade in handle, 4 the fade out handle.
+    Clip { track: u64, index: u64, part: u64 },
+    Space { row: u64 }
+}
+
+/// Where the switches start, from the right edge of the names column.
+pub const SWITCH: f64 = 18.0
+
+pub fn hit(s: Sequence, rows: Vec<Row>, span: Span, x: f64, y: f64) -> Hit {
+    if y < RULER {
+        if x < NAMES { return Hit.Nothing }
+        for i in 0..s.markers.len() { if (span.x(s.markers[i].time) - x).abs() <= GRIP { return Hit.Marker { index: i } } }
+        return Hit.Ruler
+    }
+    for n in 0..rows.len() {
+        if y < rows[n].top || y >= rows[n].top + rows[n].high { continue }
+        let track = rows[n].track
+        if x < NAMES {
+            if !rows[n].first { return Hit.Name { track } }
+            if x < SWITCH { return Hit.Switch { track, which: 0 } }
+            if x >= NAMES - 3.0 * SWITCH { return Hit.Switch { track, which: ((x - (NAMES - 3.0 * SWITCH)) / SWITCH).trunc().to_u64() + 1 } }
+            return Hit.Name { track }
+        }
+        match rows[n].kind {
+            .Clips => return hit_clip(s.tracks[track], track, n, span, x, y - rows[n].top)
+            .Events => {
+                for i in 0..s.tracks[track].events.len() {
+                    if (span.x(s.tracks[track].events[i].time) - x).abs() <= GRIP { return Hit.Event { track, index: i } }
+                }
+                return Hit.Space { row: n }
+            }
+            _ => {
+                let best: f64 = GRIP + 1.0
+                let found: f64 = 0.0
+                for time in key_times(s, rows[n]) {
+                    let d = (span.x(time) - x).abs()
+                    if d < best { best = d; found = time }
+                }
+                return if best <= GRIP { Hit.Key { row: n, time: found } } else { Hit.Space { row: n } }
+            }
+        }
+    }
+    Hit.Nothing
+}
+
+fn hit_clip(t: Track, track: u64, row: u64, span: Span, x: f64, down: f64) -> Hit {
+    let i = t.clips.len()
+    // The one drawn last is on top.
+    while i > 0 {
+        i -= 1
+        let left = span.x(t.clips[i].start)
+        let right = span.x(t.clips[i].start + t.clips[i].length)
+        if x < left - GRIP || x > right + GRIP { continue }
+        if down < 12.0 && t.clips[i].sounds.len() > 0 {
+            if (x - span.x(t.clips[i].start + t.clips[i].fade_in)).abs() <= GRIP { return Hit.Clip { track, index: i, part: 3 } }
+            if (x - span.x(t.clips[i].start + t.clips[i].length - t.clips[i].fade_out)).abs() <= GRIP { return Hit.Clip { track, index: i, part: 4 } }
+        }
+        let edge = GRIP.min((right - left) / 3.0)
+        if x <= left + edge { return Hit.Clip { track, index: i, part: 1 } }
+        if x >= right - edge { return Hit.Clip { track, index: i, part: 2 } }
+        return Hit.Clip { track, index: i, part: 0 }
+    }
+    Hit.Space { row }
+}
+
+/// Everything inside a box drawn with the mouse.
+pub fn picks_in(s: Sequence, rows: Vec<Row>, span: Span, x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Pick> {
+    let left = span.time(x0.min(x1))
+    let right = span.time(x0.max(x1))
+    let top = y0.min(y1)
+    let bottom = y0.max(y1)
+    let out: Vec<Pick> = []
+    for n in 0..rows.len() {
+        if rows[n].top + rows[n].high <= top || rows[n].top >= bottom { continue }
+        let track = rows[n].track
+        match rows[n].kind {
+            .Clips => for i in 0..s.tracks[track].clips.len() {
+                let start = s.tracks[track].clips[i].start
+                if start <= right && start + s.tracks[track].clips[i].length >= left { add_pick(mut out, pick(track, "clips", i)) }
+            }
+            .Events => for i in 0..s.tracks[track].events.len() {
+                let time = s.tracks[track].events[i].time
+                if time >= left && time <= right { add_pick(mut out, pick(track, "events", i)) }
+            }
+            _ => for time in key_times(s, rows[n]) {
+                if time >= left && time <= right { for p in keys_at(s, rows[n], time) { add_pick(mut out, pick(p.track, p.list, p.index)) } }
+            }
+        }
+    }
+    out
+}
+
+pub fn holds(picks: Vec<Pick>, p: Pick) -> bool {
+    for i in 0..picks.len() { if picks[i].track == p.track && picks[i].index == p.index && picks[i].list == p.list { return true } }
+    false
+}
+
+pub fn add_pick(mut picks: Vec<Pick>, move p: Pick) { if !holds(picks, p) { picks.push(move p) } }
+
+/// The step between the numbers of the ruler: at least 60 pixels apart.
+pub fn ruler_step(zoom: f64) -> f64 {
+    let steps: [f64; 11] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0]
+    for step in steps {
+        if step * zoom >= 60.0 { return step }
+    }
+    300.0
+}
+
+/// The lowest and highest of the values of the channels of a track, a little apart, for the curve view.
+pub fn value_range(t: Track) -> (f64, f64) {
+    let low: f64 = 1.0e18
+    let high: f64 = -1.0e18
+    for c in 0..t.channels.len() {
+        for i in 0..t.channels[c].keys.len() {
+            for x in t.channels[c].keys[i].value.numbers {
+                low = low.min(x)
+                high = high.max(x)
+            }
+        }
+    }
+    if low > high { return (-1.0, 1.0) }
+    let room = ((high - low) * 0.15).max(0.5)
+    (low - room, high + room)
+}

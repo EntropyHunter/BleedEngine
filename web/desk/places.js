@@ -9,6 +9,8 @@ export class Places {
     this.game = game;
     this.thumbs = thumbs;
     this.pictures = new Map();
+    /** Small pictures of models, drawn once. */
+    this.portraits = new Map();
     /** Sharpness of the 3D picture: 1, or less for big points as in the game. */
     this.sharp = 1;
     this.size = '';
@@ -63,13 +65,24 @@ export class Places {
     node.style.height = `${h}px`;
   }
 
+  /** Keeps the middle of the 3D picture as the small picture of a model. */
+  portrait(slot) {
+    const from = this.view3d;
+    const side = Math.min(from.width, from.height);
+    const picture = document.createElement('canvas');
+    picture.width = picture.height = 96;
+    picture.getContext('2d').drawImage(from, (from.width - side) / 2, (from.height - side) / 2, side, side, 0, 0, 96, 96);
+    this.portraits.set(slot, picture);
+    this.pictures.get(slot)?.getContext('2d').drawImage(picture, 0, 0, 64, 64);
+  }
+
   thumbnail(s) {
     let canvas = this.pictures.get(s.slotId);
     const layer = s.slotId % 100000;
     if (!canvas) {
       canvas = document.createElement('canvas');
       canvas.width = canvas.height = 64;
-      const picture = this.files.pictures[layer];
+      const picture = s.slotId >= 2000000 ? this.portraits.get(s.slotId) : this.files.pictures[layer];
       if (picture) canvas.getContext('2d').drawImage(picture, 0, 0, 64, 64);
       this.thumbs.append(canvas);
       this.pictures.set(s.slotId, canvas);

@@ -7,14 +7,17 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
     let said = s.message_number
     if s.menu != Menu.Closed && closes_menu(msg) { s.menu = Menu.Closed }
     if !keeps_typing(msg) { s.editing = "" }
-    match msg {
+    // The timeline takes Undo, Delete and the like while it has the keys.
+    let taken = s.line_takes(msg)
+    if !taken { match msg {
+        .Line(what) => s.line_update(what)
         .Noop => ()
         .Menu(m) => { s.menu = m; s.menu_x = 0.0 }
         .CloseMenu => s.menu = Menu.Closed
         .Escape => s.escape()
         .EndTyping => { if s.canvas.pin_node.len() > 0 { s.finish_pin() } else { s.editing = "" } }
         .Scene(file) => s.show_file(file)
-        .Tool(n) => s.studio.handles.tool = match n { 0u32 => krew.editor.Tool.Choose, 1u32 => krew.editor.Tool.Move, 2u32 => krew.editor.Tool.Turn, _ => krew.editor.Tool.Resize }
+        .Tool(n) => { s.studio.handles.tool = match n { 0u32 => krew.editor.Tool.Choose, 1u32 => krew.editor.Tool.Move, 2u32 => krew.editor.Tool.Turn, 4u32 => krew.editor.Tool.Walls, _ => krew.editor.Tool.Resize }; s.build.wall = ""; s.view_changed = true }
         .MoveStep(x) => s.studio.handles.step = x
         .TurnStep(x) => s.studio.handles.turn_step = x
         .Show(n) => s.toggle_shown(n)
@@ -31,10 +34,10 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .RowUp(y) => s.row_up(y)
         .Scroll(side, by) => s.scroll[side] = s.scroll[side] + by
         .ScrollTo(side, y) => s.scroll_drag(side, y)
-        .OpenFile(file) => s.show_file(file)
+        .OpenFile(file) => { s.map.open = false; s.show_file(file) }
         .CloseTab(file) => s.close_tab(file)
         .PlaceModel(file) => s.place_model(file)
-        .Texture(layer) => s.apply_texture(layer)
+        .Texture(layer) => { if !s.shelf_texture(s.texture_name(layer)) { s.apply_texture(layer) } }
         .Import => s.order(deed("import"))
         .Sound(file) => s.order(file_deed("sound", file))
         .NewScript => s.ask(Question.NewScript)
@@ -82,6 +85,49 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .VersionFile(file) => { let i = s.past.chosen; s.look_at_version(i, file.clone()) }
         .VersionScroll(down) => s.past.first = if down { if s.past.first + 4 < s.past.history.versions.len() { s.past.first + 3 } else { s.past.first } } else if s.past.first < 3 { 0 } else { s.past.first - 3 }
         .DiffScroll(down) => s.past.line_first = if down { if s.past.line_first + 4 < s.past.lines.len() { s.past.line_first + 3 } else { s.past.line_first } } else if s.past.line_first < 3 { 0 } else { s.past.line_first - 3 }
+        .ModelDown(file, x, y) => { s.dragging = Dragging.Model; s.drag_from = file.clone(); s.drag_x = x; s.drag_y = y }
+        .ModelUp(x, y) => s.model_up(x, y)
+        .Tile(by) => s.change_tile(by)
+        .Shift(k, by) => s.change_shift(k, by)
+        .PlainWall => s.plain_wall()
+        .Edge(edge) => s.build.edge = edge.clone()
+        .LineUp(axis) => s.align_chosen(axis)
+        .Spread(axis) => s.spread(axis)
+        .OpenScatter => s.open_scatter()
+        .ScatterStep(which, by) => s.scatter_step(which, by)
+        .ScatterNow => s.scatter_now()
+        .Part(k) => { s.build.part = if s.build.part == k { -1i64 } else { k }; if s.build.part >= 0i64 { s.say("Kliknij teksturę po lewej, żeby zmienić ją w tej kopii.", false); s.tab = Tab.Textures; s.scroll[0] = 0.0 } }
+        .PartScroll(down) => s.build.part_first = if down { s.build.part_first + 2 } else if s.build.part_first < 2 { 0 } else { s.build.part_first - 2 }
+        .Revert(inner) => { let path = s.chosen_instance(); if path.len() > 0 { let _ = s.studio.revert_instance(path, inner) } }
+        .ToModel(inner) => { let path = s.chosen_instance(); if path.len() > 0 { let _ = s.studio.instance_to_model(path, inner) } }
+        .Measure => s.toggle_measure()
+        .Sight => s.toggle_sight()
+        .Cover(name) => s.toggle_cover(name)
+        .Timed => s.toggle_moment()
+        .Slide(which, at) => s.set_bar(which, at)
+        .SlideEnd => s.view.bar = 0u32
+        .GoFault(k) => s.go_fault(k)
+        .MapOpen => s.open_map(krew.project.Sort.Flag, "")
+        .MapOfUses => { let name = s.whole.name.clone(); s.open_map(s.whole.sort, move name) }
+        .MapDown(x, y) => s.map_down(x, y)
+        .MapMove(x, y) => s.map_move(x, y)
+        .MapUp(x, y, other) => s.map_up(x, y, other)
+        .MapWheel(x, y, down) => s.map_wheel(x, y, down)
+        .MapClose => s.map.open = false
+        .PlayFrom(here, k) => s.start_play(here, k)
+        .PlayOrder(kind) => s.play_order(kind)
+        .PlayScroll(down) => s.play.row = if down { s.play.row + 3 } else if s.play.row > 3 { s.play.row - 3 } else { 0 }
+        .PickSide(side) => s.pick_side(side)
+        .Scare(what) => s.scare(what)
+        .SetNumber(name, x) => s.set_state(name, krew.data.number(x))
+        .Weather => s.next_weather()
+        .PlayWords(words) => { s.play.words = words.clone(); s.play.row = 0 }
+        .FlipFact(record, name) => s.flip_fact(record, name)
+        .KeepChanges => s.keep_changes()
+        .OpenLine(file, line) => s.open_line(file, line)
+        .ErrorOpen(k) => s.open_error(k)
+        .Walk(forward) => s.walk(forward)
+        .GoOn => s.go_on()
         .Rehearse => s.start_trial()
         .TrialNext => s.trial_next()
         .TrialAnswer(k) => s.trial_answer(k)
@@ -100,12 +146,15 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
             let button = code % 10u32
             s.double = code >= 10u32
             s.looking = button == 2u32
-            s.studio.press(button, x.to_f64(), y.to_f64(), krew.editor.Keys { shift, control: ctrl, alt })
+            // The measure takes the left button.
+            if s.build.measuring && button == 0u32 && !alt { s.measure_click(x.to_f64(), y.to_f64()) }
+            else { s.studio.press(button, x.to_f64(), y.to_f64(), krew.editor.Keys { shift, control: ctrl, alt }) }
         }
         .Move(x, y, shift, ctrl, alt) => s.studio.move_mouse(x.to_f64(), y.to_f64(), krew.editor.Keys { shift, control: ctrl, alt })
         .Release(x, y, shift, ctrl, alt, double) => {
             if s.looking { s.looking = false; s.land() }
             s.studio.let_go(x.to_f64(), y.to_f64(), krew.editor.Keys { shift, control: ctrl, alt }, double)
+            if s.studio.handles.tool == krew.editor.Tool.Walls { s.take_wall(x.to_f64(), y.to_f64()) }
         }
         .Wheel(dy) => s.studio.wheel(if dy > 0.0 { -1.0 } else { 1.0 })
         .Fly(way, down, fast) => { s.flight[way] = down; s.fast = fast; s.fly() }
@@ -131,7 +180,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Accept => s.accept()
         .Splitter(side, x) => s.split(side, x)
         .Message(n) => { if n == s.message_number && !s.bad { s.message = "" } }
-    }
+    } }
+    s.line_after()
     s.absorb()
     s.refresh()
     if s.message_number != said && !s.bad { cmds.after(std.time.seconds(6), Msg.Message(s.message_number)) }
@@ -282,10 +332,6 @@ pub fn App.after_saved(mut s: App) {
     s.after_save = ""
     if then == "folder" { s.order(deed("folder")) }
     if then == "download" { s.order(deed("download")) }
-    if then == "play" {
-        s.playing = true
-        s.order(deed("play").with("scene", krew.data.text(short_name(s.studio.scene))))
-    }
 }
 
 fn App.export(mut s: App, n: u32) {
@@ -294,8 +340,24 @@ fn App.export(mut s: App, n: u32) {
 }
 
 fn App.play(mut s: App) {
-    if s.playing { s.playing = false; s.order(deed("stop")); return }
-    s.save("play")
+    if s.playing { s.stop_play(); return }
+    s.menu = if s.menu == Menu.PlayMenu { Menu.Closed } else { Menu.PlayMenu }
+}
+
+fn App.next_weather(mut s: App) {
+    let kinds: [str; 9] = ["day", "dusk", "blizzard", "intermission", "quietly", "star", "christmasEve", "pasterka", "night"]
+    let now = s.play.state.text_or("weatherNow", "")
+    let next: u64 = 0
+    for i in 0..9u64 { if kinds[i] == now { next = (i + 1) % 9 } }
+    s.set_state("weather", krew.data.text(kinds[next].clone()))
+}
+
+fn App.open_error(mut s: App, k: u64) needs { krew.gl.Gl } {
+    if k >= s.play.errors.len() { return }
+    let file = s.play.errors[k].text_or("file", "")
+    let line = s.play.errors[k].number_or("line", 1.0).to_u64()
+    s.say(s.play.errors[k].text_or("text", ""), true)
+    s.open_line(file, line)
 }
 
 // ---- the tree ----
@@ -596,4 +658,9 @@ fn App.new_script(mut s: App, name: str) needs { krew.gl.Gl } {
     s.scripts.push(Source { name: file.clone(), text: "// ${name}\n", changed: true, version: 1 })
     s.files.push(File { name: file.clone(), size: 0, loaded: true })
     s.open_graph(file, 0)
+}
+
+fn App.texture_name(s: App, layer: u64) -> str {
+    for t in s.textures { if t.layer == layer { return t.name.clone() } }
+    ""
 }

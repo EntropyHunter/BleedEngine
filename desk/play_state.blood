@@ -1,0 +1,258 @@
+namespace desk
+
+// The game running inside the editor: what it is told and what it says back. The messages are those of web/PLAY.md.
+
+/// Tabs of the panel of the running game.
+@derive(Copy, Eq)
+pub enum Side { State, People, Sounds, Light, Director, Changes, Profile }
+
+pub struct Stop { pub file: str, pub node: str, pub at: u64 }
+
+pub struct Play {
+    /// Ready situations to begin from: name, title, state.
+    pub situations: Vec<krew.data.Value>,
+    /// The game has started and takes orders.
+    pub on: bool,
+    pub note: str,
+    pub held: bool,
+    pub ejected: bool,
+    pub glass: bool,
+    pub speed: f64,
+    pub side: Side,
+    pub state: krew.data.Value,
+    /// The state as the game began, to mark what changed.
+    pub first: krew.data.Value,
+    pub people: krew.data.Value,
+    pub sounds: krew.data.Value,
+    pub light: krew.data.Value,
+    pub director: krew.data.Value,
+    pub changes: krew.data.Value,
+    pub profile: krew.data.Value,
+    pub errors: Vec<krew.data.Value>,
+    pub stops: Vec<Stop>,
+    /// What is watched now, so that it is asked for again only when it changes.
+    pub watched: str,
+    pub lit: Vec<str>,
+    pub lit_wires: Vec<str>,
+    /// What happened from a stop on, and which step is looked at.
+    pub steps: Vec<krew.data.Value>,
+    pub step: u64,
+    pub caught: bool,
+    /// Words that narrow the list of flags and things.
+    pub words: str,
+    pub row: u64,
+    pub ticks: u64
+}
+
+pub fn Play.new() -> Play {
+    let none = krew.data.record()
+    Play {
+        situations: [], on: false, note: "", held: false, ejected: false, glass: false, speed: 1.0, side: Side.State, state: none.clone(), first: none.clone(),
+        people: none.clone(), sounds: none.clone(), light: none.clone(), director: none.clone(), changes: none.clone(), profile: none.clone(),
+        errors: [], stops: [], watched: "", lit: [], lit_wires: [], steps: [], step: 0, caught: false, words: "", row: 0, ticks: 0
+    }
+}
+
+/// An order without any fields.
+pub fn order_of(kind: str) -> krew.data.Value { krew.data.record().with("type", krew.data.text(kind.clone())) }
+
+pub fn App.tell(mut s: App, move message: krew.data.Value) { s.order(deed("tell").with("message", move message)) }
+
+/// Starts the game: from the entrance of the scene, from where the camera stands, or from a ready situation.
+pub fn App.start_play(mut s: App, here: bool, situation: u64) {
+    s.menu = Menu.Closed
+    if s.studio.scene.len() == 0 { s.say("Najpierw wczytaj scenę.", true); return }
+    let start = order_of("start").with("marks", krew.data.truth(true))
+    let scene = short_name(s.studio.scene)
+    if situation < s.play.situations.len() {
+        let state = s.play.situations[situation].find("state") ?? krew.data.record()
+        scene = state.text_or("scene", scene)
+        start = (move start).with("state", state.clone())
+    }
+    start = (move start).with("scene", krew.data.text(scene))
+    if here {
+        let camera = s.studio.viewer.camera
+        let turn = camera.turn * 180.0 / 3.141592653589793
+        start = (move start).with("at", krew.data.point(camera.at)).with("turn", krew.data.number(turn))
+    }
+    let files = krew.data.record()
+    for f in s.studio.changed_files() { files = (move files).with(f, krew.data.text(s.studio.text_of(f))) }
+    for f in s.scripts { if f.changed { files = (move files).with(f.name, krew.data.text(f.text.clone())) } }
+    let situations = s.play.situations.clone()
+    let stops: Vec<Stop> = []
+    for p in s.play.stops { stops.push(Stop { file: p.file.clone(), node: p.node.clone(), at: p.at }) }
+    let side = s.play.side
+    s.play = Play.new()
+    s.play.situations = situations
+    s.play.stops = stops
+    s.play.side = side
+    s.play.note = "Uruchamiam grę…"
+    s.playing = true
+    s.order(deed("play").with("message", start).with("files", move files))
+}
+
+pub fn App.stop_play(mut s: App) {
+    s.playing = false
+    s.play.on = false
+    s.play.caught = false
+    s.play.steps = []
+    s.play.lit = []
+    s.play.lit_wires = []
+    s.order(deed("stop"))
+}
+
+/// A message of the game.
+pub fn App.game_says(mut s: App, m: krew.data.Value) needs { krew.gl.Gl } {
+    if !s.playing { return }
+    match m.text_or("type", "") {
+        "progress" => s.play.note = if m.text_or("part", "") == "scripts" { "Wczytuję skrypty…" } else { "Buduję scenę…" }
+        "started" => {
+            s.play.on = true
+            s.play.note = ""
+            s.say("Gra ruszyła po ${(m.number_or("ms", 0.0) / 1000.0).to_u64()} s. Kliknij w obraz, żeby sterować.", false)
+            s.send_stops()
+            s.tell(order_of("state"))
+            if s.play.side == Side.Profile { s.tell(order_of("profile").with("on", krew.data.truth(true))) }
+        }
+        "startFailed" => { s.play.note = ""; s.say("Gra nie wystartowała: ${m.text_or("text", "")}", true) }
+        "refused" => s.say(m.text_or("text", ""), true)
+        "status" => {
+            s.play.held = m.truth_or("held", s.play.held)
+            s.play.ejected = m.truth_or("ejected", s.play.ejected)
+            s.play.speed = m.number_or("speed", s.play.speed)
+        }
+        "error" => {
+            s.play.errors.push(m.clone())
+            s.say("Błąd w grze: ${m.text_or("text", "")}", true)
+        }
+        "state" => {
+            let state = m.find("state") ?? krew.data.record()
+            if s.play.first.names.len() == 0 { s.play.first = state.clone() }
+            s.play.state = state
+        }
+        "people" => s.play.people = m.clone()
+        "sounds" => s.play.sounds = m.clone()
+        "light" => s.play.light = m.clone()
+        "director" => s.play.director = m.clone()
+        "changes" => s.play.changes = m.clone()
+        "profile" => s.play.profile = m.clone()
+        "scared" => if m.find("shown") is .Some(v) { if v.kind == krew.data.Kind.Nothing { s.say("Tego tu nie da się pokazać.", true) } }
+        "hits" => s.light_up(m)
+        "caught" => s.caught(m)
+        _ => ()
+    }
+}
+
+/// Twice a second while the game runs: asks for what the open tab shows.
+pub fn App.play_tick(mut s: App) {
+    if !s.play.on { return }
+    s.play.ticks += 1
+    match s.play.side {
+        .State => s.tell(order_of("state"))
+        .People => s.tell(order_of("people"))
+        .Sounds => s.tell(order_of("sounds"))
+        .Light => s.ask_light()
+        .Director => s.tell(order_of("director"))
+        .Changes => s.tell(order_of("changes"))
+        .Profile => ()
+    }
+}
+
+/// The light where the chosen thing is, or where Tomek stands.
+fn App.ask_light(mut s: App) {
+    let ask = order_of("light")
+    if s.in_scene() && s.picked.len() > 0 {
+        let p = s.picked[0].clone()
+        let x = s.studio.value_at(s.file, "$p/x")
+        if x.kind == krew.data.Kind.Number {
+            let y = s.studio.value_at(s.file, "$p/y").x
+            let z = s.studio.value_at(s.file, "$p/z").x
+            ask = (move ask).with("at", krew.data.list([krew.data.number(x.x), krew.data.number(y + 1.2), krew.data.number(z)]))
+        }
+    }
+    s.tell(move ask)
+}
+
+pub fn App.pick_side(mut s: App, side: Side) {
+    if s.play.side == Side.Profile || side == Side.Profile { s.tell(order_of("profile").with("on", krew.data.truth(side == Side.Profile))) }
+    s.play.side = side
+    s.play.row = 0
+    s.play_tick()
+}
+
+/// The buttons of the play bar.
+pub fn App.play_order(mut s: App, kind: str) {
+    match kind {
+        "pause" => s.tell(order_of(if s.play.held { "resume" } else { "hold" }))
+        "step" => s.tell(order_of("step").with("frames", krew.data.number(1.0)))
+        "slower" => s.tell(order_of("speed").with("value", krew.data.number((s.play.speed / 2.0).max(0.125))))
+        "faster" => s.tell(order_of("speed").with("value", krew.data.number((s.play.speed * 2.0).min(4.0))))
+        "eject" => s.tell(order_of("eject").with("on", krew.data.truth(!s.play.ejected)))
+        "focus" => s.tell(order_of("focus"))
+        "glass" => { s.play.glass = !s.play.glass; s.tell(order_of("glass").with("on", krew.data.truth(s.play.glass))) }
+        "clear" => s.play.errors = []
+        _ => s.tell(order_of("scare").with("thread", krew.data.text("")))
+    }
+}
+
+pub fn App.scare(mut s: App, what: str) { s.tell(order_of("scare").with(what, krew.data.truth(true))) }
+
+/// Sends one field of the state.
+pub fn App.set_state(mut s: App, name: str, move value: krew.data.Value) {
+    s.tell(order_of("setState").with("state", krew.data.record().with(name.clone(), move value)))
+}
+
+/// Turns a flag or a thing on or off; the whole record is sent, as the game expects.
+pub fn App.flip_fact(mut s: App, record: str, name: str) {
+    let old = s.play.state.find(record) ?? krew.data.record()
+    let new = krew.data.record()
+    let had = false
+    for i in 0..old.names.len() {
+        if old.names[i] == name { had = true; continue }
+        new = (move new).with(old.names[i], old.items[i].clone())
+    }
+    if !had { new = (move new).with(name.clone(), krew.data.number(1.0)) }
+    s.set_state(record, move new)
+}
+
+/// Writes what was moved while playing into the scene files.
+pub fn App.keep_changes(mut s: App) needs { krew.gl.Gl } {
+    let list = s.play.changes.find("list") ?? krew.data.nothing()
+    let kept: u64 = 0
+    let left: u64 = 0
+    for c in list.items {
+        let file = "scenes/${c.text_or("scene", "")}.json"
+        let folder = match c.text_or("kind", "") { "person" => "persons", "place" => "places", _ => "things" }
+        let path = "$folder/${c.text_or("name", "")}"
+        let now = c.find("now") ?? krew.data.nothing()
+        let place = now.find("place") ?? krew.data.nothing()
+        if !s.studio.has(file) || s.studio.value_at(file, "$path/x").kind != krew.data.Kind.Number || place.items.len() < 3 { left += 1; continue }
+        let _ = s.studio.put(file, "$path/x", krew.data.number(place.items[0].x), "Zmiany z gry", false)
+        let _ = s.studio.put(file, "$path/y", krew.data.number(place.items[1].x), "Zmiany z gry", false)
+        let _ = s.studio.put(file, "$path/z", krew.data.number(place.items[2].x), "Zmiany z gry", false)
+        if s.studio.value_at(file, "$path/rotation").kind == krew.data.Kind.Number {
+            let _ = s.studio.put(file, "$path/rotation", krew.data.number(now.number_or("turn", 0.0)), "Zmiany z gry", false)
+        }
+        kept += 1
+    }
+    s.view_changed = true
+    s.say("Zachowane w scenie: $kept${if left > 0 { ", nie da się zapisać: $left (nie stoją w pliku sceny)" } else { "" }}.", left > 0 && kept == 0)
+}
+
+/// Opens a script at a line, as an error or a row of the profiler names it.
+pub fn App.open_line(mut s: App, file: str, line: u64) needs { krew.gl.Gl } {
+    if file.len() == 0 { return }
+    let name = if file.starts_with("scripts/") { file.clone() } else { "scripts/$file" }
+    let at: u64 = 0
+    let lines: u64 = 1
+    for f in s.scripts {
+        if f.name != name { continue }
+        for i in 0..f.text.len() {
+            if lines >= line { break }
+            if f.text.byte(i) == '\n' { lines += 1; at = i + 1 }
+        }
+        // Past the indentation, so that the place is inside the statement.
+        while at < f.text.len() && f.text.byte(at) == ' ' { at += 1 }
+    }
+    s.go_to(name, "", at, "")
+}

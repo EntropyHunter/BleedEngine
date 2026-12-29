@@ -1,0 +1,116 @@
+namespace krew.timeline
+
+// Reading the typed records out of the JSON tree. What is missing gets its usual value; unknown fields stay in the tree.
+
+/// The sequence or cue kept in the tree.
+pub fn read_sequence(v: krew.data.Value) -> Sequence {
+    let tracks: Vec<Track> = []
+    let list = child(v, "tracks")
+    for i in 0..list.items.len() { tracks.push(read_track(list.items[i])) }
+    let markers: Vec<Marker> = []
+    let marks = child(v, "markers")
+    for i in 0..marks.items.len() {
+        markers.push(Marker { time: marks.items[i].number_or("time", 0.0), name: marks.items[i].text_or("name", "") })
+    }
+    let range = child(v, "loop")
+    let loop_from: f64 = 0.0
+    let loop_to: f64 = 0.0
+    if range.items.len() == 2 {
+        loop_from = range.items[0].x
+        loop_to = range.items[1].x
+    }
+    let length = v.number_or("length", 0.0)
+    let s = Sequence {
+        scene: v.text_or("scene", ""), length, once: v.truth_or("once", false), tracks: move tracks,
+        markers: move markers, loop_from, loop_to
+    }
+    if length <= 0.0 { s.length = content_end(s) }
+    s
+}
+
+/// The moment the last thing in the sequence ends: the length of a cue that does not give one.
+pub fn content_end(s: Sequence) -> f64 {
+    let end: f64 = 0.0
+    for i in 0..s.tracks.len() {
+        for c in 0..s.tracks[i].clips.len() { end = end.max(s.tracks[i].clips[c].start + s.tracks[i].clips[c].length) }
+        for e in 0..s.tracks[i].events.len() { end = end.max(s.tracks[i].events[e].time) }
+        for c in 0..s.tracks[i].channels.len() {
+            let n = s.tracks[i].channels[c].keys.len()
+            if n > 0 { end = end.max(s.tracks[i].channels[c].keys[n - 1].time) }
+        }
+    }
+    end
+}
+
+/// A copy of the field, or nothing when there is none.
+fn child(v: krew.data.Value, name: str) -> krew.data.Value { v.find(name).unwrap_or(krew.data.nothing()) }
+
+fn read_track(v: krew.data.Value) -> Track {
+    let channels: Vec<Channel> = []
+    let record = child(v, "channels")
+    for i in 0..record.names.len() {
+        channels.push(Channel { name: record.names[i].clone(), keys: read_keys(record.items[i]) })
+    }
+    let clips: Vec<Clip> = []
+    let clip_list = child(v, "clips")
+    for i in 0..clip_list.items.len() { clips.push(read_clip(clip_list.items[i])) }
+    let events: Vec<Event> = []
+    let event_list = child(v, "events")
+    for i in 0..event_list.items.len() {
+        let e = event_list.items[i].clone()
+        events.push(Event { time: e.number_or("time", 0.0), call: e.text_or("call", ""), arguments: child(e, "arguments") })
+    }
+    Track {
+        kind: v.text_or("kind", ""), name: v.text_or("name", ""), target: v.text_or("target", ""),
+        mute: v.truth_or("mute", false), solo: v.truth_or("solo", false), lock: v.truth_or("lock", false),
+        pick_one: v.text_or("pick", "") == "one", channels: move channels, clips: move clips, events: move events
+    }
+}
+
+fn read_keys(v: krew.data.Value) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    for i in 0..v.items.len() {
+        let k = v.items[i].clone()
+        let handles: Vec<f64> = []
+        let h = child(k, "handles")
+        for n in 0..h.items.len() { handles.push(h.items[n].x) }
+        keys.push(Key {
+            time: k.number_or("time", 0.0), value: read_value_of(child(k, "value")),
+            ease: ease_of(k.text_or("ease", "line")), handles: move handles, cut: k.truth_or("cut", false)
+        })
+    }
+    keys.sort_by_key { k => k.time }
+    keys
+}
+
+fn read_value_of(v: krew.data.Value) -> Sample {
+    if v.kind == krew.data.Kind.Text { return Sample { word: v.s.clone() } }
+    if v.kind != krew.data.Kind.List { return Sample { numbers: [v.x] } }
+    let numbers: Vec<f64> = []
+    for i in 0..v.items.len() { numbers.push(v.items[i].x) }
+    Sample { numbers: move numbers }
+}
+
+/// A number, or `[low, high]` to pick from.
+fn read_range(v: krew.data.Value, name: str, otherwise: f64) -> (f64, f64) {
+    let .Some(x) = v.find(name) else { return (otherwise, otherwise) }
+    if x.kind == krew.data.Kind.List && x.items.len() == 2 { return (x.items[0].x, x.items[1].x) }
+    if x.kind == krew.data.Kind.Number { return (x.x, x.x) }
+    (otherwise, otherwise)
+}
+
+fn read_clip(v: krew.data.Value) -> Clip {
+    let sounds: Vec<str> = []
+    let sound = child(v, "sound")
+    if sound.kind == krew.data.Kind.Text { sounds.push(sound.s.clone()) }
+    for i in 0..sound.items.len() { sounds.push(sound.items[i].s.clone()) }
+    let (volume_low, volume_high) = read_range(v, "volume", 1.0)
+    let (speed_low, speed_high) = read_range(v, "speed", 1.0)
+    Clip {
+        start: v.number_or("start", 0.0), length: v.number_or("length", 0.0), sounds: move sounds,
+        from: v.number_or("from", 0.0), volume_low, volume_high, speed_low, speed_high,
+        fade_in: v.number_or("fadeIn", 0.0), fade_out: v.number_or("fadeOut", 0.0), side: v.number_or("side", 0.0),
+        looped: v.truth_or("loop", false), volume_keys: read_keys(child(v, "volumeKeys")),
+        who: v.text_or("who", ""), text: v.text_or("text", "")
+    }
+}
