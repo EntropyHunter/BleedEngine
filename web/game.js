@@ -96,10 +96,6 @@ const Game = {
     Game.machine = machine;
     machine.globals.runScripts = Game.runScripts;
     Game.givePacks(machine);
-    // baked light from earlier starts, for keptLight.krew
-    Game.light = new KeptLight();
-    await Game.light.open();
-    machine.globals.keptLight = Game.light;
     await Game.runScripts(['start']);
   },
 

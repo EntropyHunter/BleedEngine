@@ -94,8 +94,13 @@ fn menu_entries(s: App) -> Vec<Entry> {
             out.push(entry("Pokaż", "F", false, Msg.Focus))
             out.push(entry("Kopiuj", "Ctrl+C", false, Msg.Copy))
             out.push(entry("Powiel", "Ctrl+D", false, Msg.Duplicate))
+            out.push(entry("Ujmij w ramkę…", "", false, Msg.FrameChosen))
             out.push(line())
             out.push(entry("Usuń", "Delete", false, Msg.Take))
+        }
+        .Frame => {
+            out.push(entry("Zmień tytuł ramki…", "", false, Msg.FrameRename))
+            out.push(entry("Usuń ramkę (węzły zostają)", "", false, Msg.FrameDrop))
         }
         .PickPose => {
             for name in s.pose_names() {
@@ -118,7 +123,7 @@ fn menu_entries(s: App) -> Vec<Entry> {
 }
 
 fn menu_width(menu: Menu) -> f32 {
-    match menu { .Export => 320.0, .Context => 250.0, .PickTexture => 440.0, .Ask => 420.0, .Sure => 420.0, .Search => 720.0, .Palette => 380.0, _ => 190.0 }
+    match menu { .Export => 320.0, .Context => 250.0, .PickTexture => 440.0, .PickSequence => 420.0, .Ask => 420.0, .Sure => 420.0, .Search => 720.0, .Palette => 380.0, _ => 190.0 }
 }
 
 fn height_of(entries: Vec<Entry>) -> f32 {
@@ -132,14 +137,23 @@ pub fn popup(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     let dialog = s.menu == Menu.Ask || s.menu == Menu.Sure
     let entries = menu_entries(s)
     let w = menu_width(s.menu)
-    let h = if s.menu == Menu.Search { 44.0 + HITS_SHOWN.to_f32() * ROW } else if dialog { 118.0 } else if s.menu == Menu.PickTexture { 460.0 } else if s.menu == Menu.Palette { 40.0 + PALETTE_ROWS.to_f32() * ROW } else { height_of(entries) }
-    let x = if dialog || s.menu == Menu.Search { (width - w) / 2.0 } else { s.menu_x.min(width - w - 4.0).max(0.0) }
-    let y = if s.menu == Menu.Search { 60.0 } else if dialog { (height - h) / 3.0 } else { s.menu_y.min(height - h - 4.0).max(0.0) }
+    let h = if s.menu == Menu.Search { 44.0 + HITS_SHOWN.to_f32() * ROW } else if dialog { 118.0 } else if s.menu == Menu.PickTexture { 460.0 } else if s.menu == Menu.PickSequence { 44.0 + sequence_rows(s, height).to_f32() * ROW } else if s.menu == Menu.Palette { 40.0 + PALETTE_ROWS.to_f32() * ROW } else { height_of(entries) }
+    let middle = dialog || s.menu == Menu.Search || s.menu == Menu.PickSequence
+    let x = if middle { (width - w) / 2.0 } else { s.menu_x.min(width - w - 4.0).max(0.0) }
+    let y = if s.menu == Menu.Search || s.menu == Menu.PickSequence { 60.0 } else if dialog { (height - h) / 3.0 } else { s.menu_y.min(height - h - 4.0).max(0.0) }
     let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, if dialog { 0.45 } else { 0.0 })) })
     v.col("popup", ui.Box { style: back, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
         // Keys of the window under a menu do not reach it, so the menu has its own.
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Escape)
         if dialog { v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Accept) }
+        if s.menu == Menu.PickTexture && s.answer.len() > 0 {
+            let found = textures_found(s)
+            if found.len() > 0 { v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Choose(s.textures[found[0]].name.clone())) }
+        }
+        if s.menu == Menu.PickSequence {
+            let found = sequences_found(s)
+            if found.len() > 0 { v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.PickSequence(found[0])) }
+        }
         if s.menu == Menu.Search {
             v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SearchGo)
             v.key(ui.KeyIn.Down, ui.Mods {}, Msg.HitMove(true))
@@ -153,6 +167,7 @@ pub fn popup(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
                 if dialog { dialog_body(s, mut v, w - 12.0) }
                 else if s.menu == Menu.Search { search_window(s, mut v, w - 12.0) }
                 else if s.menu == Menu.PickTexture { texture_picker(s, mut v, w - 12.0) }
+                else if s.menu == Menu.PickSequence { sequence_picker(s, mut v, w - 12.0, sequence_rows(s, height)) }
                 else if s.menu == Menu.Palette { palette(s, mut v, w - 12.0) }
                 else { entry_lines(mut v, entries, w - 12.0) }
             }
@@ -198,14 +213,20 @@ fn palette(s: App, mut v: ui.View<Msg>, width: f32) {
     }
 }
 
-fn texture_picker(s: App, mut v: ui.View<Msg>, width: f32) {
-    v.field("search", "Szukaj tekstury", s.answer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 26.0 }, font: .Some(face(12.5, false)) }, { move t => Msg.Answer(t.clone()) })
+/// The first textures whose names hold what was typed.
+fn textures_found(s: App) -> Vec<u64> {
     let words = s.answer.lower()
     let found: Vec<u64> = []
     for i in 0..s.textures.len() {
         if found.len() >= 48 { break }
         if words.len() == 0 || s.textures[i].name.lower().contains(words) { found.push(i) }
     }
+    found
+}
+
+fn texture_picker(s: App, mut v: ui.View<Msg>, width: f32) {
+    v.field("search", "Szukaj tekstury", s.answer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 26.0 }, font: .Some(face(12.5, false)) }, { move t => Msg.Answer(t.clone()) })
+    let found = textures_found(s)
     let each = width / 3.0
     for r in 0..16u64 {
         if r * 3 >= found.len() { break }
@@ -225,12 +246,47 @@ fn texture_picker(s: App, mut v: ui.View<Msg>, width: f32) {
     }
 }
 
+/// The cut scenes and sound cues whose names hold what was typed.
+fn sequences_found(s: App) -> Vec<u64> {
+    let words = s.answer.lower()
+    let found: Vec<u64> = []
+    for i in 0..s.line.menu_files.len() {
+        if words.len() == 0 || s.line.menu_files[i].lower().contains(words) { found.push(i) }
+    }
+    found
+}
+
+/// As many rows as there are names, or as the window holds.
+fn sequence_rows(s: App, height: f32) -> u64 {
+    let room = ((height - 130.0) / ROW).to_u64()
+    let n = sequences_found(s).len()
+    if n == 0 { 1 } else if n < room { n } else { room }
+}
+
+fn sequence_picker(s: App, mut v: ui.View<Msg>, width: f32, rows: u64) {
+    v.field("search", "Szukaj sekwencji", s.answer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 26.0 }, font: .Some(face(12.5, false)) }, { move t => Msg.Answer(t.clone()) })
+    let found = sequences_found(s)
+    for r in 0..rows {
+        if r >= found.len() { break }
+        let cut = r + 1 == rows && found.len() > rows
+        let name = if cut { "… jeszcze ${found.len() - r}: zawęź, pisząc nazwę" } else { s.line.menu_files[found[r]].clone() }
+        let style = v.style(ui.Style { hover_bg: .Some(rgb(0x363C45)), radius: 3.0, clip_children: true })
+        v.row_ix(r, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: ROW }, align: ui.Align.Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let written = ink(mut v, if cut { DIM } else { INK })
+            v.text_box("name", name, ui.Sizing.Fill, ui.Sizing.Hug, written)
+            if !cut { v.on_click(Msg.PickSequence(found[r])) }
+        }
+    }
+}
+
 fn dialog_body(s: App, mut v: ui.View<Msg>, width: f32) {
     let title = match s.question {
         .MakeModel => "Nazwa modelu:"
         .NewScript => "Nazwa grafu (może być z folderem, np. quests/bell):"
         .DropChanges => "Porzucić wszystkie zmiany zapisane w tej przeglądarce?"
         .Rename => "Zmienić „${s.whole.name}” na „${s.whole.asked}”? Plików: ${s.whole.renaming.len()}."
+        .NewFrame => "Tytuł ramki wokół zaznaczonych węzłów:"
+        .FrameName => "Nowy tytuł ramki:"
         .PoseName => "Nowa nazwa pozy „${s.poses.name}”:"
         .NewName => "Nowa nazwa zamiast „${s.whole.name}”:"
         .Delete => "Tego jeszcze używają (${s.doomed.len()}). Usunąć mimo to?"

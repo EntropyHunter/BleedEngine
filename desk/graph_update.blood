@@ -27,9 +27,10 @@ fn App.hit(s: App, x: f64, y: f64) -> Hit {
             if row < s.boards[0].looks[i].ins.len() {
                 if x < left + 12.0 { return Hit { what: ON_PIN, node: i, pin: row, is_out: false } }
                 let p = s.boards[0].looks[i].ins[row]
-                let typed = p.use_as == krew.graph.Use.Field || p.use_as == krew.graph.Use.Value && !p.wired
+                // The box that says "funkcja ›" is pressed like a value and opens the function.
+                let typed = p.opens is .Some(_) || p.use_as == krew.graph.Use.Field || p.use_as == krew.graph.Use.Value && !p.wired
                 let from = left + value_left(p.label)
-                if typed && x >= from && x <= from + value_wide(p.text) { return Hit { what: ON_VALUE, node: i, pin: row, is_out: false } }
+                if typed && x >= from && x <= from + value_wide(shown_text(p)) { return Hit { what: ON_VALUE, node: i, pin: row, is_out: false } }
                 if p.use_as == krew.graph.Use.More && x < left + 40.0 { return Hit { what: ON_VALUE, node: i, pin: row, is_out: false } }
             }
             if row < s.boards[0].looks[i].outs.len() && x > left + wide - 14.0 { return Hit { what: ON_PIN, node: i, pin: row, is_out: true } }
@@ -212,12 +213,33 @@ fn App.value_down(mut s: App, node: u64, row: u64, clicks: u32) {
     if row >= s.boards[0].looks[node].ins.len() { return }
     let id = s.boards[0].graph.nodes[node].id.clone()
     let p = s.boards[0].looks[node].ins[row].clone()
-    if p.use_as == krew.graph.Use.More { s.boards[0].add_pin(id, s.catalog); s.graph_changed(); return }
+    if p.use_as == krew.graph.Use.More { s.more_pin(id, node); return }
     if p.opens is .Some(k) { s.open_graph(s.boards[0].file.clone(), k); return }
     s.canvas.pin_node = id
     s.canvas.pin_name = p.name.clone()
     s.canvas.pin_text = p.text.clone()
     s.canvas.grab = Grab.Nothing
+}
+
+/// The `+ dodaj` of a node; an empty box that appears is ready for typing at once.
+fn App.more_pin(mut s: App, move id: str, node: u64) {
+    let had: Vec<str> = []
+    for p in s.boards[0].looks[node].ins { had.push(p.name.clone()) }
+    s.boards[0].add_pin(id, s.catalog)
+    s.graph_changed()
+    let .Some(i) = s.boards[0].graph.number_of(id) else { return }
+    for p in s.boards[0].looks[i].ins {
+        let typed = p.use_as == krew.graph.Use.Field || p.use_as == krew.graph.Use.Value && !p.wired
+        if !typed || p.text.len() > 0 { continue }
+        let new = true
+        for name in had { if name == p.name { new = false } }
+        if !new { continue }
+        s.canvas.pin_node = id
+        s.canvas.pin_name = p.name.clone()
+        s.canvas.pin_text = ""
+        s.canvas.grab = Grab.Nothing
+        return
+    }
 }
 
 /// Puts the typed value into its pin.
@@ -263,7 +285,9 @@ pub fn App.board_up(mut s: App, button: u32, x: f32, y: f32) {
     let (bx, by) = s.to_board(x, y)
     if grab == Grab.Pan && !s.canvas.moved && button == 2u32 {
         let under = s.hit(bx, by)
-        if under.what == ON_NODE || under.what == ON_VALUE { s.open_node_menu(under.node, x, y) } else { s.open_palette(x, y) }
+        if under.what == ON_NODE || under.what == ON_VALUE { s.open_node_menu(under.node, x, y) }
+        else if under.what == ON_FRAME { s.open_frame_menu(under.node, x, y) }
+        else { s.open_palette(x, y) }
         return
     }
     if grab == Grab.Nodes && s.canvas.moved { s.graph_changed() }
@@ -292,10 +316,17 @@ fn App.join(mut s: App, node: u64, row: u64, is_out: bool) {
 fn App.move_frame(mut s: App, x: f32, y: f32) {
     let k = s.canvas.frame
     if k >= s.boards[0].graph.frames.items.len() { return }
-    let (fx, fy, _, _) = frame_rect(s.boards[0].graph.frames.items[k])
-    let nx = fx + (x - s.canvas.down_x).to_f64() / s.canvas.zoom
-    let ny = fy + (y - s.canvas.down_y).to_f64() / s.canvas.zoom
-    s.boards[0].change_frame(k, "at", .Some(krew.data.list([krew.data.number(nx.round()), krew.data.number(ny.round())])))
+    let (fx, fy, fw, fh) = frame_rect(s.boards[0].graph.frames.items[k])
+    let nx = (fx + (x - s.canvas.down_x).to_f64() / s.canvas.zoom).round()
+    let ny = (fy + (y - s.canvas.down_y).to_f64() / s.canvas.zoom).round()
+    // The nodes that stand in the frame go with it.
+    let inside: Vec<str> = []
+    for n in s.boards[0].graph.nodes {
+        if n.x >= fx && n.x <= fx + fw && n.y >= fy && n.y <= fy + fh { inside.push(n.id.clone()) }
+    }
+    s.boards[0].change_frame(k, "at", .Some(krew.data.list([krew.data.number(nx), krew.data.number(ny)])))
+    s.boards[0].move_by(inside, nx - fx, ny - fy, false)
+    s.keep_places()
 }
 
 fn App.choose_box(mut s: App) {
@@ -332,6 +363,44 @@ pub fn App.open_palette(mut s: App, x: f32, y: f32) {
     s.menu_x = s.left_width + 4.0 + x
     s.menu_y = BAR + TABS + GRAPH_BAR + y
     s.answer = ""
+}
+
+// ---- frames ----
+
+fn App.open_frame_menu(mut s: App, frame: u64, x: f32, y: f32) {
+    s.canvas.frame = frame
+    s.menu = Menu.Frame
+    s.menu_x = s.left_width + 4.0 + x
+    s.menu_y = BAR + TABS + GRAPH_BAR + y
+}
+
+/// Puts a titled frame round the chosen nodes.
+pub fn App.frame_chosen(mut s: App, title: str) {
+    if !s.graph_shown() { return }
+    let (left, top, right, bottom) = (1.0e9f64, 1.0e9f64, -1.0e9f64, -1.0e9f64)
+    for i in 0..s.boards[0].graph.nodes.len() {
+        if !has_text(s.canvas.chosen, s.boards[0].graph.nodes[i].id) { continue }
+        left = left.min(s.boards[0].graph.nodes[i].x)
+        top = top.min(s.boards[0].graph.nodes[i].y)
+        right = right.max(s.boards[0].graph.nodes[i].x + s.boards[0].looks[i].wide)
+        bottom = bottom.max(s.boards[0].graph.nodes[i].y + s.boards[0].looks[i].high)
+    }
+    if right < left { return }
+    s.boards[0].add_frame(title, left - 16.0, top - 46.0, right - left + 32.0, bottom - top + 62.0)
+    s.keep_places()
+}
+
+pub fn App.frame_rename(mut s: App, title: str) {
+    if !s.graph_shown() { return }
+    s.boards[0].change_frame(s.canvas.frame, "title", .Some(krew.data.text(title.clone())))
+    s.keep_places()
+}
+
+/// Takes the frame away; its nodes stay where they are.
+pub fn App.board_frame_drop(mut s: App) {
+    if !s.graph_shown() { return }
+    s.boards[0].change_frame(s.canvas.frame, "title", .None)
+    s.keep_places()
 }
 
 /// Opens what can be done with a node.

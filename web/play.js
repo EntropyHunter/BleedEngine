@@ -406,7 +406,6 @@ const Play = (() => {
       }
     };
     Game.givePacks(machine);
-    machine.globals.keptLight = Game.light;
   }
 
   /** Waits for a call from the scripts, passing through their timers at once instead of waiting them out. */
@@ -509,6 +508,7 @@ const Play = (() => {
       machine.trace({ go: true });
       hold(false);
     },
+    sequence: (message) => script.api.sequence(String(message.name)),
     changes: (message) => send({ type: 'changes', re: message.id, list: script.api.changes() }),
     people: (message) => send({ type: 'people', re: message.id, ...script.api.people() }),
     sounds: (message) => send({ type: 'sounds', re: message.id, ...script.api.sounds() }),
@@ -563,9 +563,7 @@ const Play = (() => {
 
   async function open(engine) {
     module = await Krew.load(engine);
-    Game.light = new KeptLight();
     await Packs.open(Game.packs, { engine: module });
-    await Game.light.open();
     firstPage = {
       body: document.body.innerHTML,
       bodyClass: document.body.className,

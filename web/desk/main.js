@@ -240,7 +240,10 @@ async function start() {
       if (!order.quiet) tell(`${file} – ${seconds.toFixed(1)} s`);
     } else if (name === 'import') {
       const texture = await files.importPicture();
-      if (texture) tell(`Tekstura „${texture}” jest w paczce. Wczytaj edytor ponownie, żeby ją zobaczyć.`);
+      if (texture) {
+        hear({ do: 'textures', textures: await files.readTextures(), side: files.side });
+        tell(`Tekstura „${texture}” jest w paczce.`);
+      }
     } else if (name === 'play') {
       starting = order;
       byId('game').src = `index.html?play&packs=${encodeURIComponent(PACKS)}&start=${Date.now()}`;

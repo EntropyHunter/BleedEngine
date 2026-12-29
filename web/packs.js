@@ -784,11 +784,7 @@ const Packs = (() => {
     return result;
   }
 
-  /** The entries of a container that is not part of the list, as its bytes say: [{ name, start, size }]. */
-  const entriesOf = (bytes) => desk.index(bytes);
-
   return {
-    entriesOf,
     open,
     info,
     list,
