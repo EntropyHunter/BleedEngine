@@ -31,7 +31,7 @@ struct Drag { nodes: Vec<krew.data.Value>, last: Pull, copied: bool }
 
 /// What the mouse does while a button is held.
 @derive(Copy, Eq)
-enum Hold { Nothing, Look, Circle, Slide, Handle, Click, Wall, Pose }
+enum Hold { Nothing, Look, Circle, Slide, Handle, Click, Wall, Pose, Path }
 
 pub struct Studio {
     renderer: krew.draw.Renderer,
@@ -57,6 +57,12 @@ pub struct Studio {
     relight: Option<krew.geo.Relight>,
     /// Seconds until the light is counted again; below 0 = nothing to do.
     light_in: f64,
+    /// Places whose light is out of date since the last whole count, see `relight.blood`.
+    stale: Vec<krew.space.Bounds>,
+    stale_all: bool,
+    light_words: str,
+    /// Vertices lit in one frame.
+    slice: u64,
     scene_version: u64,
 
     pub chosen: Vec<str>,
@@ -80,6 +86,8 @@ pub struct Studio {
     /// The light for measuring darkness and the state of the scene it belongs to.
     dark_light: Option<(u64, krew.geo.Relight)>,
     pulled: f64,
+    /// The way of a sequence's camera, see `path_view.blood`.
+    path: CameraPath,
     /// The open pose, see `pose_view.blood`.
     posing: Posing,
     mannequin: Mannequin,
@@ -96,8 +104,8 @@ pub fn Studio.new() -> Studio needs { krew.gl.Gl } {
     Studio {
         renderer: krew.draw.Renderer.new(), lines: krew.draw.Lines.new(), viewer: Viewer.new(), handles: Handles.new(), shown: Shown {},
         around: krew.draw.Surroundings {}, names: [], documents: [], scene: "", textures: Map.new(), density: [], built: nothing_built(), marks: [],
-        solid: no_mesh(), glass: no_mesh(), lit: no_light(), relight: .None, light_in: -1.0, scene_version: 0, chosen: [], drag: .None,
-        hold: Hold.Nothing, mouse: [0.0, 0.0], moved: 0.0, flight: [0.0; 3], news: krew.data.record(), measure: [], wall: .None, moment: Moment {}, follow_moment: false, cover: Cover.None, cover_mesh: no_mesh(), cover_of: "", dark_light: .None, pulled: 0.0, time: 0.0, posing: Posing.none(), mannequin: Mannequin { bone: no_mesh(), ball: no_mesh() }
+        solid: no_mesh(), glass: no_mesh(), lit: no_light(), relight: .None, light_in: -1.0, stale: [], stale_all: true, light_words: "", slice: 1500, scene_version: 0, chosen: [], drag: .None,
+        hold: Hold.Nothing, mouse: [0.0, 0.0], moved: 0.0, flight: [0.0; 3], news: krew.data.record(), measure: [], wall: .None, moment: Moment {}, follow_moment: false, cover: Cover.None, cover_mesh: no_mesh(), cover_of: "", dark_light: .None, pulled: 0.0, path: CameraPath.new(), time: 0.0, posing: Posing.none(), mannequin: Mannequin { bone: no_mesh(), ball: no_mesh() }
     }
 }
 
@@ -237,9 +245,19 @@ fn Studio.place_handles(mut s: Studio) {
 }
 
 /// The box around the chosen things in the world.
+/// The box of the geometry built from the node, nothing without one.
+fn Studio.built_of(s: Studio, path: str) -> krew.space.Bounds {
+    let b = krew.space.Bounds.nothing()
+    for i in 0..s.built.pieces.len() { if s.built.pieces[i].path == path { b.join(s.built.pieces[i].bounds) } }
+    b
+}
+
 fn Studio.chosen_bounds(s: Studio) -> krew.space.Bounds {
     let b = krew.space.Bounds.nothing()
-    for p in s.chosen {
+    for chosen in s.chosen {
+        // A field of a thing, such as its model, is where the thing is.
+        let p = chosen.clone()
+        while p.len() > 0 && s.world_place(p) is .None && s.built_of(p).is_nothing() { p = krew.data.parent_path(p) }
         let found = false
         for i in 0..s.built.pieces.len() { if s.built.pieces[i].path == p { b.join(s.built.pieces[i].bounds); found = !s.built.pieces[i].bounds.is_nothing() } }
         if !found && s.world_place(p) is .Some(at) { b.add(at.minus(krew.space.Vec3.new(0.4, 0.4, 0.4))); b.add(at.plus(krew.space.Vec3.new(0.4, 1.0, 0.4))) }

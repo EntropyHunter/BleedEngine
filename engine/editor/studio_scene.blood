@@ -7,6 +7,9 @@ const QUIET: f64 = 0.4
 /// How high above the floor of the entrance an interior is cut, to see the rooms from above.
 const CUT_HEIGHT: f64 = 2.2
 /// How many vertices get their light in one go, and how long a frame may count light.
+/// Counts longer than this show their light on the way.
+const SHOWN_ON_THE_WAY: u64 = 200000
+const MOST_SLICE: u64 = 60000
 const SLICE: u64 = 1500
 
 const LAMP_COLOUR: u32 = 0xFFD84D
@@ -31,6 +34,9 @@ pub fn Studio.enter(mut s: Studio, file: str) -> bool needs { krew.gl.Gl } {
     s.chosen = []
     s.lit = no_light()
     s.built = nothing_built()
+    s.stale_all = true
+    s.stale = []
+    s.slice = SLICE
     // An interior shows nothing but its ceiling from outside, so it opens cut.
     s.shown.cut = if s.is_indoors() { s.entrance_floor() + CUT_HEIGHT } else { 0.0 }
     s.rebuild()
@@ -115,11 +121,12 @@ fn Studio.current_version(s: Studio) -> u64 {
 pub fn Studio.rebuild(mut s: Studio) needs { krew.gl.Gl } {
     let .Some(i) = s.number_of(s.scene) else { return }
     let built = krew.geo.build(s.documents[i].value, s.models(), s.textures)
+    s.note_stale(built, s.documents[i].value)
     let lit = kept_light(built.mesh.vertices, s.built.mesh.vertices, s.lit)
     s.built = move built
     s.built.density = s.density.clone()
     s.show_light(move lit)
-    let glass = krew.geo.bake_glass(s.built, s.documents[i].value)
+    let glass = krew.geo.bake_glass(s.built, s.lit_scene(i))
     krew.gl.Gl.drop_mesh(s.glass.gl)
     s.glass = drawable(cut_off(glass, s.shown.cut))
     s.marks = find_marks(s.documents[i].value)
@@ -190,27 +197,70 @@ fn kept_light(new: [f64], old: [f64], lit: krew.geo.Baked) -> krew.geo.Baked {
     out
 }
 
-/// Counts light in small pieces, so that the view stays alive.
-fn Studio.count_light(mut s: Studio, passed: f64) needs { krew.gl.Gl } {
-    if s.drag is .Some(_) { return }
+/// Counts light in small pieces, so that the view stays alive. True when new light is shown.
+fn Studio.count_light(mut s: Studio, passed: f64) -> bool needs { krew.gl.Gl } {
+    if s.drag is .Some(_) { return false }
     // The building light needs no counting; the light of the scene is counted when it is asked for again.
-    if s.shown.even { return }
+    if s.shown.even { return false }
     if s.light_in >= 0.0 {
         s.light_in -= passed
-        if s.light_in >= 0.0 { return }
-        let .Some(i) = s.number_of(s.scene) else { return }
-        if s.built.mesh.vertices.len() == 0 { return }
-        s.relight = .Some(krew.geo.start_bake(s.built, s.documents[i].value, krew.geo.Quality.Full))
-        s.tell("light", krew.data.number(0.0))
-        return
+        if s.light_in >= 0.0 { return false }
+        s.start_light()
+        return false
     }
-    let .Some(r) = s.relight.take() else { return }
-    let count = s.built.mesh.vertices.len() / krew.geo.VERTEX
-    let slice = if count / 400 > SLICE { count / 400 } else { SLICE }
-    let done = r.step(s.built, slice)
-    let share = r.baker.done.to_f64() / count.to_f64()
-    s.tell("light", krew.data.number(if done { 1.0 } else { (share * 100.0).floor() / 100.0 }))
-    if done { s.show_light(r.result()) } else { s.relight = .Some(move r) }
+    let .Some(r) = s.relight.take() else { return false }
+    // As many vertices in a frame as keep the frames short.
+    if passed < 0.035 { s.slice = s.slice * 3 / 2 } else if passed > 0.06 { s.slice = s.slice * 2 / 3 }
+    s.slice = if s.slice < SLICE { SLICE } else if s.slice > MOST_SLICE { MOST_SLICE } else { s.slice }
+    let asked = r.baker.asked()
+    let before = r.baker.done
+    let done = r.step(s.built, s.slice)
+    s.tell("light", krew.data.number(if done { 1.0 } else { (r.baker.done.to_f64() / asked.to_f64() * 100.0).floor() / 100.0 }))
+    if done {
+        s.show_light(r.result())
+        s.stale = []
+        s.stale_all = false
+        return true
+    }
+    // A long count shows what it has on the way: the nearest places are lit first.
+    let step = asked / 6
+    let shows = asked > SHOWN_ON_THE_WAY && step > 0 && before / step != r.baker.done / step
+    if shows { s.show_light(r.result()) }
+    s.relight = .Some(move r)
+    shows
+}
+
+/// Begins to count the light of the vertices that changed since the last whole count, or of all of them.
+fn Studio.start_light(mut s: Studio) {
+    let .Some(i) = s.number_of(s.scene) else { return }
+    if s.built.mesh.vertices.len() == 0 { return }
+    if !s.stale_all && s.stale.len() == 0 { s.tell("light", krew.data.number(1.0)); return }
+    let order = light_order(s.built.mesh.vertices, s.stale, s.stale_all, s.viewer.camera.at)
+    if order.len() == 0 { s.stale = []; s.tell("light", krew.data.number(1.0)); return }
+    let r = krew.geo.start_bake(s.built, s.lit_scene(i), krew.geo.Quality.Full)
+    r.only(s.lit, move order)
+    s.relight = .Some(move r)
+    s.tell("light", krew.data.number(0.0))
+}
+
+/// What of the light is out of date after the scene was built again.
+fn Studio.note_stale(mut s: Studio, built: krew.geo.Built, scene: krew.data.Value) {
+    let words = light_words(scene)
+    let whole = s.lit.data.len() != s.built.mesh.vertices.len() / krew.geo.VERTEX * krew.geo.LIT || s.lit.data.len() == 0
+    if whole || words != s.light_words { s.stale_all = true }
+    s.light_words = words
+    if s.stale_all { return }
+    for place in changed_places(built.mesh.vertices, s.built.mesh.vertices) { widen(mut s.stale, place) }
+    changed_lamps(built.lamps, s.built.lamps, mut s.stale)
+}
+
+/// What the scene file says about light everywhere: a change of it asks for a whole count.
+fn light_words(scene: krew.data.Value) -> str {
+    let out = ""
+    for name in ["light", "atmosphere", "outdoors", "detail"] {
+        if scene.find(name) is .Some(v) { out.push("$name=${v.write_short()};") }
+    }
+    out
 }
 
 // ---- what the scene file says ----
@@ -256,31 +306,55 @@ fn find_marks(scene: krew.data.Value) -> Vec<Mark> {
 
 // ---- drawing ----
 
-/// Draws the view. `passed`: seconds since the last frame.
-pub fn Studio.frame(mut s: Studio, passed: f64) needs { krew.gl.Gl } {
+/// What happens by itself in a frame: flying, building a changed scene, counting its light. True when the picture has
+/// to be drawn again; counting light alone leaves the old picture, which in a yard costs far more than the counting.
+pub fn Studio.advance(mut s: Studio, passed: f64) -> bool needs { krew.gl.Gl } {
     s.time += passed
-    if s.flight[0] != 0.0 || s.flight[1] != 0.0 || s.flight[2] != 0.0 { s.viewer.fly(s.flight[0], s.flight[1], s.flight[2], passed) }
-    if s.scene_version != s.current_version() && s.drag is .None { s.rebuild() }
-    s.count_light(passed)
+    let changed = false
+    if s.flight[0] != 0.0 || s.flight[1] != 0.0 || s.flight[2] != 0.0 { s.viewer.fly(s.flight[0], s.flight[1], s.flight[2], passed); changed = true }
+    if s.scene_version != s.current_version() && s.drag is .None { s.rebuild(); changed = true }
+    if s.count_light(passed) { changed = true }
+    changed
+}
+
+/// Draws the view and lets the time pass.
+pub fn Studio.frame(mut s: Studio, passed: f64) needs { krew.gl.Gl } {
+    let _ = s.advance(passed)
+    s.draw(passed)
+}
+
+/// Draws the view. `passed`: seconds since the last frame.
+pub fn Studio.draw(mut s: Studio, passed: f64) needs { krew.gl.Gl } {
+    // The page has not yet said how big the view is.
+    if s.renderer.width == 0 { return }
     let around = s.around.clone()
-    let outdoors = if s.number_of(s.scene) is .Some(i) { is_outside(s.documents[i].value) } else { false }
-    if s.follow_moment && outdoors { s.moment.change_sky(mut around) }
+    let outdoors = !s.is_indoors()
+    let moment = if s.follow_moment { s.moment } else { Moment {} }
+    if outdoors && !s.shown.even { night_sky(moment, mut around) }
     s.renew_cover()
     if !s.shown.fog || s.shown.even { around.fog = [900.0, 1000.0] }
     s.renderer.begin(s.viewer.camera, around, s.time)
     // A mannequin without a person to stand in for has an empty floor around it.
     let alone = s.posing.open && s.posing.person.len() == 0
-    if !alone { s.draw_scene(if s.follow_moment && !s.shown.even { s.moment.surround_tint(outdoors) } else { [1.0, 1.0, 1.0] }) }
+    if !alone { s.draw_scene(if !s.shown.even { moment.surround_tint(outdoors) } else { [1.0, 1.0, 1.0] }) }
     s.watch_pose()
     s.draw_mannequin()
     if s.cover == Cover.Dark { s.renderer.draw(s.cover_mesh, krew.space.Matrix.identity(), [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]) }
-    if s.follow_moment && s.moment.snow > 0.0 { s.renderer.snow([0.8, 0.84, 0.95], s.moment.snow, 1.0, passed) }
+    let snowfall = if s.follow_moment { s.moment.snow } else if outdoors && !s.shown.even { SNOWFALL } else { 0.0 }
+    if snowfall > 0.0 { s.renderer.snow([0.8, 0.84, 0.95], snowfall, 1.0, passed) }
     s.lines.empty()
     if alone { s.add_grid() } else { s.add_helpers() }
+    if !s.posing.open { s.add_path(s.renderer.view) }
     s.lines.draw(s.renderer.view, 0.25)
     s.lines.empty()
-    if s.posing.open { s.add_knobs() } else { s.handles.draw(s.renderer.view, mut s.lines) }
+    if s.posing.open { s.add_knobs() } else {
+        s.handles.draw(s.renderer.view, mut s.lines)
+        s.path.eye.draw(s.renderer.view, mut s.lines)
+        s.path.look.draw(s.renderer.view, mut s.lines)
+        s.add_path(s.renderer.view)
+    }
     s.lines.draw(s.renderer.view, 1.0)
+    if !s.posing.open { s.draw_inset(around, [1.0, 1.0, 1.0]) }
     s.renderer.end(krew.draw.Finish { grain: 0.0 })
 }
 

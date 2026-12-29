@@ -96,7 +96,12 @@ pub fn build(scene: krew.data.Value, models: Map<str, krew.data.Value>, textures
     let walk = start_walk(move mesh, false)
     if scene.where_is("actors") is .Some(i) { walk.list(scene.items[i], models, textures) }
     if scene.where_is("lights") is .Some(i) { walk.lamps(scene.items[i]) }
-    walk.out.clone()
+    built_by(move walk)
+}
+
+fn built_by(move walk: Walk) -> Built {
+    let Walk { out, .. } = move walk
+    out
 }
 
 fn start_walk(move mesh: Mesh, for_game: bool) -> Walk {
@@ -114,7 +119,26 @@ pub fn build_into(move mesh: Mesh, file: krew.data.Value, changes: Option<krew.d
     } else {
         walk.file(file, models, textures)
     }
-    walk.out.clone()
+    built_by(move walk)
+}
+
+/// A scene built from nodes that come one by one, so that a big one never lies in memory whole.
+pub struct Building { walk: Walk }
+
+pub fn Building.new(move mesh: Mesh) -> Building { Building { walk: start_walk(move mesh, true) } }
+
+/// Builds node number `k` of the list of actors.
+pub fn Building.add(mut b: Building, node: krew.data.Value, k: u64, models: Map<str, krew.data.Value>, textures: Map<str, u64>) {
+    b.walk.path = "actors/$k"
+    b.walk.node(node, models, textures)
+}
+
+/// How many numbers the solid vertices built so far take.
+pub fn Building.size(b: Building) -> u64 { b.walk.out.mesh.vertices.len() }
+
+pub fn Building.taken(move b: Building) -> Built {
+    let Building { walk } = move b
+    built_by(move walk)
 }
 
 /// Opens an entry of the list for shadows; `close_entry` drops it again when nothing was built.
@@ -287,7 +311,9 @@ fn Walk.node(mut w: Walk, node: krew.data.Value, models: Map<str, krew.data.Valu
         let at = node.point_or("at", krew.space.Vec3.new(0.0, 0.0, 0.0))
         w.out.mesh.enter([at.x, at.y, at.z], node.number_or("turn", 0.0) * PI / 180.0, node.number_or("scale", 1.0))
     }
-    let entry = if placed { w.open_entry(.At) } else { -1 }
+    // A `loose` node only stands somewhere: its shapes stay separate things for the shadows of lamps.
+    let kept = placed && !yes(node, "loose")
+    let entry = if kept { w.open_entry(.At) } else { -1 }
     let detail = w.out.mesh.detail
     w.out.mesh.detail = higher(0.02, node.number_or("detail", detail))
     let factor = w.out.mesh.detail_factor
@@ -298,7 +324,7 @@ fn Walk.node(mut w: Walk, node: krew.data.Value, models: Map<str, krew.data.Valu
     w.out.mesh.detail_factor = factor
     if placed {
         w.out.mesh.leave()
-        w.close_entry(entry)
+        if kept { w.close_entry(entry) }
     }
     if piece is .Some(n) { w.close(n) }
 }
@@ -713,6 +739,12 @@ pub fn start_bake(built: Built, scene: krew.data.Value, quality: Quality) -> Rel
 pub fn Relight.step(mut r: Relight, built: Built, slice: u64) -> bool {
     let upto = r.baker.done + slice
     r.baker.run(built.mesh.vertices, built.mesh.covers, r.cells, r.near, upto)
+}
+
+/// Counts only the vertices of `order`, in that order; the others keep what `kept` has. `kept` is light of this mesh.
+pub fn Relight.only(mut r: Relight, kept: Baked, move order: Vec<u32>) {
+    r.baker.out = kept.clone()
+    r.baker.order = move order
 }
 
 /// The light so far; whole after `step` said true.

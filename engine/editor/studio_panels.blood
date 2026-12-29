@@ -27,11 +27,23 @@ pub fn Studio.value_at(s: Studio, file: str, path: str) -> krew.data.Value {
     s.documents[i].value.find(path).unwrap_or(krew.data.nothing())
 }
 
-/// The file as it would be written to disk.
-pub fn Studio.text_of(s: Studio, file: str) -> str {
+/// The file as it would be written to disk. A large one is kept, so that saving, history and search share one writing.
+pub fn Studio.text_of(mut s: Studio, file: str) -> str {
     let .Some(i) = s.number_of(file) else { return "" }
-    let value = s.documents[i].value
-    if s.documents[i].large { value.write_tight() } else { value.write() }
+    if !s.documents[i].large { return s.documents[i].value.write() }
+    if s.documents[i].written_version != s.documents[i].version {
+        s.documents[i].written = s.documents[i].value.write_tight()
+        s.documents[i].written_version = s.documents[i].version
+    }
+    s.documents[i].written.clone()
+}
+
+/// Tells the index of the project about a large file from the value the editor holds; false for other files.
+pub fn Studio.tell_index(s: Studio, file: str, move text: str, mut index: krew.project.Project) -> bool {
+    let .Some(i) = s.number_of(file) else { return false }
+    if !s.documents[i].large { return false }
+    index.set_read(file, move text, s.documents[i].value)
+    true
 }
 
 /// Grows with every change of the file.
@@ -152,12 +164,13 @@ fn find_rows(v: krew.data.Value, path: str, words: str, mut out: Vec<TreeRow>) {
     for i in 0..v.items.len() {
         if out.len() >= MOST_FOUND { return }
         let name = if v.kind == krew.data.Kind.Record { v.names[i].clone() } else { "$i" }
+        let kind = v.items[i].kind
+        // Fields of a thing that say its title would only repeat it. Cheap tests come first: a yard has 60 000 things.
+        let found = if kind == krew.data.Kind.Text { !(name == "name" || name == "texture") && v.items[i].s.lower().contains(words) }
+            else { kind == krew.data.Kind.Record && (title_of(v.items[i]).lower().contains(words) || name.lower().contains(words)) && place_of(v.items[i]) is .Some(_) }
+        if !found && v.items[i].items.len() == 0 { continue }
         let own = krew.data.join(path, name)
-        let is_text = v.items[i].kind == krew.data.Kind.Text && v.items[i].s.lower().contains(words)
-        let is_thing = v.items[i].kind == krew.data.Kind.Record && place_of(v.items[i]) is .Some(_)
-        // Fields of a thing that say its title would only repeat it.
-        if is_thing && (title_of(v.items[i]).lower().contains(words) || name.lower().contains(words)) { out.push(row_of(own.clone(), name.clone(), v.items[i])) }
-        else if is_text && !(name == "name" || name == "texture") { out.push(row_of(own.clone(), name.clone(), v.items[i])) }
+        if found { out.push(row_of(own.clone(), name.clone(), v.items[i])) }
         find_rows(v.items[i], own, words, mut out)
     }
 }
@@ -165,14 +178,86 @@ fn find_rows(v: krew.data.Value, path: str, words: str, mut out: Vec<TreeRow>) {
 /// True while the view changes by itself: flying, a changed file or light that is being counted.
 pub fn Studio.is_busy(s: Studio) -> bool {
     if s.scene.len() == 0 { return false }
-    s.flight[0] != 0.0 || s.flight[1] != 0.0 || s.flight[2] != 0.0 || s.relight is .Some(_) || (s.light_in >= 0.0 && s.drag is .None)
+    let counting = !s.shown.even && (s.relight is .Some(_) || (s.light_in >= 0.0 && s.drag is .None))
+    s.flight[0] != 0.0 || s.flight[1] != 0.0 || s.flight[2] != 0.0 || counting
         || (s.scene_version != s.current_version() && s.drag is .None)
 }
 
-/// Turns the camera to the chosen things, or to the whole scene when nothing is chosen.
+/// Turns the camera to the chosen things, or to the whole scene when nothing is chosen. A chosen thing is looked at
+/// from a side where no wall is in the way.
 pub fn Studio.look_at_chosen(mut s: Studio) {
     let b = s.chosen_bounds()
-    s.viewer.show(if b.is_nothing() { s.solid.bounds } else { b })
+    if b.is_nothing() { s.viewer.show(s.solid.bounds); return }
+    s.viewer.show(b)
+    s.look_around_walls(b)
+}
+
+/// Tries to look from the side the camera already has, then from others and from higher up, and keeps the first from
+/// which the whole thing is seen, or the best one.
+fn Studio.look_around_walls(mut s: Studio, b: krew.space.Bounds) {
+    let turn = s.viewer.camera.turn
+    let tilts: [f64; 3] = [if s.viewer.camera.tilt > -0.15 || s.viewer.camera.tilt < -0.7 { -0.35 } else { s.viewer.camera.tilt }, -0.8, -1.3]
+    let turns: [f64; 8] = [0.0, 0.79, -0.79, 1.57, -1.57, 2.36, -2.36, 3.14]
+    let own = s.chosen_pieces()
+    let best: u64 = 0
+    let kept = s.viewer.camera
+    for tilt in tilts {
+        for aside in turns {
+            // Nearer is tried too: in a small room the far side of it is a wall.
+            for near in [1.0f64, 0.6f64] {
+                s.viewer.camera.turn = turn + aside
+                s.viewer.camera.tilt = tilt
+                s.viewer.show(b)
+                s.viewer.camera.at = s.viewer.middle.plus(s.viewer.camera.at.minus(s.viewer.middle).times(near))
+                let seen = s.seen_points(b, own)
+                if seen > best { best = seen; kept = s.viewer.camera }
+                if seen == SEEN_POINTS { return }
+            }
+        }
+    }
+    s.viewer.camera = kept
+}
+
+const SEEN_POINTS: u64 = 5
+
+/// How many of a few points of the box (its middle and upper half) are seen from the camera.
+fn Studio.seen_points(s: Studio, b: krew.space.Bounds, own: Vec<bool>) -> u64 {
+    let middle = b.middle()
+    let half = b.high.minus(b.low).times(0.35)
+    let points = [
+        middle, middle.plus(krew.space.Vec3.new(0.0, half.y, 0.0)), middle.plus(krew.space.Vec3.new(half.x, 0.0, 0.0)),
+        middle.minus(krew.space.Vec3.new(half.x, 0.0, 0.0)), middle.plus(krew.space.Vec3.new(0.0, 0.0, half.z)),
+    ]
+    let from = s.viewer.camera.at
+    let seen: u64 = 0
+    for p in points {
+        let line = p.minus(from)
+        let far = line.length()
+        if far < 0.05 { continue }
+        let way = line.times(1.0 / far)
+        let hidden = false
+        for i in 0..s.built.pieces.len() {
+            let piece_from = s.built.pieces[i].from
+            let piece_to = s.built.pieces[i].to
+            if own[i] || piece_to <= piece_from { continue }
+            if ray_to_box(from, way, s.built.pieces[i].bounds) is .Some(near) && near < far - 0.1
+                && s.hit_vertices(piece_from, piece_to, from, way) is .Some(d) && d < far - 0.1 { hidden = true; break }
+        }
+        if !hidden { seen += 1 }
+    }
+    seen
+}
+
+/// For every piece, whether it is one of the chosen things or a part of one; pieces with parts are marked too, so
+/// that only the leaves of other things count as walls.
+fn Studio.chosen_pieces(s: Studio) -> Vec<bool> {
+    let out = s.parent_pieces()
+    for i in 0..s.built.pieces.len() {
+        for path in s.chosen {
+            if s.built.pieces[i].path == path || s.built.pieces[i].path.starts_with("$path/") { out[i] = true }
+        }
+    }
+    out
 }
 
 /// Sets the size of the picture of the view in pixels.

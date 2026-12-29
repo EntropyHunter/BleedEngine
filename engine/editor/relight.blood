@@ -1,0 +1,119 @@
+namespace krew.editor
+
+// Which vertices of a scene have to get their light counted: all of them after opening, and after a change only those
+// around what changed. The nearest to the camera come first, so that what is looked at is lit at once.
+
+/// How far a moved thing can change the light around it: shadows and dark corners.
+const SHADOW_REACH: f64 = 4.0
+/// More changed places than this are joined into one.
+const MOST_PLACES: u64 = 24
+const RING: f64 = 3.0
+const RINGS: u64 = 64
+
+/// Where the new list of vertices differs from the old one, both the old and the new place of what moved.
+fn changed_places(new: [f64], old: [f64]) -> Vec<krew.space.Bounds> {
+    let n = new.len() / krew.geo.VERTEX
+    let m = old.len() / krew.geo.VERTEX
+    let shorter = if n < m { n } else { m }
+    let head: u64 = 0
+    while head < shorter && same_vertex(new, head, old, head) { head += 1 }
+    let tail: u64 = 0
+    while tail < shorter - head && same_vertex(new, n - 1 - tail, old, m - 1 - tail) { tail += 1 }
+    let out: Vec<krew.space.Bounds> = []
+    let run = krew.space.Bounds.nothing()
+    let quiet: u64 = 0
+    // Lists of one length are compared vertex by vertex: several things moved at once make several places.
+    let to = if n == m { n - tail } else { n }
+    for i in head..to {
+        if n != m && i >= n - tail { break }
+        if n == m && same_vertex(new, i, old, i) {
+            quiet += 1
+            if quiet == 600 { add_place(mut out, run); run = krew.space.Bounds.nothing() }
+            continue
+        }
+        quiet = 0
+        run.add(vertex_at(new, i))
+        if n == m { run.add(vertex_at(old, i)) }
+    }
+    add_place(mut out, run)
+    if n != m {
+        let gone = krew.space.Bounds.nothing()
+        for i in head..m - tail { gone.add(vertex_at(old, i)) }
+        add_place(mut out, gone)
+    }
+    out
+}
+
+fn vertex_at(vertices: [f64], i: u64) -> krew.space.Vec3 {
+    let a = i * krew.geo.VERTEX
+    krew.space.Vec3.new(vertices[a], vertices[a + 1], vertices[a + 2])
+}
+
+/// Adds a place with the reach of its shadows.
+fn add_place(mut places: Vec<krew.space.Bounds>, found: krew.space.Bounds) {
+    if found.is_nothing() { return }
+    let reach = krew.space.Vec3.new(SHADOW_REACH, SHADOW_REACH, SHADOW_REACH)
+    widen(mut places, krew.space.Bounds { low: found.low.minus(reach), high: found.high.plus(reach) })
+}
+
+fn widen(mut places: Vec<krew.space.Bounds>, place: krew.space.Bounds) {
+    if places.len() < MOST_PLACES { places.push(place) } else { places[MOST_PLACES - 1].join(place) }
+}
+
+/// The places lit by a lamp that was added, taken away or changed.
+fn changed_lamps(new: [krew.geo.Lamp], old: [krew.geo.Lamp], mut places: Vec<krew.space.Bounds>) {
+    add_missing(new, old, mut places)
+    add_missing(old, new, mut places)
+}
+
+fn add_missing(these: [krew.geo.Lamp], others: [krew.geo.Lamp], mut places: Vec<krew.space.Bounds>) {
+    // Lamps keep their order, so the same one is found near the same number.
+    let next: u64 = 0
+    for lamp in these {
+        let found = false
+        for step in 0..others.len() {
+            let k = (next + step) % others.len()
+            if same_lamp(lamp, others[k]) { found = true; next = k + 1; break }
+        }
+        if found { continue }
+        let at = krew.space.Vec3.new(lamp.x, lamp.y, lamp.z)
+        let reach = krew.space.Vec3.new(lamp.range, lamp.range, lamp.range)
+        widen(mut places, krew.space.Bounds { low: at.minus(reach), high: at.plus(reach) })
+    }
+}
+
+fn same_lamp(a: krew.geo.Lamp, b: krew.geo.Lamp) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z && a.range == b.range && a.power == b.power && a.electric == b.electric
+        && a.number == b.number && a.shadows == b.shadows && a.color[0] == b.color[0] && a.color[1] == b.color[1] && a.color[2] == b.color[2]
+}
+
+/// The vertices inside the places (all when `everything`), ring after ring outwards from the eye.
+fn light_order(vertices: [f64], places: [krew.space.Bounds], everything: bool, eye: krew.space.Vec3) -> Vec<u32> {
+    let count = vertices.len() / krew.geo.VERTEX
+    let ring = Vec.filled(count, 255u8)
+    let sizes = Vec.filled(RINGS, 0u64)
+    for i in 0..count {
+        let p = vertex_at(vertices, i)
+        let wanted = everything
+        if !wanted {
+            for b in places {
+                if p.x >= b.low.x && p.x <= b.high.x && p.y >= b.low.y && p.y <= b.high.y && p.z >= b.low.z && p.z <= b.high.z { wanted = true; break }
+            }
+        }
+        if !wanted { continue }
+        let far = (p.minus(eye).length() / RING).floor().min(63.0).to_u64()
+        ring[i] = far.to_u8()
+        sizes[far] += 1
+    }
+    let start = Vec.filled(RINGS, 0u64)
+    let total: u64 = 0
+    for k in 0..RINGS { start[k] = total; total += sizes[k] }
+    let out = Vec.filled(total, 0u32)
+    for i in 0..count {
+        if ring[i] == 255u8 { continue }
+        let k = ring[i].to_u64()
+        out[start[k]] = i.to_u32()
+        start[k] += 1
+    }
+    out
+}

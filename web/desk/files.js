@@ -72,8 +72,9 @@ export class Files {
     return Packs.bytes(this.at(name));
   }
 
-  write(name, text) {
-    Packs.put(this.at(name), encoder.encode(text), Packs.info(this.at(name)));
+  /** Writes a text, or the bytes of one. */
+  write(name, content) {
+    Packs.put(this.at(name), typeof content === 'string' ? encoder.encode(content) : content, Packs.info(this.at(name)));
   }
 
   async save() {

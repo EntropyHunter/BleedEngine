@@ -5,11 +5,12 @@
  *
  * The name of a file in the packs is its path inside the folder. A file `x.info.json` beside a file `x` gives extra
  * data of `x`. The groups file, [{ "name": "yard", "folders": ["sounds/effects/"] }], says which folders are packed
- * together; the first group that fits takes a file, the rest go to "other". Without it everything is one group.
+ * together (with "packed": true their containers are gzipped); the first group that fits takes a file, the rest go to "other". Without it everything is one group.
  */
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 const { PackDesk, sumOf } = require('../web/packs.js');
 
 const ENGINE = path.join(__dirname, '../web/krew.wasm');
@@ -47,22 +48,27 @@ function grouped(names, groups) {
     .filter((group) => group.files.length)
     .map((group) => ({
       name: group.name,
+      packed: group.packed,
       names: group.files.sort((a, b) => a.rank - b.rank || order(a.name, b.name)).map((file) => file.name),
     }));
 }
 
-/** Writes the packs of a folder into `out`; gives the manifest. */
-async function makePacks(folder, out, groups = [{ name: 'pack', folders: [''] }]) {
+/**
+ * Writes containers into `out` and packs.json; gives the manifest. Each group is { name, entries, data, packed }: the
+ * entries [{ name, size, …extra }] in the order they are to lie in, the bytes of one of them, and whether to gzip.
+ */
+async function writePacks(groups, out) {
   const desk = await engine();
   fs.mkdirSync(out, { recursive: true });
   for (const file of fs.readdirSync(out)) if (file.endsWith('.pak')) fs.rmSync(path.join(out, file));
   const manifest = { packs: [] };
-  for (const group of grouped(walk(folder), groups)) {
-    const entries = group.names.map((name) => entryOf(folder, name));
+  for (const { name, entries, data, packed } of groups) {
     desk.split(entries).forEach((numbers, i) => {
       const part = numbers.map((k) => entries[k]);
-      const file = `${group.name}-${i}.pak`;
-      const pack = Buffer.concat(desk.build(part, (entry) => fs.readFileSync(path.join(folder, entry.name))));
+      const file = `${name}-${i}.pak`;
+      const plain = Buffer.concat(desk.build(part, data));
+      // texts shrink to a tenth; the page unpacks such a container after it comes
+      const pack = packed ? zlib.gzipSync(plain, { level: 9 }) : plain;
       fs.writeFileSync(path.join(out, file), pack);
       // the sum changes whenever anything inside does: the page then lays the person's changes on the new version
       manifest.packs.push({ ...PackDesk.manifestLine(file, pack.length, part), sum: sumOf(pack) });
@@ -70,6 +76,14 @@ async function makePacks(folder, out, groups = [{ name: 'pack', folders: [''] }]
   }
   fs.writeFileSync(path.join(out, 'packs.json'), JSON.stringify(manifest));
   return manifest;
+}
+
+/** Writes the packs of a folder into `out`; gives the manifest. */
+function makePacks(folder, out, groups = [{ name: 'pack', folders: [''] }]) {
+  const data = (entry) => fs.readFileSync(path.join(folder, entry.name));
+  const filled = grouped(walk(folder), groups).map(({ name, names, packed }) => (
+    { name, entries: names.map((file) => entryOf(folder, file)), data, packed }));
+  return writePacks(filled, out);
 }
 
 async function main(args) {
@@ -87,4 +101,4 @@ if (require.main === module) {
     process.exit(1);
   });
 }
-module.exports = { makePacks, engine, walk };
+module.exports = { makePacks, writePacks, engine, walk };

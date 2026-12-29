@@ -73,6 +73,12 @@ export class Editor {
     return new Uint8Array(this.wasm.memory.buffer, Number(answer & 0xffffffffn), Number(answer >> 32n)).slice();
   }
 
+  /** The bytes of a large text that an order speaks of by number; good until the window is called again. */
+  raw(number) {
+    const answer = BigInt.asUintN(64, this.wasm.desk_raw(this.handle, number));
+    return new Uint8Array(this.wasm.memory.buffer, Number(answer & 0xffffffffn), Number(answer >> 32n));
+  }
+
   take() {
     const answer = BigInt.asUintN(64, this.wasm.desk_take(this.handle));
     if (!answer) return [];

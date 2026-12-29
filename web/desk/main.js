@@ -27,6 +27,8 @@ async function situations() {
   return [];
 }
 
+const decoder = new TextDecoder();
+
 async function start() {
   // The letters must be there before the first text is measured and drawn.
   const letters = [300, 400, 500, 600, 700].map((weight) => `${weight} 13px EditorSans`);
@@ -194,7 +196,7 @@ async function start() {
       step();
     } else if (name === 'write') {
       try {
-        files.write(file, order.text);
+        files.write(file, order.raw === undefined ? order.text : editor.raw(order.raw));
       } catch (error) {
         unwritten = `${file}: ${error.message}`;
       }
@@ -213,7 +215,7 @@ async function start() {
       const count = await files.download();
       tell(count ? `Pobrane paczki: ${count}` : 'Nie ma jeszcze żadnych zmian do wyniesienia.');
     } else if (name === 'keep') {
-      await files.keep(order.text);
+      await files.keep(decoder.decode(editor.raw(order.raw)));
     } else if (name === 'moment') {
       hear(moment(order));
     } else if (name === 'reset') {

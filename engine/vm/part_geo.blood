@@ -16,6 +16,8 @@ pub enum GeoFun {
     Scene
     /// model(mesh, name, changes): Builds a model where the mesh is now, with changes of this one if there are any.
     Model
+    /// vertexList(): An empty list for the vertices of a mesh: numbers of 32 bits, which grow at the end (`push`) and can be cut (`length`).
+    VertexList
     /// quad(mesh, leftBottom, rightBottom, rightTop, leftTop, layer, options): One flat face with four corners.
     Quad
     /// box(mesh, x0, y0, z0, x1, y1, z1, names, options): A solid with flat walls between two corners.
@@ -291,6 +293,7 @@ fn Vm.native_geo(mut vm: Vm, f: GeoFun, at: u64, n: u64) -> u64 needs { Page } f
     let a: [u64; 12] = [UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF]
     for i in 0..(if n < 12 { n } else { 12 }) { a[i] = vm.regs[at + i] }
     match f {
+        .VertexList => vm.growing_floats()
         .Quad => vm.geo_quad(a[0], [a[1], a[2], a[3], a[4]], a[5], a[6])?
         .Textures => { vm.keep("textures", a[0]); UNDEF }
         .Notes => vm.geo_notes(a[0], a[1])?
@@ -387,6 +390,42 @@ fn Vm.floats(mut vm: Vm, v: u64) -> Vec<f64> needs { Page } fails { Thrown } {
     out
 }
 
+/// How many numbers a list holds.
+fn Vm.floats_count(mut vm: Vm, v: u64) -> u64 needs { Page } fails { Thrown } {
+    let kind = vm.kind_of(v)
+    if kind == Kind.Array || kind == Kind.Typed { vm.length_of(id_of(v)) } else { vm.floats(v)?.len() }
+}
+
+/// Cuts so many numbers of vertices into spans of whole triangles. A list of a big scene is lent to the engine span by
+/// span, because a copy of all of it would take a hundred megabytes.
+fn parts_of(count: u64) -> Vec<(u64, u64)> {
+    let part = krew.geo.VERTEX * 3 * 8000
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < count {
+        out.push((from, std.num.min(count, from + part)))
+        from += part
+    }
+    out
+}
+
+/// Numbers `from`..`to` of a list.
+fn Vm.floats_between(mut vm: Vm, v: u64, from: u64, to: u64) -> Vec<f64> needs { Page } fails { Thrown } {
+    let out: Vec<f64> = []
+    out.reserve(to - from)
+    if vm.kind_of(v) == Kind.Typed {
+        for k in from..to { out.push(as_num(vm.typed_get(id_of(v), k))) }
+        return out
+    }
+    if vm.kind_of(v) != Kind.Array { return vm.floats(v)?[from..to].to_vec() }
+    let o = id_of(v).to_u64()
+    for k in from..to {
+        let x = vm.objs[o].list[k]
+        out.push(if is_num(x) { as_num(x) } else { vm.to_num(x)? })
+    }
+    out
+}
+
 /// The light covers of a list of boxes, six numbers after one another.
 fn Vm.covers_of_list(mut vm: Vm, v: u64) -> Vec<f64> needs { Page } fails { Thrown } {
     let out: Vec<f64> = []
@@ -474,8 +513,8 @@ fn Vm.geo_standing(mut vm: Vm, groups: u64, vertices: u64) -> u64 needs { Page }
         found.push(group)
         things.push(krew.geo.Stander { x: (side[0] + side[3]) / 2.0, z: (side[2] + side[5]) / 2.0, bottom: side[1] })
     }
-    let points = vm.floats(vertices)?
-    let standing = krew.geo.standing_on_mesh(things, points)
+    let standing: Vec<bool> = Vec.filled(things.len(), false)
+    for (from, to) in parts_of(vm.floats_count(vertices)?) { krew.geo.note_standing(mut standing, things, vm.floats_between(vertices, from, to)?) }
     let out: Vec<u64> = []
     for i in 0..found.len() { if standing[i] { out.push(found[i]) } }
     vm.array(move out)
@@ -488,8 +527,14 @@ fn Vm.geo_gather(mut vm: Vm, vertices: u64, ranges: u64) -> u64 needs { Page } f
         let from = vm.number_at(span, 0)?.to_u64()
         spans.push((from, vm.number_at(span, 1)?.to_u64()))
     }
-    let points = vm.floats(vertices)?
-    vm.floats32_value(krew.geo.gather(points, spans))
+    let out: Vec<u8> = []
+    for (first, end) in spans {
+        for (from, to) in parts_of(end.saturating_sub(first)) {
+            let part = krew.geo.gather(vm.floats_between(vertices, first + from, first + to)?, [(0, to - from)])
+            for x in part { let bits = std.f32.to_bits(x); for k in 0u32..4u32 { out.push(((bits >> (k * 8)) & 255).to_u8()) } }
+        }
+    }
+    vm.typed_of(7, move out)
 }
 
 // ---- covers and cubes ----
@@ -520,10 +565,8 @@ fn Vm.geo_grid(mut vm: Vm, voxels: u64) -> krew.geo.Grid needs { Page } fails { 
     }
 }
 
-/// How full every texture used by the shadow casting triangles is, asked of the script once per texture.
-fn Vm.densities(mut vm: Vm, vertices: [f64], outdoors: bool, coverage: u64) -> Vec<u8> needs { Page } fails { Thrown } {
-    let out: Vec<u8> = []
-    let known: Vec<bool> = []
+/// Notes in `out` how full every texture used by the shadow casting triangles is, asked of the script once per texture.
+fn Vm.densities(mut vm: Vm, vertices: [f64], outdoors: bool, coverage: u64, mut out: Vec<u8>, mut known: Vec<bool>) needs { Page } fails { Thrown } {
     let i: u64 = 0
     while i + 2 < vertices.len() / krew.geo.VERTEX {
         let a = i * krew.geo.VERTEX
@@ -540,28 +583,34 @@ fn Vm.densities(mut vm: Vm, vertices: [f64], outdoors: bool, coverage: u64) -> V
         let full = vm.number_of(vm.call(coverage, UNDEF, [num(layer.to_f64())])?)?
         out[layer] = krew.geo.round_half_up(full * 255.0).to_u8()
     }
-    out
 }
 
 fn Vm.geo_fill(mut vm: Vm, voxels: u64, vertices: u64, side: u64, outdoors: u64, coverage: u64) -> u64 needs { Page } fails { Thrown } {
-    let points = vm.floats(vertices)?
+    let parts = parts_of(vm.floats_count(vertices)?)
+    let box = krew.geo.EMPTY_BOX
+    for (from, to) in parts { krew.geo.widen(mut box, vm.floats_between(vertices, from, to)?) }
     let cube = vm.number_of(side)?
     let outside = vm.truthy(outdoors)
     let limits: Option<[f64; 6]> = .None
     if outside {
-        let box = krew.geo.OUTDOOR_LIMITS
+        let most = krew.geo.OUTDOOR_LIMITS
         if vm.kind_of(outdoors) == Kind.Array {
-            for j in 0..6 { box[j] = vm.number_of(vm.entry(outdoors, j)?)? }
+            for j in 0..6 { most[j] = vm.number_of(vm.entry(outdoors, j)?)? }
         }
-        limits = .Some(box)
+        limits = .Some(most)
     }
-    let grid = krew.geo.Grid.around(points, cube, limits)
+    let grid = krew.geo.Grid.over(box, cube, limits)
     if !(cube > 0.0) || grid.nx > 100_000 || grid.ny > 100_000 || grid.nz > 100_000 || grid.cells() > 200_000_000 {
         fail vm.error("Za duża siatka kostek")
     }
-    let density = vm.densities(points, outside, coverage)?
+    let density: Vec<u8> = []
+    let known: Vec<bool> = []
     let cells: Vec<u8> = Vec.filled(grid.cells(), 0u8)
-    krew.geo.fill(grid, mut cells, points, outside, density)
+    for (from, to) in parts {
+        let points = vm.floats_between(vertices, from, to)?
+        vm.densities(points, outside, coverage, mut density, mut known)?
+        krew.geo.fill(grid, mut cells, points, outside, density)
+    }
     let near: Vec<u8> = Vec.filled(grid.blocks(), 0u8)
     krew.geo.mark_near(grid, cells, mut near)
     let o = id_of(voxels)
@@ -696,20 +745,8 @@ fn Vm.geo_sky(mut vm: Vm, light: u64) -> krew.geo.Sky needs { Page } fails { Thr
     sky
 }
 
-/// A baked result as a `Float32Array` with `numerLampy` (when there are lamps) and `jasnosciTekstury`.
-fn Vm.baked_value(mut vm: Vm, baked: krew.geo.Baked, blinking: bool) -> u64 {
-    let out = vm.floats32_value(baked.data)
-    if blinking {
-        let blink = vm.typed_of(1, baked.blink.clone())
-        vm.put_own(id_of(out), vm.geo.blink, blink)
-    }
-    let shade = vm.typed_of(1, baked.shade.clone())
-    vm.put_own(id_of(out), vm.geo.shade, shade)
-    out
-}
-
+/// Gives a `Float32Array` of lit vertices with `lampIndex` and `textureBrightnesses`.
 fn Vm.geo_bake(mut vm: Vm, vertices: u64, lamps: u64, light: u64, covers: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
-    let points = vm.floats(vertices)?
     let boxes = vm.covers_of_list(covers)?
     let settings = krew.geo.BakeSettings {
         outdoors: vm.field_true(options, vm.geo.outdoors)?, reach: vm.field_or(options, vm.geo.reach, 0.95)?,
@@ -738,13 +775,36 @@ fn Vm.geo_bake(mut vm: Vm, vertices: u64, lamps: u64, light: u64, covers: u64, o
     let list = vm.geo_lamps(lamps, options, grid is .Some(_), settings.outdoors)?
     let sky = vm.geo_sky(light)?
     if grid is .Some(g) && cells.2 - cells.1 != g.cells() { fail vm.error("Zły rozmiar tablicy kostek") }
-    let baked = krew.geo.bake(points, list, sky, boxes, settings, grid, vm.bufs[cells.0].bytes[cells.1..cells.2], vm.bufs[near.0].bytes[near.1..near.2])
-    vm.baked_value(baked, true)
+    let count = vm.floats_count(vertices)? / krew.geo.VERTEX
+    let baker = krew.geo.Baker.new(0, list, sky, boxes, settings, grid, vm.bufs[cells.0].bytes[cells.1..cells.2])
+    let data: Vec<u8> = Vec.filled(count * krew.geo.LIT * 4, 0u8)
+    let blinks: Vec<u8> = []
+    let shades: Vec<u8> = []
+    let at: u64 = 0
+    for (from, to) in parts_of(count * krew.geo.VERTEX) {
+        let part = baker.light_part(vm.floats_between(vertices, from, to)?, boxes, vm.bufs[cells.0].bytes[cells.1..cells.2], vm.bufs[near.0].bytes[near.1..near.2])
+        for x in part.data {
+            std.bytes.store_u32_le_slice(mut data, at, std.f32.to_bits(x))
+            at += 4
+        }
+        blinks.append_move(move part.blink)
+        shades.append_move(move part.shade)
+    }
+    let lit = vm.typed_of(7, move data)
+    let blink = vm.typed_of(1, move blinks)
+    vm.put_own(id_of(lit), vm.geo.blink, blink)
+    let shade = vm.typed_of(1, move shades)
+    vm.put_own(id_of(lit), vm.geo.shade, shade)
+    lit
 }
 
+/// The same without lamps, so without `lampIndex`.
 fn Vm.geo_bake_model(mut vm: Vm, vertices: u64) -> u64 needs { Page } fails { Thrown } {
     let baked = krew.geo.bake_model(vm.floats(vertices)?)
-    vm.baked_value(baked, false)
+    let lit = vm.floats32_value(baked.data)
+    let shade = vm.typed_of(1, baked.shade.clone())
+    vm.put_own(id_of(lit), vm.geo.shade, shade)
+    lit
 }
 
 /// The bytes of a `Uint8Array` field of a baked result, empty without it.

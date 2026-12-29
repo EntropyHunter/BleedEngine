@@ -55,6 +55,11 @@ pub struct BakeSettings {
 /// its texture (1 byte).
 pub struct Baked { pub data: Vec<f32>, pub blink: Vec<u8>, pub shade: Vec<u8> }
 
+/// Room for the light of so many vertices.
+fn Baked.dark(count: u64) -> Baked {
+    Baked { data: Vec.filled(count * LIT, 0.0f32), blink: Vec.filled(count * 2, 0u8), shade: Vec.filled(count, 0u8) }
+}
+
 struct Source {
     x: f64
     y: f64
@@ -240,7 +245,7 @@ fn shade_of(vertices: [f64], a: u64) -> u8 {
     round_half_up(15.0 * clamp(most, 0.0, 1.0).sqrt()).to_u8()
 }
 
-/// What equal vertices share.
+/// What equal vertices share. Grows as different ones come: most of a scene repeats itself.
 struct Remembered {
     table: Vec<u32>
     x: Vec<i64>
@@ -250,17 +255,23 @@ struct Remembered {
     colour: Vec<f32>
     blink: Vec<f32>
     number: Vec<u8>
-    count: u32 = 0
 }
 
-fn Remembered.for_vertices(count: u64) -> Remembered {
-    let size: u64 = 1024
-    while size.to_f64() < count.to_f64() * 1.6 { size *= 2 }
+/// Entry 0 means none.
+fn Remembered.new() -> Remembered {
     Remembered {
-        table: Vec.filled(size, 0u32),
-        x: Vec.filled(count + 1, 0i64), y: Vec.filled(count + 1, 0i64), z: Vec.filled(count + 1, 0i64),
-        normal: Vec.filled(count + 1, 0i64), colour: Vec.filled((count + 1) * 6, 0.0f32),
-        blink: Vec.filled(count + 1, 0.0f32), number: Vec.filled(count + 1, 0u8),
+        table: Vec.filled(1024, 0u32), x: [0i64], y: [0i64], z: [0i64], normal: [0i64], colour: Vec.filled(6, 0.0f32), blink: [0.0f32], number: [0u8],
+    }
+}
+
+/// Twice as many places in the table, which has to stay at least a third empty.
+fn Remembered.widen(mut r: Remembered) {
+    let size = r.table.len() * 2
+    r.table = Vec.filled(size, 0u32)
+    for e in 1..r.x.len() {
+        let slot = hash_of(r.x[e], r.y[e], r.z[e], r.normal[e]) & (size - 1)
+        while r.table[slot] != 0 { slot = (slot + 1) & (size - 1) }
+        r.table[slot] = e.to_u32()
     }
 }
 
@@ -293,7 +304,9 @@ pub struct Baker {
     pub known: Remembered
     pub out: Baked
     /// Vertices already lit.
-    pub done: u64 = 0
+    pub done: u64 = 0,
+    /// The vertices to light and their turn, when not all of them from first to last.
+    pub order: Vec<u32> = []
 }
 
 /// Prepares the bake of `count` vertices. `cells` belongs to `grid` and is empty without it.
@@ -305,18 +318,34 @@ pub fn Baker.new(count: u64, lamps: [Lamp], sky: Sky, covers: [f64], settings: B
     for k in 0..list.len() { every.push(k.to_u32()) }
     Baker {
         scene: Scene { sky, settings, grid, lamps: move list, squares: move squares, every: move every, by_square, dirs: Directions.new() },
-        known: Remembered.for_vertices(count),
-        out: Baked { data: Vec.filled(count * LIT, 0.0f32), blink: Vec.filled(count * 2, 0u8), shade: Vec.filled(count, 0u8) },
+        known: Remembered.new(),
+        out: Baked.dark(count),
     }
 }
 
+/// How many vertices there are to light.
+pub fn Baker.asked(b: Baker) -> u64 { if b.order.len() > 0 { b.order.len() } else { b.out.shade.len() } }
+
 /// Lights the vertices up to number `upto`; true when all are done. Give the same arrays in every slice.
 pub fn Baker.run(mut b: Baker, vertices: [f64], covers: [f64], cells: [u8], near: [u8], upto: u64) -> bool {
-    let count = b.out.shade.len()
+    let count = b.asked()
     let end = if upto < count { upto } else { count }
-    for i in b.done..end { light_vertex(b.scene, mut b.known, mut b.out, vertices, covers, cells, near, i) }
+    let listed = b.order.len() > 0
+    for k in b.done..end {
+        let i = if listed { b.order[k].to_u64() } else { k }
+        light_vertex(b.scene, mut b.known, mut b.out, vertices, i * VERTEX, covers, cells, near, i)
+    }
     if end > b.done { b.done = end }
     b.done == count
+}
+
+/// Lights some vertices given alone, and gives their light alone: for a caller that keeps a big scene in another form
+/// and lends it part by part. The baker is then made for 0 vertices.
+pub fn Baker.light_part(mut b: Baker, vertices: [f64], covers: [f64], cells: [u8], near: [u8]) -> Baked {
+    let count = vertices.len() / VERTEX
+    let out = Baked.dark(count)
+    for i in 0..count { light_vertex(b.scene, mut b.known, mut out, vertices, i * VERTEX, covers, cells, near, i) }
+    out
 }
 
 /// Entry of the remembered light of a vertex, computed when its like was not met yet.
@@ -336,27 +365,27 @@ fn entry_of(scene: Scene, mut known: Remembered, vertices: [f64], covers: [f64],
     }
     let light = point_light(scene, covers, cells, near, [vertices[a], vertices[a + 1], vertices[a + 2]],
         [vertices[a + 9], vertices[a + 10], vertices[a + 11]])
-    known.count += 1
-    let e = known.count.to_u64()
-    known.table[slot] = known.count
-    known.x[e] = x
-    known.y[e] = y
-    known.z[e] = z
-    known.normal[e] = normal
-    for k in 0..3 {
-        known.colour[e * 6 + k] = light.constant[k].to_f32()
-        known.colour[e * 6 + 3 + k] = light.switched[k].to_f32()
-    }
-    known.blink[e] = light.blink.to_f32()
-    known.number[e] = (light.number.to_u64() & 255).to_u8()
+    let e = known.x.len()
+    known.table[slot] = e.to_u32()
+    known.x.push(x)
+    known.y.push(y)
+    known.z.push(z)
+    known.normal.push(normal)
+    for c in light.constant { known.colour.push(c.to_f32()) }
+    for c in light.switched { known.colour.push(c.to_f32()) }
+    known.blink.push(light.blink.to_f32())
+    known.number.push((light.number.to_u64() & 255).to_u8())
+    if e * 3 > known.table.len() * 2 { known.widen() }
     e
 }
 
-fn light_vertex(scene: Scene, mut known: Remembered, mut out: Baked, vertices: [f64], covers: [f64], cells: [u8], near: [u8], i: u64) {
-    let a = i * VERTEX
+/// Lights vertex `i`, which lies at number `a` of `vertices`.
+fn light_vertex(scene: Scene, mut known: Remembered, mut out: Baked, vertices: [f64], a: u64, covers: [f64], cells: [u8], near: [u8], i: u64) {
     let glow = vertices[a + 12]
     out.shade[i] = shade_of(vertices, a)
     for k in 0..6 { out.data[i * LIT + k] = vertices[a + k].to_f32() }
+    // The vertex may carry the light of an older count.
+    if out.blink.len() > 0 { out.blink[i * 2] = 0; out.blink[i * 2 + 1] = 0 }
     // Glow: up to 1 always, 1–2 with the power, from 10 the number of a blinking lamp.
     if glow >= 10.0 {
         out.blink[i * 2] = (round_half_up(glow - 10.0).to_u64() & 255).to_u8()
@@ -378,7 +407,14 @@ pub fn bake(vertices: [f64], lamps: [Lamp], sky: Sky, covers: [f64], settings: B
     let count = vertices.len() / VERTEX
     let b = Baker.new(count, lamps, sky, covers, settings, grid, cells)
     let _ = b.run(vertices, covers, cells, near, count)
-    b.out.clone()
+    b.taken()
+}
+
+/// The result, taken out of the bake.
+pub fn Baker.taken(mut b: Baker) -> Baked {
+    let out = Baked { data: [], blink: [], shade: [] }
+    std.mem.swap(mut out, mut b.out)
+    out
 }
 
 /// The same for a moving model: the constant colour is its own shading, the switched one its glow.

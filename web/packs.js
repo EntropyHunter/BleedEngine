@@ -107,6 +107,16 @@ function plainEntry(entry) {
   return { name, size, ...rest };
 }
 
+/**
+ * The bytes of a published container. Containers of texts (data, scripts) lie gzipped on the server; what the person
+ * changes is stored plain.
+ */
+async function unpacked(buffer) {
+  const [first, second] = new Uint8Array(buffer, 0, Math.min(2, buffer.byteLength));
+  if (first !== 0x1f || second !== 0x8b) return buffer;
+  return new Response(new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+}
+
 /** A folder as a prefix of names: "a/b" and "a/b/" are the same, "" is everything. */
 function prefixOf(folder) {
   return folder === '' || folder.endsWith('/') ? folder : `${folder}/`;
@@ -218,7 +228,7 @@ const Packs = (() => {
       if (!originals.has(line.file)) {
         const answer = await fetch(base + line.file);
         if (!answer.ok) throw new Error(`Nie ma kontenera ${line.file} (${answer.status})`);
-        originals.set(line.file, await answer.arrayBuffer());
+        originals.set(line.file, await unpacked(await answer.arrayBuffer()));
       }
       return cut(originals.get(line.file), entry);
     }
@@ -363,7 +373,7 @@ const Packs = (() => {
     const saved = local.get(file);
     const answer = saved ? new Response(saved) : await fetch(base + file);
     if (!answer.ok) throw new Error(`Nie ma kontenera ${file} (${answer.status})`);
-    const buffer = await answer.arrayBuffer();
+    const buffer = await unpacked(await answer.arrayBuffer());
     const places = new Map();
     for (const entry of desk.index(new Uint8Array(buffer))) places.set(entry.name, [entry.start, entry.size]);
     return { buffer, places };
