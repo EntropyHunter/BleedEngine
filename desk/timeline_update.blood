@@ -7,6 +7,9 @@ pub fn App.line_takes(mut s: App, msg: Msg) -> bool needs { krew.gl.Gl } {
     match msg {
         .Press(_, _, _, _, _, _) => { s.line.focused = false; s.line.released = false }
         .RowDown(_, _, _, _, _, _, _) => s.line.focused = false
+        // A click on a board of nodes or on a tab gives the keys back to it.
+        .BoardDown(_, _, _, _, _, _) => s.line.focused = false
+        .OpenFile(_) => s.line.focused = false
         .Release(_, _, _, _, _, _) => s.line.released = true
         .Land => s.line.released = true
         .Sound(file) => { s.line.sound = file.clone(); s.ask_wave(file) }
@@ -36,16 +39,16 @@ pub fn App.line_after(mut s: App) needs { krew.gl.Gl } {
 
 /// Keeps the size of the painted area as the window lays it out, for hits and scales.
 fn App.line_measure(mut s: App) {
-    let middle = s.height - BAR - FOOT
+    let middle = s.height - s.bar_high() - s.foot_high()
     s.line.width = (s.width - s.left_width - s.right_width - 8.0).to_f64()
-    s.line.height = (s.dock_high(middle) - DOCK_HEAD - LINE_BAR).to_f64().max(40.0)
+    s.line.height = (s.dock_high(middle) - s.dock_head_high() - s.line_bar_high()).to_f64().max(40.0)
 }
 
 /// Whether the timeline is the panel under the view.
 pub fn App.line_shown(s: App) -> bool { s.dock == Dock.Timeline }
 
 /// The sequence shown, read from its file.
-pub fn App.sequence(s: App) -> krew.timeline.Sequence { krew.timeline.read_sequence(s.studio.value_at(s.line.file, "")) }
+pub fn App.sequence(s: App) -> krew.timeline.Sequence { s.resolved(krew.timeline.read_sequence(s.studio.value_at(s.line.file, ""))) }
 
 /// Height of the row of buttons above the timeline.
 pub const LINE_BAR: f32 = 60.0
@@ -93,6 +96,8 @@ fn App.line_act(mut s: App, msg: LineMsg) needs { krew.gl.Gl } {
         .Redo => { let _ = s.studio.redo(s.line.file); s.line.picks = [] }
         .Add => s.line_add_menu()
         .Fields => s.show_file(s.line.file.clone())
+        .References => s.line.references = !s.line.references
+        .Refer(name) => s.refer_key(name)
         _ => ()
     }
 }
@@ -112,12 +117,20 @@ pub fn App.line_open(mut s: App, file: str) needs { krew.gl.Gl } {
     s.line.curves = false
     s.line.shown = ""
     s.line.focused = true
-    if s.studio.has_file(file) { s.ask_waves(); return }
+    if s.studio.has_file(file) { s.line_scene(); s.ask_waves(); return }
     let .Some(i) = s.file_number(file) else { return }
     if !s.files[i].loaded {
         s.waiting += 1
         s.order(file_deed("read", file))
     }
+}
+
+/// Opens the scene the sequence plays in, when the file names one that is not the scene on view.
+pub fn App.line_scene(mut s: App) needs { krew.gl.Gl } {
+    let name = s.studio.value_at(s.line.file, "").text_or("scene", "")
+    if name.len() == 0 { return }
+    let file = "scenes/$name.json"
+    if s.studio.scene != file { s.show_file(move file) }
 }
 
 fn App.line_file_menu(mut s: App) {
@@ -129,6 +142,25 @@ fn App.line_file_menu(mut s: App) {
     s.line.menu_files = move names
     s.answer = ""
     s.menu = Menu.PickSequence
+}
+
+/// The list of all recordings, to put one where the menu was opened.
+pub fn App.line_sound_menu(mut s: App) {
+    let names: Vec<str> = []
+    for f in s.files { if f.name.starts_with("sounds/") && !f.name.ends_with(".json") { names.push(f.name.clone()) } }
+    s.line.menu_files = move names
+    s.answer = ""
+    s.menu = Menu.PickSound
+}
+
+/// A recording picked from the list goes on the track as soon as its length is known.
+pub fn App.put_sound(mut s: App, i: u64) {
+    if i >= s.line.menu_files.len() { return }
+    s.line.sound = s.line.menu_files[i].clone()
+    s.order(file_deed("sound", s.line.sound.clone()))
+    if s.wave_number(s.line.sound) is .Some(_) { s.line_change(30u32); return }
+    s.line.waiting_for_sound = true
+    s.ask_wave(s.line.sound.clone())
 }
 
 fn App.free_name(s: App, folder: str, stem: str) -> str {
@@ -180,6 +212,7 @@ fn App.convert_steps(mut s: App) needs { krew.gl.Gl } {
 fn App.lend_line(mut s: App, title: str) -> Option<krew.editor.Document> {
     let .Some(d) = s.studio.lend(s.line.file) else { return .None }
     d.start(title, false)
+    s.show_places(mut d)
     .Some(d)
 }
 
@@ -531,7 +564,9 @@ pub fn App.line_arrived(mut s: App, name: str, content: [u8]) -> bool {
         i += 2
     }
     let seconds = if rate > 0.0 { samples.len().to_f64() / rate } else { 0.0 }
+    let waited = s.line.waiting_for_sound && file == s.line.sound
     s.line.waves.push(Wave { name: file, rate, seconds, peaks: krew.timeline.build_peaks(samples) })
+    if waited { s.line.waiting_for_sound = false; s.line_change(30u32) }
     true
 }
 

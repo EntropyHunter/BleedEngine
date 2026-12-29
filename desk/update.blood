@@ -14,6 +14,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Noop => ()
         .Menu(m) => { s.menu = m; s.menu_x = 0.0 }
         .CloseMenu => s.menu = Menu.Closed
+        .PickSound(i) => { s.menu = Menu.Closed; s.put_sound(i) }
         .PickSequence(i) => {
             s.menu = Menu.Closed
             if i < s.line.menu_files.len() { s.line_open(s.line.menu_files[i].clone()) }
@@ -25,7 +26,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .MoveStep(x) => s.studio.handles.step = x
         .TurnStep(x) => s.studio.handles.turn_step = x
         .Show(n) => s.toggle_shown(n)
-        .Undo => { if s.graph_shown() { s.graph_undo(false) } else { let file = s.edited_file(); let _ = s.studio.undo(file); s.pose_seen() } }
+        .Undo => { if s.graph_shown() { s.graph_undo(false) } else { let file = s.edited_file(); if !s.studio.undo(file) { s.nothing_to_undo() }; s.pose_seen() } }
         .Redo => { if s.graph_shown() { s.graph_undo(true) } else { let file = s.edited_file(); let _ = s.studio.redo(file); s.pose_seen() } }
         .Save => s.save("")
         .Export(n) => s.export(n)
@@ -103,12 +104,15 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .OpenScatter => s.open_scatter()
         .ScatterStep(which, by) => s.scatter_step(which, by)
         .ScatterNow => s.scatter_now()
-        .Part(k) => { s.build.part = if s.build.part == k { -1i64 } else { k }; if s.build.part >= 0i64 { s.say("Kliknij teksturę po lewej, żeby zmienić ją w tej kopii.", false); s.tab = Tab.Textures; s.scroll[0] = 0.0 } }
+        .Part(k) => { s.build.part = if s.build.part == k { -1i64 } else { k }; if s.build.part >= 0i64 { s.say("Kliknij teksturę po lewej, żeby zmienić ją w tej kopii.", false); s.tab = Tab.Textures; s.search = ""; s.scroll[0] = 0.0 } }
         .PartScroll(down) => s.build.part_first = if down { s.build.part_first + 2 } else if s.build.part_first < 2 { 0 } else { s.build.part_first - 2 }
         .Revert(inner) => { let path = s.chosen_instance(); if path.len() > 0 { let _ = s.studio.revert_instance(path, inner) } }
         .ToModel(inner) => { let path = s.chosen_instance(); if path.len() > 0 { let _ = s.studio.instance_to_model(path, inner) } }
         .Measure => s.toggle_measure()
         .Sight => s.toggle_sight()
+        .Even => s.toggle_even()
+        .Above => s.look_above()
+        .Inside => s.look_inside()
         .Cover(name) => s.toggle_cover(name)
         .Timed => s.toggle_moment()
         .Slide(which, at) => s.set_bar(which, at)
@@ -175,7 +179,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .SweepBack(again) => s.sweep_back(again)
         .TimelineEdge(y) => {
             s.dragging = Dragging.TimelineEdge
-            s.timeline_high = (s.height - FOOT - y).max(80.0).min(s.height - BAR - TABS - FOOT - 120.0)
+            s.timeline_high = (s.height - s.foot_high() - y).max(80.0).min(s.height - s.bar_high() - s.tabs_high() - s.foot_high() - 120.0)
         }
         .Add(i) => s.add_thing(i)
         .Press(code, x, y, shift, ctrl, alt) => {
@@ -200,7 +204,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Edit(path) => s.start_typing(path)
         .Typed(path, what) => s.type_value(path, what)
         .ScrubStart(path, x, id) => {
-            let start = s.studio.value_at(s.file, path).x
+            let start = if path.starts_with("@key/") { s.key_number(path) } else { s.studio.value_at(s.file, path).x }
             s.scrub = Scrub { path, start, at: x, moved: false, id }
             s.dragging = Dragging.Number
         }
@@ -229,6 +233,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
 fn closes_menu(msg: Msg) -> bool {
     match msg {
         .Menu(_) => false
+        // The release of the press that opened a list from the timeline comes after it.
+        .Line(_) => false
         .Pick(_, _, _, _) => false
         .Answer(_) => false
         .Accept => false
@@ -294,6 +300,7 @@ fn App.escape(mut s: App) {
 pub fn App.show_file(mut s: App, move file: str) needs { krew.gl.Gl } {
     s.menu = Menu.Closed
     let .Some(i) = s.file_number(file) else { return }
+    if (file.ends_with(".krew") || is_talk_file(file) && s.tab != Tab.Data) && s.return_to_board(file) { return }
     if file.ends_with(".krew") { s.open_graph(file, 0); return }
     let scene = file.starts_with("scenes/")
     if !s.files[i].loaded {
@@ -304,7 +311,7 @@ pub fn App.show_file(mut s: App, move file: str) needs { krew.gl.Gl } {
         return
     }
     if scene {
-        if s.studio.scene != file { let _ = s.studio.enter(file) }
+        if s.studio.scene != file { let _ = s.enter_scene(file) }
     } else {
         s.add_tab(file.clone())
     }
@@ -464,9 +471,9 @@ fn App.row_down(mut s: App, move path: str, button: u32, shift: bool, ctrl: bool
 
 /// The row under a place of the window.
 fn App.row_at(s: App, y: f32) -> Option<u64> {
-    let inside = y - (BAR + TABS + 32.0) + s.scroll[0]
+    let inside = y - (s.bar_high() + s.left_tabs_high() + 32.0) + s.scroll[0]
     if inside < 0.0 { return .None }
-    let i = (inside / ROW).to_u64()
+    let i = (inside / s.row_height(0u32)).to_u64()
     if i < s.rows.len() { .Some(i) } else { .None }
 }
 
@@ -556,6 +563,29 @@ fn App.apply_texture(mut s: App, layer: u64) {
 
 // ---- the view ----
 
+/// Shows a scene in the view; an interior comes cut under its ceiling.
+pub fn App.enter_scene(mut s: App, file: str) -> bool needs { krew.gl.Gl } {
+    if !s.studio.enter(file) { return false }
+    s.view.cut = s.studio.shown.cut
+    true
+}
+
+fn App.toggle_even(mut s: App) {
+    s.studio.shown.even = !s.studio.shown.even
+    // Built again, the mesh gets the other light; what was counted is kept.
+    s.studio.scene_version = 0
+    if s.studio.shown.even { s.studio.tell("light", krew.data.number(1.0)) }
+}
+
+fn App.look_above(mut s: App) {
+    s.studio.from_above()
+    s.view.cut = s.studio.shown.cut
+}
+
+fn App.look_inside(mut s: App) {
+    if s.studio.from_entrance() { s.view.cut = 0.0 } else { s.say("Ta scena nie ma wejścia.", true) }
+}
+
 fn App.toggle_shown(mut s: App, n: u32) {
     match n {
         0u32 => s.studio.shown.light = !s.studio.shown.light
@@ -586,7 +616,7 @@ pub fn App.land(mut s: App) {
 // ---- properties ----
 
 fn App.start_typing(mut s: App, move path: str) {
-    let v = s.studio.value_at(s.file, path)
+    let v = if path.starts_with("@key/") { krew.data.number(s.key_number(path)) } else { s.studio.value_at(s.file, path) }
     s.typed = if v.kind == krew.data.Kind.Number { krew.data.number_text(v.x) } else { v.s.clone() }
     s.editing = move path
 }
@@ -604,6 +634,10 @@ fn read_number(what: str) -> Option<f64> {
 fn App.type_value(mut s: App, move path: str, move what: str) {
     s.typed = what.clone()
     s.editing = path.clone()
+    if path.starts_with("@key/") {
+        if read_number(what) is .Some(x) { s.set_key_number(path, x) }
+        return
+    }
     let old = s.studio.value_at(s.file, path)
     if old.kind == krew.data.Kind.Number {
         if read_number(what) is .Some(x) { let _ = s.studio.put(s.file, path, krew.data.number(x), "Zmiana wartości", true) }
@@ -619,6 +653,7 @@ fn App.scrub_to(mut s: App, x: f32) {
     s.scrub.moved = true
     let speed = (s.scrub.start.abs() * 0.005).max(0.005)
     let value = ((s.scrub.start + by.to_f64() * speed) * 1000.0).round() / 1000.0
+    if s.scrub.path.starts_with("@key/") { s.set_key_number(s.scrub.path.clone(), value); return }
     let _ = s.studio.put(s.file, s.scrub.path, krew.data.number(value), "Zmiana wartości", true)
 }
 
@@ -684,11 +719,12 @@ fn App.accept(mut s: App) needs { krew.gl.Gl } {
 fn App.split(mut s: App, side: u32, x: f32) {
     let want = if side == 0u32 { x } else { s.width - x }
     let held = if want < 180.0 { 180.0 } else if want > 560.0 { 560.0 } else { want }
-    if side == 0u32 { s.left_width = held } else { s.right_width = held }
+    if side == 0u32 { s.left_wanted = held } else { s.right_wanted = held }
+    s.fit_panels()
 }
 
 fn App.scroll_drag(mut s: App, side: u32, y: f32) {
-    let top = BAR + if side == 0u32 { TABS + 32.0 } else { 0.0 }
+    let top = s.bar_high() + if side == 0u32 { s.left_tabs_high() + 32.0 } else { 0.0 }
     let room = s.scroll_room(side)
     let total = s.scroll_count(side).to_f32() * s.row_height(side)
     if room <= 0.0 || total <= room { return }
@@ -714,6 +750,12 @@ fn App.new_script(mut s: App, name: str) needs { krew.gl.Gl } {
 fn App.texture_name(s: App, layer: u64) -> str {
     for t in s.textures { if t.layer == layer { return t.name.clone() } }
     ""
+}
+
+/// Undo remembers only what was done since the page was opened; older saves are in the history.
+fn App.nothing_to_undo(mut s: App) {
+    if s.past.history.versions.len() == 0 { return }
+    s.say("Od otwarcia strony nie ma czego cofać. Wcześniejsze zapisy są w Historii (Widok → Historia).", false)
 }
 
 /// The file that undo and redo are about.

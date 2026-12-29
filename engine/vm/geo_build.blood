@@ -6,7 +6,8 @@ namespace krew.vm
 
 /// What the builder knows besides the meshes: files by name and which textures leave notes.
 struct Level {
-    scenes: Map<str, krew.data.Value>
+    /// Texts of the scene files: a parsed yard takes hundreds of megabytes, so it is parsed only while it is built.
+    scenes: Map<str, str>
     models: Map<str, krew.data.Value>
     noting: krew.geo.Noting = krew.geo.Noting {}
     /// Number of the ceiling's texture, -1 until it is known.
@@ -71,14 +72,10 @@ fn Vm.geo_load(mut vm: Vm, name: u64, text: u64) -> u64 needs { Page } fails { T
         .Err(e) => fail vm.error("Błąd w pliku „$path”: ${e.message}")
     }
     if path.len() <= 7 { fail vm.error("Geo.load: nazwa pliku to „scenes/…” albo „models/…”, a nie „$path”") }
-    let rest = file.clone()
-    for part in ["actors", "lights", "parts"] { let _ = rest.take(part) }
-    if path.starts_with("models/") {
-        vm.level.models.insert(path[7..].clone(), file)
-    } else {
-        vm.level.scenes.insert(path[7..].clone(), file)
-    }
-    vm.object_of(rest)?
+    if path.starts_with("models/") { vm.level.models.insert(path[7..].clone(), file.clone()) }
+    else { vm.level.scenes.insert(path[7..].clone(), source.clone()) }
+    for part in ["actors", "lights", "parts"] { let _ = file.take(part) }
+    vm.object_of(file)?
 }
 
 // ---- lending a mesh to the engine ----
@@ -371,15 +368,28 @@ fn Vm.note_entries(mut vm: Vm, mesh: u64, first: u64, entries: Vec<krew.geo.Entr
     }
 }
 
-fn Vm.geo_scene(mut vm: Vm, mesh: u64, name: u64) -> u64 needs { Page } fails { Thrown } {
+/// The nodes of the top list that belong to a layer: those without `after` for the empty one.
+fn layer_of(actors: krew.data.Value, layer: str) -> krew.data.Value {
+    let out: Vec<krew.data.Value> = []
+    for node in actors.items { if node.text_or("after", "") == layer { out.push(node.clone()) } }
+    krew.data.list(move out)
+}
+
+fn Vm.geo_scene(mut vm: Vm, mesh: u64, name: u64, layer: u64) -> u64 needs { Page } fails { Thrown } {
     let id = vm.name_of(name)
-    let .Some(file) = vm.level.scenes.get_cloned(id) else { return NULL }
-    let actors = file.find("actors") ?? krew.data.list([])
+    let .Some(source) = vm.level.scenes.get_cloned(id) else { return NULL }
+    let file = match try krew.data.parse(std.bytes.of_str(source)) {
+        .Ok(data) => data
+        .Err(e) => fail vm.error("Błąd w pliku sceny „$id”: ${e.message}")
+    }
+    let wanted: str = if vm.truthy(layer) { vm.name_of(layer) } else { "" }
+    let actors = layer_of(file.find("actors") ?? krew.data.list([]), wanted)
     let detail = file.number_or("detail", 0.0)
-    if detail != 0.0 { vm.set(mesh, vm.geo.detail, num(detail))? }
+    if detail != 0.0 && wanted.len() == 0 { vm.set(mesh, vm.geo.detail, num(detail))? }
     let built = vm.build_file(mesh, actors, .None)?
     let out = vm.plain()
-    let lights = vm.object_of(file.find("lights") ?? krew.data.list([]))?
+    let lamps = if wanted.len() == 0 { file.find("lights") ?? krew.data.list([]) } else { krew.data.list([]) }
+    let lights = vm.object_of(lamps)?
     vm.give(out, "lights", lights)
     let moving: Vec<u64> = []
     for a in built.apart { moving.push(vm.apart_value(a)) }

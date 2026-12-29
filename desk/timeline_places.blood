@@ -1,0 +1,207 @@
+namespace desk
+
+// Keys that point at a named place ("a metre above the Volga"): where they are in the open scene, and the panel in
+// which their offset is typed and their reference picked. Changing the numbers never changes the reference.
+
+/// Where a place of a key is in the open scene, with its offset; `before` is where the key before it is. Nothing when
+/// only the game knows the reference.
+fn App.place_in_scene(s: App, place: krew.data.Value, before: Vec<f64>) -> Option<Vec<f64>> {
+    let found: Vec<f64> = []
+    if place.find("first") is .Some(first) {
+        let chosen = s.chosen_candidate(place, first)
+        if chosen >= first.items.len() { return .None }
+        if s.candidate(first.items[chosen]) is .Some(at) { found = [at[0], at[1], at[2]] } else { return .None }
+    } else {
+        let name = place.text_or("of", "")
+        if name == "held" && before.len() > 0 { found = before.clone() }
+        else if s.studio.named_place(name) is .Some(at) { found = [at[0], at[1], at[2]] }
+        else { return .None }
+    }
+    if place.find("add") is .Some(add) {
+        for n in 0..found.len() { if n < add.items.len() { found[n] += add.items[n].x } }
+    }
+    if place.find("height") is .Some(height) && found.len() == 3 { found[1] = height.x }
+    .Some(found)
+}
+
+/// One of the places a shot chooses from: numbers, or a place of its own.
+fn App.candidate(s: App, item: krew.data.Value) -> Option<[f64; 3]> {
+    if item.kind == krew.data.Kind.List && item.items.len() == 3 { return .Some([item.items[0].x, item.items[1].x, item.items[2].x]) }
+    let .Some(found) = s.place_in_scene(item, []) else { return .None }
+    if found.len() != 3 { return .None }
+    .Some([found[0], found[1], found[2]])
+}
+
+/// The first of the candidates from which the goal is seen; the first of all when it is seen from none.
+pub fn App.chosen_candidate(s: App, place: krew.data.Value, first: krew.data.Value) -> u64 {
+    let sees = place.find("sees").unwrap_or(krew.data.nothing())
+    let .Some(goal) = s.candidate(sees) else { return 0 }
+    for i in 0..first.items.len() {
+        if s.candidate(first.items[i]) is .Some(at) && s.studio.sees(at, goal) { return i }
+    }
+    0
+}
+
+/// The sequence with every named place that the open scene has put where it really is.
+pub fn App.resolved(s: App, move q: krew.timeline.Sequence) -> krew.timeline.Sequence {
+    for t in 0..q.tracks.len() {
+        for c in 0..q.tracks[t].channels.len() {
+            for k in 0..q.tracks[t].channels[c].keys.len() {
+                let place = q.tracks[t].channels[c].keys[k].place.clone()
+                if place.kind != krew.data.Kind.Record { continue }
+                let before = if k > 0 { q.tracks[t].channels[c].keys[k - 1].value.numbers.clone() } else { [] }
+                if s.place_in_scene(place, before) is .Some(found) {
+                    q.tracks[t].channels[c].keys[k].value = krew.timeline.Sample { numbers: move found }
+                }
+            }
+        }
+    }
+    move q
+}
+
+/// Writes into every key with a named place where it is shown now, so that an edit counts its offset from there.
+pub fn App.show_places(s: App, mut d: krew.editor.Document) {
+    let q = s.resolved(krew.timeline.read_sequence(d.value))
+    for t in 0..q.tracks.len() {
+        for c in 0..q.tracks[t].channels.len() {
+            let name = q.tracks[t].channels[c].name.clone()
+            for k in 0..q.tracks[t].channels[c].keys.len() {
+                if q.tracks[t].channels[c].keys[k].place.kind != krew.data.Kind.Record { continue }
+                let numbers = q.tracks[t].channels[c].keys[k].value.numbers.clone()
+                let shown = krew.data.list([krew.data.number(rounded(x)) for x in numbers])
+                let _ = d.put("tracks/$t/channels/$name/$k/value/shown", move shown)
+            }
+        }
+    }
+}
+
+// ---- the panel of the chosen key ----
+
+/// The one chosen key of a channel that holds a place: (track, channel, index).
+pub fn App.place_key(s: App) -> Option<(u64, str, u64)> {
+    if s.dock != Dock.Timeline || s.line.picks.len() != 1 || s.line.file.len() == 0 { return .None }
+    let pick = s.line.picks[0].clone()
+    if !pick.list.starts_with("channels/") { return .None }
+    let channel = pick.list[9..].clone()
+    if channel != "at" && channel != "lookAt" { return .None }
+    if s.studio.value_at(s.line.file, "tracks/${pick.track}/${pick.list}/${pick.index}").kind == krew.data.Kind.Nothing { return .None }
+    .Some((pick.track, move channel, pick.index))
+}
+
+/// The three numbers of the key that an author types: the offset from its reference, or the place itself.
+pub fn App.key_numbers(s: App, t: u64, channel: str, i: u64) -> [f64; 3] {
+    let value = s.studio.value_at(s.line.file, "tracks/$t/channels/$channel/$i/value")
+    let list = if value.kind == krew.data.Kind.Record { value.find("add").unwrap_or(krew.data.nothing()) } else { value }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for n in 0..3u64 { if n < list.items.len() { out[n] = list.items[n].x } }
+    out
+}
+
+/// Sets one of those numbers; `path` is "@key/track/channel/index/part".
+pub fn App.set_key_number(mut s: App, path: str, x: f64) {
+    let parts: Vec<str> = [p.clone() for p in path.split("/")]
+    if parts.len() != 5 { return }
+    let at = "tracks/${parts[1]}/channels/${parts[2]}/${parts[3]}/value"
+    let part: u64 = if parts[4] == "0" { 0 } else if parts[4] == "1" { 1 } else { 2 }
+    let value = s.studio.value_at(s.line.file, at)
+    let target = if value.kind == krew.data.Kind.Record { "$at/add" } else { at.clone() }
+    let list = s.studio.value_at(s.line.file, target)
+    let numbers: Vec<krew.data.Value> = []
+    for n in 0..3u64 { numbers.push(krew.data.number(if n == part { x } else if n < list.items.len() { list.items[n].x } else { 0.0 })) }
+    let _ = s.studio.put(s.line.file, target, krew.data.list(move numbers), "Zmień klucz", true)
+    s.line.shown = ""
+}
+
+/// The number at such a path, as it stands now.
+pub fn App.key_number(s: App, path: str) -> f64 {
+    let parts: Vec<str> = [p.clone() for p in path.split("/")]
+    if parts.len() != 5 { return 0.0 }
+    let numbers = s.key_numbers(if parts[1].len() > 0 { digits(parts[1]) } else { 0 }, parts[2].clone(), digits(parts[3]))
+    let part = digits(parts[4])
+    numbers[if part < 2 { part } else { 2 }]
+}
+
+fn digits(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) >= '0' && text.byte(i) <= '9' { n = n * 10 + (text.byte(i) - '0').to_u64() } }
+    n
+}
+
+/// Points the chosen key at another reference and keeps it where it is shown; `name` "" leaves plain numbers.
+pub fn App.refer_key(mut s: App, name: str) {
+    let .Some(key) = s.place_key() else { return }
+    let (t, channel, i) = key
+    let q = s.sequence()
+    let at = "tracks/$t/channels/$channel/$i/value"
+    let now: Vec<f64> = [0.0, 0.0, 0.0]
+    for c in q.tracks[t].channels {
+        if c.name == channel && i < c.keys.len() && c.keys[i].value.numbers.len() == 3 { now = c.keys[i].value.numbers.clone() }
+    }
+    let shown = krew.data.list([krew.data.number(rounded(x)) for x in now])
+    let value = if name.len() == 0 { shown.clone() } else {
+        let base = s.studio.named_place(name)
+        let add: Vec<krew.data.Value> = []
+        for n in 0..3u64 { add.push(krew.data.number(rounded(if base is .Some(b) { now[n] - b[n] } else { 0.0 }))) }
+        krew.data.record().with("of", krew.data.text(name.clone())).with("add", krew.data.list(move add)).with("shown", shown.clone())
+    }
+    let _ = s.studio.put(s.line.file, at, move value, "Zmień odniesienie", false)
+    s.line.references = false
+    s.line.shown = ""
+}
+
+/// What the panel says about where the chosen key is.
+fn App.where_line(s: App, value: krew.data.Value, numbers: Vec<f64>) -> str {
+    if value.kind != krew.data.Kind.Record { return "Miejsce zapisane liczbami." }
+    let name = value.text_or("of", "")
+    if value.find("first") is .Some(first) {
+        return "Pierwsze wolne z ${first.items.len()} miejsc; w tej scenie: ${s.chosen_candidate(value, first) + 1}."
+    }
+    if name != "held" && s.studio.named_place(name) is .None { return "„$name” zna tylko gra; podgląd z ostatniego nagrania." }
+    if numbers.len() != 3 { return "" }
+    "Teraz: ${rounded(numbers[0])}, ${rounded(numbers[1])}, ${rounded(numbers[2])}"
+}
+
+/// The panel of the chosen key, on the right.
+pub fn key_panel(s: App, mut v: ui.View<Msg>, t: u64, channel: str, i: u64) {
+    let value = s.studio.value_at(s.line.file, "tracks/$t/channels/$channel/$i/value")
+    let q = s.sequence()
+    let now: Vec<f64> = []
+    for c in q.tracks[t].channels { if c.name == channel && i < c.keys.len() { now = c.keys[i].value.numbers.clone() } }
+    let what = if channel == "at" { "skąd" } else { "na co patrzy" }
+    let head = v.style(ui.Style { color: .Some(rgb(AMBER)), font: face(13.0, true), pad: ui.Insets.xy(8.0, 6.0) })
+    v.text_box("key-title", "Klucz: ${q.tracks[t].name} · $what", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 30.0 }, head)
+    let name = if value.kind != krew.data.Kind.Record { "bez odniesienia" }
+        else if value.has("first") { "pierwsze wolne" } else { value.text_or("of", "?") }
+    v.row("key-reference", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 28.0 }, gap: 6.0, pad: ui.Insets.xy(8.0, 2.0), align: ui.Align.Center }) { mut v =>
+        small(mut v, "reference", "Odniesienie: $name ▾", s.line.references, Msg.Line(LineMsg.References))
+    }
+    v.row("key-numbers", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 28.0 }, gap: 4.0, pad: ui.Insets.xy(8.0, 2.0), align: ui.Align.Center }) { mut v =>
+        let numbers = s.key_numbers(t, channel, i)
+        let each = (s.right_width - 24.0) / 3.0
+        number_cell(s, mut v, "k0", "@key/$t/$channel/$i/0", numbers[0], each)
+        number_cell(s, mut v, "k1", "@key/$t/$channel/$i/1", numbers[1], each)
+        number_cell(s, mut v, "k2", "@key/$t/$channel/$i/2", numbers[2], each)
+    }
+    v.row("key-where", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 22.0 }, pad: ui.Insets.xy(8.0, 0.0), align: ui.Align.Center }) { mut v =>
+        long_text(mut v, "where", s.where_line(value, now), DIM)
+    }
+    if value.find("first") is .Some(first) {
+        let chosen = s.chosen_candidate(value, first)
+        for n in 0..first.items.len() {
+            v.row_ix(n, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 20.0 }, pad: ui.Insets.xy(8.0, 0.0), align: ui.Align.Center }) { mut v =>
+                let text = if s.candidate(first.items[n]) is .Some(p) { "${rounded(p[0])}, ${rounded(p[1])}, ${rounded(p[2])}" } else { "zna tylko gra" }
+                long_text(mut v, "candidate", "${if n == chosen { "▸ " } else { "  " }}${n + 1}: $text", if n == chosen { AMBER } else { INK })
+            }
+        }
+    }
+    if s.line.references {
+        let names = s.studio.place_names()
+        for n in 0..names.len() + 1 {
+            let label = if n == 0 { "bez odniesienia" } else { names[n - 1].clone() }
+            let to = if n == 0 { "" } else { names[n - 1].clone() }
+            v.row_ix(1000 + n, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 22.0 }, pad: ui.Insets.xy(8.0, 0.0), align: ui.Align.Center }) { mut v =>
+                small(mut v, "pick", label, false, Msg.Line(LineMsg.Refer(move to)))
+            }
+        }
+    }
+}

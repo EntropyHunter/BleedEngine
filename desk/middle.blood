@@ -2,16 +2,75 @@ namespace desk
 
 // The middle: tabs of the open files and the view of the scene.
 
-fn file_tab(s: App, mut v: ui.View<Msg>, ix: u64, file: str, label: str, closes: bool) {
-    let on = s.file == file
-    let mark = if s.studio.is_changed(file) || s.script_changed(file) { "$label •" } else { label.clone() }
-    let width = wide(mark) + 24.0 + if closes { 18.0 } else { 0.0 }
+struct FileTab {
+    pub tab_file: str,
+    pub tab_label: str,
+    pub closes: bool,
+    /// Which of the other views it stands for: 1 disputes, 2 painting, 3 the map; 0 for a file.
+    pub special: u32
+}
+
+/// What kind of file a tab holds, to tell two of one name apart.
+fn kind_of(file: str) -> str {
+    if file.starts_with("talks/") { "rozmowa" }
+    else if file.starts_with("quests/") { "zadanie" }
+    else if file.starts_with("scenes/") { "scena" }
+    else if file.starts_with("sequences/") { "sekwencja" }
+    else if file.starts_with("data/") { "dane" }
+    else if file.starts_with("scripts/") { "skrypt" }
+    else if file.starts_with("models/") { "model" }
+    else if file.ends_with(".krew") { "skrypt" }
+    else { "plik" }
+}
+
+fn App.file_tabs(s: App) -> Vec<FileTab> {
+    let out: Vec<FileTab> = []
+    if s.studio.scene.len() > 0 { out.push(FileTab { tab_file: s.studio.scene.clone(), tab_label: "Scena: ${short_name(s.studio.scene)}", closes: false, special: 0u32 }) }
+    for i in 0..s.tabs.len() {
+        let name = short_name(s.tabs[i])
+        let twin = false
+        for k in 0..s.tabs.len() { if k != i && short_name(s.tabs[k]) == name { twin = true } }
+        let label = if twin { "$name (${kind_of(s.tabs[i])})" } else { name }
+        out.push(FileTab { tab_file: s.tabs[i].clone(), tab_label: label, closes: true, special: 0u32 })
+    }
+    if s.disputes.open { out.push(FileTab { tab_file: "", tab_label: "Spory (${s.disputes.list.len()})  ×", closes: false, special: 1u32 }) }
+    if s.paint.open { out.push(FileTab { tab_file: "", tab_label: "Malowanie  ×", closes: false, special: 2u32 }) }
+    if s.map.open { out.push(FileTab { tab_file: "", tab_label: "Mapa historii  ×", closes: false, special: 3u32 }) }
+    out
+}
+
+fn App.marked(s: App, t: FileTab) -> str {
+    if t.special == 0u32 && (s.studio.is_changed(t.tab_file) || s.script_changed(t.tab_file)) { "${t.tab_label} •" } else { t.tab_label.clone() }
+}
+
+fn App.tab_widths(s: App, tabs: [FileTab]) -> Vec<f32> {
+    [wide(s.marked(tabs[i])) + 24.0 + if tabs[i].closes { 18.0 } else { 0.0 } for i in 0..tabs.len()]
+}
+
+/// How high the row of open files is: it takes more rows when they don't fit.
+pub fn App.tabs_high(s: App) -> f32 {
+    let tabs = s.file_tabs()
+    flow_rows(s.tab_widths(tabs), s.board_width(), 1.0).to_f32() * TABS
+}
+
+fn file_tab(s: App, mut v: ui.View<Msg>, ix: u64, t: FileTab, width: f32) {
+    if t.special != 0u32 {
+        let close = match t.special { 1u32 => Msg.DisputesClose, 2u32 => Msg.PaintClose, _ => Msg.MapClose }
+        v.row_ix(ix, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => button(mut v, "special", t.tab_label, width, true, move close) }
+        return
+    }
+    let on = s.file == t.tab_file
+    let mark = s.marked(t)
     let style = v.style(ui.Style { bg: .Some(rgb(if on { BACK } else { PANEL })), hover_bg: .Some(rgb(HOVER)) })
-    let target = file.clone()
+    let target = t.tab_file.clone()
+    let name_width = width - if t.closes { 18.0 } else { 0.0 }
     v.row_ix(ix, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TABS }, align: ui.Align.Center }) { mut v =>
-        let written = v.style(ui.Style { color: .Some(rgb(if on { AMBER } else { DIM })), font: face(12.5, false), text_align: .Some(.Center) })
-        v.button_box("name", mark, ui.Sizing.Fixed { pt: wide(mark) + 24.0 }, ui.Sizing.Fixed { pt: TABS }, written, Msg.OpenFile(target.clone()))
-        if closes { v.button_box("close", "×", ui.Sizing.Fixed { pt: 16.0 }, ui.Sizing.Fixed { pt: 18.0 }, written, Msg.CloseTab(target.clone())) }
+        let written = v.style(ui.Style {
+            color: .Some(rgb(if on { AMBER } else { DIM })), font: face(12.5, false), text_align: .Some(.Center),
+            bg: .Some(rgb(if on { BACK } else { PANEL })), hover_bg: .Some(rgb(HOVER))
+        })
+        v.button_box("name", mark, ui.Sizing.Fixed { pt: name_width }, ui.Sizing.Fixed { pt: TABS }, written, Msg.OpenFile(target.clone()))
+        if t.closes { v.button_box("close", "×", ui.Sizing.Fixed { pt: 16.0 }, ui.Sizing.Fixed { pt: 18.0 }, written, Msg.CloseTab(target.clone())) }
     }
 }
 
@@ -23,17 +82,20 @@ fn App.script_changed(s: App, file: str) -> bool {
 /// The part in the middle.
 pub fn middle(s: App, mut v: ui.View<Msg>, height: f32) {
     let room = s.width - s.left_width - s.right_width - 8.0
+    let tabs = s.tabs_high()
     v.col("middle", ui.Box { w: ui.Sizing.Fixed { pt: room }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
         let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
-        v.row("tabs", ui.Box { style, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TABS }, gap: 1.0 }) { mut v =>
-            if s.studio.scene.len() > 0 { file_tab(s, mut v, 0u64, s.studio.scene, "Scena: ${short_name(s.studio.scene)}", false) }
-            for i in 0..s.tabs.len() { file_tab(s, mut v, i + 1, s.tabs[i], short_name(s.tabs[i]), true) }
-            if s.disputes.open { small(mut v, "disputes-tab", "Spory (${s.disputes.list.len()})  ×", true, Msg.DisputesClose) }
-            if s.paint.open { small(mut v, "paint-tab", "Malowanie  ×", true, Msg.PaintClose) }
-            if s.map.open { small(mut v, "map-tab", "Mapa historii  ×", true, Msg.MapClose) }
+        v.col("tabs", ui.Box { style, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: tabs } }) { mut v =>
+            let open = s.file_tabs()
+            let widths = s.tab_widths(open)
+            flow(mut v, "files", widths, room, 1.0, TABS) { i, mut v =>
+                let open = s.file_tabs()
+                let widths = s.tab_widths(open)
+                file_tab(s, mut v, i, open[i], widths[i])
+            }
         }
         let high = s.dock_high(height)
-        if s.disputes.open { disputes_area(s, mut v, room, height - TABS - if high > 0.0 { high + 4.0 } else { 0.0 }) } else if s.paint.open { paint_area(s, mut v, room, height - TABS - if high > 0.0 { high + 4.0 } else { 0.0 }) } else if s.map.open { map_area(s, mut v, room, height - TABS - if high > 0.0 { high + 4.0 } else { 0.0 }) } else if s.graph_shown() { graph_area(s, mut v, room) } else { view_area(s, mut v, room, height - TABS - if high > 0.0 { high + 4.0 } else { 0.0 }) }
+        if s.disputes.open { disputes_area(s, mut v, room, height - tabs - if high > 0.0 { high + 4.0 } else { 0.0 }) } else if s.paint.open { paint_area(s, mut v, room, height - tabs - if high > 0.0 { high + 4.0 } else { 0.0 }) } else if s.map.open { map_area(s, mut v, room, height - tabs - if high > 0.0 { high + 4.0 } else { 0.0 }) } else if s.graph_shown() { graph_area(s, mut v, room) } else { view_area(s, mut v, room, height - tabs - if high > 0.0 { high + 4.0 } else { 0.0 }) }
         if high > 0.0 {
             // The panel below, and the edge above it that can be dragged.
             edge(s, mut v, room)

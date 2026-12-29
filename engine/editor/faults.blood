@@ -11,6 +11,8 @@ pub enum FaultKind { Hanging, Flicker, Blocked, OffGround, LampInside }
 
 /// Things nearer than this touch each other (metres).
 const TOUCH: f64 = 0.03
+/// A smaller gap than this does not show: the game's things are roughly shaped and often stand a few centimetres off.
+const SEEN_GAP: f64 = 0.15
 /// Surfaces nearer than this flicker.
 const FLICKER: f64 = 0.0012
 const FLICKER_AREA: f64 = 0.004
@@ -123,6 +125,7 @@ fn hanging(built: krew.geo.Built) -> Vec<Fault> {
         let box = boxes.get_cloned(g) ?? krew.space.Bounds.nothing()
         let near: f64 = 1.0e9
         for k in 0..own.len() { if groups[k] != g { near = near.min(gap_between(box, built.pieces[own[k]].bounds)) } }
+        if near < SEEN_GAP { continue }
         out.push(Fault { kind: FaultKind.Hanging, path: paths.get_cloned(g) ?? "", message: "Wisi w powietrzu, ${centimetres(near)} cm od najbliższej rzeczy.", at: box.middle() })
     }
     out
@@ -203,7 +206,7 @@ fn flickering(built: krew.geo.Built) -> Vec<Fault> {
                         if pairs.get_cloned(pair) is .Some(_) || out.len() >= MOST_OF_KIND { continue }
                         if other.normal.dot(normal) < 0.9999 || shared_area(one, other) < FLICKER_AREA { continue }
                         let _ = pairs.insert(pair, true)
-                        out.push(Fault { kind: FaultKind.Flicker, path: built.pieces[piece].path.clone(), message: "Migocze: leży w tym samym miejscu co „${built.pieces[other.piece].path}”.", at: a.plus(b).plus(c).times(1.0 / 3.0) })
+                        out.push(Fault { kind: FaultKind.Flicker, path: built.pieces[piece].path.clone(), message: "Migocze: dwie powierzchnie leżą w tym samym miejscu.", at: a.plus(b).plus(c).times(1.0 / 3.0) })
                     }
                 }
             }
@@ -274,10 +277,37 @@ fn centimetres(x: f64) -> str { "${(x * 100.0).round().to_i64()}" }
 pub fn Studio.faults(s: Studio) -> Vec<Fault> {
     let .Some(i) = s.number_of(s.scene) else { return [] }
     let scene = s.documents[i].value.clone()
-    let out = hanging(s.built)
-    for f in flickering(s.built) { out.push(f.clone()) }
+    let out = by_group(scene, hanging(s.built))
+    for f in by_group(scene, flickering(s.built)) { out.push(f.clone()) }
     for f in of_marks(s.built, scene, s.marks) { out.push(f.clone()) }
     out
+}
+
+/// The list and number of a thing at the top of the scene: "actors/3" of "actors/3/parts/0".
+fn top_of(path: str) -> str {
+    let steps = krew.data.steps(path)
+    if steps.len() < 2 { path.clone() } else { krew.data.join(steps[0], steps[1]) }
+}
+
+/// One line for all mistakes of one kind in one group at the top of the scene, with the name of the group and how many
+/// places of it are wrong. It leads to the first of them.
+fn by_group(scene: krew.data.Value, faults: Vec<Fault>) -> Vec<Fault> {
+    let at: Map<str, u64> = Map.new()
+    let firsts: Vec<Fault> = []
+    let counts: Vec<u64> = []
+    for f in faults {
+        let group = top_of(f.path)
+        if (at.get(group) ?? firsts.len()) < firsts.len() { counts[at.get(group) ?? 0] += 1; continue }
+        let _ = at.insert(group, firsts.len())
+        firsts.push(f.clone())
+        counts.push(1)
+    }
+    for k in 0..firsts.len() {
+        let name = title_of(scene.find(top_of(firsts[k].path)) ?? krew.data.record())
+        let more = if counts[k] > 1 { " (miejsc: ${counts[k]})" } else { "" }
+        firsts[k].message = "$name: ${firsts[k].message}$more"
+    }
+    firsts
 }
 
 fn Studio.faults_as_value(s: Studio) -> krew.data.Value {

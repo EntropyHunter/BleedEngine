@@ -1304,6 +1304,9 @@ fn Parser.statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError }
         }
         .Name => {
             let after = p.second()
+            if p.is_word(b"wrap") && !after.nl && (after.kind == Tok.Name || after.kind == Tok.KwTask || after.kind == Tok.KwGenerator) {
+                return p.wrap_statement(mut st, pos)?
+            }
             if after.kind == Tok.Op && after.op == op1(':') {
                 let a = p.name(mut st)?
                 p.advance()?
@@ -1319,6 +1322,106 @@ fn Parser.statement(mut p: Parser, mut st: Strings) -> u32 fails { SyntaxError }
         }
         _ => p.expression_statement(mut st)?
     }
+}
+
+// ---- wrapping a method ----
+
+/// `wrap Graphics.begin(camera) { … next(camera) … }`: the method becomes this function, in which `next` calls what
+/// the method was before, on the same object. It is read as
+/// `{ let next$ = Graphics.begin; Graphics.begin = function (camera) { let next = (..a) => next$.apply(self, a) … } }`.
+fn Parser.wrap_statement(mut p: Parser, mut st: Strings, pos: u32) -> u32 fails { SyntaxError } {
+    p.advance()?
+    let is_task = p.tok.kind == Tok.KwTask
+    let is_generator = p.tok.kind == Tok.KwGenerator
+    if is_task || is_generator { p.advance()? }
+    let at = p.pos()
+    let path: Vec<u32> = [p.name(mut st)?]
+    while p.eat(op1('.'))? { path.push(p.field_name(mut st)?) }
+    let scope = p.open_scope()
+    let before = st.word("next$")
+    p.declare(before)
+    let kept = p.ident(before, at)
+    let value = p.path(path, at)
+    let keep = p.one_let(kept, value, pos)
+    let made = p.wrapping_func(mut st, path, before, is_task, is_generator)?
+    p.written(made, Written.Statement, pos)
+    let target = p.path(path, at)
+    let func = p.add(Node { k: Nk.Func, a: made, pos })
+    let assign = p.add(Node { k: Nk.Assign, a: target, b: func, pos })
+    let give = p.add(Node { k: Nk.Expr, a: assign, pos })
+    p.close_scope()
+    let list = p.ast.list([keep, give])
+    p.add(Node { k: Nk.Block, a: list, d: scope, pos })
+}
+
+/// The member expression that reads or writes the place a path names.
+fn Parser.path(mut p: Parser, path: Vec<u32>, at: u32) -> u32 {
+    let x = p.ident(path[0], at)
+    for i in 1..path.len() { x = p.add(Node { k: Nk.Member, a: x, b: path[i], pos: at }) }
+    x
+}
+
+/// `let name = value`, made by the parser and not written by anyone.
+fn Parser.one_let(mut p: Parser, name: u32, value: u32, pos: u32) -> u32 {
+    let decl = p.add(Node { k: Nk.Decl, a: name, b: value, pos })
+    let list = p.ast.list([decl])
+    p.add(Node { k: Nk.Let, flag: MADE, a: list, pos })
+}
+
+/// The function written after `wrap`, with `next` put at the start of its body.
+fn Parser.wrapping_func(mut p: Parser, mut st: Strings, path: Vec<u32>, before: u32, is_task: bool, is_generator: bool) -> u32 fails { SyntaxError } {
+    let title = dotted(mut st, path)
+    let (id, was) = p.open_func(title, false, is_task, is_generator)
+    p.params(mut st, id)?
+    p.nested = 0
+    p.head = false
+    p.no_arrow = false
+    let next = st.word("next")
+    p.declare(next)
+    let pos = p.pos()
+    let name = p.ident(next, pos)
+    let call = p.call_before(mut st, before, pos)
+    let keep = p.one_let(name, call, pos)
+    let body = p.block(mut st)?
+    let items: Vec<u32> = [keep]
+    let old = p.ast.at(body).a
+    for i in 0..p.ast.count(old) { items.push(p.ast.item(old, i)) }
+    let list = p.ast.list(items)
+    p.ast.nodes[body.to_u64()].a = list
+    p.ast.funcs[id.to_u64()].body = body
+    p.close_func(id, was)
+    id
+}
+
+/// `(..a) => next$.apply(self, a)`
+fn Parser.call_before(mut p: Parser, mut st: Strings, before: u32, pos: u32) -> u32 {
+    let (id, was) = p.open_func(0, true, false, false)
+    let a = st.word("a")
+    p.declare(a)
+    let rest = p.ident(a, pos)
+    let e = p.add(Node { k: Nk.PElem, flag: 1, a: rest, pos })
+    p.ast.funcs[id.to_u64()].params.push(e)
+    let old = p.ident(before, pos)
+    let apply = st.word("apply")
+    let callee = p.add(Node { k: Nk.Member, a: old, b: apply, pos })
+    let me = p.ident(p.self_atom, pos)
+    let given = p.ident(a, pos)
+    let args = p.ast.list([me, given])
+    let call = p.add(Node { k: Nk.Call, a: callee, b: args, pos })
+    p.ast.funcs[id.to_u64()].body = call
+    p.ast.funcs[id.to_u64()].expr_body = true
+    p.close_func(id, was)
+    p.add(Node { k: Nk.Func, a: id, pos })
+}
+
+/// The path with dots, for the title of the function.
+fn dotted(mut st: Strings, path: Vec<u32>) -> u32 {
+    let u: Vec<u16> = []
+    for i in 0..path.len() {
+        if i > 0 { u.push(46u16) }
+        for c in st.atom_units(path[i]) { u.push(c) }
+    }
+    st.intern(u)
 }
 
 /// `task x => …` at the start of a statement is an expression.

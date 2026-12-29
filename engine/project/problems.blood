@@ -43,13 +43,58 @@ pub fn Project.problems(p: Project, known: Known) -> Vec<Problem> {
     p.lost_names(known, mut out)
     for f in p.files {
         if !f.is_data() || f.trouble != "" { continue }
-        let v = (try krew.data.parse(std.bytes.of_str(f.text))).ok() ?? krew.data.nothing()
-        p.lost_entrances(f, v, "", mut out)
-        if in_folder(f.path, "talks") || in_folder(f.path, "scenes") { silent_lines(f, v, "", known, mut out) }
-        if v.has("stages") { lost_stages(f, v, mut out) }
+        p.lost_entrances(f, mut out)
+        silent_lines(f, known, mut out)
+        for x in f.facts.stages { out.push(x.clone()) }
     }
     out.sort_by_key { x => if x.weight == Weight.Wrong { 0u8 } else { 1u8 } }
     out
+}
+
+/// A door of a data file: the entrance of another scene it leads to, and where it says so.
+struct Door { scene: str, entrance: str, path: str }
+
+/// Something said by somebody, and where it stands.
+struct Spoken { who: str, text: str, path: str }
+
+struct FileFacts {
+    doors: Vec<Door> = [],
+    /// The entrances of a scene.
+    entrances: Vec<str> = [],
+    lines: Vec<Spoken> = [],
+    stages: Vec<Problem> = []
+}
+
+fn file_facts(path: str, v: krew.data.Value) -> FileFacts {
+    let out = FileFacts {}
+    doors_in(v, "", mut out.doors)
+    if in_folder(path, "scenes") { for x in (v.find("entrances") ?? krew.data.nothing()).names { out.entrances.push(x.clone()) } }
+    if in_folder(path, "talks") || in_folder(path, "scenes") { lines_in(v, "", mut out.lines) }
+    if v.has("stages") { lost_stages(path, v, mut out.stages) }
+    out
+}
+
+fn step_name(v: krew.data.Value, i: u64) -> str { if i < v.names.len() { v.names[i].clone() } else { "$i" } }
+
+fn doors_in(v: krew.data.Value, path: str, mut out: Vec<Door>) {
+    let entrance = v.text_or("entrance", "")
+    let scene = v.text_or("scene", "")
+    if entrance != "" && scene != "" { out.push(Door { scene, entrance, path: path.clone() }) }
+    for i in 0..v.items.len() {
+        if v.items[i].items.len() == 0 { continue }
+        doors_in(v.items[i], krew.data.join(path, step_name(v, i)), mut out)
+    }
+}
+
+fn lines_in(v: krew.data.Value, path: str, mut out: Vec<Spoken>) {
+    let who = v.text_or("who", "")
+    if who != "" && !who.starts_with("{") {
+        for (text, at) in said(v) { out.push(Spoken { who: who.clone(), text: text.clone(), path: krew.data.join(path, at) }) }
+    }
+    for i in 0..v.items.len() {
+        if v.items[i].items.len() == 0 { continue }
+        lines_in(v.items[i], krew.data.join(path, step_name(v, i)), mut out)
+    }
 }
 
 fn broken(f: File) -> Problem {
@@ -164,57 +209,37 @@ fn distance(a: str, b: str, most: u64) -> u64 {
 fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
 /// Doors that lead to an entrance the other scene doesn't have.
-fn Project.lost_entrances(p: Project, f: File, v: krew.data.Value, path: str, mut out: Vec<Problem>) {
-    let entrance = v.text_or("entrance", "")
-    let scene = v.text_or("scene", "")
-    if entrance != "" && scene != "" {
-        if p.scene_file(scene) is .Some(there) {
-            let known = there.find("entrances") ?? krew.data.nothing()
-            if known.items.len() > 0 && !known.has(entrance) && !p.is_used(entrance, Sort.Field, Deed.Set) && !p.is_used(entrance, Sort.Field, Deed.Read) {
-                let best = ""
-                for x in known.names { if best == "" || distance(entrance, x, 3) < 3 { best = x.clone() } }
-                out.push(Problem { weight: Weight.Wrong, message: "Scena „$scene” nie ma wejścia „$entrance”.", file: f.path.clone(), path: krew.data.join(path, "entrance"), at: 0, line: 0, instead: best })
-            }
+fn Project.lost_entrances(p: Project, f: File, mut out: Vec<Problem>) {
+    for door in f.facts.doors {
+        for there in p.files {
+            if !(in_folder(there.path, "scenes") && base_name(there.path) == door.scene) { continue }
+            let known = there.facts.entrances
+            if known.len() == 0 || known.contains(door.entrance) || p.is_used(door.entrance, Sort.Field, Deed.Set) || p.is_used(door.entrance, Sort.Field, Deed.Read) { continue }
+            let best = ""
+            for x in known { if best == "" || distance(door.entrance, x, 3) < 3 { best = x.clone() } }
+            out.push(Problem { weight: Weight.Wrong, message: "Scena „${door.scene}” nie ma wejścia „${door.entrance}”.", file: f.path.clone(), path: krew.data.join(door.path, "entrance"), at: 0, line: 0, instead: best })
         }
     }
-    for i in 0..v.items.len() {
-        if v.items[i].items.len() == 0 { continue }
-        p.lost_entrances(f, v.items[i], krew.data.join(path, if i < v.names.len() { v.names[i].clone() } else { "$i" }), mut out)
-    }
 }
 
-fn Project.scene_file(p: Project, name: str) -> Option<krew.data.Value> {
-    for f in p.files {
-        if in_folder(f.path, "scenes") && base_name(f.path) == name { return (try krew.data.parse(std.bytes.of_str(f.text))).ok() }
-    }
-    .None
-}
-
-fn lost_stages(f: File, v: krew.data.Value, mut out: Vec<Problem>) {
+fn lost_stages(file: str, v: krew.data.Value, mut out: Vec<Problem>) {
     let stages = v.find("stages") ?? krew.data.nothing()
     for i in 0..stages.items.len() {
         let .Some(next) = stages.items[i].find("following") else { continue }
         if next.kind != krew.data.Kind.Number { continue }
         let there = false
         for s in stages.items { if s.number_or("stage", -1.0) == next.x { there = true } }
-        if !there { out.push(Problem { weight: Weight.Wrong, message: "Nie ma etapu ${krew.data.number_text(next.x)}.", file: f.path.clone(), path: "stages/$i/following", at: 0, line: 0, instead: "" }) }
+        if !there { out.push(Problem { weight: Weight.Wrong, message: "Nie ma etapu ${krew.data.number_text(next.x)}.", file: file.clone(), path: "stages/$i/following", at: 0, line: 0, instead: "" }) }
     }
 }
 
 /// Lines of people who have a voice, but not for these words: the text was changed after the recording.
-fn silent_lines(f: File, v: krew.data.Value, path: str, known: Known, mut out: Vec<Problem>) {
+fn silent_lines(f: File, known: Known, mut out: Vec<Problem>) {
     if known.voices.len() == 0 { return }
-    let who = v.text_or("who", "")
-    if who != "" && !who.starts_with("{") && !known.silent.contains(who) {
-        for (text, at) in said(v) {
-            // `{…}` is filled in while playing; a line of dots alone is silence.
-            if text.contains("{") || text == "…" || known.voices.contains(voice_key(who, text)) { continue }
-            out.push(Problem { weight: Weight.Doubt, message: "Bez nagrania: $who: ${shortened(text, 60)}", file: f.path.clone(), path: krew.data.join(path, at), at: 0, line: 0, instead: "" })
-        }
-    }
-    for i in 0..v.items.len() {
-        if v.items[i].items.len() == 0 { continue }
-        silent_lines(f, v.items[i], krew.data.join(path, if i < v.names.len() { v.names[i].clone() } else { "$i" }), known, mut out)
+    for l in f.facts.lines {
+        // `{…}` is filled in while playing; a line of dots alone is silence.
+        if known.silent.contains(l.who) || l.text.contains("{") || l.text == "…" || known.voices.contains(voice_key(l.who, l.text)) { continue }
+        out.push(Problem { weight: Weight.Doubt, message: "Bez nagrania: ${l.who}: ${shortened(l.text, 60)}", file: f.path.clone(), path: l.path.clone(), at: 0, line: 0, instead: "" })
     }
 }
 

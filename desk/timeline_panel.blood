@@ -21,7 +21,7 @@ pub fn timeline_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
     v.col("timeline", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
         line_bar(s, mut v, width)
-        line_area(s, mut v, width, height - LINE_BAR)
+        line_area(s, mut v, width, height - s.line_bar_high())
     }
     line_keys(s, mut v)
 }
@@ -36,38 +36,63 @@ fn line_keys(s: App, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, Msg.Line(LineMsg.Paste))
 }
 
-fn line_button(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: LineMsg) { small(mut v, key, label, on, Msg.Line(msg)) }
+/// A button of the timeline's toolbar, or its clock when `msg` is none.
+struct LineTool { pub tool_label: str, pub tool_on: bool, pub tool_msg: LineMsg, pub is_clock: bool }
 
-fn line_bar(s: App, mut v: ui.View<Msg>, width: f32) {
-    let style = v.style(ui.Style { bg: .Some(rgb(BACK)), pad: ui.Insets.xy(6.0, 2.0), clip_children: true })
+fn line_tool(label: str, on: bool, move msg: LineMsg) -> LineTool { LineTool { tool_label: label.clone(), tool_on: on, tool_msg: msg, is_clock: false } }
+
+fn App.file_tools(s: App) -> Vec<LineTool> {
     let open = s.line.file.len() > 0
-    v.row("line-files", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: LINE_BAR / 2.0 }, gap: 4.0, align: ui.Align.Center }) { mut v =>
-        let name = if !open { "Wybierz sekwencję ▾" } else {
-            let mark = if s.studio.is_changed(s.line.file) { " •" } else { "" }
-            "${short_name(s.line.file)}$mark ▾"
-        }
-        line_button(mut v, "files", name, false, .Files)
-        line_button(mut v, "new", "+ Sekwencja", false, .NewSequence)
-        line_button(mut v, "cue", "+ Dźwięk", false, .NewCue)
-        line_button(mut v, "convert", "Ze scenki", false, .Convert)
-        if open {
-            line_button(mut v, "track", "+ Ścieżka", false, .Add)
-            line_button(mut v, "fields", "Pola", false, .Fields)
+    let name = if !open { "Wybierz sekwencję ▾" } else {
+        let mark = if s.studio.is_changed(s.line.file) { " •" } else { "" }
+        "${short_name(s.line.file)}$mark ▾"
+    }
+    let out: Vec<LineTool> = [line_tool(name, false, .Files), line_tool("+ Sekwencja", false, .NewSequence), line_tool("+ Dźwięk", false, .NewCue), line_tool("Ze scenki", false, .Convert)]
+    if open { out.push(line_tool("+ Ścieżka", false, .Add)); out.push(line_tool("Pola", false, .Fields)) }
+    out
+}
+
+fn App.play_tools(s: App) -> Vec<LineTool> {
+    let out: Vec<LineTool> = []
+    if s.line.file.len() == 0 { return out }
+    out.push(line_tool(if s.line.playing { "Pauza" } else { "Graj" }, s.line.playing, .Play))
+    out.push(line_tool("Stop", false, .Stop))
+    out.push(line_tool("▶ W grze", false, .InGame))
+    out.push(line_tool("Pętla", s.line.looping, .Loop))
+    out.push(line_tool("Klucz (K)", false, .Key))
+    out.push(line_tool("Auto klucz", s.line.auto_key, .Auto))
+    out.push(line_tool("Przyciąganie", s.line.snapping, .Snap))
+    out.push(line_tool("Z kamery", s.line.through_camera, .Camera))
+    out.push(line_tool("Krzywe", s.line.curves, .Curves))
+    out.push(LineTool { tool_label: "${clock(s.line.position)}", tool_on: false, tool_msg: .Stop, is_clock: true })
+    out
+}
+
+fn tool_widths(tools: [LineTool]) -> Vec<f32> { [wide(tools[i].tool_label) + 16.0 for i in 0..tools.len()] }
+
+/// How high the toolbar of the timeline is: at least two rows, more in a narrow window.
+pub fn App.line_bar_high(s: App) -> f32 {
+    let room = s.board_width() - 12.0
+    let rows = flow_rows(tool_widths(s.file_tools()), room, 4.0) + flow_rows(tool_widths(s.play_tools()), room, 4.0)
+    rows.to_f32() * LINE_BAR / 2.0
+}
+
+fn tool_row(s: App, mut v: ui.View<Msg>, key: str, playing: bool, width: f32) {
+    let widths = tool_widths(if playing { s.play_tools() } else { s.file_tools() })
+    flow(mut v, key, widths, width - 12.0, 4.0, LINE_BAR / 2.0) { i, mut v =>
+        let tools = if playing { s.play_tools() } else { s.file_tools() }
+        v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+            if tools[i].is_clock { text(mut v, "time", tools[i].tool_label, AMBER) }
+            else { small(mut v, "tool", tools[i].tool_label, tools[i].tool_on, Msg.Line(tools[i].tool_msg.clone())) }
         }
     }
-    v.row("line-transport", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: LINE_BAR / 2.0 }, gap: 4.0, align: ui.Align.Center }) { mut v =>
-        if open {
-            line_button(mut v, "play", if s.line.playing { "Pauza" } else { "Graj" }, s.line.playing, .Play)
-            line_button(mut v, "stop", "Stop", false, .Stop)
-            line_button(mut v, "ingame", "▶ W grze", false, .InGame)
-            line_button(mut v, "loop", "Pętla", s.line.looping, .Loop)
-            line_button(mut v, "key", "Klucz (K)", false, .Key)
-            line_button(mut v, "auto", "Auto klucz", s.line.auto_key, .Auto)
-            line_button(mut v, "snap", "Przyciąganie", s.line.snapping, .Snap)
-            line_button(mut v, "camera", "Z kamery", s.line.through_camera, .Camera)
-            line_button(mut v, "curves", "Krzywe", s.line.curves, .Curves)
-            text(mut v, "time", "${clock(s.line.position)}", AMBER)
-        }
+}
+
+fn line_bar(s: App, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(BACK)), pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
+    v.col("line-files", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug }) { mut v => tool_row(s, mut v, "files", false, width) }
+    if s.line.file.len() > 0 {
+        v.col("line-transport", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug }) { mut v => tool_row(s, mut v, "transport", true, width) }
     }
 }
 

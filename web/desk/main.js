@@ -150,6 +150,8 @@ async function start() {
   });
   setInterval(() => byId('game').hasAttribute('src') && hear({ do: 'tick' }), 500);
 
+  /** Why the last file to be written was refused. */
+  let unwritten = null;
   // One deed after another, so that files arrive in the order they were asked for.
   const deeds = [];
   let working = false;
@@ -191,9 +193,16 @@ async function start() {
       editor.file(file, content);
       step();
     } else if (name === 'write') {
-      files.write(file, order.text);
+      try {
+        files.write(file, order.text);
+      } catch (error) {
+        unwritten = `${file}: ${error.message}`;
+      }
     } else if (name === 'save') {
-      await files.save().then(
+      // a file that was refused must not be reported as saved
+      const refused = unwritten;
+      unwritten = null;
+      await (refused ? Promise.reject(new Error(refused)) : files.save()).then(
         () => hear({ do: 'saved' }),
         (error) => hear({ do: 'saved', error: error.message }),
       );
@@ -295,7 +304,7 @@ async function start() {
     if (unsaved) e.preventDefault();
   });
   resize();
-  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '', history: await files.recall(), situations: await situations(), marks: remembered() });
+  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered() });
   byId('start').hidden = true;
   await disputes();
   surface.focus();

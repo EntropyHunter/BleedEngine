@@ -4,6 +4,8 @@ namespace krew.editor
 
 /// Seconds of peace before the light is counted again.
 const QUIET: f64 = 0.4
+/// How high above the floor of the entrance an interior is cut, to see the rooms from above.
+const CUT_HEIGHT: f64 = 2.2
 /// How many vertices get their light in one go, and how long a frame may count light.
 const SLICE: u64 = 1500
 
@@ -29,15 +31,63 @@ pub fn Studio.enter(mut s: Studio, file: str) -> bool needs { krew.gl.Gl } {
     s.chosen = []
     s.lit = no_light()
     s.built = nothing_built()
+    // An interior shows nothing but its ceiling from outside, so it opens cut.
+    s.shown.cut = if s.is_indoors() { s.entrance_floor() + CUT_HEIGHT } else { 0.0 }
     s.rebuild()
     s.light_in = 0.0
     let whole = krew.space.Bounds.nothing()
     for m in s.marks { if !m.is_lamp { whole.add(m.at) } }
     if whole.is_nothing() { whole.join(s.solid.bounds) }
-    s.viewer.camera.tilt = -0.45
-    s.viewer.camera.turn = 0.6
-    s.viewer.show(whole)
+    s.look_from_above(whole)
     s.tell_chosen()
+    true
+}
+
+fn Studio.look_from_above(mut s: Studio, whole: krew.space.Bounds) {
+    let indoors = s.is_indoors()
+    s.viewer.camera.tilt = if indoors { -1.05 } else { -0.45 }
+    s.viewer.camera.turn = if indoors { 0.0 } else { 0.6 }
+    s.viewer.show(whole)
+}
+
+/// Whether the scene in the view is under a roof.
+pub fn Studio.is_indoors(s: Studio) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    let scene = s.documents[i].value
+    // The game's yards do not all say that they are outside; snow to walk on tells it too.
+    let snow = if scene.find("atmosphere") is .Some(mood) { mood.text_or("floorPanel", "") == "snow" } else { false }
+    !is_outside(scene) && !snow
+}
+
+/// The first entrance of the scene in the view.
+fn Studio.entrance(s: Studio) -> Option<krew.data.Value> {
+    let .Some(i) = s.number_of(s.scene) else { return .None }
+    let .Some(entrances) = s.documents[i].value.find("entrances") else { return .None }
+    if entrances.items.len() == 0 { return .None }
+    .Some(entrances.items[0].clone())
+}
+
+fn Studio.entrance_floor(s: Studio) -> f64 { if s.entrance() is .Some(e) { e.number_or("y", 0.0) } else { 0.0 } }
+
+/// The rooms seen from above, cut under the ceiling.
+pub fn Studio.from_above(mut s: Studio) {
+    s.shown.cut = s.entrance_floor() + CUT_HEIGHT
+    s.scene_version = 0
+    let whole = krew.space.Bounds.nothing()
+    for m in s.marks { if !m.is_lamp { whole.add(m.at) } }
+    if whole.is_nothing() { whole.join(s.solid.bounds) }
+    s.look_from_above(whole)
+}
+
+/// Stands where the player comes in, looking the way they look; false when the scene has no entrance.
+pub fn Studio.from_entrance(mut s: Studio) -> bool {
+    let .Some(e) = s.entrance() else { return false }
+    s.shown.cut = 0.0
+    s.scene_version = 0
+    s.viewer.camera.at = krew.space.Vec3.new(e.number_or("x", 0.0), e.number_or("y", 0.0) + 1.6, e.number_or("z", 0.0))
+    s.viewer.camera.turn = e.number_or("rotation", 0.0) * 0.017453292519943295
+    s.viewer.camera.tilt = -0.15
+    s.viewer.middle = s.viewer.camera.at.plus(s.viewer.camera.ahead().times(2.0))
     true
 }
 
@@ -106,7 +156,8 @@ fn drawable(b: krew.geo.Baked) -> krew.draw.Drawable needs { krew.gl.Gl } {
 
 fn Studio.show_light(mut s: Studio, move lit: krew.geo.Baked) needs { krew.gl.Gl } {
     krew.gl.Gl.drop_mesh(s.solid.gl)
-    s.solid = drawable(cut_off(lit, s.shown.cut))
+    let shown = if s.shown.even { krew.geo.bake_model(s.built.mesh.vertices) } else { lit.clone() }
+    s.solid = drawable(cut_off(shown, s.shown.cut))
     s.lit = move lit
 }
 
@@ -142,6 +193,8 @@ fn kept_light(new: [f64], old: [f64], lit: krew.geo.Baked) -> krew.geo.Baked {
 /// Counts light in small pieces, so that the view stays alive.
 fn Studio.count_light(mut s: Studio, passed: f64) needs { krew.gl.Gl } {
     if s.drag is .Some(_) { return }
+    // The building light needs no counting; the light of the scene is counted when it is asked for again.
+    if s.shown.even { return }
     if s.light_in >= 0.0 {
         s.light_in -= passed
         if s.light_in >= 0.0 { return }
@@ -213,11 +266,11 @@ pub fn Studio.frame(mut s: Studio, passed: f64) needs { krew.gl.Gl } {
     let outdoors = if s.number_of(s.scene) is .Some(i) { is_outside(s.documents[i].value) } else { false }
     if s.follow_moment && outdoors { s.moment.change_sky(mut around) }
     s.renew_cover()
-    if !s.shown.fog { around.fog = [900.0, 1000.0] }
+    if !s.shown.fog || s.shown.even { around.fog = [900.0, 1000.0] }
     s.renderer.begin(s.viewer.camera, around, s.time)
     // A mannequin without a person to stand in for has an empty floor around it.
     let alone = s.posing.open && s.posing.person.len() == 0
-    if !alone { s.draw_scene(if s.follow_moment { s.moment.surround_tint(outdoors) } else { [1.0, 1.0, 1.0] }) }
+    if !alone { s.draw_scene(if s.follow_moment && !s.shown.even { s.moment.surround_tint(outdoors) } else { [1.0, 1.0, 1.0] }) }
     s.watch_pose()
     s.draw_mannequin()
     if s.cover == Cover.Dark { s.renderer.draw(s.cover_mesh, krew.space.Matrix.identity(), [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]) }
@@ -233,6 +286,7 @@ pub fn Studio.frame(mut s: Studio, passed: f64) needs { krew.gl.Gl } {
 
 /// Turns the view of the light on or off: without it things get only the shading of their own shape.
 fn Studio.lamps(s: Studio) -> [f64; 3] {
+    if s.shown.even { return [1.0, 1.0, 1.0] }
     let power = if !s.shown.light { 0.0 } else if s.follow_moment { s.moment.power } else { 1.0 }
     [power, power, power]
 }
