@@ -50,3 +50,42 @@ test "items of a list field are read one by one, and other fields are passed ove
     let none = Items.of(source, "missing")?
     assert none.next(source)? is .None
 }
+
+const SAMPLE: str = "{\"name\":\"ż\",\"actors\":[{\"at\":[1,2.5,-3],\"on\":true},{\"at\":[0.125,1000000,-0.000001],\"on\":false},{}],\"odd\":[1e-9,0.1,-0,123456789.123,6.02e23,null,\"ż\",[],[7]],\"big\":127,\"more\":128,\"minus\":-1}"
+
+test "the compact form holds the same data, to the last bit of every number" {
+    let v = tree(SAMPLE)?
+    let packed = write_binary(v)
+    assert is_binary(packed) && !is_binary(std.bytes.of_str(SAMPLE))
+    let back = parse(packed)?
+    assert back.write_short() == v.write_short()
+    let .Some(odd) = back.find("odd") else { assert false; return }
+    let .Some(was) = v.find("odd") else { assert false; return }
+    for i in 0..5 { assert odd.items[i].x.to_bits() == was.items[i].x.to_bits() }
+    assert std.text.from_utf8_lossy(tight_text(packed)?) == v.write_tight()
+}
+
+test "the compact form is read in parts like a text" {
+    let packed = write_binary(tree(SAMPLE)?)
+    let rest = parse_without(packed, ["actors", "odd"])?
+    assert rest.write_short() == "{\"name\":\"ż\",\"big\":127,\"more\":128,\"minus\":-1}"
+    let items = Items.of(packed, "actors")?
+    let read: Vec<str> = []
+    while items.next(packed)? is .Some(x) { read.push(x.write_short()) }
+    let .Some(actors) = tree(SAMPLE)?.find("actors") else { assert false; return }
+    assert read.len() == 3 && read[0] == actors.items[0].write_short() && read[1] == actors.items[1].write_short() && read[2] == "{}"
+    let none = Items.of(packed, "missing")?
+    assert none.next(packed)? is .None
+}
+
+test "cut off or broken compact data is refused" {
+    let packed = write_binary(tree(SAMPLE)?)
+    for n in 4..packed.len() { assert (try parse(packed[0..n])) is .Err(_) }
+    // a list that names a text which is not there
+    let bad_index: [u8; 7] = [0u8, 'B', 'D', 1, 0, 11, 5]
+    assert (try parse(bad_index)) is .Err(_)
+    let bad_tag: [u8; 6] = [0u8, 'B', 'D', 1, 0, 99]
+    assert (try parse(bad_tag)) is .Err(_)
+    let long_count: [u8; 8] = [0u8, 'B', 'D', 1, 0, 12, 200, 1]
+    assert (try parse(long_count)) is .Err(_)
+}

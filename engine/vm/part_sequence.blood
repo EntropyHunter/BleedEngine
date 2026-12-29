@@ -14,7 +14,8 @@ pub enum SequenceFun {
     LoadCue,
     /// play(name, options): Plays a sequence and waits to its end; true when watched, false when skipped or not played.
     Play,
-    /// cue(name, options): Plays a sound cue, with its recordings and volume picked anew.
+    /// cue(name, options): Plays a sound cue at once, everything left to chance picked anew; gives how long it lasts in
+    /// seconds. The options go to the stage: volume, speed, place, output and the like.
     Cue,
     /// update(): Moves everything that plays on by the time of the stage; call it every frame.
     Update,
@@ -29,7 +30,6 @@ struct Playback {
     handle: u64,
     name: str,
     running: bleed.timeline.Running,
-    cue: bool,
     /// The player has skipped it: what only takes time does not any more.
     skipped: bool,
     camera: bool,
@@ -42,10 +42,18 @@ struct Playback {
 
 /// What the part remembers: the global object (its hidden fields keep the stage, the files and the promises from the
 /// collector) and what plays.
+struct LoadedCue {
+    name: str,
+    sequence: bleed.timeline.Sequence,
+    /// What its tracks picked the last time.
+    last: Vec<u64>
+}
+
 struct Shelf {
     home: u32 = 0,
     next: u64 = 0,
-    playing: Vec<Playback> = []
+    playing: Vec<Playback> = [],
+    cues: Vec<LoadedCue> = []
 }
 
 /// What a step of a playback asks of the stage, gathered before any script runs.
@@ -108,10 +116,10 @@ fn Vm.native_sequence(mut vm: Vm, f: SequenceFun, at: u64, n: u64) -> u64 needs 
     let second = vm.arg(at, n, 1)
     match f {
         .Stage => vm.keep("stage", first)
-        .Load => vm.load_file(first, second, false)?
-        .LoadCue => vm.load_file(first, second, true)?
-        .Play => return vm.start_playback(first, second, false)?
-        .Cue => return vm.start_playback(first, second, true)?
+        .Load => vm.load_file(first, second)?
+        .LoadCue => vm.load_cue(first, second)?
+        .Play => return vm.start_playback(first, second)?
+        .Cue => return vm.play_cue(first, second)?
         .Update => vm.update_playbacks()?
         .Skip => vm.skip_playbacks()?
         .Stop => vm.stop_playbacks(first)?
@@ -138,24 +146,67 @@ fn Vm.object_of(mut vm: Vm, data: bleed.data.Value) -> u64 needs { Page } fails 
     vm.json_bytes(std.bytes.of_str(source))?
 }
 
-fn Vm.load_file(mut vm: Vm, name: u64, data: u64, cue: bool) needs { Page } fails { Thrown } {
-    let entry = vm.plain()
-    vm.give(entry, "data", data)
-    vm.give(entry, "cue", boolean(cue))
+fn Vm.load_file(mut vm: Vm, name: u64, data: u64) needs { Page } fails { Thrown } {
     let files = vm.kept("files")?
     let atom = vm.st.word(vm.name_of(name))
-    vm.set(files, atom, obj_value(entry))?
+    vm.set(files, atom, data)?
 }
 
-/// The loaded sequence or cue of this name, and whether it is a cue.
-fn Vm.read_file(mut vm: Vm, name: str) -> (bleed.timeline.Sequence, bool) needs { Page } fails { Thrown } {
+/// The loaded sequence of this name.
+fn Vm.read_file(mut vm: Vm, name: str) -> bleed.timeline.Sequence needs { Page } fails { Thrown } {
     let files = vm.kept("files")?
-    let entry = vm.field(files, name)?
-    if !is_obj(entry) { fail vm.error("There is no sequence or sound named “$name”") }
-    let raw = vm.field(entry, "data")?
+    let raw = vm.field(files, name)?
+    if raw == UNDEF { fail vm.error("There is no sequence named “$name”") }
     let data = vm.data_of(raw)?
-    let cue = vm.field(entry, "cue")?
-    (bleed.timeline.read_sequence(data), vm.truthy(cue))
+    bleed.timeline.read_sequence(data)
+}
+
+fn Vm.cue_place(vm: Vm, name: str) -> Option<u64> {
+    for i in 0..vm.shelf.cues.len() { if vm.shelf.cues[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn Vm.load_cue(mut vm: Vm, name_value: u64, data_value: u64) needs { Page } fails { Thrown } {
+    let name = vm.name_of(name_value).clone()
+    let data = vm.data_of(data_value)?
+    let cue = LoadedCue { name: name.clone(), sequence: bleed.timeline.read_sequence(data), last: [] }
+    if vm.cue_place(name) is .Some(i) { vm.shelf.cues[i] = move cue } else { vm.shelf.cues.push(move cue) }
+}
+
+/// Every sound of the cue goes to the stage at once, which gives back how long it lasts.
+fn Vm.play_cue(mut vm: Vm, name_value: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
+    let name = vm.name_of(name_value)
+    let .Some(i) = vm.cue_place(name) else { fail vm.error("There is no sound cue named “$name”") }
+    let seed = (vm.random() * 4_000_000_000_000.0).to_u64()
+    let last = std.mem.replace(mut vm.shelf.cues[i].last, [])
+    let voices = bleed.timeline.cast(vm.shelf.cues[i].sequence, mut seed, mut last)
+    vm.shelf.cues[i].last = move last
+    let told = vm.shelf.cues[i].sequence.told
+    let clock = bleed.timeline.CueClock {}
+    for k in 0..voices.len() {
+        let start = clock.start(voices[k])
+        let lasting = vm.voice_out(voices[k], start, options)?
+        clock.heard(voices[k], start, lasting)
+    }
+    num(if told > 0.0 { told } else { clock.end })
+}
+
+fn Vm.voice_out(mut vm: Vm, voice: bleed.timeline.Voice, delay: f64, options: u64) -> f64 needs { Page } fails { Thrown } {
+    let o = vm.plain()
+    let name = vm.text(voice.name)
+    vm.give(o, "name", name)
+    vm.give(o, "delay", num(delay))
+    vm.give(o, "volume", num(voice.volume))
+    vm.give(o, "speed", num(voice.speed))
+    vm.give(o, "side", num(voice.side))
+    if voice.from is .Some(from) { vm.give(o, "offset", num(from)) }
+    if voice.length is .Some(length) { vm.give(o, "length", num(length)) }
+    if voice.fade_in > 0.0 { vm.give(o, "fadeIn", num(voice.fade_in)) }
+    if voice.fade_out > 0.0 { vm.give(o, "fadeOut", num(voice.fade_out)) }
+    if voice.variant is .Some(variant) { vm.give(o, "variant", num(variant)) }
+    if voice.looped { vm.give(o, "loop", TRUE) }
+    let lasting = vm.on_stage("voice", [obj_value(o), options])?
+    if is_num(lasting) { as_num(lasting) } else { 0.0 }
 }
 
 fn Vm.playing_under(vm: Vm, name: str) -> Option<u64> {
@@ -181,20 +232,16 @@ fn Vm.settled(mut vm: Vm, value: u64) -> u64 needs { Page } fails { Thrown } {
 
 /// A sequence with the camera cannot start while another has it, a sequence already playing is not started again, and
 /// one marked "once" plays once in a game.
-fn Vm.start_playback(mut vm: Vm, name_value: u64, options: u64, as_cue: bool) -> u64 needs { Page } fails { Thrown } {
+fn Vm.start_playback(mut vm: Vm, name_value: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
     let name = vm.name_of(name_value)
-    let (sequence, cue) = vm.read_file(name)?
-    if !cue && !as_cue && vm.playing_under(name) is .Some(handle) { return vm.promise_of(handle)? }
+    let sequence = vm.read_file(name)?
+    if vm.playing_under(name) is .Some(handle) { return vm.promise_of(handle)? }
     let camera = bleed.timeline.has_camera(sequence)
     if camera && vm.camera_taken() { return vm.settled(FALSE)? }
     if sequence.once {
         let seen = vm.on_stage("wasPlayed", [name_value])?
         if vm.truthy(seen) { return vm.settled(FALSE)? }
         let _ = vm.on_stage("markPlayed", [name_value])?
-    }
-    if cue {
-        let seed = (vm.random() * 4_000_000_000_000.0).to_u64()
-        bleed.timeline.roll(mut sequence, mut seed)
     }
     let skippable = vm.field(options, "skippable")?
     let volume_value = vm.field(options, "volume")?
@@ -209,15 +256,14 @@ fn Vm.start_playback(mut vm: Vm, name_value: u64, options: u64, as_cue: bool) ->
     let promises = vm.kept("promises")?
     vm.set_index(promises, int(handle), obj_value(promise))?
     let entry = Playback {
-        handle, name: name.clone(), running: bleed.timeline.Running.new(move sequence, from), cue, skipped: false,
+        handle, name: name.clone(), running: bleed.timeline.Running.new(move sequence, from), skipped: false,
         camera, skippable: skippable == UNDEF || vm.truthy(skippable), clock, paused: false, volume
     }
-    let can_skip = entry.skippable && !cue
+    let can_skip = entry.skippable
     vm.shelf.playing.push(move entry)
     let about = vm.plain()
     vm.give(about, "camera", boolean(camera))
     vm.give(about, "skippable", boolean(can_skip))
-    vm.give(about, "cue", boolean(cue))
     let _ = vm.on_stage("began", [name_value, obj_value(about)])?
     // The first step at once: spoken lines and sounds at the start do not wait for the next frame.
     vm.step_playback(handle, 0.0)?
@@ -317,7 +363,10 @@ fn Vm.resolve_places(mut vm: Vm, i: u64, position: f64) needs { Page } fails { T
                     continue
                 }
                 let place = vm.object_of(key.place)?
-                let found = vm.on_stage("place", [place])?
+                let kind = vm.text(vm.shelf.playing[i].running.sequence.tracks[t].kind)
+                let target = vm.text(vm.shelf.playing[i].running.sequence.tracks[t].target)
+                let channel = vm.text(vm.shelf.playing[i].running.sequence.tracks[t].channels[c].name)
+                let found = vm.on_stage("place", [place, kind, target, channel])?
                 if !is_obj(found) { continue }
                 let count_value = vm.field(found, "length")?
                 let count = vm.number_of(count_value)?
@@ -484,7 +533,7 @@ fn Vm.end_playback(mut vm: Vm, handle: u64, skipped: bool) needs { Page } fails 
 fn Vm.skip_playbacks(mut vm: Vm) needs { Page } fails { Thrown } {
     for handle in vm.handles() {
         let .Some(i) = vm.place_of(handle) else { continue }
-        if !vm.shelf.playing[i].skippable || vm.shelf.playing[i].cue { continue }
+        if !vm.shelf.playing[i].skippable { continue }
         vm.shelf.playing[i].skipped = true
         let _ = vm.on_stage("silence", [num(handle.to_f64()), num(0.3)])?
         vm.jump(handle)?

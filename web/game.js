@@ -5,6 +5,31 @@
  */
 'use strict';
 
+/**
+ * A data file of the packs as `fetch` answers it. The engine takes `arrayBuffer()` as it is stored (JSON or the
+ * compact form); `text()` and `json()` give the same as for a served file.
+ */
+class DataReply {
+  ok = true;
+  status = 200;
+
+  constructor(stored) {
+    this.stored = stored;
+  }
+
+  async arrayBuffer() {
+    return this.stored;
+  }
+
+  async text() {
+    return new TextDecoder().decode(Packs.textOf(this.stored));
+  }
+
+  async json() {
+    return JSON.parse(await this.text());
+  }
+}
+
 const Game = {
   scripts: document.currentScript.dataset.scripts,
   // The editor's play mode reads the same packs as the editor.
@@ -27,7 +52,10 @@ const Game = {
     const name = String(address).replace(/^\.?\//, '').split('?')[0];
     const given = Game.files[name];
     if (given !== undefined) return new Response(given);
-    if (Packs.info(name)) return new Response(await Packs.bytes(name));
+    if (Packs.info(name)) {
+      if (name.startsWith('data/')) return new DataReply(await Packs.raw(name));
+      return new Response(await Packs.bytes(name));
+    }
     return fetch(address, options);
   },
 

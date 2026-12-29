@@ -1,9 +1,10 @@
 namespace bleed.data
 
-// Reading and writing JSON.
+// Reading and writing JSON. Whatever reads here takes the compact form of `binary.blood` too.
 
 /// Reads a whole JSON text.
 pub fn parse(source: [u8]) -> Value fails { BadData } {
+    if is_binary(source) { return read_binary(source)? }
     let at: u64 = 0
     let v = read_value(source, mut at, 0)?
     skip_blank(source, mut at)
@@ -14,6 +15,7 @@ pub fn parse(source: [u8]) -> Value fails { BadData } {
 /// Reads a whole JSON object but leaves out the fields with these names, without making anything of them: the big
 /// lists of a scene file are read only when the scene is built.
 pub fn parse_without(source: [u8], left_out: [str]) -> Value fails { BadData } {
+    if is_binary(source) { return binary_without(source, left_out)? }
     let at: u64 = 0
     skip_blank(source, mut at)
     if at >= source.len() || source[at] != '{' { fail bad("The file must be an object { … }", at) }
@@ -42,11 +44,38 @@ pub fn parse_without(source: [u8], left_out: [str]) -> Value fails { BadData } {
     }
 }
 
+fn binary_without(source: [u8], left_out: [str]) -> Value fails { BadData } {
+    let scan = Scan.open(source)?
+    let .Record { count, .. } = scan.token(source)? else { fail bad("The file must be an object { … }", scan.at) }
+    let out = record()
+    for _ in 0..count {
+        let i = scan.name_index(source)?
+        let name = scan.text(source, i)
+        let wanted = true
+        for n in left_out { if n == name { wanted = false } }
+        if wanted {
+            let value = scan.value(source, 1)?
+            out.names.push(move name)
+            out.items.push(move value)
+        } else {
+            scan.pass(source)?
+        }
+    }
+    out
+}
+
 /// The items of a list field of the outermost object, read one by one: the whole list of a big scene, taken apart,
 /// would take twenty times its text.
-pub struct Items { at: u64, open: bool }
+pub struct Items {
+    at: u64,
+    open: bool,
+    /// Of the compact form: how many items are left and the texts of the file.
+    left: u64 = 0,
+    scan: Option<Scan> = .None
+}
 
 pub fn Items.of(source: [u8], name: str) -> Items fails { BadData } {
+    if is_binary(source) { return binary_items(source, name)? }
     let at: u64 = 0
     skip_blank(source, mut at)
     if at >= source.len() || source[at] != '{' { fail bad("The file must be an object { … }", at) }
@@ -71,13 +100,40 @@ pub fn Items.of(source: [u8], name: str) -> Items fails { BadData } {
     }
 }
 
+fn binary_items(source: [u8], name: str) -> Items fails { BadData } {
+    let scan = Scan.open(source)?
+    let .Record { count, .. } = scan.token(source)? else { fail bad("The file must be an object { … }", scan.at) }
+    for _ in 0..count {
+        let i = scan.name_index(source)?
+        if scan.text(source, i) != name { scan.pass(source)?; continue }
+        match scan.token(source)? {
+            .List { count, .. } => return Items { at: scan.at, open: count > 0, left: count, scan: .Some(move scan) }
+            .Numbers { count, .. } => fail bad("“$name” holds numbers, not items", scan.at)
+            _ => break
+        }
+    }
+    Items { at: 0, open: false }
+}
+
 pub fn Items.next(mut items: Items, source: [u8]) -> Option<Value> fails { BadData } {
     if !items.open { return .None }
+    if items.scan is .Some(_) { return items.next_binary(source)? }
     let v = read_value(source, mut items.at, 2)?
     skip_blank(source, mut items.at)
     if items.at < source.len() && source[items.at] == ',' { items.at += 1 }
     else if items.at < source.len() && source[items.at] == ']' { items.open = false }
     else { fail bad("A comma or “]” is missing in a list", items.at) }
+    .Some(v)
+}
+
+fn Items.next_binary(mut items: Items, source: [u8]) -> Option<Value> fails { BadData } {
+    let .Some(scan) = items.scan.take() else { return .None }
+    scan.at = items.at
+    let v = scan.value(source, 2)?
+    items.at = scan.at
+    items.left -= 1
+    items.open = items.left > 0
+    items.scan = .Some(move scan)
     .Some(v)
 }
 

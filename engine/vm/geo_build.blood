@@ -6,17 +6,18 @@ namespace bleed.vm
 
 /// What the builder knows besides the meshes: files by name and which textures leave notes.
 struct Level {
-    /// Texts of the scene files: a parsed yard takes hundreds of megabytes, so it is parsed only while it is built.
-    scenes: Map<str, str>
-    /// Texts of the models; `models` holds those that have been asked for, parsed.
-    model_texts: Map<str, str>
+    /// The bytes of the scene files (text or compact): a parsed yard takes hundreds of megabytes, so it is parsed only
+    /// while it is built.
+    scenes: Map<str, Vec<u8>>
+    /// The bytes of the model files; `models` holds those that have been asked for, parsed.
+    model_files: Map<str, Vec<u8>>
     models: Map<str, bleed.data.Value>
     noting: bleed.geo.Noting = bleed.geo.Noting {}
     /// Number of the ceiling's texture, -1 until it is known.
     ceiling: f64 = -1.0
 }
 
-fn Level.new() -> Level { Level { scenes: Map.new(), model_texts: Map.new(), models: Map.new() } }
+fn Level.new() -> Level { Level { scenes: Map.new(), model_files: Map.new(), models: Map.new() } }
 
 // ---- textures and files ----
 
@@ -66,21 +67,27 @@ fn Vm.geo_notes(mut vm: Vm, pane: u64, walls: u64) -> u64 needs { Page } fails {
     UNDEF
 }
 
-fn Vm.geo_load(mut vm: Vm, name: u64, text: u64) -> u64 needs { Page } fails { Thrown } {
+/// Takes a scene or a model file, given as its bytes or as its text.
+fn Vm.geo_load(mut vm: Vm, name: u64, file: u64) -> u64 needs { Page } fails { Thrown } {
     let path = vm.name_of(name)
-    let source = vm.string_text(text)
+    let source = match vm.bytes_of(file) {
+        .Some(bytes) => bytes
+        .None => {
+            let text: Vec<u8> = []
+            let s = vm.string_text(file)
+            for i in 0..s.len() { text.push(s.byte(i)) }
+            text
+        }
+    }
     if path.len() <= 7 { fail vm.error("Geo.load: a file name is “scenes/…” or “models/…”, not “$path”") }
     // A model is read when something first builds it, and so are the solids and lamps of a scene.
     if path.starts_with("models/") {
-        vm.level.model_texts.insert(path[7..].clone(), source.clone())
-        return vm.object_of(bleed.data.record())?
+        vm.level.model_files.insert(path[7..].clone(), move source)
+        return obj_value(vm.plain())
     }
-    let rest = match try bleed.data.parse_without(std.bytes.of_str(source), ["actors", "lights"]) {
-        .Ok(data) => data
-        .Err(e) => fail vm.error("Error in file “$path”: ${e.message}")
-    }
-    vm.level.scenes.insert(path[7..].clone(), source.clone())
-    vm.object_of(rest)?
+    let rest = vm.data_object(source, ["actors", "lights"], "Error in file “$path”")?
+    vm.level.scenes.insert(path[7..].clone(), move source)
+    rest
 }
 
 // ---- lending a mesh to the engine ----
@@ -347,8 +354,8 @@ fn Vm.need_models(mut vm: Vm, value: bleed.data.Value) needs { Page } fails { Th
 
 fn Vm.need_model(mut vm: Vm, name: str) needs { Page } fails { Thrown } {
     if vm.level.models.get_view(name) is .Some(_) { return }
-    let .Some(source) = vm.level.model_texts.get_cloned(name) else { return }
-    let file = match try bleed.data.parse(std.bytes.of_str(source)) {
+    let .Some(source) = vm.level.model_files.get_cloned(name) else { return }
+    let file = match try bleed.data.parse(source) {
         .Ok(data) => data
         .Err(e) => fail vm.error("Error in model file “$name”: ${e.message}")
     }
@@ -449,8 +456,7 @@ fn Vm.build_layer(mut vm: Vm, mesh: u64, id: str, text: [u8], layer: str) -> (Ve
 
 fn Vm.geo_scene(mut vm: Vm, mesh: u64, name: u64, layer: u64) -> u64 needs { Page } fails { Thrown } {
     let id = vm.name_of(name)
-    let .Some(source) = vm.level.scenes.get_cloned(id) else { return NULL }
-    let text = std.bytes.of_str(source)
+    let .Some(text) = vm.level.scenes.get_cloned(id) else { return NULL }
     let file = match try bleed.data.parse_without(text, ["actors"]) {
         .Ok(data) => data
         .Err(e) => fail vm.error("Error in scene file “$id”: ${e.message}")
@@ -464,7 +470,7 @@ fn Vm.geo_scene(mut vm: Vm, mesh: u64, name: u64, layer: u64) -> u64 needs { Pag
     let lights = vm.object_of(lamps)?
     vm.give(out, "lights", lights)
     let moving: Vec<u64> = []
-    for a in apart { moving.push(vm.apart_value(a)) }
+    for a in apart { moving.push(vm.apart_value(a)?) }
     let things = vm.array(move moving)
     vm.give(out, "moving", things)
     let problems: Vec<u64> = []
@@ -475,10 +481,12 @@ fn Vm.geo_scene(mut vm: Vm, mesh: u64, name: u64, layer: u64) -> u64 needs { Pag
 }
 
 /// A thing that a sequence moves: { id, x, y, z, rx, ry, rz, vertices, transparentOnes }, round its own middle.
-fn Vm.apart_value(mut vm: Vm, a: bleed.geo.Apart) -> u64 {
+fn Vm.apart_value(mut vm: Vm, a: bleed.geo.Apart) -> u64 needs { Page } fails { Thrown } {
     let o = vm.plain()
     let id = vm.text(a.id)
     vm.give(o, "id", id)
+    let settings = vm.object_of(a.settings)?
+    vm.give(o, "settings", settings)
     vm.give(o, "x", num(a.place.x))
     vm.give(o, "y", num(a.place.y))
     vm.give(o, "z", num(a.place.z))

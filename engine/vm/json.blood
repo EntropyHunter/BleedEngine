@@ -1,6 +1,7 @@
 namespace bleed.vm
 
-// JSON.parse and JSON.stringify.
+// JSON.parse and JSON.stringify. The bytes of a data file, as text or in the compact form (engine/data/binary.blood),
+// are read by the same JSON.parse.
 
 struct Reader { u: Vec<u16>, at: u64 }
 
@@ -9,6 +10,7 @@ fn Reader.skip(mut r: Reader) { while r.at < r.u.len() && (r.u[r.at] == ' ' || r
 fn Reader.peek(r: Reader) -> u16 { if r.at < r.u.len() { r.u[r.at] } else { 0 } }
 
 pub fn Vm.json_parse(mut vm: Vm, v: u64) -> u64 needs { Page } fails { Thrown } {
+    if vm.bytes_of(v) is .Some(bytes) { return vm.data_object(bytes, [], "Unreadable data")? }
     let s = vm.to_str(v)?
     let r = Reader { u: vm.st.units(id_of(s)).to_vec(), at: 0 }
     vm.json_units(move r)?
@@ -115,6 +117,100 @@ fn Vm.json_string(mut vm: Vm, mut r: Reader) -> Vec<u16> fails { Thrown } {
             r.at += 4
         } else {
             out.push(if e == 'n' { 10 } else if e == 't' { 9 } else if e == 'r' { 13 } else if e == 'b' { 8 } else if e == 'f' { 12 } else { e })
+        }
+    }
+}
+
+// ---- files ----
+
+/// The object of a data file. The fields of the outermost object named in `left_out` are not made.
+pub fn Vm.data_object(mut vm: Vm, source: [u8], left_out: [str], what: str) -> u64 fails { Thrown } {
+    if bleed.data.is_binary(source) {
+        match try vm.binary_object(source, left_out) {
+            .Ok(x) => return x
+            .Err(e) => fail vm.error("$what: ${e.message}")
+        }
+    }
+    if left_out.len() == 0 { return vm.json_bytes(source)? }
+    match try bleed.data.parse_without(source, left_out) {
+        .Ok(data) => return vm.json_bytes(std.bytes.of_str(data.write_short()))?
+        .Err(e) => fail vm.error("$what: ${e.message}")
+    }
+}
+
+/// What has been made of the texts of a file, by their numbers: names of fields are looked up once per file, and a
+/// text that stands in many places is one value.
+struct Made {
+    scan: bleed.data.Scan,
+    atoms: Vec<u32>,
+    values: Vec<u64>
+}
+
+fn Vm.binary_object(mut vm: Vm, s: [u8], left_out: [str]) -> u64 fails { bleed.data.BadData } {
+    let scan = bleed.data.Scan.open(s)?
+    let count = scan.texts.len()
+    let made = Made { scan: move scan, atoms: Vec.filled(count, 0u32), values: Vec.filled(count, UNDEF) }
+    if left_out.len() == 0 { return vm.binary_value(mut made, s, 0)? }
+    let .Record { count, .. } = made.scan.token(s)? else { fail bleed.data.BadData { message: "The file must be an object { … }", at: made.scan.at } }
+    let o = vm.plain()
+    for _ in 0..count {
+        let i = made.scan.name_index(s)?
+        let name = made.scan.text(s, i)
+        let wanted = true
+        for n in left_out { if n == name { wanted = false } }
+        if !wanted { made.scan.pass(s)?; continue }
+        let atom = vm.name_atom(mut made, s, i)
+        let x = vm.binary_value(mut made, s, 1)?
+        vm.put_own(o, atom, x)
+    }
+    obj_value(o)
+}
+
+fn Vm.name_atom(mut vm: Vm, mut made: Made, s: [u8], i: u64) -> u32 {
+    if made.atoms[i] == 0 { made.atoms[i] = vm.st.intern(vm.file_units(made, s, i)) }
+    made.atoms[i]
+}
+
+fn Vm.file_units(vm: Vm, made: Made, s: [u8], i: u64) -> Vec<u16> {
+    let (from, to) = made.scan.texts[i]
+    units_of_utf8(s[from..to])
+}
+
+fn Vm.file_text(mut vm: Vm, mut made: Made, s: [u8], i: u64) -> u64 {
+    if made.values[i] == UNDEF {
+        let u = vm.file_units(made, s, i)
+        // Short texts repeat a lot and are often compared.
+        made.values[i] = if u.len() <= 24 { let a = vm.st.intern(u); vm.atom_value(a) } else { vm.units_value(move u) }
+    }
+    made.values[i]
+}
+
+fn Vm.binary_value(mut vm: Vm, mut made: Made, s: [u8], depth: u64) -> u64 fails { bleed.data.BadData } {
+    if depth > 200 { fail bleed.data.BadData { message: "The data is nested too deeply", at: made.scan.at } }
+    match made.scan.token(s)? {
+        .Nothing => NULL
+        .Truth(yes) => boolean(yes)
+        .Number(x) => num(x)
+        .Text(i) => vm.file_text(mut made, s, i)
+        .List { count, .. } => {
+            let l: Vec<u64> = Vec.with_capacity(count)
+            for _ in 0..count { l.push(vm.binary_value(mut made, s, depth + 1)?) }
+            vm.array(move l)
+        }
+        .Record { count, .. } => {
+            let o = vm.plain()
+            for _ in 0..count {
+                let i = made.scan.name_index(s)?
+                let atom = vm.name_atom(mut made, s, i)
+                let x = vm.binary_value(mut made, s, depth + 1)?
+                vm.put_own(o, atom, x)
+            }
+            obj_value(o)
+        }
+        .Numbers { count, scale, .. } => {
+            let l: Vec<u64> = Vec.with_capacity(count)
+            for _ in 0..count { l.push(num(made.scan.packed_number(s, scale)?)) }
+            vm.array(move l)
         }
     }
 }

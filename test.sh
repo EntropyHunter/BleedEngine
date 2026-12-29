@@ -7,7 +7,7 @@ cd "$here/engine"
 export PATH="$HOME/.blood/bin:$PATH"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-for part in "${@:-space data gl draw geo people world weather ride shade sound pack editor picture graph project timeline}"; do
+for part in "${@:-space data gl draw geo people motion particles world weather ride shade sound pack editor picture graph project timeline}"; do
   for folder in $part; do
     [ -d "$folder" ] && cp -r "$folder" "$out/"
     # A recipe for a sound is data.
@@ -23,3 +23,4 @@ echo 'Package { name: "bleed", ffi: Ffi { symbols: ["gl_*"] } }' > "$out/package
 cd "$out" && blood test .
 # What scripts rely on, checked in the built engine (web/bleed.wasm: build.sh makes it from these sources).
 [ $# -gt 0 ] || node "$here/tools/test-language.js"
+[ $# -gt 0 ] || node "$here/tools/test-data-binary.js"

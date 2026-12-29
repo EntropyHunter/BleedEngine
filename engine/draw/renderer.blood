@@ -8,7 +8,6 @@ pub const VERTEX_BYTES: u64 = 32
 /// Layers in one texture stack. Every browser can do 256.
 const LAYERS_IN_STACK: u32 = 256
 const STACKS: u64 = 4
-const FLAKES: u32 = 1100
 
 /// A mesh ready to be drawn. `gl` 0 is an empty one.
 @derive(Copy)
@@ -24,17 +23,18 @@ pub enum GhostPass { Depth, Colour, Done }
 
 @derive(Copy)
 struct SceneProgram {
-    id: u32, uVP: u32, uM: u32, uKA: u32, uKB: u32, uEye: u32, uKM: u32, uAff: u32, uRoz: u32, uGas: u32, uGl: u32,
-    uWi: u32, uFa: u32, uFh: u32, uF1: u32, uF2: u32, uFm: u32, uPk: u32, uKt: u32, uT: u32, uT2: u32, uT3: u32, uT4: u32, uFogC: u32, uFd: u32, uZ: u32, uG: u32,
+    id: u32, uVP: u32, uM: u32, uKA: u32, uKB: u32, uEye: u32, uKM: u32, uAff: u32, warp: WarpPlaces, uGas: u32, uGl: u32,
+    uWi: u32, uKt: u32, uT: u32, uT2: u32, uT3: u32, uT4: u32, uFogC: u32, uFd: u32, uZ: u32, uG: u32,
     uFog: u32, uFp: u32, uFl: u32, uAl: u32, uAdd: u32, uMip: u32, uOst: u32, uMn: u32, uNa: u32, uMb: u32, uDr: u32,
     uOp: u32, uFw: u32, uDa: u32, uOs: u32, uLook: u32, uSolid: u32
 }
 
+/// The places of the numbers of `WARP` in a program.
 @derive(Copy)
-struct SkyProgram { id: u32, uR: u32, uU: u32, uF: u32, uH: u32, uZ: u32, uG: u32, uTan: u32, uSt: u32, uTm: u32, uNb: u32, uKs: u32, uKo: u32 }
+struct WarpPlaces { uRoz: u32 = 0, uFa: u32 = 0, uFh: u32 = 0, uF1: u32 = 0, uF2: u32 = 0, uFm: u32 = 0, uPk: u32 = 0 }
 
 @derive(Copy)
-struct SnowProgram { id: u32, uVP: u32, uEye: u32, uTm: u32, uC: u32 }
+struct SkyProgram { id: u32, uR: u32, uU: u32, uF: u32, uH: u32, uZ: u32, uG: u32, uTan: u32, uSt: u32, uTm: u32, uNb: u32, uKs: u32, uKo: u32 }
 
 @derive(Copy)
 struct PictureProgram { id: u32, uS: u32, uFade: u32, uTm: u32, uNz: u32, uGr: u32, uCia: u32, uSz: u32 }
@@ -50,16 +50,13 @@ pub struct Renderer {
     /// The settings of the plain picture, `Look.Solid`.
     pub solid: SolidLook,
     sky: SkyProgram,
-    flakes_program: SnowProgram,
     picture: PictureProgram,
     stacks: Vec<u32>,
-    flakes: u32,
     target: u32,
     pub width: u32,
     pub height: u32,
     pub view: View,
     time: f64,
-    snow_time: f64,
     /// Where the last mesh stood and its light: the card keeps them, so the same ones are not sent again.
     placed: Option<Placed>
 }
@@ -73,20 +70,39 @@ fn program_of(vertex: str, fragment: str, attributes: str) -> u32 needs { bleed.
     bleed.gl.Gl.program(std.bytes.of_str(vertex), std.bytes.of_str(fragment), std.bytes.of_str(attributes))
 }
 
+fn WarpPlaces.of(id: u32) -> WarpPlaces needs { bleed.gl.Gl } {
+    WarpPlaces {
+        uRoz: place_of(id, "uRoz"), uFa: place_of(id, "uFa"), uFh: place_of(id, "uFh"), uF1: place_of(id, "uF1"), uF2: place_of(id, "uF2"),
+        uFm: place_of(id, "uFm"), uPk: place_of(id, "uPk")
+    }
+}
+
+/// Tells the program that is in use how the space bends.
+fn WarpPlaces.set(p: WarpPlaces, around: Surroundings) needs { bleed.gl.Gl } {
+    set_4(p.uRoz, around.stretch)
+    set_4(p.uPk, around.squeeze)
+    set_4(p.uFa, around.wave.size)
+    if around.wave.size[3] <= 0.0 { return }
+    set_4(p.uFh, around.wave.reach)
+    set_4(p.uF1, around.wave.first)
+    set_4(p.uF2, around.wave.second)
+    set_1(p.uFm, around.wave.most)
+}
+
 fn SceneProgram.none() -> SceneProgram {
     SceneProgram {
-        id: 0, uVP: 0, uM: 0, uKA: 0, uKB: 0, uEye: 0, uKM: 0, uAff: 0, uRoz: 0, uGas: 0, uGl: 0, uWi: 0, uFa: 0, uFh: 0, uF1: 0, uF2: 0, uFm: 0, uPk: 0, uKt: 0, uT: 0,
+        id: 0, uVP: 0, uM: 0, uKA: 0, uKB: 0, uEye: 0, uKM: 0, uAff: 0, warp: WarpPlaces {}, uGas: 0, uGl: 0, uWi: 0, uKt: 0, uT: 0,
         uT2: 0, uT3: 0, uT4: 0, uFogC: 0, uFd: 0, uZ: 0, uG: 0, uFog: 0, uFp: 0, uFl: 0, uAl: 0, uAdd: 0, uMip: 0, uOst: 0, uMn: 0,
         uNa: 0, uMb: 0, uDr: 0, uOp: 0, uFw: 0, uDa: 0, uOs: 0, uLook: 0, uSolid: 0
     }
 }
 
 fn SceneProgram.make(vertex: str, fragment: str) -> SceneProgram needs { bleed.gl.Gl } {
-    let id = program_of(vertex, fragment, "aP aU aL aA aB aM")
+    let id = program_of(vertex.replace("WARP", WARP), fragment, "aP aU aL aA aB aM")
     SceneProgram {
         id, uVP: place_of(id, "uVP"), uM: place_of(id, "uM"), uKA: place_of(id, "uKA"), uKB: place_of(id, "uKB"), uEye: place_of(id, "uEye"),
-        uKM: place_of(id, "uKM"), uAff: place_of(id, "uAff"), uRoz: place_of(id, "uRoz"), uGas: place_of(id, "uGas"), uGl: place_of(id, "uGl"),
-        uWi: place_of(id, "uWi"), uFa: place_of(id, "uFa"), uFh: place_of(id, "uFh"), uF1: place_of(id, "uF1"), uF2: place_of(id, "uF2"), uFm: place_of(id, "uFm"), uPk: place_of(id, "uPk"), uKt: place_of(id, "uKt"), uT: place_of(id, "uT"),
+        uKM: place_of(id, "uKM"), uAff: place_of(id, "uAff"), warp: WarpPlaces.of(id), uGas: place_of(id, "uGas"), uGl: place_of(id, "uGl"),
+        uWi: place_of(id, "uWi"), uKt: place_of(id, "uKt"), uT: place_of(id, "uT"),
         uT2: place_of(id, "uT2"), uT3: place_of(id, "uT3"), uT4: place_of(id, "uT4"), uFogC: place_of(id, "uFogC"), uFd: place_of(id, "uFd"),
         uZ: place_of(id, "uZ"), uG: place_of(id, "uG"), uFog: place_of(id, "uFog"), uFp: place_of(id, "uFp"), uFl: place_of(id, "uFl"),
         uAl: place_of(id, "uAl"), uAdd: place_of(id, "uAdd"), uMip: place_of(id, "uMip"), uOst: place_of(id, "uOst"), uMn: place_of(id, "uMn"),
@@ -103,28 +119,12 @@ fn SkyProgram.make() -> SkyProgram needs { bleed.gl.Gl } {
     }
 }
 
-fn SnowProgram.make() -> SnowProgram needs { bleed.gl.Gl } {
-    let id = program_of(SNOW_VERTEX, SNOW_FRAGMENT, "aP")
-    SnowProgram { id, uVP: place_of(id, "uVP"), uEye: place_of(id, "uEye"), uTm: place_of(id, "uTm"), uC: place_of(id, "uC") }
-}
-
 fn PictureProgram.make() -> PictureProgram needs { bleed.gl.Gl } {
     let id = program_of(PICTURE_VERTEX, PICTURE_FRAGMENT, "")
     PictureProgram {
         id, uS: place_of(id, "uS"), uFade: place_of(id, "uFade"), uTm: place_of(id, "uTm"), uNz: place_of(id, "uNz"), uGr: place_of(id, "uGr"),
         uCia: place_of(id, "uCia"), uSz: place_of(id, "uSz")
     }
-}
-
-/// Places of snowflakes in their box: always the same, from a simple seeded generator.
-fn flake_places() -> Vec<f32> {
-    let state: u32 = 7
-    let places: Vec<f32> = []
-    for _ in 0..FLAKES * 3 {
-        let x = next_random(mut state)
-        places.push(x.to_f32())
-    }
-    places
 }
 
 /// A number from 0 to 1 and the next state; the same generator as in the scripts.
@@ -143,21 +143,18 @@ pub fn Renderer.empty() -> Renderer {
         scene: SceneProgram.none(),
         look: .Usual, wires: false, solid: SolidLook {}, inspecting: .None, usual: SceneProgram.none(),
         sky: SkyProgram { id: 0, uR: 0, uU: 0, uF: 0, uH: 0, uZ: 0, uG: 0, uTan: 0, uSt: 0, uTm: 0, uNb: 0, uKs: 0, uKo: 0 }
-        flakes_program: SnowProgram { id: 0, uVP: 0, uEye: 0, uTm: 0, uC: 0 }
         picture: PictureProgram { id: 0, uS: 0, uFade: 0, uTm: 0, uNz: 0, uGr: 0, uCia: 0, uSz: 0 }
-        stacks: [], flakes: 0, target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, snow_time: 0.0, placed: .None
+        stacks: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None
     }
 }
 
 /// Compiles the programs. Call once for a page.
 pub fn Renderer.new() -> Renderer needs { bleed.gl.Gl } {
-    let flakes = bleed.gl.Gl.simple_mesh(3)
-    bleed.gl.Gl.fill_simple_mesh(flakes, flake_places())
     let camera = Camera { at: bleed.space.Vec3.new(0.0, 1.0, 0.0) }
     let usual = SceneProgram.make(SCENE_VERTEX, SCENE_FRAGMENT)
     Renderer {
-        scene: usual, usual, inspecting: .None, look: .Usual, wires: false, solid: SolidLook {}, sky: SkyProgram.make(), flakes_program: SnowProgram.make(), picture: PictureProgram.make(),
-        stacks: [], flakes, target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, snow_time: 0.0, placed: .None
+        scene: usual, usual, inspecting: .None, look: .Usual, wires: false, solid: SolidLook {}, sky: SkyProgram.make(), picture: PictureProgram.make(),
+        stacks: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None
     }
 }
 
@@ -274,14 +271,7 @@ fn Renderer.prepare_scene(r: Renderer, around: Surroundings) needs { bleed.gl.Gl
     set_4(p.uMb, around.fog_patches)
     set_1(p.uOs, 0.0)
     set_4(p.uWi, around.sway)
-    set_4(p.uFa, around.wave.size)
-    if around.wave.size[3] > 0.0 {
-        set_4(p.uFh, around.wave.reach)
-        set_4(p.uF1, around.wave.first)
-        set_4(p.uF2, around.wave.second)
-        set_1(p.uFm, around.wave.most)
-    }
-    set_4(p.uPk, around.squeeze)
+    p.warp.set(around)
     set_4(p.uKt, [0.0; 4])
     set_4(p.uGl, around.tree_layers)
     r.tell_look(false)
@@ -313,7 +303,7 @@ pub fn Renderer.air(r: Renderer, around: Surroundings) needs { bleed.gl.Gl } {
     set_1(p.uFl, around.torch)
     set_1(p.uFw, around.torch_yellow)
     set_1(p.uOst, around.outlines)
-    set_4(p.uRoz, around.stretch)
+    set_4(p.warp.uRoz, around.stretch)
     set_4(p.uGas, around.blackout)
     set_4(p.uMn, r.low_fog(around))
 }
@@ -462,25 +452,6 @@ pub fn Renderer.mix(r: Renderer, mix: Mix, cover: f64) needs { bleed.gl.Gl } {
     set_1(p.uAl, if solid { 1.0 } else { cover })
     set_1(p.uMip, if solid { 1.0 } else { 0.0 })
     r.tell_look(!solid)
-}
-
-/// Snowflakes; `thickness` from 0 to 1, `speed` 1 is usual and 0 stops them in the air.
-pub fn Renderer.snow(mut r: Renderer, tint: [f64; 3], thickness: f64, speed: f64, passed: f64) needs { bleed.gl.Gl } {
-    let p = r.flakes_program
-    r.snow_time += passed * speed
-    if !r.look.has_weather() { return }
-    bleed.gl.Gl.use_program(p.id)
-    bleed.gl.Gl.blend(1)
-    bleed.gl.Gl.depth(true, false)
-    set_matrix(p.uVP, r.view.whole)
-    set_point(p.uEye, r.view.eye)
-    set_1(p.uTm, r.snow_time)
-    set_3(p.uC, tint)
-    bleed.gl.Gl.bind_mesh(r.flakes)
-    bleed.gl.Gl.draw(0, 0, (FLAKES.to_f64() * thickness.clamp(0.0, 1.0)).to_u32())
-    bleed.gl.Gl.depth(true, true)
-    bleed.gl.Gl.blend(0)
-    bleed.gl.Gl.use_program(r.scene.id)
 }
 
 /// The colour the picture has now where this point of the world is, or at the nearest edge.

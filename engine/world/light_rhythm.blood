@@ -1,76 +1,203 @@
 namespace bleed.world
 
-// How lamps that are not quite healthy shine: brightness from 0 to 1 at a moment of the game. The number tells one lamp from
-// another, so that two of a kind don't blink together.
+// How lamps that are not quite healthy shine: brightness at a moment of the game. A rhythm is data, read from the game's
+// files; the number of a lamp tells it from another, so that two of a kind don't blink together.
+//
+// A rhythm goes round a `cycle` and is cut into `parts`; the first part whose end (`to`) the place in the cycle has not
+// reached, and whose condition `when` holds, gives the brightness: its `level`, plus a `slope` from the beginning of the
+// part, plus a `bump` (an arc over the part), plus `random` (a new level each round), plus `waves` (products of waves,
+// with `abs` only their size); a `sputter` then
+// replaces or raises it while a product of quick waves is above its threshold. A wave is a sine of
+// `speed · time + perNumber · number + phase`.
 
+/// A sine of time and of the lamp's number.
 @derive(Copy)
-pub enum Rhythm {
-    /// A loose bulb: shines, stutters, goes out for a moment and comes back.
-    Contact
-    /// Barely glows and sometimes tries.
-    Dying
-    /// Dims together with the neighbour's fridge.
-    Weak
-    /// Live fire; the strength says how much it wavers.
-    Flame(f64)
-    Television
-    /// A fluorescent tube that can't start.
-    Tube
-    /// Shines steadily, but now and then stutters for a moment.
-    Stutter
-    /// Strong light that trembles a little.
-    Shimmer
+struct Wave { speed: f64, per_number: f64 = 0.0, phase: f64 = 0.0 }
+
+/// Several waves multiplied and made `by` times as large; with `abs` only the size of the product counts.
+struct Product { by: f64, waves: Vec<Wave>, abs: bool = false }
+
+/// Holds while the product of the waves is above the threshold.
+struct Threshold { waves: Vec<Wave>, above: f64 = 0.0 }
+
+struct Sputter {
+    when: Threshold
+    level: f64 = 0.0
+    /// Whether the level is added to the brightness instead of replacing it.
+    adds: bool = false
 }
 
-pub fn Rhythm.at(rhythm: Rhythm, moment: f64, number: f64) -> f64 {
-    match rhythm {
-        .Contact => contact(moment, number)
-        .Dying => dying(moment, number)
-        .Weak => {
-            let phase = rest(moment * 0.043 + number * 0.31)
-            let dip = if phase < 0.03 { 0.34 * std.f64.sin(phase / 0.03 * bleed.people.HALF_TURN) } else { 0.0 }
-            0.8 + 0.04 * std.f64.sin(moment * 2.1 + number) - dip
+struct Part {
+    /// Where the part ends, in the units of the cycle.
+    to: f64
+    /// Where it begins: where the one before it ends.
+    from: f64 = 0.0
+    when: Option<Threshold>
+    level: f64 = 0.0
+    slope: f64 = 0.0
+    bump: f64 = 0.0
+    random: f64 = 0.0
+    waves: Vec<Product>
+    sputter: Option<Sputter>
+}
+
+/// What the place in a rhythm is counted from.
+@derive(Copy, Eq)
+enum Cycle {
+    None
+    /// The part after the decimal point of a number of turns: places go from 0 to 1.
+    Turns
+    /// Seconds since the round began: places go from 0 to the length of the round.
+    Seconds
+}
+
+pub struct Rhythm {
+    cycle: Cycle = Cycle.None
+    /// Turns a second, or the length of a round in seconds.
+    length: f64 = 0.0
+    /// Added to `length` for every number of the lamp, or for every number left after dividing by `every`.
+    length_by_number: f64 = 0.0
+    every: f64 = 0.0
+    /// Shifts the cycle for every number of the lamp.
+    shift_by_number: f64 = 0.0
+    /// Shifts the time of all waves for every number of the lamp.
+    seconds_by_number: f64 = 0.0
+    /// How strongly the rhythm wavers when the lamp does not say: 1 − s + s · brightness. 1 keeps the brightness as it is.
+    strength: f64 = 1.0
+    parts: Vec<Part>
+}
+
+/// Brightness at a moment of the game, in seconds. `strength` below 0 means the one of the rhythm.
+pub fn Rhythm.at(rhythm: Rhythm, moment: f64, number: f64, strength: f64) -> f64 {
+    let time = moment + number * rhythm.seconds_by_number
+    let (place, round) = rhythm.place(moment, number)
+    let value: f64 = 0.0
+    for k in 0..rhythm.parts.len() {
+        if !(place < rhythm.parts[k].to) { continue }
+        if rhythm.parts[k].when is .Some(w) && !w.holds(time, number) { continue }
+        value = rhythm.parts[k].brightness(place, round, time, number)
+        break
+    }
+    let s = if strength < 0.0 { rhythm.strength } else { strength }
+    1.0 - s + s * value
+}
+
+/// The place in the cycle and the number of the round.
+fn Rhythm.place(r: Rhythm, moment: f64, number: f64) -> (f64, f64) {
+    let of_number = if r.every > 0.0 { number - r.every * std.f64.floor(number / r.every) } else { number }
+    let length = r.length + of_number * r.length_by_number
+    match r.cycle {
+        .None => (0.0, 0.0)
+        .Turns => {
+            let turns = moment * length + number * r.shift_by_number
+            (rest(turns), std.f64.floor(turns))
         }
-        .Flame(strength) => 1.0 - strength + strength * fire(moment + number * 7.3)
-        .Television => {
-            let shot = std.f64.floor(moment * 0.55 + number)
-            let brightness = std.f64.sin(shot * 91.7 + number * 13.0).abs()
-            let steady = if rest(moment * 0.55 + number) < 0.3 { 1.0 } else { 0.3 }
-            0.45 + 0.5 * brightness + 0.05 * std.f64.sin(moment * 13.0) * steady
+        .Seconds => {
+            let now = moment + number * r.shift_by_number
+            let round = std.f64.floor(now / length)
+            (now - length * round, round)
         }
-        .Tube => {
-            let phase = rest(moment * 0.05 + number * 0.23)
-            if phase < 0.72 { 0.97 + 0.03 * std.f64.sin(moment * 60.0) }
-            else if std.f64.sin(moment * 23.0 + number) * std.f64.sin(moment * 9.7) > 0.35 { 1.0 } else { 0.07 }
-        }
-        .Stutter => {
-            if std.f64.sin(moment * 0.7) * std.f64.sin(moment * 1.9) <= 0.55 { 0.95 }
-            else if std.f64.sin(moment * 47.0 + number) * std.f64.sin(moment * 19.0) > 0.0 { 0.9 } else { 0.25 }
-        }
-        .Shimmer => 0.92 + 0.08 * std.f64.sin(moment * 9.0 + number) * std.f64.sin(moment * 3.0)
     }
 }
 
-fn contact(moment: f64, number: f64) -> f64 {
-    let phase = rest(moment * (0.06 + (number - 3.0 * std.f64.floor(number / 3.0)) * 0.012) + number * 0.37)
-    let vibration = std.f64.sin(moment * 31.0 + number) * std.f64.sin(moment * 47.3 + number * 3.0)
-    if phase < 0.6 { return if std.f64.sin(moment * 7.1 + number) > 0.985 { 0.55 } else { 1.0 } }
-    if phase < 0.68 { return if vibration > 0.0 { 0.9 } else { 0.12 } }
-    if phase < 0.9 { return 0.03 }
-    if vibration > -0.2 { 0.75 } else { 0.06 }
+fn Part.brightness(p: Part, place: f64, round: f64, time: f64, number: f64) -> f64 {
+    let value = p.level + p.slope * (place - p.from)
+    if p.random != 0.0 { value += p.random * std.f64.sin(round * 91.7 + number * 13.0).abs() }
+    for k in 0..p.waves.len() {
+        let product: f64 = 1.0
+        for wave in p.waves[k].waves { product *= wave.at(time, number) }
+        value += p.waves[k].by * (if p.waves[k].abs { product.abs() } else { product })
+    }
+    if p.bump != 0.0 { value += p.bump * std.f64.sin((place - p.from) / (p.to - p.from) * bleed.people.HALF_TURN) }
+    if p.sputter is .Some(s) && s.when.holds(time, number) {
+        value = if s.adds { value + s.level } else { s.level }
+    }
+    value
 }
 
-fn dying(moment: f64, number: f64) -> f64 {
-    let period = 13.0 + number * 1.7
-    let now = moment + number * 5.0
-    let inside = now - period * std.f64.floor(now / period)
-    let vibration = std.f64.sin(moment * 38.0) * std.f64.sin(moment * 53.0 + number)
-    if inside < 1.1 { return if vibration > -0.1 { 0.62 } else { 0.1 } }
-    if inside < 2.6 { return 0.62 - (inside - 1.1) * 0.3 + (if vibration > 0.7 { 0.15 } else { 0.0 }) }
-    0.34 + 0.05 * std.f64.sin(moment * 9.0 + number)
+fn Wave.at(w: Wave, time: f64, number: f64) -> f64 { std.f64.sin(time * w.speed + number * w.per_number + w.phase) }
+
+fn Threshold.holds(t: Threshold, time: f64, number: f64) -> bool {
+    let product: f64 = 1.0
+    for wave in t.waves { product *= wave.at(time, number) }
+    product > t.above
 }
 
-/// Three waves of different speed; together they look like a live fire.
-fn fire(moment: f64) -> f64 {
-    std.f64.sin(moment * 6.1) * 0.5 + std.f64.sin(moment * 10.7 + 1.7) * 0.3 + std.f64.sin(moment * 17.3 + 0.6) * 0.2
+// ---------- reading ----------
+
+/// What is wrong in the description of a rhythm.
+pub struct BadRhythm { pub message: str }
+
+/// A rhythm as the data file says it; the error names what is wrong.
+pub fn read_rhythm(data: bleed.data.Value) -> Rhythm fails { BadRhythm } {
+    known(data, ["label", "cycle", "shiftSecondsByNumber", "strength", "parts"])?
+    let out = Rhythm { parts: [], seconds_by_number: data.number_or("shiftSecondsByNumber", 0.0), strength: data.number_or("strength", 1.0) }
+    if data.find("cycle") is .Some(c) {
+        known(c, ["turns", "turnsByNumber", "seconds", "secondsByNumber", "every", "shiftByNumber"])?
+        out.cycle = if c.has("seconds") { Cycle.Seconds } else { Cycle.Turns }
+        out.length = c.number_or("seconds", c.number_or("turns", 1.0))
+        out.length_by_number = c.number_or("secondsByNumber", c.number_or("turnsByNumber", 0.0))
+        out.every = c.number_or("every", 0.0)
+        out.shift_by_number = c.number_or("shiftByNumber", 0.0)
+    }
+    let .Some(parts) = data.find("parts") else { fail BadRhythm { message: "a rhythm needs a list of “parts”" } }
+    let from: f64 = 0.0
+    for k in 0..parts.items.len() {
+        let part = read_part(parts.items[k], from)?
+        from = part.to
+        out.parts.push(move part)
+    }
+    out
+}
+
+fn read_part(data: bleed.data.Value, from: f64) -> Part fails { BadRhythm } {
+    known(data, ["to", "when", "level", "slope", "bump", "random", "waves", "sputter"])?
+    let out = Part {
+        to: data.number_or("to", 1.0e30), from, when: .None, level: data.number_or("level", 0.0), slope: data.number_or("slope", 0.0),
+        bump: data.number_or("bump", 0.0), random: data.number_or("random", 0.0), waves: [], sputter: .None,
+    }
+    if data.find("when") is .Some(w) {
+        known(w, ["waves", "above"])?
+        out.when = .Some(read_threshold(w)?)
+    }
+    if data.find("waves") is .Some(list) {
+        for k in 0..list.items.len() {
+            let one = list.items[k]
+            known(one, ["by", "of", "abs"])?
+            let .Some(of) = one.find("of") else { fail BadRhythm { message: "a wave needs “of”: a list of [speed, perNumber, phase]" } }
+            out.waves.push(Product { by: one.number_or("by", 1.0), waves: read_waves(of)?, abs: one.truth_or("abs", false) || one.number_or("abs", 0.0) != 0.0 })
+        }
+    }
+    if data.find("sputter") is .Some(s) {
+        known(s, ["waves", "above", "level", "add"])?
+        let adds = s.has("add")
+        out.sputter = .Some(Sputter { when: read_threshold(s)?, level: s.number_or(if adds { "add" } else { "level" }, 0.0), adds })
+    }
+    out
+}
+
+fn read_threshold(data: bleed.data.Value) -> Threshold fails { BadRhythm } {
+    let .Some(waves) = data.find("waves") else { fail BadRhythm { message: "a condition of waves needs “waves”" } }
+    Threshold { waves: read_waves(waves)?, above: data.number_or("above", 0.0) }
+}
+
+fn read_waves(data: bleed.data.Value) -> Vec<Wave> fails { BadRhythm } {
+    let out: Vec<Wave> = []
+    for k in 0..data.items.len() {
+        let w = data.items[k]
+        if w.items.len() == 0 || w.items.len() > 3 { fail BadRhythm { message: "a wave is [speed, perNumber, phase]" } }
+        let second = if w.items.len() > 1 { w.items[1].x } else { 0.0 }
+        let third = if w.items.len() > 2 { w.items[2].x } else { 0.0 }
+        out.push(Wave { speed: w.items[0].x, per_number: second, phase: third })
+    }
+    out
+}
+
+/// Refuses a field nobody reads, so that a typing mistake is not silent.
+fn known(data: bleed.data.Value, names: [str]) fails { BadRhythm } {
+    for k in 0..data.names.len() {
+        let found = false
+        for name in names { if data.names[k] == name { found = true } }
+        if !found { fail BadRhythm { message: "a rhythm has no field “${data.names[k]}”" } }
+    }
 }

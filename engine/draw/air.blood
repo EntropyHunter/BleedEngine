@@ -1,0 +1,287 @@
+namespace bleed.draw
+
+// What fills the air around the eye, drawn in layers that data describes: flakes, grains along the ground, whirls, loads that slide
+// off edges, a carpet and curtains blown by the wind, plumes off edges, haze around lamps. See `air_shaders.blood` for where each piece is.
+
+/// What a layer is made of.
+@derive(Copy, Eq)
+pub enum AirKind { Flakes, Grains, Whirl, Slump, Carpet, Plumes, Curtains, Haze }
+
+pub fn AirKind.named(name: str) -> Option<AirKind> {
+    match name {
+        "flakes" => .Some(.Flakes)
+        "grains" => .Some(.Grains)
+        "whirl" => .Some(.Whirl)
+        "slump" => .Some(.Slump)
+        "carpet" => .Some(.Carpet)
+        "plumes" => .Some(.Plumes)
+        "curtains" => .Some(.Curtains)
+        "haze" => .Some(.Haze)
+        _ => .None
+    }
+}
+
+/// How a kind is known to its program: only points tell one kind from another.
+fn AirKind.point_kind(k: AirKind) -> Option<i32> {
+    match k {
+        .Flakes => .Some(0)
+        .Grains => .Some(1)
+        .Whirl => .Some(2)
+        .Slump => .Some(3)
+        _ => .None
+    }
+}
+
+/// One layer as data describes it.
+@derive(Copy)
+pub struct AirLayer {
+    pub kind: AirKind,
+    /// How many pieces there are when the amount is 1, and how quickly they get fewer below that: 1 evenly, 2 faster.
+    pub count: f64 = 0.0,
+    pub power: f64 = 1.0,
+    /// Below this amount the layer is not drawn.
+    pub from: f64 = 0.02,
+    /// The box around the eye, in metres, and the size of a piece.
+    pub box: [f64; 3] = [30.0, 15.0, 30.0],
+    pub size: f64 = 0.026,
+    /// Pieces right before the eye are blurred.
+    pub near: bool = false,
+    /// How much their speed draws them out.
+    pub streaks: f64 = 1.0
+}
+
+/// Quiet snow in one box around the eye.
+pub const QUIET_SNOW: AirLayer = AirLayer { kind: AirKind.Flakes, count: 1100.0 }
+
+/// How many pieces a layer has at an amount from 0 to 1; `share` lets a picture show only a part of all.
+pub fn AirLayer.pieces(layer: AirLayer, amount: f64, share: f64) -> u32 {
+    if amount < layer.from { return 0 }
+    let much = if layer.power == 1.0 { amount } else { std.f64.pow(amount, layer.power) }
+    std.f64.round(layer.count * much * share).to_u32()
+}
+
+/// The air of this frame.
+pub struct Air {
+    /// How far the air has drifted, in metres, and its speed.
+    pub drift: [f64; 3] = [0.0; 3],
+    pub speed: [f64; 3] = [0.0; 3],
+    pub color: [f64; 3] = [1.0; 3],
+    /// How large the pieces are 0-1, strength of the wind, the moment, how far one sees.
+    pub state: [f64; 4] = [0.5, 0.0, 0.0, 40.0],
+    /// The main direction of the wind on the ground: x, z.
+    pub toward: [f64; 2] = [1.0, 0.0],
+    /// The height of the ground at the eye.
+    pub ground: f64 = 0.0,
+    /// The map of roofs and ground: texture, its corner and 1/its sides.
+    pub map: u32 = 0,
+    pub area: [f64; 4] = [0.0; 4],
+    /// The lamps nearest to what one looks at: place and power, colour.
+    pub lamps: [f64; 32] = [0.0; 32],
+    pub tints: [f64; 24] = [0.0; 24],
+    /// Brightness of every flickering lamp; number 0 never flickers.
+    pub flicker: [f64; 16] = [1.0; 16],
+    /// Lamps with haze around them: the mesh, how many, their power; how much haze there is, pillars of light, how far they are seen.
+    pub lamp_mesh: u32 = 0,
+    pub lamp_count: u32 = 0,
+    pub lamp_power: f64 = 0.0,
+    pub haze: [f64; 3] = [0.0, 0.0, 60.0],
+    /// Edges that the wind tears plumes off.
+    pub edge_mesh: u32 = 0,
+    pub edge_count: u32 = 0,
+    /// A whirl: place and strength.
+    pub whirl: [f64; 4] = [0.0; 4],
+    /// A load that slid off an edge: place and seconds since (below 0 none), which way (x, z) and how wide.
+    pub slump: [f64; 4] = [0.0, 0.0, 0.0, -1.0],
+    pub slump_toward: [f64; 3] = [0.0; 3],
+    /// How much the ice on the ground sparkles.
+    pub sparkle: f64 = 0.0
+}
+
+@derive(Copy)
+struct AirProgram {
+    id: u32, uVP: u32, uEye: u32, uFd: u32, uOf: u32, uV: u32, uC: u32, uMr: u32, uSt: u32, uPx: u32, uFl: u32, uLa: u32, uLc: u32, uMp: u32,
+    uKind: u32, uBox: u32, uLay: u32, uAt: u32, uTo: u32, uGround: u32, uKi: u32, uGe: u32, uIs: u32, uX: u32, uU: u32, uGa: u32, uHz: u32, uMk: u32,
+    uT: u32, uW: u32, uL: u32, uS: u32, uO: u32, warp: WarpPlaces
+}
+
+fn AirProgram.make(vertex: str, fragment: str, inputs: str) -> AirProgram needs { bleed.gl.Gl } {
+    let head = AIR_HEAD.replace("WARP", WARP)
+    let id = program_of("${head}${NOISE}${vertex}", "${AIR_PIXELS}${NOISE}${fragment}", inputs)
+    AirProgram {
+        id, uVP: place_of(id, "uVP"), uEye: place_of(id, "uEye"), uFd: place_of(id, "uFd"), uOf: place_of(id, "uOf"), uV: place_of(id, "uV"),
+        uC: place_of(id, "uC"), uMr: place_of(id, "uMr"), uSt: place_of(id, "uSt"), uPx: place_of(id, "uPx"), uFl: place_of(id, "uFl"),
+        uLa: place_of(id, "uLa"), uLc: place_of(id, "uLc"), uMp: place_of(id, "uMp"), uKind: place_of(id, "uKind"), uBox: place_of(id, "uBox"),
+        uLay: place_of(id, "uLay"), uAt: place_of(id, "uAt"), uTo: place_of(id, "uTo"), uGround: place_of(id, "uGround"), uKi: place_of(id, "uKi"),
+        uGe: place_of(id, "uGe"), uIs: place_of(id, "uIs"), uX: place_of(id, "uX"), uU: place_of(id, "uU"), uGa: place_of(id, "uGa"),
+        uHz: place_of(id, "uHz"), uMk: place_of(id, "uMk"), uT: place_of(id, "uT"), uW: place_of(id, "uW"), uL: place_of(id, "uL"),
+        uS: place_of(id, "uS"), uO: place_of(id, "uO"), warp: WarpPlaces.of(id)
+    }
+}
+
+/// The programs of the air, compiled when the first layer is drawn.
+@derive(Copy)
+struct AirPrograms { points: AirProgram, carpet: AirProgram, plumes: AirProgram, curtains: AirProgram, haze: AirProgram }
+
+pub struct AirDrawing {
+    programs: Option<AirPrograms> = .None
+    panes: Option<AirProgram> = .None
+    /// The program that already knows this frame's air.
+    told: u32 = 0
+    numbers: Vec<f32> = []
+}
+
+pub fn AirDrawing.new() -> AirDrawing { AirDrawing {} }
+
+/// The slot of the map; the first five belong to the scene.
+const MAP_SLOT: u32 = 6
+
+/// Begins the air of a frame: what is drawn next hides behind things but hides nothing itself.
+pub fn Renderer.begin_air(r: Renderer, mut a: AirDrawing, map: u32) needs { bleed.gl.Gl } {
+    if a.programs is .None {
+        a.programs = .Some(AirPrograms {
+            points: AirProgram.make(POINT_VERTEX, POINT_FRAGMENT, ""), carpet: AirProgram.make(CARPET_VERTEX, CARPET_FRAGMENT, ""),
+            plumes: AirProgram.make(PLUME_VERTEX, PLUME_FRAGMENT, "aE"), curtains: AirProgram.make(SHEET_VERTEX, SHEET_FRAGMENT, ""),
+            haze: AirProgram.make(HAZE_VERTEX, HAZE_FRAGMENT, "aE aK")
+        })
+    }
+    a.told = 0
+    bleed.gl.Gl.bind_texture(MAP_SLOT, map)
+    bleed.gl.Gl.depth(true, false)
+}
+
+pub fn Renderer.end_air(r: Renderer) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.free_slot(MAP_SLOT)
+    bleed.gl.Gl.blend(0)
+    bleed.gl.Gl.depth(true, true)
+    bleed.gl.Gl.use_program(r.scene.id)
+}
+
+/// Draws one layer; `amount` says how much of it there is now, from 0 to 1.
+pub fn Renderer.draw_layer(r: Renderer, mut a: AirDrawing, air: Air, layer: AirLayer, amount: f64, share: f64, around: Surroundings) needs { bleed.gl.Gl } {
+    if a.programs is .Some(p) {
+        match layer.kind {
+            .Carpet => {
+                if amount < layer.from && air.sparkle < layer.from { return }
+                r.tell_air(mut a, p.carpet, air, around)
+                set_1(p.carpet.uGe, amount)
+                set_1(p.carpet.uIs, air.sparkle)
+                set_4(p.carpet.uKi, [air.toward[0], air.toward[1], 0.0, 0.0])
+                draw_shapes(0, 6936, if amount >= layer.from { 3 } else { 1 }, 1)
+            }
+            .Plumes => {
+                if amount < layer.from || air.edge_count == 0 { return }
+                r.tell_air(mut a, p.plumes, air, around)
+                set_1(p.plumes.uGe, amount)
+                draw_shapes(air.edge_mesh, 6, air.edge_count, 1)
+            }
+            .Curtains => {
+                if amount < layer.from { return }
+                r.tell_air(mut a, p.curtains, air, around)
+                set_1(p.curtains.uGe, amount)
+                draw_shapes(0, 6, layer.count.to_u32(), 1)
+            }
+            .Haze => {
+                if air.lamp_count == 0 || air.lamp_power <= 0.0 { return }
+                r.tell_air(mut a, p.haze, air, around)
+                set_point(p.haze.uX, r.view.right)
+                set_point(p.haze.uU, r.view.up)
+                set_4(p.haze.uGa, around.blackout)
+                set_4(p.haze.uHz, [air.haze[0], air.haze[1], air.lamp_power, air.haze[2]])
+                a.numbers.clear()
+                for x in air.flicker { a.numbers.push(x.to_f32()) }
+                bleed.gl.Gl.uniform_list(p.haze.uMk, 1, a.numbers)
+                draw_shapes(air.lamp_mesh, if air.haze[1] > 0.02 { 12 } else { 6 }, air.lamp_count, 2)
+            }
+            _ => r.draw_points(mut a, p.points, air, layer, amount, share, around)
+        }
+    }
+}
+
+fn draw_shapes(mesh: u32, corners: u32, copies: u32, mix: u32) needs { bleed.gl.Gl } {
+    bleed.gl.Gl.blend(mix)
+    bleed.gl.Gl.bind_mesh(mesh)
+    bleed.gl.Gl.draw_many(4, corners, copies)
+}
+
+fn Renderer.draw_points(r: Renderer, mut a: AirDrawing, p: AirProgram, air: Air, layer: AirLayer, amount: f64, share: f64, around: Surroundings) needs { bleed.gl.Gl } {
+    let count = layer.pieces(amount, share)
+    if count == 0 { return }
+    let at: [f64; 4] = match layer.kind {
+        .Whirl => air.whirl
+        .Slump => air.slump
+        _ => [0.0, 0.0, 0.0, 0.0]
+    }
+    if layer.kind == AirKind.Slump && at[3] < 0.0 { return }
+    r.tell_air(mut a, p, air, around)
+    bleed.gl.Gl.uniform_int(p.uKind, layer.kind.point_kind() ?? 0)
+    set_3(p.uBox, layer.box)
+    set_4(p.uLay, [layer.size, if layer.near { 1.0 } else { 0.0 }, layer.streaks, amount])
+    set_4(p.uAt, at)
+    set_3(p.uTo, air.slump_toward)
+    set_1(p.uGround, air.ground)
+    bleed.gl.Gl.blend(1)
+    bleed.gl.Gl.bind_mesh(0)
+    bleed.gl.Gl.draw(0, 0, count)
+}
+
+/// Switches to a program and tells it the camera and the air, once in a frame when layers of one program follow each other.
+fn Renderer.tell_air(r: Renderer, mut a: AirDrawing, p: AirProgram, air: Air, around: Surroundings) needs { bleed.gl.Gl } {
+    if a.told == p.id { return }
+    a.told = p.id
+    bleed.gl.Gl.use_program(p.id)
+    set_matrix(p.uVP, r.view.whole)
+    set_point(p.uEye, r.view.eye)
+    set_point(p.uFd, r.view.ahead)
+    set_3(p.uOf, air.drift)
+    set_3(p.uV, air.speed)
+    set_3(p.uC, air.color)
+    set_4(p.uMr, air.area)
+    set_4(p.uSt, air.state)
+    set_1(p.uPx, r.height.to_f64() / 2.0 / r.view.half_height)
+    set_1(p.uFl, around.torch)
+    bleed.gl.Gl.uniform_int(p.uMp, MAP_SLOT.to_i32())
+    p.warp.set(around)
+    a.numbers.clear()
+    for x in air.lamps { a.numbers.push(x.to_f32()) }
+    bleed.gl.Gl.uniform_list(p.uLa, 4, a.numbers)
+    a.numbers.clear()
+    for x in air.tints { a.numbers.push(x.to_f32()) }
+    bleed.gl.Gl.uniform_list(p.uLc, 3, a.numbers)
+}
+
+/// What is painted on window panes: how much falls, wind, how large the pieces are, rime; how far it has drifted across and down;
+/// the layer of the picture behind the glass and its light.
+@derive(Copy)
+pub struct PaneLook { pub state: [f64; 4], pub drift: [f64; 2], pub picture: f64, pub light: f64 }
+
+/// Draws flakes and rime on panes: a mesh with a corner and two sides of each.
+pub fn Renderer.draw_panes(r: Renderer, mut a: AirDrawing, mesh: u32, count: u32, look: PaneLook, around: Surroundings) needs { bleed.gl.Gl } {
+    if a.panes is .None { a.panes = .Some(AirProgram.make(PANE_VERTEX, PANE_FRAGMENT, "aO aX aY")) }
+    if a.panes is .Some(p) {
+        bleed.gl.Gl.use_program(p.id)
+        set_matrix(p.uVP, r.view.whole)
+        set_point(p.uEye, r.view.eye)
+        p.warp.set(around)
+        bleed.gl.Gl.uniform_int(p.uT, 0)
+        set_1(p.uW, look.picture)
+        set_1(p.uL, look.light)
+        set_4(p.uS, look.state)
+        set_2(p.uO, look.drift)
+        bleed.gl.Gl.depth(true, false)
+        draw_shapes(mesh, 6, count, 1)
+        r.end_air()
+    }
+}
+
+test "a layer thins out with its amount" {
+    let layer = AirLayer { kind: AirKind.Flakes, count: 2300.0, power: 1.2 }
+    assert layer.pieces(1.0, 1.0) == 2300
+    assert layer.pieces(1.0, 0.4) == 920
+    assert layer.pieces(0.5, 1.0) < 1150
+    assert layer.pieces(0.01, 1.0) == 0
+}
+
+test "every kind of layer is known by its name" {
+    for name in ["flakes", "grains", "whirl", "slump", "carpet", "plumes", "curtains", "haze"] { assert AirKind.named(name) is .Some(_) }
+    assert AirKind.named("lava") is .None
+}

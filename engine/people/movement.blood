@@ -19,13 +19,23 @@ pub enum Channel {
     /// Added to where the person looks: to the side, down.
     Head,
     /// Where the lower end and the upper end of the held tool are, in front of the person.
-    ToolFoot, ToolTop
+    ToolFoot, ToolTop,
+    /// Added to the way the person is drawn facing, in radians.
+    Turn
 }
 
-pub const CHANNELS: u64 = 11
+pub const CHANNELS: u64 = 12
 
 /// The names the channels have in files.
-pub const CHANNEL_NAMES: [str; 11] = ["leftArm", "rightArm", "leftHand", "rightHand", "thighs", "shins", "feet", "lean", "head", "toolFoot", "toolTop"]
+pub const CHANNEL_NAMES: [str; 12] = ["leftArm", "rightArm", "leftHand", "rightHand", "thighs", "shins", "feet", "lean", "head", "toolFoot", "toolTop", "turn"]
+
+/// The channels of a track of the kind "held": a thing the person has in hand. `at` is where it is (to the side, up,
+/// forward, in the frame of the person), `turn` its rotation [rx, ry, rz] against the person, `leftHand` and
+/// `rightHand` the points of the thing (in its own frame) the hands hold.
+pub const HELD_NAMES: [str; 4] = ["at", "turn", "leftHand", "rightHand"]
+
+/// Seconds in which a channel that falls silent (a key with the value `null`) or speaks again goes out or comes in.
+const HUSH: f64 = 0.25
 
 /// Moments a second at which a movement is laid out.
 const RATE: f64 = 40.0
@@ -33,6 +43,12 @@ const RATE: f64 = 40.0
 /// One wish of a movement: its numbers and how much they count, from 0 to 1.
 @derive(Copy)
 pub struct Wish { pub value: [f64; 3], pub weight: f64 }
+
+/// A thing held during a movement: the field of the person that has it, and where its channels are laid out.
+struct Holding {
+    field: str
+    starts: [i64; 4]
+}
 
 /// A script function called at a moment of a movement.
 pub struct Cue { pub time: f64, pub call: str, pub arguments: bleed.data.Value }
@@ -49,53 +65,103 @@ pub struct Movement {
     pub gives_way: bool
     pub cues: Vec<Cue>
     /// The first sample of every channel, or -1.
-    starts: [i64; 11]
+    holds: Vec<Holding>
+    starts: [i64; 12]
     samples: Vec<[f64; 3]>
+    /// How much each sample counts: less than 1 around the moments a channel says nothing.
+    weights: Vec<f64>
 }
 
-/// Lays out the tracks of the kind "body" and gathers the calls.
+/// Lays out the tracks of the kinds "body" and "held" and gathers the calls.
 pub fn Movement.of(s: bleed.timeline.Sequence) -> Movement {
     let m = Movement {
         length: s.length.max(1.0 / RATE), looped: s.loop_to > s.loop_from, again: s.loop_from, fade: s.fade.max(0.001),
-        gives_way: s.gives_way, cues: [], starts: [-1; 11], samples: []
+        gives_way: s.gives_way, cues: [], holds: [], starts: [-1; 12], samples: [], weights: []
     }
     if m.looped { m.length = s.loop_to }
-    let steps = (m.length * RATE).ceil().to_u64()
     for t in 0..s.tracks.len() {
         if s.tracks[t].mute { continue }
         for i in 0..s.tracks[t].events.len() {
             m.cues.push(Cue { time: s.tracks[t].events[i].time, call: s.tracks[t].events[i].call.clone(), arguments: s.tracks[t].events[i].arguments.clone() })
         }
-        if s.tracks[t].kind != "body" { continue }
-        for c in 0..CHANNELS {
-            if !s.tracks[t].has(CHANNEL_NAMES[c]) { continue }
-            m.starts[c] = m.samples.len().to_i64()
-            for k in 0..steps + 1 {
-                let time = (k.to_f64() / RATE).min(m.length)
-                let numbers: [f64; 3] = [0.0; 3]
-                if s.tracks[t].at(CHANNEL_NAMES[c], time) is .Some(sample) {
-                    for n in 0..3 { if n < sample.numbers.len() { numbers[n] = sample.numbers[n] } }
-                }
-                m.samples.push(numbers)
+        if s.tracks[t].kind == "body" {
+            for c in 0..CHANNELS {
+                if !s.tracks[t].has(CHANNEL_NAMES[c]) { continue }
+                m.starts[c] = m.lay(s.tracks[t], CHANNEL_NAMES[c])
             }
+        }
+        if s.tracks[t].kind == "held" {
+            let h = Holding { field: s.tracks[t].target.clone(), starts: [-1; 4] }
+            for c in 0..4u64 { if s.tracks[t].has(HELD_NAMES[c]) { h.starts[c] = m.lay(s.tracks[t], HELD_NAMES[c]) } }
+            m.holds.push(move h)
         }
     }
     m
 }
 
-/// The numbers of a channel at a moment; `.None` when the movement leaves that part of the body alone.
-pub fn Movement.at(m: Movement, channel: u64, time: f64) -> Option<[f64; 3]> {
-    if m.starts[channel] < 0 { return .None }
+/// Lays out a channel of a track; gives back where its samples begin.
+fn Movement.lay(mut m: Movement, t: bleed.timeline.Track, name: str) -> i64 {
+    let start = m.samples.len()
+    let steps = (m.length * RATE).ceil().to_u64()
+    let said: Vec<bool> = []
+    let kept: [f64; 3] = [0.0; 3]
+    let known = false
+    for k in 0..steps + 1 {
+        let speaks = false
+        if t.at(name, (k.to_f64() / RATE).min(m.length)) is .Some(sample) {
+            if sample.numbers.len() > 0 {
+                for n in 0..3u64 { kept[n] = if n < sample.numbers.len() { sample.numbers[n] } else { 0.0 } }
+                speaks = true
+            }
+        }
+        // What comes before the first word takes its numbers, so that they are there while it comes in.
+        if speaks && !known {
+            for i in 0..k { m.samples[start + i] = kept }
+            known = true
+        }
+        said.push(speaks)
+        m.samples.push(kept)
+    }
+    // The weights follow softly; a movement that goes round starts as its round ends.
+    let weight: f64 = if said[if m.looped { steps } else { 0 }] { 1.0 } else { 0.0 }
+    let change = 1.0 / (HUSH * RATE)
+    for k in 0..steps + 1 {
+        weight = if said[k] { smaller(1.0, weight + change) } else { larger(0.0, weight - change) }
+        m.weights.push(weight * weight * (3.0 - 2.0 * weight))
+    }
+    start.to_i64()
+}
+
+/// A laid out channel at a moment.
+fn Movement.read(m: Movement, start: i64, time: f64) -> Wish {
     let place = clamp(time, 0.0, m.length) * RATE
     let last = (m.length * RATE).ceil()
     let step = smaller(place.floor(), last - 1.0)
-    let first = m.starts[channel].to_u64() + step.to_u64()
+    let first = start.to_u64() + step.to_u64()
     let a = m.samples[first]
     let b = m.samples[first + 1]
     // The last step may be shorter than the others.
     let width = smaller(1.0, m.length * RATE - step)
     let part = if width > 0.0 { smaller(1.0, (place - step) / width) } else { 1.0 }
-    .Some([mix(a[0], b[0], part), mix(a[1], b[1], part), mix(a[2], b[2], part)])
+    Wish { value: [mix(a[0], b[0], part), mix(a[1], b[1], part), mix(a[2], b[2], part)], weight: mix(m.weights[first], m.weights[first + 1], part) }
+}
+
+/// What a channel asks at a moment; `.None` when the movement leaves that part of the body alone.
+pub fn Movement.at(m: Movement, channel: u64, time: f64) -> Option<Wish> {
+    if m.starts[channel] < 0 { return .None }
+    .Some(m.read(m.starts[channel], time))
+}
+
+/// The number of things held during the movement.
+pub fn Movement.held_count(m: Movement) -> u64 { m.holds.len() }
+
+/// The field of the person that has held thing `i`.
+pub fn Movement.held_field(m: Movement, i: u64) -> str { m.holds[i].field.clone() }
+
+/// What channel `c` (see `HELD_NAMES`) of held thing `i` says at a moment; weight 0 when it says nothing.
+pub fn Movement.held(m: Movement, i: u64, c: u64, time: f64) -> Wish {
+    if m.holds[i].starts[c] < 0 { return Wish { value: [0.0; 3], weight: 0.0 } }
+    m.read(m.holds[i].starts[c], time)
 }
 
 /// How far a body is in its movement, and what is left of the one before.
@@ -106,13 +172,16 @@ pub struct Mover {
     /// How much of the change to this movement is done, from 0 to 1.
     pub arrived: f64 = 1.0
     fade: f64 = 0.3
-    from: [Wish; 11]
-    pub now: [Wish; 11]
+    from: [Wish; 12]
+    pub now: [Wish; 12]
+    /// The movement that stopped last and how far it was, so that it can be taken up again.
+    pub left: i64 = -1
+    pub left_time: f64 = 0.0
 }
 
 pub fn Mover.still() -> Mover {
     let none = Wish { value: [0.0; 3], weight: 0.0 }
-    Mover { from: [none; 11], now: [none; 11] }
+    Mover { from: [none; 12], now: [none; 12] }
 }
 
 /// Whether nothing plays and nothing is left of what did.
@@ -120,6 +189,10 @@ pub fn Mover.rests(m: Mover) -> bool { m.playing < 0 && m.arrived >= 1.0 }
 
 /// Goes over to another movement (-1 is none).
 pub fn Mover.start(mut m: Mover, movement: i64, fade: f64) {
+    if m.playing >= 0 {
+        m.left = m.playing
+        m.left_time = m.time
+    }
     m.playing = movement
     m.time = 0.0
     m.arrived = 0.0
@@ -153,13 +226,13 @@ pub fn Mover.step(mut m: Mover, of: Movement, dt: f64) -> Passed {
     let part = m.arrived * m.arrived * (3.0 - 2.0 * m.arrived)
     for c in 0..CHANNELS {
         let before = m.from[c]
-        let goal: Option<[f64; 3]> = if plays { of.at(c, m.time) } else { .None }
+        let goal: Option<Wish> = if plays { of.at(c, m.time) } else { .None }
         match goal {
-            .Some(value) => {
-                let v = value
+            .Some(wish) => {
+                let v = wish.value
                 // What was not moved before comes in by its weight alone.
-                if before.weight > 0.0 { for n in 0..3 { v[n] = mix(before.value[n], value[n], part) } }
-                m.now[c] = Wish { value: v, weight: mix(before.weight, 1.0, part) }
+                if before.weight > 0.0 { for n in 0..3 { v[n] = mix(before.value[n], wish.value[n], part) } }
+                m.now[c] = Wish { value: v, weight: mix(before.weight, wish.weight, part) }
             }
             .None => m.now[c] = Wish { value: before.value, weight: before.weight * (1.0 - part) }
         }
@@ -186,6 +259,7 @@ pub fn Body.move_with(mut b: Body, m: Mover, build: Frame) {
     b.lean = mix(b.lean, m.now[7].value[0], m.now[7].weight)
     b.head_turn += m.now[8].value[0] * m.now[8].weight
     b.head_down += m.now[8].value[1] * m.now[8].weight
+    b.turn += m.now[11].value[0] * m.now[11].weight
 }
 
 /// Whether the movement has the arms, so that talking does not wave them.
@@ -232,7 +306,7 @@ fn sample_movement(looped: bool) -> Movement {
 test "a movement gives the numbers of its keys" {
     let m = sample_movement(false)
     let .Some(half) = m.at(7, 1.0) else { assert false; return }
-    assert (half[0] - 0.5).abs() < 1e-9
+    assert (half.value[0] - 0.5).abs() < 1e-9
     assert m.at(0, 1.0) is .None
 }
 
@@ -261,6 +335,18 @@ test "a movement that goes round calls every time" {
     let calls: u64 = 0
     for _ in 0..200 { if m.step(movement, 0.05).holds(1.5, movement.length) { calls += 1 } }
     assert calls == 5
+}
+
+test "a channel falls silent and speaks again, and a thing is held" {
+    let source = "{\"length\":4,\"tracks\":[{\"kind\":\"body\",\"channels\":{\"lean\":[{\"time\":0,\"value\":0.5},{\"time\":1,\"value\":null},{\"time\":3,\"value\":0.2}]}},{\"kind\":\"held\",\"target\":\"cup\",\"channels\":{\"at\":[{\"time\":0,\"value\":null},{\"time\":2,\"value\":[0,1,0.3]}]}}]}"
+    let m = Movement.of(bleed.timeline.read_sequence(bleed.data.parse(std.bytes.of_str(source)) ?? bleed.data.nothing()))
+    let .Some(said) = m.at(7, 0.5) else { assert false; return }
+    let .Some(quiet) = m.at(7, 2.0) else { assert false; return }
+    let .Some(again) = m.at(7, 3.5) else { assert false; return }
+    assert said.weight == 1.0 && quiet.weight == 0.0 && again.weight == 1.0
+    assert (said.value[0] - 0.5).abs() < 1e-9 && (again.value[0] - 0.2).abs() < 1e-9
+    assert m.held_count() == 1 && m.held_field(0) == "cup"
+    assert m.held(0, 0, 1.0).weight == 0.0 && m.held(0, 0, 3.0).weight == 1.0 && m.held(0, 2, 3.0).weight == 0.0
 }
 
 test "a tool stands with its handle through both ends" {

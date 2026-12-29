@@ -11,6 +11,24 @@ const assert = require('assert');
 const Bleed = require('../web/host.js');
 
 const TESTS = {
+    'Glides take numbers to where they are to be': {
+        code: `
+            let thing = { x: 0, yaw: 3 }
+            Glides.glide(thing, { x: 4, yaw: -3 }, 2).then((arrived) => log("x " + arrived))
+            Glides.step(1)
+            log(thing.x)
+            Glides.glide(thing, { x: 0 }, 1, "line")
+            Glides.step(0.5)
+            log(thing.x)
+            Glides.step(1)
+            log(thing.x)
+            log(Math.round((thing.yaw - (2 * Math.PI - 3)) * 1000))
+            let shares = []
+            Glides.passage(1, (share) => shares.push(share), "line").then(() => log(shares.join()))
+            Glides.step(0.25)
+            Glides.step(1)`,
+        expect: [2, 1, 0, 0, 'x true', '0.25,1'],
+    },
     'a draw with a seed always gives the same numbers, and two draws do not disturb each other': {
         code: `let a = Math.randomFrom(1978)
             let b = Math.randomFrom(1978)
@@ -25,9 +43,10 @@ const TESTS = {
                 Math.clamp(7, 0, 5), Math.clamp(-1, 0, 5), Math.clamp(3, 0, 5), Math.lerp(10, 20, 0.25),
                 ..Math.mix([0, 1, 2], [2, 1, 0], 0.5),
                 Math.smoothStep(0, 2, 1), Math.smoothStep(2, 0, 3), Math.smoothStep(0, 1, 9),
+                Math.shortWay(0.5, 1), Math.shortWay(1, 1 + Math.PI * 1.5) + Math.PI / 2, Math.round(Math.shortWay(40 * Math.PI, 0)) + 1,
                 Math.dot([1, 2, 3], [4, 5, 6]), ..Math.cross([1, 0, 0], [0, 1, 0])
             ] { log(x) }`,
-        expect: [5, 0, 3, 12.5, 1, 1, 1, 0.5, 0, 1, 32, 0, 0, 1],
+        expect: [5, 0, 3, 12.5, 1, 1, 1, 0.5, 0, 1, 0.5, 0, 1, 32, 0, 0, 1],
     },
     'a value sent with next() is what yield gives': {
         code: `generator echo() { while true { log(yield) } }

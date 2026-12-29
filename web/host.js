@@ -71,6 +71,11 @@ const Bleed = (() => {
           this.atomOf.set(text, id);
         },
         js_release: (h) => this.release(h),
+        js_buffer_length: (h) => (this.things[h] instanceof ArrayBuffer ? this.things[h].byteLength : -1),
+        js_copy_buffer: (h, at, n) => {
+          this.refresh();
+          this.U8.set(new Uint8Array(this.things[h], 0, n), at);
+        },
         js_address: (at) => at,
         js_address_of_text: (at) => at,
         js_aim: (at, n) => {

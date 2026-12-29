@@ -3,6 +3,14 @@ namespace bleed.vm
 // Poses and movements of people. A script gives the file of poses once (`Beings.poses`); a person's `pose` is a name from
 // it. `person.animation` is the name of a sequence whose track of the kind "body" moves the person while it lasts; a tool
 // held in both hands (`person.grip`) goes where the movement says. See engine/people/movement.blood.
+//
+// `person.work` is the name of a movement too: what the person does when left alone. It plays while `animation` is
+// empty, they do not walk or talk, look at nobody and the player is at least `person.workReach` metres away; it is
+// taken up where it was left.
+//
+// A track of the kind "held" moves the thing a person has in the field named by the track's `target`: `thing.x/y/z`
+// (and `rx/ry/rz` with a `turn` channel) follow the person, `thing.inHand` says whether they hold it now (for the
+// thing's `condition`), and the hands reach for the points the track gives.
 
 /// What the engine keeps about how people hold themselves and move.
 struct Movements {
@@ -70,7 +78,7 @@ fn Vm.movement_called(mut vm: Vm, name: u32) -> i64 needs { Page } fails { Throw
     for i in 0..vm.movements.movement_names.len() { if vm.movements.movement_names[i] == name { return i.to_i64() } }
     let entry = vm.get(vm.kept("files")?, name)?
     if !vm.truthy(entry) { return -1 }
-    let (sequence, _) = vm.read_file(vm.atom_text(name))?
+    let sequence = vm.read_file(vm.atom_text(name))?
     vm.movements.movements.push(bleed.people.Movement.of(sequence))
     vm.movements.movement_names.push(name)
     vm.movements.movements.len().to_i64() - 1
@@ -100,11 +108,12 @@ fn Vm.new_mover(mut vm: Vm, person: u64) -> u64 needs { Page } fails { Thrown } 
     found
 }
 
-/// One frame of the movement of a person: `person.animation`, or the one of their pose. One that ends leaves
-/// `animation` empty.
-fn Vm.animate(mut vm: Vm, person: u64, dt: f64, kit: u64) needs { Page } fails { Thrown } {
+/// One frame of the movement of a person: `person.animation`, else their `work` when they are left alone, else the one
+/// of their pose. One that ends leaves `animation` empty.
+fn Vm.animate(mut vm: Vm, person: u64, dt: f64, player: u64, kit: u64) needs { Page } fails { Thrown } {
     let own = vm.bf(person, vm.bind.animation)?
-    let wanted = if vm.truthy(own) { vm.batom(own) } else { vm.poise(person)?.animation }
+    let works = !vm.truthy(own) && vm.is_left_alone(person, player)?
+    let wanted = if vm.truthy(own) { vm.batom(own) } else if works { vm.batom(vm.bf(person, vm.bind.work)?) } else { vm.poise(person)?.animation }
     let had = vm.mover_of(person)?
     if wanted == 0 && had is .None { return }
     let movement: i64 = if wanted == 0 { -1 } else { vm.movement_called(wanted)? }
@@ -112,7 +121,13 @@ fn Vm.animate(mut vm: Vm, person: u64, dt: f64, kit: u64) needs { Page } fails {
     let playing = vm.movements.movers[i].playing
     if playing != movement {
         let fade = if movement >= 0 { vm.movements.movements[movement.to_u64()].fade } else if playing >= 0 { vm.movements.movements[playing.to_u64()].fade } else { 0.3 }
+        if playing >= 0 { vm.let_go(person, playing.to_u64())? }
+        let resumed: f64 = if !works || movement < 0 { 0.0 } else if had is .None {
+            // People who do the same work are not in step.
+            (vm.bor(person, vm.bind.time, 0.0)? * 2.0) % vm.movements.movements[movement.to_u64()].length
+        } else if vm.movements.movers[i].left == movement { vm.movements.movers[i].left_time } else { 0.0 }
         vm.movements.movers[i].start(movement, fade)
+        vm.movements.movers[i].time = resumed
         playing = movement
     }
     vm.movements.owners[i].1 = vm.movements.clock
@@ -123,6 +138,7 @@ fn Vm.animate(mut vm: Vm, person: u64, dt: f64, kit: u64) needs { Page } fails {
     let passed = vm.movements.movers[i].step(vm.movements.movements[which], dt * tempo)
     if playing < 0 { return }
     vm.place_tool(person, i, kit)?
+    vm.place_held(person, i, kit)?
     if passed.ended { vm.set(person, vm.bind.animation, NULL)? }
     let length = vm.movements.movements[which].length
     let due: Vec<(str, str)> = []
@@ -132,6 +148,94 @@ fn Vm.animate(mut vm: Vm, person: u64, dt: f64, kit: u64) needs { Page } fails {
         let given = if d.1 == "null" { UNDEF } else { vm.json_bytes(std.bytes.of_str(d.1))? }
         let _ = vm.on_stage("does", [person, called, given])?
     }
+}
+
+/// Whether the person has work and nothing keeps them from it.
+fn Vm.is_left_alone(mut vm: Vm, person: u64, player: u64) -> bool needs { Page } fails { Thrown } {
+    if !vm.bt(person, vm.bind.work)? || vm.poise(person)?.walks { return false }
+    if vm.bn(person, vm.bind.talk)? > 0.0 || vm.bor(person, vm.bind.looks_at_player, 0.0)? > 0.0 { return false }
+    let reach = vm.bor(person, vm.bind.work_reach, 0.0)?
+    if reach == 0.0 || !vm.truthy(player) { return true }
+    std.f64.hypot(vm.bn(player, vm.bind.x)? - vm.bn(person, vm.bind.x)?, vm.bn(player, vm.bind.z)? - vm.bn(person, vm.bind.z)?) >= reach
+}
+
+/// What the movement of a person adds to the turn of their head.
+fn Vm.moved_head(mut vm: Vm, person: u64) -> f64 needs { Page } fails { Thrown } {
+    let .Some(i) = vm.mover_of(person)? else { return 0.0 }
+    let head = vm.movements.movers[i].now[8]
+    head.value[0] * head.weight
+}
+
+/// The thing in the field of the person that a "held" track names, or nothing.
+fn Vm.held_thing(mut vm: Vm, person: u64, movement: u64, held: u64) -> u64 needs { Page } fails { Thrown } {
+    let field = vm.movements.movements[movement].held_field(held)
+    let name = vm.st.word(field)
+    vm.get(person, name)?
+}
+
+/// The held things of a movement that stops are in hand no longer.
+fn Vm.let_go(mut vm: Vm, person: u64, movement: u64) needs { Page } fails { Thrown } {
+    for h in 0..vm.movements.movements[movement].held_count() {
+        let thing = vm.held_thing(person, movement, h)?
+        if vm.truthy(thing) { vm.set(thing, vm.bind.in_hand, FALSE)? }
+    }
+}
+
+/// Puts the things a movement holds where it says, in the frame of the person.
+fn Vm.place_held(mut vm: Vm, person: u64, mover: u64, kit: u64) needs { Page } fails { Thrown } {
+    let movement = vm.movements.movers[mover].playing.to_u64()
+    let count = vm.movements.movements[movement].held_count()
+    if count == 0 { return }
+    let time = vm.movements.movers[mover].time
+    let body_turn = vm.movements.movers[mover].now[11]
+    let yaw = vm.bn(person, vm.bind.yaw)? + body_turn.value[0] * body_turn.weight
+    let id = vm.bf(person, vm.bind.id)?
+    let looks = vm.get_index(vm.bf(kit, vm.being_names.people)?, id)?
+    let stature = vm.bor(looks, vm.bind.stature, 1.0)?
+    let at = vm.coords(person)?
+    let dy = vm.bor(vm.bf(person, vm.bind.options)?, vm.bind.dy, 0.0)?
+    let sine = std.f64.sin(yaw)
+    let cosine = std.f64.cos(yaw)
+    for h in 0..count {
+        let thing = vm.held_thing(person, movement, h)?
+        if !vm.truthy(thing) { continue }
+        let place = vm.movements.movements[movement].held(h, 0, time)
+        let shown = place.weight > 0.5
+        vm.set(thing, vm.bind.in_hand, if shown { TRUE } else { FALSE })?
+        if !shown { continue }
+        let by = place.value
+        vm.bset(thing, vm.bind.x, at[0] + (cosine * by[0] + sine * by[2]) * stature)?
+        vm.bset(thing, vm.bind.y, at[1] + dy + by[1] * stature)?
+        vm.bset(thing, vm.bind.z, at[2] + (-sine * by[0] + cosine * by[2]) * stature)?
+        let turn = vm.movements.movements[movement].held(h, 1, time)
+        vm.bset(thing, vm.looped.ry, yaw + turn.value[1])?
+        if turn.weight > 0.0 {
+            vm.bset(thing, vm.looped.rx, turn.value[0])?
+            vm.bset(thing, vm.st.word("rz"), turn.value[2])?
+        }
+    }
+}
+
+/// What a hand holds because of the movement of the person: `{ thing, point }` or nothing.
+fn Vm.held_in_hand(mut vm: Vm, person: u64, hand: u64) -> u64 needs { Page } fails { Thrown } {
+    let .Some(i) = vm.mover_of(person)? else { return UNDEF }
+    let playing = vm.movements.movers[i].playing
+    if playing < 0 { return UNDEF }
+    let movement = playing.to_u64()
+    let time = vm.movements.movers[i].time
+    for h in 0..vm.movements.movements[movement].held_count() {
+        if vm.movements.movements[movement].held(h, 0, time).weight <= 0.5 { continue }
+        let point = vm.movements.movements[movement].held(h, 2 + hand, time)
+        if point.weight <= 0.5 { continue }
+        let thing = vm.held_thing(person, movement, h)?
+        if !vm.truthy(thing) { continue }
+        let o = vm.plain()
+        vm.put_own(o, vm.bind.thing, thing)
+        let list = vm.blist(point.value)
+        vm.put_own(o, vm.bind.point, list)
+        return obj_value(o)
+    }
+    UNDEF
 }
 
 fn larger_of(a: i64, b: i64) -> i64 { if a > b { a } else { b } }

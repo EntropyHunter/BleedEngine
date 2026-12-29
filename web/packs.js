@@ -14,6 +14,9 @@
  * What the person changes is never lost when the game gets a new version: their changes are laid on it, and files
  * changed on both sides are in Packs.conflicts() until Packs.resolve(name, 'mine' | 'theirs').
  *
+ * Data files (data/….json) lie in published packs in the compact form of engine/data/binary.blood. `bytes` gives
+ * their text, as for every other file; `raw` gives what is stored, which the engine reads directly.
+ *
  * The tools in node use `PackDesk` from here too.
  */
 'use strict';
@@ -45,6 +48,16 @@ class PackDesk {
   json(name, value, ...args) {
     const request = new TextEncoder().encode(JSON.stringify(value));
     return JSON.parse(new TextDecoder().decode(this.call(name, request, ...args)));
+  }
+
+  /** The compact form of a data file given as JSON text (bytes); a broken file is refused with what is wrong. */
+  compact(text) {
+    return this.call('bleed_pack_binary', text);
+  }
+
+  /** The JSON text (bytes) of a data file in the compact form. */
+  expand(compact) {
+    return this.call('bleed_pack_text', compact);
   }
 
   /** Where the data of a container starts, from its first 12 bytes. */
@@ -133,6 +146,21 @@ function sameBytes(a, b) {
   return a.length === b.length && a.every((value, i) => value === b[i]);
 }
 
+/** Whether the bytes are a data file in the compact form. */
+function isCompact(bytes) {
+  return bytes.length >= 4 && bytes[0] === 0 && bytes[1] === 66 && bytes[2] === 68;
+}
+
+/** Whether two JSON texts say the same, however they are laid out. */
+function sameData(a, b) {
+  const plain = (bytes) => JSON.stringify(JSON.parse(new TextDecoder().decode(bytes)));
+  try {
+    return plain(a) === plain(b);
+  } catch {
+    return false;
+  }
+}
+
 /** The members of an entry in one order, so that two entries can be compared as texts. */
 function plainValues(entry) {
   return Object.keys(entry).sort().map((key) => [key, entry[key]]);
@@ -200,18 +228,35 @@ const Packs = (() => {
 
   function same(a, b) {
     if (!a || !b) return a === b;
+    // A data file is laid out anew when its text is made from the compact form: what it says counts.
+    if (a.entry.name.endsWith('.json')) {
+      const without = ({ size, ...entry }) => JSON.stringify(plainValues(entry));
+      return without(a.entry) === without(b.entry) && (sameBytes(a.bytes, b.bytes) || sameData(a.bytes, b.bytes));
+    }
     return JSON.stringify(plainValues(a.entry)) === JSON.stringify(plainValues(b.entry)) && sameBytes(a.bytes, b.bytes);
+  }
+
+  /** A file as text: the stored bytes of a compact data file are turned back into it. */
+  function textOf(buffer) {
+    const bytes = new Uint8Array(buffer);
+    return isCompact(bytes) ? desk.expand(bytes).buffer : buffer;
+  }
+
+  /** One version of a file, with the size of what it holds. */
+  function version(entry, buffer) {
+    const bytes = new Uint8Array(buffer);
+    return { entry: { ...plainEntry(entry), size: bytes.length }, bytes };
   }
 
   function cut(buffer, entry) {
     const found = desk.index(new Uint8Array(buffer)).find((other) => other.name === entry.name);
-    return { entry: plainEntry(entry), bytes: new Uint8Array(buffer.slice(found.start, found.start + found.size)) };
+    return version(entry, textOf(buffer.slice(found.start, found.start + found.size)));
   }
 
   /** The file as it is now, unsaved changes included. */
   async function current(name) {
     const known = info(name);
-    return known ? { entry: plainEntry(known), bytes: new Uint8Array(await bytes(name)) } : null;
+    return known ? version(known, await bytes(name)) : null;
   }
 
   /** The file as it was last saved. */
@@ -416,8 +461,14 @@ const Packs = (() => {
     await Promise.all([...files].map(pack));
   }
 
-  /** A fresh copy of the bytes of a file. */
+  /** A fresh copy of the bytes of a file; a data file as its text. */
   async function bytes(name) {
+    const stored = await raw(name);
+    return name.endsWith('.json') ? textOf(stored) : stored;
+  }
+
+  /** A fresh copy of the bytes of a file as they are stored. */
+  async function raw(name) {
     const change = changes.get(name);
     if (change) return change.bytes.slice(0);
     const known = change === undefined && entries.get(name);
@@ -800,6 +851,8 @@ const Packs = (() => {
     list,
     load,
     bytes,
+    raw,
+    textOf,
     image,
     sound,
     put,

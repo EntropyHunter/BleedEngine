@@ -21,7 +21,7 @@ pub fn read_sequence(v: bleed.data.Value) -> Sequence {
     }
     let length = v.number_or("length", 0.0)
     let s = Sequence {
-        scene: v.text_or("scene", ""), length, once: v.truth_or("once", false), tracks: move tracks,
+        scene: v.text_or("scene", ""), length, told: length, once: v.truth_or("once", false), tracks: move tracks,
         markers: move markers, loop_from, loop_to,
         fade: v.number_or("fade", 0.35), gives_way: v.truth_or("givesWay", false)
     }
@@ -54,7 +54,13 @@ fn read_track(v: bleed.data.Value) -> Track {
     }
     let clips: Vec<Clip> = []
     let clip_list = child(v, "clips")
-    for i in 0..clip_list.items.len() { clips.push(read_clip(clip_list.items[i])) }
+    for i in 0..clip_list.items.len() {
+        let clip = read_clip(clip_list.items[i])
+        // Where a clip that follows another stands on the timeline: as early as it can come.
+        if i > 0 && clip.cueing.after is .Some(gap) { clip.start = clips[i - 1].start + gap.low }
+        if i > 0 && clip.cueing.then is .Some(gap) { clip.start = clips[i - 1].start + clips[i - 1].length + gap.low }
+        clips.push(move clip)
+    }
     let events: Vec<Event> = []
     let event_list = child(v, "events")
     for i in 0..event_list.items.len() {
@@ -67,7 +73,8 @@ fn read_track(v: bleed.data.Value) -> Track {
     Track {
         kind: v.text_or("kind", ""), name: v.text_or("name", ""), target: v.text_or("target", ""),
         mute: v.truth_or("mute", false), solo: v.truth_or("solo", false), lock: v.truth_or("lock", false),
-        pick_one: v.text_or("pick", "") == "one", channels: move channels, clips: move clips, events: move events
+        pick_one: v.text_or("pick", "") == "one" || v.text_or("pick", "") == "other",
+        other: v.text_or("pick", "") == "other", channels: move channels, clips: move clips, events: move events
     }
 }
 
@@ -94,6 +101,8 @@ fn read_keys(v: bleed.data.Value) -> Vec<Key> {
 
 fn read_value_of(v: bleed.data.Value) -> Sample {
     if v.kind == bleed.data.Kind.Text { return Sample { word: v.s.clone() } }
+    // `null`: the channel says nothing from this key on.
+    if v.kind == bleed.data.Kind.Nothing { return Sample {} }
     if v.kind != bleed.data.Kind.List { return Sample { numbers: [v.x] } }
     let numbers: Vec<f64> = []
     for i in 0..v.items.len() { numbers.push(v.items[i].x) }
@@ -102,11 +111,19 @@ fn read_value_of(v: bleed.data.Value) -> Sample {
 
 /// A number, or `[low, high]` to pick from.
 fn read_range(v: bleed.data.Value, name: str, otherwise: f64) -> (f64, f64) {
-    let .Some(x) = v.find(name) else { return (otherwise, otherwise) }
-    if x.kind == bleed.data.Kind.List && x.items.len() == 2 { return (x.items[0].x, x.items[1].x) }
-    if x.kind == bleed.data.Kind.Number { return (x.x, x.x) }
-    (otherwise, otherwise)
+    let range = range_of(v, name).unwrap_or(Range { low: otherwise, high: otherwise })
+    (range.low, range.high)
 }
+
+fn range_of(v: bleed.data.Value, name: str) -> Option<Range> {
+    let .Some(x) = v.find(name) else { return .None }
+    if x.kind == bleed.data.Kind.List && x.items.len() == 2 { return .Some(Range { low: x.items[0].x, high: x.items[1].x }) }
+    if x.kind == bleed.data.Kind.Number { return .Some(Range { low: x.x, high: x.x }) }
+    .None
+}
+
+/// How long a clip that names no length is drawn on the timeline.
+const NOMINAL: f64 = 0.5
 
 fn read_clip(v: bleed.data.Value) -> Clip {
     let sounds: Vec<str> = []
@@ -115,11 +132,21 @@ fn read_clip(v: bleed.data.Value) -> Clip {
     for i in 0..sound.items.len() { sounds.push(sound.items[i].s.clone()) }
     let (volume_low, volume_high) = read_range(v, "volume", 1.0)
     let (speed_low, speed_high) = read_range(v, "speed", 1.0)
+    let (start, start_high) = read_range(v, "start", 0.0)
+    let (side, side_high) = read_range(v, "side", 0.0)
+    let (from, _) = read_range(v, "from", 0.0)
+    let whole = sounds.len() > 0 && !v.has("length")
+    let cueing = Cueing {
+        start_high, after: range_of(v, "after"), then: range_of(v, "then"), from: range_of(v, "from"), side_high,
+        repeat: range_of(v, "repeat").unwrap_or(Range { low: 1.0, high: 1.0 }), every: range_of(v, "every"),
+        rest: range_of(v, "rest"), over: v.number_or("over", 1.0), chance: v.number_or("chance", 1.0),
+        weight: v.number_or("weight", 1.0), group: v.text_or("group", ""), variant: range_of(v, "variant"), whole
+    }
     Clip {
-        start: v.number_or("start", 0.0), length: v.number_or("length", 0.0), sounds: move sounds,
-        from: v.number_or("from", 0.0), volume_low, volume_high, speed_low, speed_high,
-        fade_in: v.number_or("fadeIn", 0.0), fade_out: v.number_or("fadeOut", 0.0), side: v.number_or("side", 0.0),
+        start, length: if whole { NOMINAL } else { v.number_or("length", 0.0) }, sounds: move sounds,
+        from, volume_low, volume_high, speed_low, speed_high,
+        fade_in: v.number_or("fadeIn", 0.0), fade_out: v.number_or("fadeOut", 0.0), side,
         looped: v.truth_or("loop", false), volume_keys: read_keys(child(v, "volumeKeys")),
-        who: v.text_or("who", ""), text: v.text_or("text", ""), talk: v.text_or("talk", "")
+        who: v.text_or("who", ""), text: v.text_or("text", ""), talk: v.text_or("talk", ""), cueing: move cueing
     }
 }

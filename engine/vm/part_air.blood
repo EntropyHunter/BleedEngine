@@ -1,0 +1,286 @@
+namespace bleed.vm
+
+// The global object `Air` of scripts: flakes, drifting snow, plumes, curtains and haze, which fill the air around the eye. What layers
+// there are stands in data; a script says once a frame how much of each there is and which way it blows. Where every single piece
+// is the graphics card works out.
+
+@derive(Copy, Eq, Part)
+pub enum AirFun {
+    /// describe(name, layers): Reads a set of layers from data: `kind` (flakes, grains, whirl, slump, carpet, plumes, curtains, haze), `amount` (whose number), count, power, from, box, size, near, streaks.
+    Describe
+    /// map(ground): Makes the map of roofs and ground ready for drawing: from its `gpuData`, `edges` and `lamps`.
+    Map
+    /// paint(name, air): Draws a set of layers. `air`: map, amounts, drift, speed, color, large, wind, moment, sight, toward, ground, share; electricity, flicker, lampPower, haze, pillars; whirl, slump, slumpToward, sparkle.
+    Paint
+    /// panes(list): Window panes for `paintPanes`, each given by three corners.
+    Panes
+    /// paintPanes(panes, look): Flakes and rime on panes. `look`: picture, light, state [amount, wind, large, rime], drift [across, down].
+    PaintPanes
+}
+
+struct AirSet { layers: Vec<bleed.draw.AirLayer>, amounts: Vec<u32> }
+
+struct AirState {
+    sets: Map<u32, AirSet>
+    drawing: bleed.draw.AirDrawing
+    names: AirWords
+    /// Which lamps of the map are the nearest, how far they are and when they were chosen. Maps stay as long as the game.
+    nearest: [Option<u64>; 8] = [.None; 8]
+    distances: [f64; 8] = [0.0; 8]
+    chosen_for: u64 = UNDEF
+    until_choice: u32 = 0
+}
+
+fn AirState.new() -> AirState { AirState { sets: Map.new(), drawing: bleed.draw.AirDrawing.new(), names: AirWords {} } }
+
+@derive(Copy)
+struct AirWords {
+    map: u32 = 0
+    amounts: u32 = 0
+    drift: u32 = 0
+    speed: u32 = 0
+    color: u32 = 0
+    large: u32 = 0
+    wind: u32 = 0
+    moment: u32 = 0
+    sight: u32 = 0
+    toward: u32 = 0
+    ground: u32 = 0
+    share: u32 = 0
+    electricity: u32 = 0
+    flicker: u32 = 0
+    lamp_power: u32 = 0
+    haze: u32 = 0
+    pillars: u32 = 0
+    whirl: u32 = 0
+    slump: u32 = 0
+    slump_toward: u32 = 0
+    sparkle: u32 = 0
+    lamps: u32 = 0
+    lamp_index: u32 = 0
+    lamp_mesh: u32 = 0
+    edge_mesh: u32 = 0
+    edge_count: u32 = 0
+    side: u32 = 0
+    texture: u32 = 0
+    tint: u32 = 0
+}
+
+fn Vm.make_air(mut vm: Vm) {
+    vm.air.names = AirWords {
+        map: vm.st.word("map"), amounts: vm.st.word("amounts"), drift: vm.st.word("drift"), speed: vm.st.word("speed"), color: vm.st.word("color"),
+        large: vm.st.word("large"), wind: vm.st.word("wind"), moment: vm.st.word("moment"), sight: vm.st.word("sight"),
+        toward: vm.st.word("toward"), ground: vm.st.word("ground"), share: vm.st.word("share"), electricity: vm.st.word("electricity"),
+        flicker: vm.st.word("flicker"), lamp_power: vm.st.word("lampPower"), haze: vm.st.word("haze"), pillars: vm.st.word("pillars"),
+        whirl: vm.st.word("whirl"), slump: vm.st.word("slump"), slump_toward: vm.st.word("slumpToward"), sparkle: vm.st.word("sparkle"),
+        lamps: vm.st.word("lamps"), lamp_index: vm.st.word("lampIndex"), lamp_mesh: vm.st.word("lampMesh"), edge_mesh: vm.st.word("edgeMesh"),
+        edge_count: vm.st.word("edgeCount"), side: vm.st.word("side"), texture: vm.st.word("texture"), tint: vm.st.word("tint"),
+    }
+    vm.engine_part("Air", AirFun.descriptions(), [Fun.Air { f } for f in AirFun.functions()])
+}
+
+fn Vm.native_air(mut vm: Vm, f: AirFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    let b = vm.arg(at, n, 1)
+    match f {
+        .Describe => vm.describe_air(vm.batom(a), b)?
+        .Map => vm.make_air_map(a)?
+        .Paint => vm.paint_air(vm.batom(a), b)?
+        .Panes => return vm.air_panes(a)?
+        .PaintPanes => vm.paint_panes(a, b)?
+    }
+    UNDEF
+}
+
+fn Vm.describe_air(mut vm: Vm, name: u32, layers: u64) needs { Page } fails { Thrown } {
+    let set = AirSet { layers: [], amounts: [] }
+    for i in 0..vm.list_length(layers)? {
+        let one = vm.bat(layers, i)?
+        let kind = vm.name_of(vm.field(one, "kind")?)
+        if bleed.draw.AirKind.named(kind) is .Some(k) {
+            let box = vm.field(one, "box")?
+            set.layers.push(bleed.draw.AirLayer {
+                kind: k, count: vm.num_field(one, "count", 0.0)?, power: vm.num_field(one, "power", 1.0)?, from: vm.num_field(one, "from", 0.02)?,
+                box: if vm.truthy(box) { vm.triple(box)? } else { [1.0, 1.0, 1.0] }, size: vm.num_field(one, "size", 0.026)?,
+                near: vm.truthy(vm.field(one, "near")?), streaks: vm.num_field(one, "streaks", 1.0)?
+            })
+            let amount = vm.field(one, "amount")?
+            set.amounts.push(if vm.truthy(amount) { vm.batom(amount) } else { 0 })
+        } else { fail vm.error("There is no layer of air of the kind “${kind}”") }
+    }
+    vm.air.sets.insert(name, set)
+}
+
+/// The map as a texture, the edges and the lamps as meshes. Their numbers are then on the card, so the map forgets `gpuData`.
+fn Vm.make_air_map(mut vm: Vm, map: u64) needs { Page } fails { Thrown } {
+    let w = vm.air.names
+    let width = vm.bn(map, vm.winter.names.column_count)?.to_u32()
+    let height = vm.bn(map, vm.winter.names.line_total)?.to_u32()
+    let field = vm.field(map, "gpuData")?
+    let numbers = vm.floats32_of(field)?
+    if numbers.len() != width.to_u64() * height.to_u64() * 4 { fail vm.error("A map needs four numbers at every point") }
+    let texture = bleed.gl.Gl.map(width, height, true)
+    bleed.gl.Gl.fill_map(texture, height, numbers)
+    let made = vm.numbered(vm.draw.names.texture, texture)
+    let word = vm.air.names.texture
+    vm.set(map, word, made)?
+    let edges = vm.field(map, "edges")?
+    let places = vm.floats32_of(edges)?
+    vm.bset(map, w.edge_count, (places.len() / 4).to_f64())?
+    if places.len() > 0 { vm.bset(map, w.edge_mesh, bleed.gl.Gl.layout(places, [4]).to_f64())? }
+    let lamps = vm.bf(map, w.lamps)?
+    let count = vm.list_length(lamps)?
+    if count > 0 {
+        let all: Vec<f32> = []
+        for i in 0..count {
+            let lamp = vm.bat(lamps, i)?
+            let at = vm.coords(lamp)?
+            let tint = vm.triple(vm.bf(lamp, w.tint)?)?
+            let numbers_of_one: [f64; 8] = [
+                at[0], at[1], at[2], vm.num_field(lamp, "scaling", 1.0)?, tint[0] * 1.5, tint[1] * 1.5, tint[2] * 1.5, vm.bor(lamp, w.lamp_index, 0.0)?
+            ]
+            for x in numbers_of_one { all.push(x.to_f32()) }
+        }
+        vm.bset(map, w.lamp_mesh, bleed.gl.Gl.layout(all, [4, 4]).to_f64())?
+    }
+    let forgotten = vm.st.word("gpuData")
+    vm.set(map, forgotten, NULL)?
+}
+
+fn Vm.three_in(mut vm: Vm, o: u64, atom: u32) -> [f64; 3] needs { Page } fails { Thrown } {
+    let v = vm.bf(o, atom)?
+    if vm.truthy(v) { vm.triple(v)? } else { [0.0; 3] }
+}
+
+fn Vm.paint_air(mut vm: Vm, name: u32, how: u64) needs { Page } fails { Thrown } {
+    if !vm.draw.renderer.look.has_weather() { return }
+    let w = vm.air.names
+    let map = vm.bf(how, w.map)?
+    let toward = vm.bf(how, w.toward)?
+    let air = bleed.draw.Air {
+        drift: vm.three_in(how, w.drift)?, speed: vm.three_in(how, w.speed)?, color: vm.three_in(how, w.color)?,
+        state: [vm.bor(how, w.large, 0.5)?, vm.bor(how, w.wind, 0.0)?, vm.bor(how, w.moment, 0.0)?, vm.bor(how, w.sight, 40.0)?],
+        ground: vm.bor(how, w.ground, 0.0)?, sparkle: vm.bor(how, w.sparkle, 0.0)?, lamp_power: vm.bor(how, w.lamp_power, 0.0)?,
+        whirl: vm.four_in(how, w.whirl, [0.0; 4])?, slump: vm.four_in(how, w.slump, [0.0, 0.0, 0.0, -1.0])?,
+        slump_toward: vm.three_in(how, w.slump_toward)?,
+        haze: [vm.bor(how, w.haze, 0.0)?, vm.bor(how, w.pillars, 0.0)?, vm.bor(how, w.sight, 40.0)? * 1.7]
+    }
+    if vm.truthy(toward) { air.toward = [vm.batn(toward, 0)?, vm.batn(toward, 1)?] }
+    if vm.truthy(map) {
+        let n = vm.winter.names
+        let side = vm.bn(map, w.side)?
+        air.map = vm.whole(vm.bf(map, w.texture)?, vm.draw.names.texture)?
+        air.area = [vm.bn(map, n.x0)?, vm.bn(map, n.z0)?, 1.0 / (vm.bn(map, n.column_count)? * side), 1.0 / (vm.bn(map, n.line_total)? * side)]
+        air.edge_count = vm.bor(map, w.edge_count, 0.0)?.to_u32()
+        air.edge_mesh = vm.bor(map, w.edge_mesh, 0.0)?.to_u32()
+        air.lamp_mesh = vm.bor(map, w.lamp_mesh, 0.0)?.to_u32()
+        if air.lamp_mesh != 0 { air.lamp_count = vm.list_length(vm.bf(map, w.lamps)?)?.to_u32() }
+        air.flicker = vm.lamp_flicker(vm.bf(how, w.flicker)?)?
+        vm.choose_lamps(map)?
+        vm.light_lamps(mut air, map, vm.bor(how, w.electricity, 1.0)?)?
+    }
+    let share = vm.bor(how, w.share, 1.0)?
+    let amounts = vm.bf(how, w.amounts)?
+    if vm.air.sets.get_cloned(name) is .Some(set) {
+        let much: Vec<f64> = []
+        for atom in set.amounts { much.push(if atom == 0 { 1.0 } else { vm.bn(amounts, atom)? }) }
+        let around = vm.draw.around
+        vm.draw.renderer.begin_air(mut vm.air.drawing, air.map)
+        for i in 0..set.layers.len() { vm.draw.renderer.draw_layer(mut vm.air.drawing, air, set.layers[i], much[i], share, around) }
+        vm.draw.renderer.end_air()
+    } else { fail vm.error("There are no layers of air called “${vm.atom_text(name)}”") }
+}
+
+/// Every flickering lamp's brightness now; number 0 is a lamp that never flickers.
+fn Vm.lamp_flicker(mut vm: Vm, lamps: u64) -> [f64; 16] needs { Page } fails { Thrown } {
+    let flicker: [f64; 16] = [1.0; 16]
+    if !vm.truthy(lamps) { return flicker }
+    let many = vm.list_length(lamps)?
+    for i in 1..16u64 {
+        if i > many { break }
+        let lamp = vm.bat(lamps, i - 1)?
+        if vm.truthy(lamp) { flicker[i] = vm.bn(lamp, vm.winter.names.brightness)? }
+    }
+    flicker
+}
+
+/// The eight lamps of the map nearest to what one looks at, chosen every few frames.
+fn Vm.choose_lamps(mut vm: Vm, map: u64) needs { Page } fails { Thrown } {
+    if vm.air.until_choice > 0 && vm.air.chosen_for == map {
+        vm.air.until_choice -= 1
+        return
+    }
+    vm.air.until_choice = 5
+    vm.air.chosen_for = map
+    vm.air.nearest = [.None; 8]
+    vm.air.distances = [1.0e9; 8]
+    let view = vm.draw.renderer.view
+    let from = view.eye.plus(view.ahead.times(6.0))
+    let lamps = vm.bf(map, vm.air.names.lamps)?
+    for k in 0..vm.list_length(lamps)? {
+        let lamp = vm.bat(lamps, k)?
+        let distance = std.f64.hypot(vm.bn(lamp, vm.bind.x)? - from.x, vm.bn(lamp, vm.bind.z)? - from.z)
+        if bleed.weather.place_among(vm.air.distances, distance, 60.0) is .Some(place) {
+            let i: u64 = 7
+            while i > place {
+                vm.air.distances[i] = vm.air.distances[i - 1]
+                vm.air.nearest[i] = vm.air.nearest[i - 1]
+                i -= 1
+            }
+            vm.air.distances[place] = distance
+            vm.air.nearest[place] = .Some(k)
+        }
+    }
+}
+
+/// Where the chosen lamps are, their colour and how strongly they shine now.
+fn Vm.light_lamps(mut vm: Vm, mut air: bleed.draw.Air, map: u64, electricity: f64) needs { Page } fails { Thrown } {
+    let lamps = vm.bf(map, vm.air.names.lamps)?
+    let dark = vm.draw.around.blackout
+    for i in 0..8u64 {
+        if vm.air.nearest[i] is .Some(k) {
+            let lamp = vm.bat(lamps, k)?
+            let at = vm.coords(lamp)?
+            let number = vm.bor(lamp, vm.air.names.lamp_index, 0.0)?.to_u64()
+            let across = at[0] * dark[0] + at[2] * dark[1] - dark[2]
+            let lit = bleed.people.clamp(0.5 - across / dark[3], 0.0, 1.0)
+            let far = 1.0 - 0.4 * bleed.people.clamp((vm.air.distances[i] - 40.0) / 20.0, 0.0, 1.0)
+            for c in 0..3u64 { air.lamps[i * 4 + c] = at[c] }
+            air.lamps[i * 4 + 3] = electricity * air.flicker[number] * lit * 2.6 * far
+            let tint = vm.triple(vm.bf(lamp, vm.air.names.tint)?)?
+            for c in 0..3u64 { air.tints[i * 3 + c] = tint[c] }
+        }
+    }
+}
+
+fn Vm.air_panes(mut vm: Vm, list: u64) -> u64 needs { Page } fails { Thrown } {
+    let numbers: Vec<f32> = []
+    let count = vm.list_length(list)?
+    for i in 0..count {
+        let pane = vm.bat(list, i)?
+        let corner = vm.triple(vm.bat(pane, 0)?)?
+        for k in 0..3u64 { numbers.push(corner[k].to_f32()) }
+        for side in 1..3u64 {
+            let other = vm.triple(vm.bat(pane, side)?)?
+            for k in 0..3u64 { numbers.push((other[k] - corner[k]).to_f32()) }
+        }
+    }
+    let made = vm.numbered(vm.draw.names.mesh, bleed.gl.Gl.layout(numbers, [3, 3, 3]))
+    let atom = vm.st.word("count")
+    vm.bset(made, atom, count.to_f64())?
+    made
+}
+
+fn Vm.paint_panes(mut vm: Vm, panes: u64, look: u64) needs { Page } fails { Thrown } {
+    if !vm.draw.renderer.look.has_weather() { return }
+    let drift = vm.field(look, "drift")?
+    let state = vm.field(look, "state")?
+    let now = bleed.draw.PaneLook {
+        state: vm.four_of(state, [0.0; 4])?, drift: [vm.batn(drift, 0)?, vm.batn(drift, 1)?],
+        picture: vm.num_field(look, "picture", 0.0)?, light: vm.num_field(look, "light", 1.0)?
+    }
+    let mesh = vm.whole(panes, vm.draw.names.mesh)?
+    let count = vm.num_field(panes, "count", 0.0)?.to_u32()
+    let around = vm.draw.around
+    vm.draw.renderer.draw_panes(mut vm.air.drawing, mesh, count, now, around)
+}

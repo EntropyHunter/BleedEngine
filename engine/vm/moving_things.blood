@@ -3,9 +3,15 @@ namespace bleed.vm
 // Things and lamps that live by themselves: a thing with `motion` moves and a lamp with `rhythm` blinks as its description
 // says, without a script. The descriptions are read once and kept as numbers.
 
+const NO_FIELD: u32 = 0xffff_ffff
+
 /// What the engine keeps about a thing that moves by itself. Fields in the order of `bleed.world.Field`.
 struct MovingThing {
     motions: Vec<bleed.world.Motion>
+    /// For each motion the field of the thing that says how strong it is now; `NO_FIELD` where it is always full.
+    strengths: Vec<u32>
+    /// Whether any motion has such a field.
+    varies: bool = false
     /// Where the thing stands when it doesn't move.
     home: [f64; 9]
     /// What the engine wrote last time; anything else there means that a script moved the thing.
@@ -25,6 +31,9 @@ struct MovingNames {
     phase: u32 = 0
     calm_speed: u32 = 0
     above: u32 = 0
+    every: u32 = 0
+    lasts: u32 = 0
+    strength: u32 = 0
     rhythm: u32 = 0
     follows: u32 = 0
     base: u32 = 0
@@ -41,7 +50,7 @@ fn Vm.make_moving(mut vm: Vm) {
     let n = MovingNames {
         motion: vm.st.word("motion"), number: vm.st.word("motionNumber"), kind: vm.st.word("kind"), field: vm.st.word("field"),
         by: vm.st.word("by"), speed: vm.st.word("speed"), phase: vm.st.word("phase"), calm_speed: vm.st.word("calmSpeed"),
-        above: vm.st.word("above"), rhythm: vm.st.word("rhythm"), follows: vm.st.word("follows"), base: vm.st.word("base"), tint: vm.st.word("tint"), power: vm.st.word("power"),
+        above: vm.st.word("above"), every: vm.st.word("every"), lasts: vm.st.word("lasts"), strength: vm.st.word("strength"), rhythm: vm.st.word("rhythm"), follows: vm.st.word("follows"), base: vm.st.word("base"), tint: vm.st.word("tint"), power: vm.st.word("power"),
         which: vm.st.word("number"), electric: vm.st.word("mainsPowered"), around_tint: vm.st.word("surroundTint"), packed: vm.st.word("lampBrightnesses"),
     }
     let names = ["x", "y", "z", "rx", "ry", "rz", "scaling", "sx", "sy"]
@@ -56,7 +65,11 @@ fn Vm.move_thing(mut vm: Vm, thing: u64, moment: f64) needs { Page } fails { Thr
     if !is_obj(list) || vm.kind_of(list) != Kind.Array { return }
     let kept = vm.bf(thing, n.number)?
     let number = if is_num(kept) { as_num(kept).to_u64() } else { vm.learn_motions(thing, list)? }
-    let by = bleed.world.moved(vm.moving[number].motions, moment)
+    let strengths: Vec<f64> = []
+    if vm.moving[number].varies {
+        for i in 0..vm.moving[number].strengths.len() { strengths.push(vm.strength_of(thing, vm.moving[number].strengths[i])?) }
+    }
+    let by = bleed.world.moved(vm.moving[number].motions, strengths, moment)
     for k in 0..bleed.world.FIELDS {
         if !vm.moving[number].moves[k] { continue }
         let now = vm.bor(thing, n.places[k], rest_of(k))?
@@ -67,12 +80,20 @@ fn Vm.move_thing(mut vm: Vm, thing: u64, moment: f64) needs { Page } fails { Thr
     }
 }
 
+/// The number in a field of the thing, or what the function there gives; full strength when nothing is there.
+fn Vm.strength_of(mut vm: Vm, thing: u64, atom: u32) -> f64 needs { Page } fails { Thrown } {
+    if atom == NO_FIELD { return 1.0 }
+    let v = vm.bf(thing, atom)?
+    if is_nullish(v) { return 1.0 }
+    vm.number_of(if vm.callable(v) { vm.call(v, thing, [])? } else { v })?
+}
+
 /// The value of a field nobody has set: things are as big as their models.
 fn rest_of(field: u64) -> f64 { if field >= bleed.world.Field.Size.place() { 1.0 } else { 0.0 } }
 
 fn Vm.learn_motions(mut vm: Vm, thing: u64, list: u64) -> u64 needs { Page } fails { Thrown } {
     let n = vm.moving_names
-    let made = MovingThing { motions: [], home: [0.0; 9], written: [0.0; 9], moves: [false; 9] }
+    let made = MovingThing { motions: [], strengths: [], home: [0.0; 9], written: [0.0; 9], moves: [false; 9] }
     for i in 0..vm.list_length(list)? {
         let one = vm.bat(list, i)?
         let kind = vm.motion_kind(vm.bf(one, n.kind)?)?
@@ -80,7 +101,11 @@ fn Vm.learn_motions(mut vm: Vm, thing: u64, list: u64) -> u64 needs { Page } fai
         made.motions.push(bleed.world.Motion {
             kind, field, by: vm.bor(one, n.by, 0.0)?, speed: vm.bor(one, n.speed, 1.0)?, phase: vm.bor(one, n.phase, 0.0)?,
             calm_speed: vm.bor(one, n.calm_speed, 0.7)?, above: vm.bor(one, n.above, 0.93)?,
+            every: vm.bor(one, n.every, 6.0)?, lasts: vm.bor(one, n.lasts, 0.7)?,
         })
+        let strength = vm.bf(one, n.strength)?
+        if vm.truthy(strength) { made.varies = true }
+        made.strengths.push(if vm.truthy(strength) { vm.st.word(vm.name_of(strength)) } else { NO_FIELD })
         made.moves[field.place()] = true
     }
     for k in 0..bleed.world.FIELDS {
@@ -102,7 +127,8 @@ fn Vm.motion_kind(mut vm: Vm, v: u64) -> bleed.world.Kind needs { Page } fails {
         "twitch" => bleed.world.Kind.Twitch
         "spin" => bleed.world.Kind.Spin
         "repeat" => bleed.world.Kind.Repeat
-        _ => fail vm.error("Unknown motion “${name}”. Known: sway, nod, twitch, spin, repeat")
+        "burst" => bleed.world.Kind.Burst
+        _ => fail vm.error("Unknown motion “${name}”. Known: sway, nod, twitch, spin, repeat, burst")
     }
 }
 
@@ -133,45 +159,62 @@ fn Vm.followed_brightness(mut vm: Vm, follower: u64, follows: u64, moment: u64) 
     sum * vm.bor(follower, vm.moving_names.power, 1.0)?
 }
 
-/// The light a thing itself gives, from its field `glowing`: a colour, `{ base, tint, follows }` for a thing that shines
-/// together with a lamp, or a function.
+/// The light a thing itself gives, from its field `glowing`: a colour, a function, or `{ base, tint }` with `follows` or
+/// `rhythm` for a thing that shines together with a lamp or blinks like one.
 fn Vm.own_light(mut vm: Vm, thing: u64, glowing: u64, moment: u64) -> u64 needs { Page } fails { Thrown } {
     if vm.callable(glowing) { return vm.call(glowing, thing, [])? }
     let n = vm.moving_names
-    let follows = vm.bf(glowing, n.follows)?
-    if !vm.truthy(follows) { return glowing }
-    let brightness = vm.followed_brightness(glowing, follows, moment)?
+    if !vm.truthy(vm.bf(glowing, n.follows)?) && !vm.truthy(vm.bf(glowing, n.rhythm)?) { return glowing }
+    let brightness = vm.lamp_brightness(glowing, moment)?
     let base = vm.bor(glowing, n.base, 0.0)?
     let tint = vm.triple(vm.bf(glowing, n.tint)?)?
     vm.blist([base + tint[0] * brightness, base + tint[1] * brightness, base + tint[2] * brightness])
 }
 
-/// Brightness of a lamp at this moment: by the lamps it `follows`, by its `rhythm` and `number`, or by the `power` a script
-/// gave it: a number, or a function of the moment.
+/// Brightness of a lamp, or of anything that shines like one, at this moment: by the lamps it `follows` or by its `rhythm`,
+/// times its `power` (a number, a function of the moment, or 1 when nothing sets it); dark while its `condition` does not hold.
 fn Vm.lamp_brightness(mut vm: Vm, lamp: u64, moment: u64) -> f64 needs { Page } fails { Thrown } {
     let n = vm.moving_names
+    if !vm.allows(lamp)? { return 0.0 }
     let follows = vm.bf(lamp, n.follows)?
     if vm.truthy(follows) { return vm.followed_brightness(lamp, follows, moment)? }
     let rhythm = vm.bf(lamp, n.rhythm)?
-    if !vm.truthy(rhythm) {
-        let power = vm.bf(lamp, n.power)?
-        if !vm.callable(power) { return vm.number_of(power)? }
-        return vm.number_of(vm.call(power, lamp, [moment])?)?
-    }
+    let power = vm.bf(lamp, n.power)?
+    let has_rhythm = vm.truthy(rhythm)
+    let strength = if is_nullish(power) { 1.0 } else if vm.callable(power) {
+        vm.number_of(vm.call(power, lamp, [moment])?)?
+    } else { vm.number_of(power)? }
+    if !has_rhythm { return strength }
     let number = vm.bor(lamp, n.which, 0.0)?
+    let k = vm.rhythm_number(rhythm)?
+    let wavering = vm.bor(lamp, n.by, -1.0)?
+    let now = vm.number_of(moment)?
+    strength * vm.rhythms[k].at(now, number, wavering)
+}
+
+fn Vm.rhythm_number(mut vm: Vm, rhythm: u64) -> u64 needs { Page } fails { Thrown } {
     let name = vm.name_of(rhythm)
-    let kind = match name {
-        "contact" => bleed.world.Rhythm.Contact
-        "dying" => bleed.world.Rhythm.Dying
-        "weak" => bleed.world.Rhythm.Weak
-        "flame" => bleed.world.Rhythm.Flame(vm.bor(lamp, n.by, 0.2)?)
-        "television" => bleed.world.Rhythm.Television
-        "tube" => bleed.world.Rhythm.Tube
-        "stutter" => bleed.world.Rhythm.Stutter
-        "shimmer" => bleed.world.Rhythm.Shimmer
-        _ => fail vm.error("Unknown flicker “${name}”. Known: contact, dying, weak, flame, television, tube, stutter, shimmer")
+    if vm.rhythm_numbers.get_cloned(name) is .Some(k) { return k }
+    let known: str = ""
+    for entry in vm.rhythm_numbers.keys() { known = if known.len() == 0 { entry.clone() } else { "$known, $entry" } }
+    fail vm.error("Unknown flicker “${name}”. Known: $known")
+}
+
+/// Reads the rhythms of lamps once, from an object { name: description }.
+fn Vm.learn_rhythms(mut vm: Vm, table: u64) needs { Page } fails { Thrown } {
+    let data = vm.data_of(table)?
+    vm.rhythms = []
+    vm.rhythm_numbers = Map.new()
+    for k in 0..data.items.len() {
+        let name = data.names[k].clone()
+        match try bleed.world.read_rhythm(data.items[k]) {
+            .Ok(rhythm) => {
+                vm.rhythm_numbers.insert(name, vm.rhythms.len())
+                vm.rhythms.push(move rhythm)
+            }
+            .Err(e) => fail vm.error("Lamp rhythm “$name”: ${e.message}")
+        }
     }
-    kind.at(vm.number_of(moment)?, number)
 }
 
 /// Counts the brightness of all blinking lamps of a scene and packs their colours for the graphics card.

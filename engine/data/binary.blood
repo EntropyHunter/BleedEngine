@@ -1,0 +1,414 @@
+namespace bleed.data
+
+// The compact form of the same data, made when the packs are made: nothing has to be searched for while it is read,
+// and what is not wanted is jumped over. Everything that reads JSON reads this too; the first byte tells which it is.
+//
+//   4 bytes   0x00 'B' 'D' 1          the mark (no JSON text starts with a zero byte) and the version
+//   varint    how many texts
+//   texts     each: varint length, UTF-8 bytes. Field names and texts, each one once.
+//   value
+//
+// A value is a tag byte and what belongs to it. A varint holds 7 bits in a byte, the lowest first, the high bit set
+// when more follow; a signed one is zigzagged (0, -1, 1, -2 … as 0, 1, 2, 3 …).
+//
+//   0x00 null   0x01 false   0x02 true
+//   0x03 + k    (k from 0 to 6) signed varint n: the number n / 10^k
+//   0x0A        a number as 8 bytes, little-endian
+//   0x0B        varint: the number of a text
+//   0x0C        list: varint count, varint length in bytes of what follows, the values
+//   0x0D        record: varint count, varint length in bytes, for every field the number of its name and the value
+//   0x0E        list of numbers: byte k, varint count, varint length in bytes, signed varints n: the numbers n / 10^k
+//   0x80 + n    the whole number n, from 0 to 127
+
+const TAG_NOTHING: u8 = 0
+const TAG_FALSE: u8 = 1
+const TAG_TRUE: u8 = 2
+const TAG_DECIMAL: u8 = 3
+const TAG_DOUBLE: u8 = 10
+const TAG_TEXT: u8 = 11
+const TAG_LIST: u8 = 12
+const TAG_RECORD: u8 = 13
+const TAG_NUMBERS: u8 = 14
+const TAG_SMALL: u8 = 128
+
+/// How many digits after the point a decimal may have.
+const PLACES: u64 = 6
+
+/// Whole numbers up to this size are exact in an f64.
+const EXACT: f64 = 9007199254740992.0
+
+/// Deeper data is refused, so that a broken file cannot exhaust the stack.
+const DEEPEST: u64 = 200
+
+fn power_of_ten(k: u64) -> f64 {
+    let table: [f64; 7] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0]
+    table[k]
+}
+
+/// Whether the bytes hold the compact form.
+pub fn is_binary(source: [u8]) -> bool { source.len() >= 4 && source[0] == 0 && source[1] == 'B' && source[2] == 'D' }
+
+// ---- reading ----
+
+/// The beginning of one value. After `List` come `count` values; after `Record` `count` times a name (see
+/// `name_index`) and a value; after `Numbers` `count` times a number (see `packed_number`).
+pub enum Token {
+    Nothing,
+    Truth(bool),
+    Number(f64),
+    /// The number of a text.
+    Text(u64),
+    List { count: u64, end: u64 },
+    Record { count: u64, end: u64 },
+    Numbers { count: u64, end: u64, scale: f64 },
+}
+
+/// The place in the bytes and the texts of the file, as places of their beginnings and ends.
+pub struct Scan {
+    pub at: u64 = 0,
+    pub texts: Vec<(u64, u64)> = []
+}
+
+fn broken(at: u64) -> BadData { bad("The binary data is broken", at) }
+
+/// Reads the mark and the table of texts; `at` is then on the value.
+pub fn Scan.open(source: [u8]) -> Scan fails { BadData } {
+    if !is_binary(source) { fail bad("This is not binary data", 0) }
+    if source[3] != 1 { fail bad("The binary data was made by another version", 3) }
+    let scan = Scan { at: 4 }
+    let count = scan.room_for(source)?
+    scan.texts = Vec.with_capacity(count)
+    for _ in 0..count {
+        let length = scan.room_for(source)?
+        scan.texts.push((scan.at, scan.at + length))
+        scan.at += length
+    }
+    scan
+}
+
+fn Scan.byte(mut scan: Scan, s: [u8]) -> u8 fails { BadData } {
+    if scan.at >= s.len() { fail bad("The data ends halfway", scan.at) }
+    let b = s[scan.at]
+    scan.at += 1
+    b
+}
+
+fn Scan.varint(mut scan: Scan, s: [u8]) -> u64 fails { BadData } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let b = scan.byte(s)?
+        n |= (b & 127).to_u64() << shift
+        if b < 128 { return n }
+        shift += 7
+        if shift > 63 { fail broken(scan.at) }
+    }
+}
+
+/// A count or a length: never more than the bytes that are left, because every item takes at least one.
+fn Scan.room_for(mut scan: Scan, s: [u8]) -> u64 fails { BadData } {
+    let n = scan.varint(s)?
+    if n > s.len() - scan.at { fail bad("The data ends halfway", scan.at) }
+    n
+}
+
+fn Scan.signed(mut scan: Scan, s: [u8]) -> i64 fails { BadData } {
+    let n = scan.varint(s)?
+    let half = (n >> 1).to_i64()
+    if (n & 1) == 0 { half } else { -half - 1 }
+}
+
+fn Scan.text_number(mut scan: Scan, s: [u8]) -> u64 fails { BadData } {
+    let n = scan.varint(s)?
+    if n >= scan.texts.len() { fail broken(scan.at) }
+    n
+}
+
+/// Reads the number of the text that names the next field of a record.
+pub fn Scan.name_index(mut scan: Scan, s: [u8]) -> u64 fails { BadData } { scan.text_number(s)? }
+
+/// Reads the next number of a list of numbers.
+pub fn Scan.packed_number(mut scan: Scan, s: [u8], scale: f64) -> f64 fails { BadData } { scan.signed(s)?.to_f64() / scale }
+
+/// Reads the beginning of the next value.
+pub fn Scan.token(mut scan: Scan, s: [u8]) -> Token fails { BadData } {
+    let tag = scan.byte(s)?
+    if tag >= TAG_SMALL { return .Number((tag - TAG_SMALL).to_f64()) }
+    if tag == TAG_NOTHING { return .Nothing }
+    if tag == TAG_FALSE { return .Truth(false) }
+    if tag == TAG_TRUE { return .Truth(true) }
+    if tag == TAG_TEXT { return .Text(scan.text_number(s)?) }
+    if tag == TAG_DOUBLE {
+        let bits: u64 = 0
+        for i in 0..8 { bits |= scan.byte(s)?.to_u64() << (i * 8) }
+        return .Number(std.f64.from_bits(bits))
+    }
+    if tag == TAG_LIST || tag == TAG_RECORD {
+        let count = scan.room_for(s)?
+        let length = scan.room_for(s)?
+        let end = scan.at + length
+        if tag == TAG_LIST { return .List { count, end } }
+        return .Record { count, end }
+    }
+    if tag == TAG_NUMBERS {
+        let k = scan.byte(s)?.to_u64()
+        if k > PLACES { fail broken(scan.at) }
+        let count = scan.room_for(s)?
+        let length = scan.room_for(s)?
+        return .Numbers { count, end: scan.at + length, scale: power_of_ten(k) }
+    }
+    let k = (tag - TAG_DECIMAL).to_u64()
+    if tag < TAG_DECIMAL || k > PLACES { fail broken(scan.at) }
+    .Number(scan.signed(s)?.to_f64() / power_of_ten(k))
+}
+
+/// Jumps over the next value.
+pub fn Scan.pass(mut scan: Scan, s: [u8]) fails { BadData } {
+    match scan.token(s)? {
+        .List { end, .. } | .Record { end, .. } | .Numbers { end, .. } => scan.at = end
+        _ => {}
+    }
+}
+
+/// A text of the table.
+pub fn Scan.text(scan: Scan, s: [u8], index: u64) -> str {
+    let (from, to) = scan.texts[index]
+    std.text.from_utf8_lossy(s[from..to])
+}
+
+/// Reads the next value whole.
+fn Scan.value(mut scan: Scan, s: [u8], depth: u64) -> Value fails { BadData } {
+    if depth > DEEPEST { fail bad("The data is nested too deeply", scan.at) }
+    match scan.token(s)? {
+        .Nothing => nothing()
+        .Truth(yes) => truth(yes)
+        .Number(x) => number(x)
+        .Text(i) => text(scan.text(s, i))
+        .List { count, .. } => {
+            let items: Vec<Value> = Vec.with_capacity(count)
+            for _ in 0..count { items.push(scan.value(s, depth + 1)?) }
+            list(move items)
+        }
+        .Record { count, .. } => {
+            let out = record()
+            out.names = Vec.with_capacity(count)
+            out.items = Vec.with_capacity(count)
+            for _ in 0..count {
+                let i = scan.name_index(s)?
+                out.names.push(scan.text(s, i))
+                out.items.push(scan.value(s, depth + 1)?)
+            }
+            out
+        }
+        .Numbers { count, scale, .. } => {
+            let items: Vec<Value> = Vec.with_capacity(count)
+            for _ in 0..count { items.push(number(scan.packed_number(s, scale)?)) }
+            list(move items)
+        }
+    }
+}
+
+/// Reads the whole compact form.
+pub fn read_binary(source: [u8]) -> Value fails { BadData } {
+    let scan = Scan.open(source)?
+    let v = scan.value(source, 0)?
+    if scan.at != source.len() { fail bad("Something follows the end of the data", scan.at) }
+    v
+}
+
+// ---- writing ----
+
+struct Packer {
+    body: Vec<u8> = []
+    texts: Vec<u8> = []
+    seen: Map<str, u64>
+}
+
+fn put_varint(mut out: Vec<u8>, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        out.push((rest & 127).to_u8() | 128)
+        rest >>= 7
+    }
+    out.push(rest.to_u8())
+}
+
+fn put_signed(mut out: Vec<u8>, n: i64) { put_varint(mut out, if n >= 0 { n.to_u64() * 2 } else { (-(n + 1)).to_u64() * 2 + 1 }) }
+
+fn append(mut out: Vec<u8>, bytes: [u8]) { for b in bytes { out.push(b) } }
+
+fn Packer.number_of_text(mut p: Packer, t: str) -> u64 {
+    if p.seen.get_cloned(t) is .Some(i) { return i }
+    let i = p.seen.len()
+    p.seen.insert(t.clone(), i)
+    put_varint(mut p.texts, t.len())
+    for k in 0..t.len() { p.texts.push(t.byte(k)) }
+    i
+}
+
+/// The whole number n for which n / 10^k is exactly `x`, to the last bit.
+fn decimal(x: f64, k: u64) -> Option<i64> {
+    let scale = power_of_ten(k)
+    let m = (x * scale).round()
+    if !(m.abs() < EXACT) { return .None }
+    let n = m.to_i64()
+    if (n.to_f64() / scale).to_bits() != x.to_bits() { return .None }
+    .Some(n)
+}
+
+/// The fewest digits after the point with which `x` can be written.
+fn places(x: f64) -> Option<u64> {
+    for k in 0..PLACES + 1 { if decimal(x, k) is .Some(_) { return .Some(k) } }
+    .None
+}
+
+fn put_number(mut out: Vec<u8>, x: f64) {
+    if places(x) is .Some(k) {
+        if decimal(x, k) is .Some(n) {
+            if k == 0 && n >= 0 && n < 128 { out.push(TAG_SMALL + n.to_u8()); return }
+            out.push(TAG_DECIMAL + k.to_u8())
+            put_signed(mut out, n)
+            return
+        }
+    }
+    out.push(TAG_DOUBLE)
+    let bits = x.to_bits()
+    for i in 0..8 { out.push(((bits >> (i * 8)) & 255).to_u8()) }
+}
+
+/// Writes a list of numbers with one number of digits for all, when there is one.
+fn put_numbers(mut out: Vec<u8>, v: Value) -> bool {
+    if v.items.len() < 2 { return false }
+    let k: u64 = 0
+    for i in 0..v.items.len() {
+        if v.items[i].kind != Kind.Number { return false }
+        let .Some(own) = places(v.items[i].x) else { return false }
+        if own > k { k = own }
+    }
+    let packed: Vec<u8> = []
+    for i in 0..v.items.len() {
+        let .Some(n) = decimal(v.items[i].x, k) else { return false }
+        put_signed(mut packed, n)
+    }
+    out.push(TAG_NUMBERS)
+    out.push(k.to_u8())
+    put_varint(mut out, v.items.len())
+    put_varint(mut out, packed.len())
+    append(mut out, packed)
+    true
+}
+
+fn Packer.put(mut p: Packer, mut out: Vec<u8>, v: Value) {
+    match v.kind {
+        .Nothing => out.push(TAG_NOTHING)
+        .Truth => out.push(if v.x != 0.0 { TAG_TRUE } else { TAG_FALSE })
+        .Number => put_number(mut out, v.x)
+        .Text => {
+            out.push(TAG_TEXT)
+            let i = p.number_of_text(v.s)
+            put_varint(mut out, i)
+        }
+        .List | .Record => {
+            let is_record = v.kind == Kind.Record
+            if !is_record && put_numbers(mut out, v) { return }
+            let inside: Vec<u8> = []
+            for i in 0..v.items.len() {
+                if is_record {
+                    let name = p.number_of_text(v.names[i])
+                    put_varint(mut inside, name)
+                }
+                p.put(mut inside, v.items[i])
+            }
+            out.push(if is_record { TAG_RECORD } else { TAG_LIST })
+            put_varint(mut out, v.items.len())
+            put_varint(mut out, inside.len())
+            append(mut out, inside)
+        }
+    }
+}
+
+/// The compact form of a value.
+pub fn write_binary(v: Value) -> Vec<u8> {
+    let p = Packer { seen: Map.new() }
+    let body: Vec<u8> = []
+    p.put(mut body, v)
+    let out: Vec<u8> = []
+    for b in [0u8, 'B', 'D', 1] { out.push(b) }
+    put_varint(mut out, p.seen.len())
+    append(mut out, p.texts)
+    append(mut out, body)
+    out
+}
+
+// ---- back to text ----
+
+/// The text of compact data, as `write_tight` makes it, without making a tree of values: a big scene would take
+/// twenty times its text.
+pub fn tight_text(source: [u8]) -> Vec<u8> fails { BadData } {
+    let scan = Scan.open(source)?
+    let out: Vec<u8> = []
+    scan.write_next(source, mut out, 0)?
+    out.push('\n')
+    out
+}
+
+/// Whether one of the values that start at `scan.at` holds something itself.
+fn Scan.nested(mut scan: Scan, s: [u8], count: u64, is_record: bool) -> bool fails { BadData } {
+    let back = scan.at
+    let found = false
+    for _ in 0..count {
+        if is_record { let _ = scan.name_index(s)? }
+        match scan.token(s)? {
+            .List { count, end } | .Record { count, end } | .Numbers { count, end, .. } => {
+                if count > 0 { found = true; break }
+                scan.at = end
+            }
+            _ => {}
+        }
+    }
+    scan.at = back
+    found
+}
+
+fn Scan.write_next(mut scan: Scan, s: [u8], mut out: Vec<u8>, depth: u64) fails { BadData } {
+    if depth > DEEPEST { fail bad("The data is nested too deeply", scan.at) }
+    match scan.token(s)? {
+        .Nothing => add(mut out, "null")
+        .Truth(yes) => add(mut out, if yes { "true" } else { "false" })
+        .Number(x) => add(mut out, number_text(x))
+        .Text(i) => write_text(mut out, scan.text(s, i))
+        .List { count, .. } => {
+            let lines = scan.nested(s, count, false)?
+            out.push('[')
+            for i in 0..count {
+                if i > 0 { out.push(',') }
+                if lines { out.push('\n') }
+                scan.write_next(s, mut out, depth + 1)?
+            }
+            if lines { out.push('\n') }
+            out.push(']')
+        }
+        .Record { count, .. } => {
+            let lines = scan.nested(s, count, true)?
+            out.push('{')
+            for i in 0..count {
+                if i > 0 { out.push(',') }
+                if lines { out.push('\n') }
+                let name = scan.name_index(s)?
+                write_text(mut out, scan.text(s, name))
+                out.push(':')
+                scan.write_next(s, mut out, depth + 1)?
+            }
+            if lines { out.push('\n') }
+            out.push('}')
+        }
+        .Numbers { count, scale, .. } => {
+            out.push('[')
+            for i in 0..count {
+                if i > 0 { out.push(',') }
+                add(mut out, number_text(scan.packed_number(s, scale)?))
+            }
+            out.push(']')
+        }
+    }
+}

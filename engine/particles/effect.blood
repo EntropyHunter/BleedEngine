@@ -1,0 +1,136 @@
+namespace bleed.particles
+
+// Effects made of many small pieces: smoke, breath, steam, sparks, crumbs, snow kicked up by boots. An effect is only a
+// description in numbers. A piece is counted once, when it is born; where it is later, how big and how bright, the graphics
+// card works out by itself from the time that has passed.
+
+/// The least and the most of a number; every piece gets its own.
+@derive(Copy)
+pub struct Range { pub least: f64 = 0.0, pub most: f64 = 0.0 }
+
+pub fn Range.both(v: f64) -> Range { Range { least: v, most: v } }
+
+/// The number at `part`, 0 to 1, of the way.
+pub fn Range.at(r: Range, part: f64) -> f64 { r.least + (r.most - r.least) * part }
+
+/// What an effect is like.
+@derive(Copy)
+pub struct Effect {
+    /// The number of the picture on the piece.
+    pub picture: f64 = 0.0
+    /// The sides of a solid piece in metres; without them a piece is a glowing square that always faces the viewer.
+    pub block: Option<[f64; 3]> = .None
+    /// How many pieces come at once.
+    pub count: f64 = 1.0
+    /// How many seconds a piece lives.
+    pub lasts: Range = Range { least: 1.0, most: 1.0 }
+    /// The sides of the box in which pieces are born, in metres.
+    pub spread: [f64; 3] = [0.0; 3]
+    /// Size at birth, and by how much it changes until the end; both in metres, for a solid in times its sides.
+    pub size: Range = Range { least: 1.0, most: 1.0 }
+    pub grows: f64 = 0.0
+    /// Speed, in metres a second: the same for all pieces, sideways in any direction, and up.
+    pub motion: [f64; 3] = [0.0; 3]
+    pub flies: Range = Range {}
+    pub rises: Range = Range {}
+    pub gravity: f64 = 0.0
+    /// How much of the wind carries it, 0 to 1.
+    pub wind: f64 = 0.0
+    /// Turns of a solid piece, in radians a second either way.
+    pub spins: f64 = 0.0
+    /// How many seconds it lies where it fell; without it, it bounces and is gone.
+    pub rests: f64 = 0.0
+    pub color: [f64; 3] = [1.0; 3]
+    pub brightness: f64 = 1.0
+    /// The part of its life in which a square comes up to its full brightness, and the part from which it fades away.
+    pub appears: f64 = 0.2
+    pub fades: f64 = 0.0
+    /// Seconds between pieces when it goes on and on.
+    pub every: Range = Range { least: 1.0, most: 1.0 }
+    /// Stands far away and goes along with the viewer; no fog reaches it.
+    pub far: bool = false
+}
+
+/// How many numbers tell the graphics card about one piece, and how they are shared out.
+pub const NUMBERS: u64 = 26
+pub const SHARES: [u32; 7] = [4, 4, 4, 4, 4, 3, 3]
+
+/// One piece at its birth.
+@derive(Copy)
+pub struct Piece {
+    pub at: [f64; 3]
+    pub born: f64
+    pub speed: [f64; 3]
+    pub gravity: f64
+    pub lasts: f64
+    pub size: f64
+    pub grows: f64
+    /// Seconds from the birth to the first touch of the floor; below 0 there is none.
+    pub lands: f64 = -1.0
+    pub color: [f64; 3]
+    pub picture: f64
+    pub appears: f64
+    pub fades: f64
+    pub rests: f64
+    pub spins: f64
+    pub block: [f64; 3]
+    /// The light at the place of a solid piece.
+    pub light: [f64; 3] = [1.0; 3]
+}
+
+/// A new piece of an effect at a place. `wind` is the speed of the air there.
+pub fn Effect.piece(e: Effect, at: [f64; 3], born: f64, wind: [f64; 3], mut dice: bleed.people.Rng) -> Piece {
+    let angle = dice.next() * 2.0 * std.f64.PI
+    let away = e.flies.at(dice.next())
+    let size = e.size.at(dice.next())
+    Piece {
+        at: [at[0] + (dice.next() - 0.5) * e.spread[0], at[1] + (dice.next() - 0.5) * e.spread[1], at[2] + (dice.next() - 0.5) * e.spread[2]],
+        born,
+        speed: [
+            e.motion[0] + wind[0] * e.wind + std.f64.cos(angle) * away,
+            e.motion[1] + wind[1] * e.wind + e.rises.at(dice.next()),
+            e.motion[2] + wind[2] * e.wind + std.f64.sin(angle) * away,
+        ],
+        gravity: e.gravity,
+        lasts: e.lasts.at(dice.next()),
+        size,
+        grows: if e.block is .None { e.grows } else { e.grows * size },
+        color: [e.color[0] * e.brightness, e.color[1] * e.brightness, e.color[2] * e.brightness],
+        picture: e.picture,
+        appears: e.appears,
+        fades: e.fades,
+        rests: e.rests,
+        spins: (dice.next() * 2.0 - 1.0) * e.spins,
+        block: e.block ?? [0.0; 3],
+    }
+}
+
+/// Seconds until a piece thrown from its place reaches a floor at height `floor`; below 0 when it never does.
+pub fn Piece.falls_for(p: Piece, floor: f64) -> f64 {
+    let above = p.at[1] - floor
+    if p.gravity <= 0.0 || above < 0.0 { return -1.0 }
+    (p.speed[1] + std.f64.sqrt(p.speed[1] * p.speed[1] + 2.0 * p.gravity * above)) / p.gravity
+}
+
+/// Where it is after some seconds of flight, seen from above.
+pub fn Piece.flown(p: Piece, seconds: f64) -> [f64; 2] { [p.at[0] + p.speed[0] * seconds, p.at[2] + p.speed[2] * seconds] }
+
+/// It touches the floor after `seconds`: what lies then stays for as long as it rests.
+pub fn Piece.land_after(mut p: Piece, seconds: f64) {
+    if seconds < 0.0 { return }
+    if p.rests <= 0.0 && seconds >= p.lasts { return }
+    p.lands = seconds
+    if p.rests > 0.0 {
+        p.lasts = seconds + p.rests
+        p.grows = 0.0
+    }
+}
+
+/// The numbers for the graphics card, in the order of `SHARES`.
+pub fn Piece.write(p: Piece, mut out: Vec<f32>) {
+    for v in [
+        p.at[0], p.at[1], p.at[2], p.born, p.speed[0], p.speed[1], p.speed[2], p.gravity, p.lasts, p.size, p.grows, p.lands,
+        p.color[0], p.color[1], p.color[2], p.picture, p.appears, p.fades, p.rests, p.spins, p.block[0], p.block[1], p.block[2],
+        p.light[0], p.light[1], p.light[2],
+    ] { out.push(v.to_f32()) }
+}

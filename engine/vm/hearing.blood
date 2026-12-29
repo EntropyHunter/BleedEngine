@@ -16,6 +16,14 @@ struct HearingNames {
     sources: u32 = 0
     live_position: u32 = 0
     position: u32 = 0
+    near: u32 = 0
+    follow: u32 = 0
+    areas: u32 = 0
+    add: u32 = 0
+    min: u32 = 0
+    max: u32 = 0
+    step: u32 = 0
+    axes: [u32; 3] = [0; 3]
     masonry: u32 = 0
     fresh: u32 = 0
     volume: u32 = 0
@@ -79,7 +87,9 @@ fn Vm.make_hearing(mut vm: Vm) {
     vm.hearing_names = HearingNames {
         yaw: vm.st.word("yaw"), id: vm.st.word("id"), is_outdoors: vm.st.word("isOutdoors"), builder: vm.st.word("builder"),
         occluders: vm.st.word("occluders"), sources: vm.st.word("sources"), live_position: vm.st.word("livePosition"),
-        position: vm.st.word("position"), masonry: vm.st.word("masonry"), fresh: vm.st.word("fresh"),
+        position: vm.st.word("position"), near: vm.st.word("near"), follow: vm.st.word("follow"), areas: vm.st.word("areas"),
+        add: vm.st.word("add"), min: vm.st.word("min"), max: vm.st.word("max"), step: vm.st.word("step"),
+        axes: [vm.st.word("x"), vm.st.word("y"), vm.st.word("z")], masonry: vm.st.word("masonry"), fresh: vm.st.word("fresh"),
         volume: vm.st.word("volume"), slot: vm.st.word("slot"), condition: vm.st.word("condition"),
         mains_powered: vm.st.word("mainsPowered"), hushed_until: vm.st.word("hushedUntil"), to_reverb: vm.st.word("toReverb"),
         reverb_strength: vm.st.word("reverbStrength"), exit: vm.st.word("exit"), last_volume: vm.st.word("lastVolume"),
@@ -153,9 +163,7 @@ fn Vm.renew_sources(mut vm: Vm, mixer: u64, now: f64, scene: u64, ear: u64, arou
     let loud: Vec<Audible> = []
     for i in 0..vm.list_length(sources)? {
         let source = vm.bat(sources, i)?
-        let live = vm.bf(source, n.live_position)?
-        let spot_value = if vm.truthy(live) { vm.call(live, source, [ear])? } else { vm.bf(source, n.position)? }
-        let spot = vm.triple(spot_value)?
+        let spot = vm.source_spot(source, ear)?
         let masonry = vm.bor(source, n.masonry, 0.0)?
         let fresh = vm.bt(source, n.fresh)?
         let h = vm.hear(spot, vm.bn(source, n.range)?, ear, scene, masonry, if fresh { 1.7 } else { 2.0 })?
@@ -207,6 +215,63 @@ fn Vm.renew_sources(mut vm: Vm, mixer: u64, now: f64, scene: u64, ear: u64, arou
         if vm.bt(source, n.cycle)? { playing = vm.turn_cycle(mixer, source, now)? && playing }
         vm.mind_loops(mixer, source, playing)?
     }
+}
+
+/// Where a source stands for somebody at `ear`. Its data may put it at the nearest of several points (`near`), somewhere
+/// else while the listener is in one of its `areas` ({x: [from, to], z: [from, to], position}) and let it go after the
+/// listener on some axes (`follow`: {x, y, z}, each a number added to the listener's place, or {add, min, max}, or
+/// {add, step: [from, rise, lowest, highest]} by floors). What only code can say is a function `livePosition(ear)`.
+fn Vm.source_spot(mut vm: Vm, source: u64, ear: u64) -> [f64; 3] needs { Page } fails { Thrown } {
+    let n = vm.hearing_names
+    let points = vm.bf(source, n.near)?
+    let areas = vm.bf(source, n.areas)?
+    let follow = vm.bf(source, n.follow)?
+    if !vm.truthy(points) && !vm.truthy(areas) && !vm.truthy(follow) {
+        let live = vm.bf(source, n.live_position)?
+        let spot_value = if vm.truthy(live) { vm.call(live, source, [ear])? } else { vm.bf(source, n.position)? }
+        return vm.triple(spot_value)?
+    }
+    let at = vm.coords(ear)?
+    if vm.truthy(points) {
+        let all: Vec<[f64; 3]> = []
+        for i in 0..vm.list_length(points)? { all.push(vm.triple(vm.bat(points, i)?)?) }
+        return all[bleed.sound.nearest(all, at)]
+    }
+    let base = vm.bf(source, n.position)?
+    if vm.truthy(areas) {
+        for i in 0..vm.list_length(areas)? {
+            let area = vm.bat(areas, i)?
+            if vm.within(area, n.axes[0], at[0])? && vm.within(area, n.axes[2], at[2])? {
+                base = vm.bf(area, n.position)?
+                break
+            }
+        }
+    }
+    let spot = vm.triple(base)?
+    if !vm.truthy(follow) { return spot }
+    for k in 0..3 {
+        let axis = vm.bf(follow, n.axes[k])?
+        if axis == UNDEF { continue }
+        if is_num(axis) {
+            spot[k] = at[k] + vm.number_of(axis)?
+            continue
+        }
+        let add = vm.bor(axis, n.add, 0.0)?
+        let step = vm.bf(axis, n.step)?
+        spot[k] = if vm.truthy(step) {
+            bleed.sound.by_floor(at[k], vm.batn(step, 0)?, vm.batn(step, 1)?, vm.batn(step, 2)?, vm.batn(step, 3)?, add)
+        } else {
+            bleed.sound.alongside(at[k], add, vm.bor(axis, n.min, -1.0e18)?, vm.bor(axis, n.max, 1.0e18)?)
+        }
+    }
+    spot
+}
+
+/// Whether `value` is between the ends an area gives for this axis; an area that gives none takes all.
+fn Vm.within(mut vm: Vm, area: u64, axis: u32, value: f64) -> bool needs { Page } fails { Thrown } {
+    let ends = vm.bf(area, axis)?
+    if !vm.truthy(ends) { return true }
+    value >= vm.batn(ends, 0)? && value < vm.batn(ends, 1)?
 }
 
 /// A source that switches on and off by itself. Gives back whether it is on.

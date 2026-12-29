@@ -1,0 +1,156 @@
+namespace bleed.draw
+
+// Programs for what fills the air around the eye: flakes, grains that skip along the ground, curtains and plumes blown by the
+// wind, haze around lamps. The processor only tells how many there are and which way it blows; where each one is now the
+// graphics card works out from its number and the time, so thousands of them cost as much as one.
+
+/// The start of the vertex programs: camera, wind, lamps, the map of roofs and ground, dice.
+const AIR_HEAD: str = """
+    #version 300 es
+    precision highp float;
+    // uFd ahead, uOf how far the air has drifted, uV its speed, uC colour, uMr the area of the map, uSt large pieces 0-1, wind, moment, how far one sees,
+    // uPx points of the picture in a metre one metre away, uFl torch, uLa and uLc lamps, uMp the map: roof, ground, still snow, how much it blows
+    uniform mat4 uVP;uniform vec3 uEye,uFd,uOf,uV,uC;uniform vec4 uMr,uSt;uniform float uPx,uFl;uniform vec4 uLa[8];uniform vec3 uLc[8];uniform sampler2D uMp;
+    WARP
+    uvec3 mixed(uvec3 v){v=v*1664525u+1013904223u;v.x+=v.y*v.z;v.y+=v.z*v.x;v.z+=v.x*v.y;v^=v>>16u;v.x+=v.y*v.z;v.y+=v.z*v.x;v.z+=v.x*v.y;return v;}
+    vec3 dice(int i,int k){return vec3(mixed(uvec3(uint(i),uint(k),77u))>>8u)/16777215.;}
+    vec4 around(vec2 p){return textureLod(uMp,(p-uMr.xy)*uMr.zw,0.);}
+    float roof(vec2 p){vec2 q=(p-uMr.xy)*uMr.zw;if(q.x<0.||q.y<0.||q.x>=1.||q.y>=1.)return 0.;return texelFetch(uMp,ivec2(q*vec2(textureSize(uMp,0))),0).r;}
+    vec3 lamps(vec3 p){vec3 c=vec3(0.);for(int i=0;i<8;i++){vec3 d=p-uLa[i].xyz;float l=dot(d,d);c+=uLc[i]*(.12+.88*smoothstep(.3,.75,-d.y/sqrt(l+.01)))*uLa[i].w/(1.+l*.045);}return c;}
+    vec3 torch(vec3 p){vec3 w=p-uEye;float d=length(w)+.01,c=dot(w/d,uFd);return vec3(1.,.93,.74)*uFl*(smoothstep(.84,.95,c)*.9+smoothstep(.62,.86,c)*.14)*clamp(1.2-d/12.,0.,1.);}
+    void gone(){gl_Position=vec4(2.,2.,2.,1.);gl_PointSize=1.;}
+    """
+
+/// The start of the pixel programs.
+const AIR_PIXELS: str = """
+    #version 300 es
+    precision highp float;
+    precision highp sampler2DArray;
+    """
+
+/// Noise from 0 to 1 (noise) and a random number of a point (rand).
+const NOISE: str = """
+    float rand(vec2 p){p=fract(p*vec2(.1031,.1030));p+=dot(p,p.yx+33.33);return fract((p.x+p.y)*p.x);}
+    float noise(vec2 p){vec2 i=floor(p),f=p-i;f=f*f*(3.-2.*f);return mix(mix(rand(i),rand(i+vec2(1.,0.)),f.x),mix(rand(i+vec2(0.,1.)),rand(i+vec2(1.)),f.x),f.y);}
+    """
+
+/// Points that fall, skip, whirl or slump. uKind: 0 all through the air in a box around the eye, 1 grains skipping along the ground, 2 a whirl at uAt,
+/// 3 a load that has slid off an edge at uAt. uBox its sides, uLay: size, 1 = right before the eye (blurred), how much speed streaks it, how much there is.
+const POINT_VERTEX: str = """
+    uniform int uKind;uniform vec3 uBox;uniform vec4 uLay,uAt;uniform vec3 uTo;uniform float uGround;out vec4 vC;out float gW;flat out vec4 vK;
+    void main(){
+      int i=gl_VertexID+uKind*20011+int(uBox.x)*977;vec3 r=dice(i,3),r2=dice(i,11),p,B=uBox,vel=uV;float a=1.,sz=uLay.x,soft=0.,near=uLay.y,k=.72+.56*r2.z;
+      if(uKind==0){
+        vec3 s=r*B+uOf*vec3(k,.7+.6*r2.x,k);s.xz+=vec2(sin(uSt.z*.9+r2.x*40.),cos(uSt.z*.75+r2.y*40.))*(.1+.34*uSt.x);
+        vec3 c=uEye;if(near<.5)c.y=max(uEye.y,uGround+B.y*.42);p=mod(s-c,B)-.5*B+c;
+        // round a corner they do not know which way to fly
+        float A=around(p.xz).a,w=(4.*A*(1.-A)*.9+.12)*uSt.y;p+=vec3(sin(p.z*.8+uSt.z*2.3)+.5*sin(p.y*1.7-uSt.z*3.1),.6*sin(p.x*.9+uSt.z*1.9),cos(p.x*.7-uSt.z*2.1))*w;
+        sz*=(.55+.75*uSt.x)*(.6+.8*r2.y);vel.y*=k;vec3 e=abs(p-c)/(.5*B);a=clamp((1.-max(e.x,max(e.y,e.z)))*5.,0.,1.);
+      }else if(uKind==1){
+        float q=fract(r2.x+uSt.z*(.35+.4*r2.y));vec3 s=r*B+uOf*vec3(1.7,0.,1.7)*(.8+.4*r2.z);p=mod(s-uEye,B)-.5*B+uEye;vec4 m=around(p.xz);p.y=m.g+.04+(.12+.5*r.y*r.y)*4.*q*(1.-q);
+        a=m.a*smoothstep(.2,.9,uLay.w)*.9*clamp(B.x*.5-length(p.xz-uEye.xz),0.,1.);vel*=1.7;vel.y=0.;
+      }else if(uKind==2){
+        float q=fract(r.x+uSt.z*(.16+.14*r2.x)),R=.18+q*(.5+.9*r2.y),t=r.y*6.283+uSt.z*(5.2/(.5+R));p=uAt.xyz+vec3(cos(t)*R,q*2.6,sin(t)*R);a=uAt.w*sin(q*3.14);vel=vec3(-sin(t),.3,cos(t))*3.;
+      }else{
+        // first a sheet that falls, then the cloud it raises; uTo: which way it slid (x, z) and how wide it is
+        float t=uAt.w-r.x*.55,Y=uAt.y-around(uAt.xz+uTo.xy*.6).g;if(uAt.w<0.||t<0.){gone();return;}
+        vec3 b=vec3(uTo.y,0.,-uTo.x);float T=sqrt(Y/4.6);p=uAt.xyz+b*(r.y-.5)*uTo.z+vec3(uTo.x,0.,uTo.y)*(.2+t*(.5+.5*r2.x));sz*=1.+1.6*r2.y*r2.y;
+        if(t<T){p.y-=4.6*t*t;vel=vec3(0.,-9.2*t,0.);sz*=.7+.3*t;}
+        else{float u=t-T,m=1.-exp(-u*2.2);vec3 d=vec3(r2.x-.5,0.,r2.z-.5)*2.;p.xz+=d.xz*m*2.4+uV.xz*u*.5;p.y=uAt.y-Y+.08+m*(.25+1.5*r.z*r.z)*exp(-u*.5);sz*=1.+u*1.2;a=exp(-u*1.25)*.6;vel=vec3(0.);soft=.7;}
+        if(uTo.z<1.6){sz*=.6;a*=.62;p.xz+=(r2.xz-.5)*(.5+t*.5);} // a narrow one is finer
+      }
+      float gr=around(p.xz).g;if(uKind==0&&(p.y<gr||p.y<roof(p.xz))||uKind==1&&roof(p.xz)>p.y+.3){gone();return;}
+      p=warp(p,vec4(0.));
+      vec4 q=uVP*vec4(p,1.);gl_Position=q;gW=q.w;float d=max(q.w,.05),px=uPx/d;
+      vec4 q2=uVP*vec4(p-vel*.03,1.);vec2 sm=(q.xy/q.w-q2.xy/max(q2.w,.05))*uPx*.5;
+      float f=sz*px,ro=near*8.*clamp(1./d-.55,0.,1.4)*(.5+uSt.x*.5);
+      if(near>.5){soft=clamp(ro*.4,0.,1.);a*=smoothstep(.22,.5,d)*mix(1.,.34,soft);}
+      float smu=min(length(sm)*.8,near>.5?16.:9.)*uLay.z;
+      a*=min(1.,f*f*1.6+.25);f=max(f+ro,1.);float s=min(f+smu,30.);gl_PointSize=s<1.6?1.:s+1.;
+      vK=vec4(smu>.6?normalize(sm):vec2(0.),f*.5,s<1.6?-1.:soft);
+      a*=exp(-max(length(p-uEye)-3.,0.)/uSt.w*1.15);
+      vC=vec4(uC+lamps(p)+torch(p),a);
+    }
+    """
+
+const POINT_FRAGMENT: str = """
+    in vec4 vC;in float gW;flat in vec4 vK;out vec4 o;
+    void main(){gl_FragDepth=log2(1.+max(gW,0.))*.11472;float a=1.;if(vK.w>=0.){vec2 c=(gl_PointCoord-.5);c.y=-c.y;float S=1./max(fwidth(gl_PointCoord.x),1e-4);c*=S;float L=max(S*.5-vK.z-.5,0.);vec2 e=c-vK.xy*clamp(dot(c,vK.xy),-L,L);float l=length(e)/max(vK.z,.5);a=1.-smoothstep(1.-max(vK.w,.45),1.1,l);a*=1./(1.+L*.11);}if(a<.02)discard;o=vec4(vC.rgb,vC.a*a*.92);}
+    """
+
+/// A carpet at the ground: up to three storeys of one net with wisps sliding along the wind (uGe how thick), and sparkles on still snow (uIs).
+const CARPET_VERTEX: str = """
+    out vec3 vP;out vec4 vC;out float gW;flat out float vI;
+    void main(){int c=gl_VertexID/6,v=gl_VertexID%6;ivec2 q=ivec2(c%34,c/34)+ivec2(v==1||v==2||v==4?1:0,v==2||v==4||v==5?1:0);vec2 u=vec2(q)/17.-1.;u=u*(.35+.65*abs(u))*24.;vI=float(gl_InstanceID);vec3 p=vec3(uEye.x+u.x,0.,uEye.z+u.y);vec4 m=around(p.xz);p.y=m.g+.045+vI*vI*.07+vI*.07;vP=p;
+      float d=length(p-uEye);vC=vec4(uC*1.05+lamps(p+vec3(0.,.3,0.))*1.1+torch(p)*.9,clamp((24.-length(u))/7.,0.,1.)*exp(-d/uSt.w*1.1)*m.a);gl_Position=uVP*vec4(warp(p,vec4(0.)),1.);gW=gl_Position.w;}
+    """
+
+const CARPET_FRAGMENT: str = """
+    in vec3 vP;in vec4 vC;in float gW;flat in float vI;uniform sampler2D uMp;uniform vec4 uMr,uSt,uKi;uniform vec3 uOf,uEye;uniform float uGe,uIs;out vec4 o;
+    void main(){gl_FragDepth=log2(1.+max(gW,0.))*.11472;vec2 q=(vP.xz-uMr.xy)*uMr.zw;vec4 m=texelFetch(uMp,ivec2(q*vec2(textureSize(uMp,0))),0);if(m.r>vP.y+.4)discard;float a=0.;
+      if(uGe>.02){vec2 w=vP.xz-uOf.xz*1.45;float l=dot(w,uKi.xy),b=dot(w,vec2(-uKi.y,uKi.x));b+=.35*sin(l*.35+uSt.z*.8)+vI*3.7;
+        float s=noise(vec2(l*.32-uSt.z*.5,b*2.3))*.55+noise(vec2(l*.9,b*5.1+4.))*.3+noise(vec2(l*3.,b*11.))*.15,z=noise(vec2(l*.075,b*.11)+9.);
+        a=smoothstep(.6-.16*uGe,.88-.14*uGe,s)*smoothstep(.62-.5*uGe,.9-.4*uGe,z+.12)*(vI<.5?.5:vI<1.5?.34:.22)*uGe*(.7+.3*rand(floor(vP.xz*22.)));}
+      vec3 c=vC.rgb;a*=vC.a;
+      if(vI<.5&&uIs>.02&&m.b>.5){vec3 v=vP-uEye;float d=length(v),k=exp2(floor(log2(max(d*.011,.012))*2.)*.5);vec2 g=floor(vP.xz/k);float e=rand(g),f=rand(g+71.);if(e>.988&&d<17.){float t=sin(f*400.+dot(v/d,vec3(31.,17.,43.))*(9.+9.*f)+uSt.z*.7);if(t>.9){a=max(a,uIs*(1.-d/17.)*smoothstep(.9,1.,t));c=max(vC.rgb*1.9,vec3(.5,.6,.8));}}}
+      if(a<.012)discard;o=vec4(c,a);}
+    """
+
+/// Plumes that the wind tears off edges (aE: place and size); uGe how thick.
+const PLUME_VERTEX: str = """
+    in vec4 aE;uniform float uGe;out vec4 vC;out vec3 vU;out float gW;
+    void main(){vec3 e=aE.xyz;float d=length(e-uEye),id=float(gl_InstanceID);float g=uGe*smoothstep(.3,.62,noise((e.xz-uOf.xz*.55)*.06+3.)+.25*uGe);
+      if(g<.05||d>min(uSt.w*1.35,60.)||dot(e-uEye,uFd)<-4.){gone();return;}
+      int v=gl_VertexID;vec2 u=vec2(v==1||v==2||v==4?1.:0.,v==2||v==4||v==5?1.:-1.);vec3 k=normalize(vec3(uV.x,0.,uV.z)+1e-4);float L=(1.6+3.4*g)*(.5+aE.w);
+      vec3 c=e+k*u.x*L+vec3(0.,.12+.35*u.x*(g-.3)*aE.w-u.x*u.x*.7*aE.w,0.),s=normalize(cross(k,c-uEye+vec3(0.,.01,0.)));if(s.y<0.)s=-s;vec3 p=c+s*u.y*(.16+.75*u.x)*(.45+aE.w*.7);
+      vU=vec3(u.x*L-uSt.z*(2.+6.*uSt.y)*.45+id*7.,u.y,u.x);vC=vec4(uC*1.05+lamps(c)+torch(c)*.6,g*.62*exp(-d/uSt.w*1.1)*smoothstep(1.,3.,d));gl_Position=uVP*vec4(warp(p,vec4(0.)),1.);gW=gl_Position.w;}
+    """
+
+const PLUME_FRAGMENT: str = """
+    in vec4 vC;in vec3 vU;in float gW;out vec4 o;
+    void main(){gl_FragDepth=log2(1.+max(gW,0.))*.11472;float y=abs(vU.y),s=noise(vec2(vU.x*1.3,vU.y*1.6+vU.x*.2))*.6+noise(vec2(vU.x*4.,vU.y*4.5))*.4,a=smoothstep(.34+vU.z*.3,.8+vU.z*.12,s+.2*(1.-y))*(1.-y*y)*smoothstep(0.,.1,vU.z)*(1.-vU.z)*1.5;a*=vC.a;if(a<.015)discard;o=vec4(vC.rgb,a);}
+    """
+
+/// Curtains that cross the open in a strong wind; uGe how thick.
+const SHEET_VERTEX: str = """
+    uniform float uGe;out vec4 vC;out vec3 vU;flat out float vF;out vec3 vP;out float gW;
+    void main(){int id=gl_InstanceID;vec3 r=dice(id,31),r2=dice(id,47),B=vec3(64.,1.,64.),s=r*B+uOf*vec3(1.5,0.,1.5)*(.8+.4*r2.x),p=mod(s-uEye,B)-.5*B+uEye;vec2 w=p.xz-uEye.xz;float d=length(w);vec4 m=around(p.xz);
+      float a=uGe*m.a*smoothstep(3.5,10.,d)*smoothstep(32.,22.,max(abs(w.x),abs(w.y)))*exp(-d/uSt.w*.7);if(a<.02||roof(p.xz)>p.y||dot(w,uFd.xz)<-2.){gone();return;}
+      int v=gl_VertexID;vec2 u=vec2(v==1||v==2||v==4?1.:-1.,v==2||v==4||v==5?1.:0.);vec2 x=normalize(vec2(-w.y,w.x));float W=5.+5.*r2.y,H=3.2+4.6*r2.z,bk=dot(x,normalize(uV.xz+1e-4));
+      p.xz+=x*u.x*W+normalize(uV.xz+1e-4)*u.y*H*.35;p.y=m.g-.1+u.y*H;vP=p;vU=vec3(u,W);vF=float(id)*7.3+uSt.z*bk*(1.6+2.6*uSt.y);vC=vec4(uC*.8+lamps(p+vec3(0.,.6,0.))*1.15+torch(p)*.3,a);gl_Position=uVP*vec4(warp(p,vec4(0.)),1.);gW=gl_Position.w;}
+    """
+
+const SHEET_FRAGMENT: str = """
+    in vec4 vC;in vec3 vU,vP;flat in float vF;in float gW;uniform sampler2D uMp;uniform vec4 uMr;out vec4 o;
+    void main(){gl_FragDepth=log2(1.+max(gW,0.))*.11472;{vec2 w=(vP.xz-uMr.xy)*uMr.zw;if(w==clamp(w,0.,.999)&&texelFetch(uMp,ivec2(w*vec2(textureSize(uMp,0))),0).r>vP.y+.3)discard;}vec2 q=vec2(vU.x*vU.z-vF,vU.y*5.);float s=noise(vec2(q.x*.42+q.y*.35,q.y*.9))*.5+noise(vec2(q.x*1.3+q.y*.8,q.y*2.4)+9.)*.32+rand(floor(vec2(q.x*9.,q.y*11.)))*.18,x=1.-vU.x*vU.x,y=(1.-vU.y)*smoothstep(0.,.06,vU.y);
+      float a=smoothstep(.36,.82,s)*x*x*y*vC.a*.62;if(a<.012)discard;o=vec4(vC.rgb,a);}
+    """
+
+/// Milky light around lamps (aE place and size, aK colour and number of the lamp) and pillars of light above them on ice in the air.
+/// uHz: haze 0-1, pillars, power, how far one sees; uGa a blackout that comes as a front; uMk brightness of flickering lamps.
+const HAZE_VERTEX: str = """
+    uniform vec3 uX,uU;uniform vec4 uGa,uHz;uniform float uMk[16];in vec4 aE;in vec4 aK;out vec3 vC;out vec2 vU;flat out float vS;out float gW;
+    void main(){int v=gl_VertexID;vS=v>5?1.:0.;v=v%6;vec2 u=vec2(v==1||v==2||v==4?1.:-1.,v==2||v==4||v==5?1.:-1.);vU=u;vec3 w=uEye-aE.xyz;float d=length(w),m=uHz.z*uMk[int(aK.w+.5)]*clamp(.5-(aE.x*uGa.x+aE.z*uGa.y-uGa.z)/uGa.w,0.,1.);vec3 p;
+      if(vS<.5){float R=(1.1+uHz.x*4.6)*aE.w;p=aE.xyz+w/d*min(.6,d*.3)+(uX*u.x+uU*u.y)*R;m*=(.1+.5*uHz.x)*exp(-max(d-4.,0.)/uHz.w*.85)*smoothstep(.5,3.5,d);}
+      else{float H=(9.+aE.w*4.)*(.7+.3*uHz.y);p=aE.xyz+vec3(uX.x,0.,uX.z)*u.x*(.1+d*.0055)+vec3(0.,(u.y*.5+.4)*H,0.);m*=uHz.y*.72*smoothstep(5.,16.,d)*exp(-d/uHz.w*.5);}
+      if(m<.006){gone();return;}vC=aK.rgb*m;gl_Position=uVP*vec4(warp(p,vec4(0.)),1.);gW=gl_Position.w;}
+    """
+
+const HAZE_FRAGMENT: str = """
+    in vec3 vC;in vec2 vU;flat in float vS;in float gW;uniform vec4 uSt;out vec4 o;
+    void main(){gl_FragDepth=log2(1.+max(gW,0.))*.11472;float a;if(vS<.5){float r=length(vU);a=max(0.,1.-r);a=a*a*(.55+.45*a);}else{float y=(vU.y+.8)/1.8;a=(1.-abs(vU.x))*(y>0.?pow(1.-y,1.6):pow(1.+(vU.y+.8)/.2,2.))*(.9+.1*sin(vU.y*9.+uSt.z*1.3));}if(a<.004)discard;o=vec4(vC*a,1.);}
+    """
+
+/// Flakes and rime painted on window panes seen from inside (aO a corner, aX and aY the sides). uW the picture of what is behind the glass, uL its light,
+/// uS: how much falls, wind, large pieces, rime; uO how far it has drifted.
+const PANE_VERTEX: str = """
+    in vec3 aO;in vec3 aX;in vec3 aY;out vec3 vP;out vec2 vU;flat out vec3 vX,vY;flat out vec2 vL;out float gW;
+    void main(){int v=gl_VertexID;vec2 u=vec2(v==1||v==2||v==4?1.:0.,v==2||v==4||v==5?1.:0.);vL=vec2(length(aX),length(aY));vX=aX/vL.x;vY=aY/vL.y;vU=u;vP=aO+aX*u.x+aY*u.y+cross(vX,vY)*.004;gl_Position=uVP*vec4(warp(vP,vec4(0.)),1.);gW=gl_Position.w;}
+    """
+
+const PANE_FRAGMENT: str = """
+    in vec3 vP;in vec2 vU;flat in vec3 vX,vY;flat in vec2 vL;in float gW;uniform sampler2DArray uT;uniform vec3 uEye;uniform vec4 uS;uniform vec2 uO;uniform float uW,uL;out vec4 o;
+    void main(){gl_FragDepth=log2(1.+max(gW,0.))*.11472;vec3 t=textureLod(uT,vec3(vU.x,1.-vU.y,uW),0.).rgb;if(t.r>t.b+.08&&t.r>.62&&t.g>.55)discard;vec3 N=cross(vX,vY),w=normalize(vP-uEye);if(dot(w,N)>-.05)discard;vec2 s=vec2(dot(w,vX),dot(w,vY))/max(-dot(w,N),.12),m=vU*vL;float a=0.;
+      for(int i=0;i<3;i++){float D=.35+float(i)*float(i)*1.1,c=.16+.12*float(i);vec2 q=m+s*D-uO*(1.-.12*float(i))+float(i)*7.3;q.x+=.05*sin(q.y*3.+float(i));vec2 g=floor(q/c);float e=rand(g);if(e<uS.x*.62){vec2 f=fract(q/c)-.25-.5*vec2(rand(g+3.),rand(g+8.));f.x-=f.y*uS.y*.5;float r=(.0085+.006*uS.z)*(1.+float(i)*.55)/c;a=max(a,(1.-smoothstep(r*.6,r*1.3,length(f)))*(.95-.2*float(i)));}}
+      float br=min(min(vU.x,1.-vU.x)*vL.x,min(vU.y,1.-vU.y)*vL.y),k=noise(m*17.)*.6+noise(m*41.)*.4,z=smoothstep(.05,.0,br-.03-.16*uS.w*(k-.15))*uS.w*.55;vec3 c=mix(vec3(.62,.68,.8),vec3(.5,.58,.72),z);a=max(a*.85,z*(.5+k));if(a<.03)discard;o=vec4(c*uL,a);}
+    """

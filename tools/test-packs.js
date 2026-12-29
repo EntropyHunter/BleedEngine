@@ -276,6 +276,29 @@ const tests = {
     assert.strictEqual(backUps().length, 1);
   },
 
+  async 'a data file in the compact form is read as text'() {
+    const source = '{\n  "name": "house",\n  "at": [1, 2.5, -3]\n}\n';
+    const compact = desk.compact(text(source));
+    const entry = { name: 'data/scene.json', size: compact.length };
+    const pack = Buffer.concat(desk.build([entry], () => compact));
+    disk.clear();
+    server = new Map([['one.pak', pack]]);
+    const line = { ...PackDesk.manifestLine('one.pak', pack.length, [entry]), sum: sumOf(pack) };
+    server.set('packs.json', Buffer.from(JSON.stringify({ packs: [line] })));
+    await open();
+    const made = await read('data/scene.json');
+    assert.deepStrictEqual(JSON.parse(made), JSON.parse(source));
+    assert.strictEqual((await Packs.raw('data/scene.json')).byteLength, compact.length);
+    // written back the same, however laid out, it is no change of the person's
+    write('data/scene.json', source);
+    await Packs.save();
+    assert.deepStrictEqual(await Packs.changed(), []);
+    write('data/scene.json', '{"name":"shed"}');
+    await Packs.save();
+    assert.deepStrictEqual(await Packs.changed(), ['data/scene.json']);
+    assert.strictEqual(await read('data/scene.json'), '{"name":"shed"}');
+  },
+
   async 'forgetting everything keeps a copy while conflicts wait'() {
     await fresh(FIRST);
     await change();

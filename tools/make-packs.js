@@ -53,6 +53,26 @@ function grouped(names, groups) {
     }));
 }
 
+/** The data files of a game go into the packs in the compact form; their sources stay readable JSON. */
+const isData = (name) => name.startsWith('data/') && name.endsWith('.json');
+
+/** The entries of a group and their bytes as the packs are to hold them. */
+function compacted(desk, entries, data) {
+  const made = new Map();
+  const sized = entries.map((entry) => {
+    if (!isData(entry.name)) return entry;
+    let bytes;
+    try {
+      bytes = desk.compact(data(entry));
+    } catch (error) {
+      throw new Error(`Plik ${entry.name}: ${error.message}`);
+    }
+    made.set(entry.name, bytes);
+    return { ...entry, size: bytes.length };
+  });
+  return { entries: sized, data: (entry) => made.get(entry.name) ?? data(entry) };
+}
+
 /**
  * Writes containers into `out` and packs.json; gives the manifest. Each group is { name, entries, data, packed }: the
  * entries [{ name, size, …extra }] in the order they are to lie in, the bytes of one of them, and whether to gzip.
@@ -62,7 +82,8 @@ async function writePacks(groups, out) {
   fs.mkdirSync(out, { recursive: true });
   for (const file of fs.readdirSync(out)) if (file.endsWith('.pak')) fs.rmSync(path.join(out, file));
   const manifest = { packs: [] };
-  for (const { name, entries, data, packed } of groups) {
+  for (const { name, packed, ...given } of groups) {
+    const { entries, data } = compacted(desk, given.entries, given.data);
     desk.split(entries).forEach((numbers, i) => {
       const part = numbers.map((k) => entries[k]);
       const file = `${name}-${i}.pak`;

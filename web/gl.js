@@ -42,7 +42,7 @@ function glForEngine(gl, machine, pictures) {
 
   function open(context) {
     gl = context;
-    usedArray = null;
+    usedArray = nothing = null;
     usedTextures.length = 0;
     usedProgram = usedBlend = usedDepth = usedView = null;
     switched.clear();
@@ -60,6 +60,7 @@ function glForEngine(gl, machine, pictures) {
 
   /* What the card uses now; telling it the same again takes time in every frame. */
   let usedArray = null;
+  let nothing = null;
   let usedProgram = null;
   let usedBlend = null;
   let usedDepth = null;
@@ -92,6 +93,16 @@ function glForEngine(gl, machine, pictures) {
     gl.bindTexture(kind, texture);
     gl.activeTexture(gl.TEXTURE0 + BENCH);
     usedTextures[slot] = texture;
+  }
+
+  /** What a program reads where no texture was given: a black point. */
+  function makeNothing() {
+    const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + BENCH);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    return { kind: gl.TEXTURE_2D, texture };
   }
 
   function forgetTexture(texture) {
@@ -220,6 +231,10 @@ function glForEngine(gl, machine, pictures) {
         from += size * 4;
       });
       return keep({ array, buffer });
+    },
+    gl_write_mesh(mesh, from, at, n) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, things[mesh].buffer);
+      gl.bufferSubData(gl.ARRAY_BUFFER, from * 4, numbers(at, n));
     },
     gl_draw_many: (mode, count, copies) => gl.drawArraysInstanced(mode, 0, count, copies),
 
@@ -360,7 +375,7 @@ function glForEngine(gl, machine, pictures) {
     },
     gl_use_target: (target) => gl.bindFramebuffer(gl.FRAMEBUFFER, target ? things[target].frame : null),
     gl_bind_texture(slot, texture) {
-      useTexture(slot, things[texture]);
+      useTexture(slot, texture ? things[texture] : (nothing ??= makeNothing()));
     },
 
     gl_viewport: (width, height) => useView(0, 0, width, height),

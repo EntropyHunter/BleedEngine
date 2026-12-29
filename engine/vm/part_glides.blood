@@ -1,0 +1,107 @@
+namespace bleed.vm
+
+// The global object `Glides` of scripts: smooth passages of a camera, a person, a thing or of whatever a script counts.
+// A script says once where to and how long; the engine moves the numbers every frame.
+
+@derive(Copy, Eq, Part)
+pub enum GlidesFun {
+    /// glide(thing, goal, seconds, ease): Takes the numbers of a thing (x, y, z, yaw, fov…) to those of `goal`; angles go the shorter way. Gives a promise: true once there, false when another glide took over. ease: "inOut" unless told, "line", "in", "out".
+    Glide
+    /// passage(seconds, each, ease): Calls each(share) every frame with a share growing from 0 to 1. Gives a promise.
+    Passage
+    /// step(dt): Lets time pass for all of them.
+    Step
+    /// stop(thing): Leaves the thing where it is now; without a thing forgets all of them.
+    Stop
+}
+
+/// A passage on its way: whose numbers it moves, whom it tells about it and the promise that waits for its end.
+struct Gliding { way: bleed.motion.Glide, thing: u64, each: u64, promise: u32, over: bool = false }
+
+fn Vm.make_glides(mut vm: Vm) {
+    vm.engine_part("Glides", GlidesFun.descriptions(), [Fun.Glides { f } for f in GlidesFun.functions()])
+}
+
+fn Vm.native_glides(mut vm: Vm, f: GlidesFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    match f {
+        .Glide => return vm.start_glide(a, vm.arg(at, n, 1), vm.num_arg(at, n, 2)?, vm.arg(at, n, 3))?
+        .Passage => return vm.start_passage(vm.number_of(a)?, vm.arg(at, n, 1), vm.arg(at, n, 2))?
+        .Step => vm.step_glides(vm.number_of(a)?)?
+        .Stop => vm.stop_glides(a)
+    }
+    UNDEF
+}
+
+/// Whether a number is an angle in radians.
+fn is_turn(name: str) -> bool { name == "yaw" || name == "pitch" || name == "roll" || name == "rx" || name == "ry" || name == "rz" }
+
+fn Vm.ease_told(vm: Vm, ease: u64) -> bleed.timeline.Ease {
+    if vm.truthy(ease) { bleed.timeline.ease_of(vm.name_of(ease)) } else { bleed.timeline.Ease.InOut }
+}
+
+fn Vm.start_glide(mut vm: Vm, thing: u64, goal: u64, seconds: f64, ease: u64) -> u64 needs { Page } fails { Thrown } {
+    if !is_obj(thing) || !is_obj(goal) { fail vm.error("A glide needs a thing and the numbers it is to have") }
+    let changes: Vec<bleed.motion.Change> = []
+    for field in vm.bkeys(goal) {
+        let to = vm.bn(goal, field)?
+        let turns = is_turn(vm.atom_text(field))
+        let had = vm.bf(thing, field)?
+        let from = if had != UNDEF && had != NULL { vm.number_of(had)? } else if turns { 0.0 } else { to }
+        changes.push(bleed.motion.change(field, from, to, turns))
+        for i in 0..vm.glides.len() { if vm.glides[i].thing == thing { vm.glides[i].way.let_go(field) } }
+    }
+    let way = bleed.motion.Glide { changes, seconds, ease: vm.ease_told(ease) }
+    vm.begin_gliding(move way, thing, UNDEF)
+}
+
+fn Vm.start_passage(mut vm: Vm, seconds: f64, each: u64, ease: u64) -> u64 needs { Page } fails { Thrown } {
+    let way = bleed.motion.Glide { changes: [], seconds, ease: vm.ease_told(ease) }
+    vm.begin_gliding(move way, UNDEF, each)
+}
+
+fn Vm.begin_gliding(mut vm: Vm, move way: bleed.motion.Glide, thing: u64, each: u64) -> u64 {
+    let promise = vm.new_promise()
+    vm.glides.push(Gliding { way: move way, thing, each, promise })
+    obj_value(promise)
+}
+
+/// One frame. A script called on the way may begin new ones or stop others; new ones start with the next frame.
+fn Vm.step_glides(mut vm: Vm, dt: f64) needs { Page } fails { Thrown } {
+    let count = vm.glides.len()
+    if count == 0 { return }
+    for i in 0..count {
+        if vm.glides[i].over { continue }
+        let each = vm.glides[i].each
+        if each == UNDEF && vm.glides[i].way.changes.len() == 0 {
+            vm.end_glide(i, FALSE)
+            continue
+        }
+        let share = vm.glides[i].way.step(dt)
+        if vm.glides[i].way.is_done() { vm.end_glide(i, TRUE) }
+        let thing = vm.glides[i].thing
+        for c in vm.glides[i].way.changes.clone() { vm.bset(thing, c.field, c.at(share))? }
+        if each != UNDEF { let _ = vm.call(each, UNDEF, [num(share)])? }
+    }
+    vm.forget_glides()
+}
+
+/// Throws away the ones that are over.
+fn Vm.forget_glides(mut vm: Vm) {
+    let all = std.mem.take(mut vm.glides)
+    let staying: Vec<Gliding> = []
+    while all.try_pop() is .Some(g) { if !g.over { staying.push(g) } }
+    vm.glides = move staying
+}
+
+/// The ones that are over wait for the end of the frame to be thrown away.
+fn Vm.end_glide(mut vm: Vm, i: u64, arrived: u64) needs { Page } {
+    vm.glides[i].over = true
+    vm.settle(vm.glides[i].promise, true, arrived)
+}
+
+fn Vm.stop_glides(mut vm: Vm, thing: u64) needs { Page } {
+    for i in 0..vm.glides.len() {
+        if thing == UNDEF { vm.glides[i].over = true } else if vm.glides[i].thing == thing && !vm.glides[i].over { vm.end_glide(i, FALSE) }
+    }
+}

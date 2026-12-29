@@ -49,7 +49,7 @@ struct AirNames {
 fn Vm.make_air_names(mut vm: Vm) {
     vm.air_names = AirNames {
         stage: vm.st.word("stage"), night: vm.st.word("night"), menu: vm.st.word("menu"), player: vm.st.word("player"),
-        goals: vm.st.word("GOALS"), stages: vm.st.word("STAGE_GOALS"), waves: vm.st.word("WAVE_GOALS"), mixes: vm.st.word("MIXED_GOALS"),
+        goals: vm.st.word("GOALS"), stages: vm.st.word("STAGE_GOALS"), waves: vm.st.word("WAVES"), mixes: vm.st.word("MIXED_GOALS"),
         pace: vm.st.word("PACE"), buildup: vm.st.word("BUILDUP"), wandering: vm.st.word("WANDERING"), phases: vm.st.word("phases"),
         requests: vm.st.word("requests"), forced: vm.st.word("isForced"), first_frame: vm.st.word("firstFrame"),
         previous_stage: vm.st.word("previousStage"), was_menu: vm.st.word("wasMenu"), current_stage: vm.st.word("currentStage"),
@@ -88,23 +88,41 @@ fn Vm.blow(mut vm: Vm, weather: u64, game: u64, now: Breeze) needs { Page } fail
     vm.gust_and_wind(weather, now)?
 }
 
+/// The rules of the waves of this chapter; UNDEF when the weather holds steady.
+fn Vm.waves_of(mut vm: Vm, weather: u64, now: Breeze) -> u64 needs { Page } fails { Thrown } {
+    let all = vm.bf(weather, vm.air_names.waves)?
+    vm.get_index(all, now.stage_value)?
+}
+
 fn Vm.blizzard_wave(mut vm: Vm, weather: u64, now: Breeze) needs { Page } fails { Thrown } {
     let n = vm.air_names
     let state = vm.bf(weather, n.blizzard_wave)?
-    if now.stage != 2.5 {
-        vm.bset(state, n.time, 14.0)?
+    let rules = vm.waves_of(weather, now)?
+    if !vm.truthy(rules) {
+        vm.bset(state, n.time, 0.0)?
         vm.bset(state, n.ongoing, 0.0)?
         return
     }
+    let first = vm.bn(weather, n.current_stage)? != now.stage
     let wave = bleed.weather.Wave {
-        time: vm.bn(state, n.time)?, ongoing: vm.bt(state, n.ongoing)?, strength: vm.bor(state, n.strength, 0.0)?
+        time: if first { vm.number_of(vm.field(rules, "first")?)? } else { vm.bn(state, n.time)? }, ongoing: vm.bt(state, n.ongoing)?,
+        strength: vm.bor(state, n.strength, 0.0)?
+    }
+    let how = bleed.weather.WaveRules {
+        lasts: vm.span(rules, "lasts")?, breaks: vm.span(rules, "breaks")?, strength: vm.span(rules, "strength")?
     }
     let dice = bleed.people.Rng { seed: vm.seed }
-    wave.step(now.dt, mut dice)
+    wave.step(now.dt, how, mut dice)
     vm.seed = dice.seed
     vm.bset(state, n.time, wave.time)?
     vm.bset(state, n.ongoing, if wave.ongoing { 1.0 } else { 0.0 })?
     if wave.strength != 0.0 { vm.bset(state, n.strength, wave.strength)? }
+}
+
+/// The least and the most of a field.
+fn Vm.span(mut vm: Vm, o: u64, name: str) -> [f64; 2] needs { Page } fails { Thrown } {
+    let both = vm.field(o, name)?
+    [vm.batn(both, 0)?, vm.batn(both, 1)?]
 }
 
 /// What the weather aims for: a goal of `GOALS`, and in the afternoon a second one with how far it has moved there.
@@ -114,11 +132,10 @@ fn Vm.weather_goal(mut vm: Vm, weather: u64, now: Breeze) -> (u64, u64, f64) nee
     if vm.truthy(now.menu) { return (vm.field(goals, "menu")?, UNDEF, 0.0) }
     let forced = vm.bf(weather, n.forced)?
     if vm.truthy(forced) { return (vm.get_index(goals, forced)?, UNDEF, 0.0) }
-    let waves = vm.bf(weather, n.waves)?
-    let wave = vm.get_index(waves, now.stage_value)?
+    let wave = vm.waves_of(weather, now)?
     if vm.truthy(wave) {
         let state = vm.bf(weather, n.blizzard_wave)?
-        let name = vm.bat(wave, if vm.bt(state, n.ongoing)? { 0 } else { 1 })?
+        let name = vm.bat(vm.field(wave, "goals")?, if vm.bt(state, n.ongoing)? { 0 } else { 1 })?
         return (vm.get_index(goals, name)?, UNDEF, 0.0)
     }
     // [stage from, stage below, goal, second goal, night at the start, how much night it takes]
@@ -158,6 +175,15 @@ fn Vm.approach_goal(mut vm: Vm, weather: u64, game: u64, now: Breeze) needs { Pa
         build = vm.get_index(all, now.stage_value)?
     }
     let in_stage = vm.bn(weather, n.time_in_stage)?
+    // In waves the strength of this one decides about some traits; otherwise all of them wander a little.
+    let waves = vm.waves_of(weather, now)?
+    let strength: f64 = 1.0
+    let swelling: u64 = UNDEF
+    if vm.truthy(waves) {
+        let state = vm.bf(weather, n.blizzard_wave)?
+        if vm.bt(state, n.ongoing)? { strength = vm.bor(state, n.strength, 1.0)? }
+        swelling = vm.field(waves, "traits")?
+    }
     let number: u64 = 0
     for title in vm.bkeys(situation) {
         let value = vm.bn(goal, title)?
@@ -169,13 +195,10 @@ fn Vm.approach_goal(mut vm: Vm, weather: u64, game: u64, now: Breeze) needs { Pa
                 value *= bleed.people.mix(vm.batn(change, 0)?, vm.batn(change, 1)?, bleed.people.smaller(1.0, in_stage / vm.batn(change, 2)?))
             }
         }
-        if now.stage != 2.5 {
+        if swelling == UNDEF {
             value *= 1.0 + vm.bn(wander, title)? * bleed.weather.wandering(moment, number.to_f64(), vm.batn(phases, number)?)
-        } else {
-            let state = vm.bf(weather, n.blizzard_wave)?
-            if vm.bt(state, n.ongoing)? && (title == n.fog || title == vm.winter.names.snowfall || title == n.wind) {
-                value *= vm.bor(state, n.strength, 1.0)?
-            }
+        } else if strength != 1.0 && vm.is_listed(swelling, vm.atom_value(title))? {
+            value *= strength
         }
         number += 1
         value = bleed.people.clamp(value, 0.0, 1.0)
@@ -274,4 +297,9 @@ fn Vm.probe_spot(mut vm: Vm, weather: u64, scene: u64, player: u64, quiet: bool,
 fn Vm.drift(mut vm: Vm, o: u64, name: u32, goal: f64, part: f64) needs { Page } fails { Thrown } {
     let now = vm.bn(o, name)?
     vm.bset(o, name, now + (goal - now) * part)?
+}
+
+fn Vm.is_listed(mut vm: Vm, list: u64, v: u64) -> bool needs { Page } fails { Thrown } {
+    for i in 0..vm.list_length(list)? { if vm.same(vm.bat(list, i)?, v) { return true } }
+    false
 }

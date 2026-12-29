@@ -1,7 +1,9 @@
 namespace bleed.timeline
 
-// A sound cue is a sequence without pictures with room for chance: several recordings per clip, ranges of volume and
-// speed, and tracks of which only one clip plays. Rolling the dice gives an ordinary sequence.
+// A sound cue is a sequence of sounds only, with room for chance: several recordings per clip, ranges of volume, speed
+// and time, clips that play only sometimes or several times over, and tracks of which only one clip (or one group of
+// clips) plays. Casting it draws all of that and gives the sounds one after another; a `CueClock` then says when each
+// of them starts, because a clip may wait for the end of a recording whose length only the speaker knows.
 
 @overflow(wrap)
 fn next_share(mut seed: u64) -> f64 {
@@ -18,34 +20,141 @@ fn pick_number(mut seed: u64, count: u64) -> u64 {
     if i < count { i } else { count - 1 }
 }
 
-fn between_of(mut seed: u64, low: f64, high: f64) -> f64 { if high == low { low } else { low + (high - low) * next_share(mut seed) } }
+fn draw(mut seed: u64, r: Range) -> f64 { if r.high == r.low { r.low } else { r.low + (r.high - r.low) * next_share(mut seed) } }
 
-/// Settles everything left to chance, drawing from `seed`, which moves on. The same seed gives the same result.
-pub fn roll(mut s: Sequence, mut seed: u64) {
+fn draw_if(mut seed: u64, r: Option<Range>) -> Option<f64> {
+    if r is .Some(found) { .Some(draw(mut seed, found)) } else { Option.None }
+}
+
+/// A whole number between the ends; an end comes half as often as a number inside.
+fn draw_whole(mut seed: u64, r: Range) -> f64 { std.f64.floor(draw(mut seed, r) + 0.5) }
+
+/// What the moment a sound starts is counted from.
+@derive(Copy, Eq)
+pub enum Link {
+    /// The start of the cue.
+    At(f64),
+    /// The start of the sound before.
+    After(f64),
+    /// The moment the sound before is over.
+    Then(f64)
+}
+
+/// One sound of a cue with everything left to chance settled.
+pub struct Voice {
+    pub name: str,
+    pub link: Link,
+    /// When it is over: `every` after its start, or else after the share `over` of its recording and `rest`.
+    pub every: Option<f64>,
+    pub rest: f64,
+    pub over: f64,
+    pub volume: f64,
+    pub speed: f64,
+    pub side: f64,
+    pub from: Option<f64>,
+    pub length: Option<f64>,
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub variant: Option<f64>,
+    pub looped: bool
+}
+
+/// Settles everything left to chance, drawing from `seed`, which moves on: the same seed gives the same result.
+/// `last` keeps what the tracks that never repeat themselves picked the time before (start with an empty list).
+pub fn cast(s: Sequence, mut seed: u64, mut last: Vec<u64>) -> Vec<Voice> {
     if seed == 0 { seed = 1 }
     for _ in 0..4 { let _ = next_share(mut seed) }
+    while last.len() < s.tracks.len() { last.push(0) }
+    let out: Vec<Voice> = []
     for t in 0..s.tracks.len() {
-        if s.tracks[t].pick_one && s.tracks[t].clips.len() > 1 {
-            let keep = pick_number(mut seed, s.tracks[t].clips.len())
-            let i = s.tracks[t].clips.len()
-            while i > 0 {
-                i -= 1
-                if i != keep { let _ = try s.tracks[t].clips.remove(i) }
-            }
-        }
+        if s.tracks[t].mute { continue }
+        let chosen = if s.tracks[t].pick_one { pick_group(s.tracks[t], mut seed, last[t]) } else { 0 }
+        if s.tracks[t].pick_one { last[t] = chosen + 1 }
         for i in 0..s.tracks[t].clips.len() {
-            let count = s.tracks[t].clips[i].sounds.len()
-            if count > 1 {
-                let chosen = s.tracks[t].clips[i].sounds[pick_number(mut seed, count)].clone()
-                s.tracks[t].clips[i].sounds.clear()
-                s.tracks[t].clips[i].sounds.push(move chosen)
-            }
-            let volume = between_of(mut seed, s.tracks[t].clips[i].volume_low, s.tracks[t].clips[i].volume_high)
-            s.tracks[t].clips[i].volume_low = volume
-            s.tracks[t].clips[i].volume_high = volume
-            let speed = between_of(mut seed, s.tracks[t].clips[i].speed_low, s.tracks[t].clips[i].speed_high)
-            s.tracks[t].clips[i].speed_low = speed
-            s.tracks[t].clips[i].speed_high = speed
+            if s.tracks[t].pick_one && clip_group(s.tracks[t], i) != chosen { continue }
+            cast_clip(s.tracks[t].clips[i], mut seed, mut out)
         }
     }
+    out
+}
+
+/// The number of the group a clip belongs to: the first clip with its group name, or itself without one.
+fn clip_group(t: Track, i: u64) -> u64 {
+    if t.clips[i].cueing.group.len() == 0 { return i }
+    for k in 0..i { if t.clips[k].cueing.group == t.clips[i].cueing.group { return k } }
+    i
+}
+
+/// One of the groups of a track, by weight. `last` is the group of the time before, counted from 1, which a track that
+/// never repeats itself leaves out.
+fn pick_group(t: Track, mut seed: u64, last: u64) -> u64 {
+    let total: f64 = 0.0
+    for i in 0..t.clips.len() {
+        if clip_group(t, i) == i && !(t.other && last == i + 1) { total += t.clips[i].cueing.weight }
+    }
+    let at = next_share(mut seed) * total
+    let chosen: u64 = 0
+    for i in 0..t.clips.len() {
+        if clip_group(t, i) != i || (t.other && last == i + 1) { continue }
+        chosen = i
+        at -= t.clips[i].cueing.weight
+        if at < 0.0 { break }
+    }
+    chosen
+}
+
+fn cast_clip(c: Clip, mut seed: u64, mut out: Vec<Voice>) {
+    if c.sounds.len() == 0 { return }
+    if c.cueing.chance < 1.0 && next_share(mut seed) >= c.cueing.chance { return }
+    let count = draw_whole(mut seed, c.cueing.repeat).max(0.0).to_u64()
+    for n in 0..count {
+        let link = if n > 0 { Link.Then(0.0) }
+            else if c.cueing.then is .Some(r) { Link.Then(draw(mut seed, r)) }
+            else if c.cueing.after is .Some(r) { Link.After(draw(mut seed, r)) }
+            else { Link.At(draw(mut seed, Range { low: c.start, high: c.cueing.start_high })) }
+        let from = draw_if(mut seed, c.cueing.from)
+        let every = draw_if(mut seed, c.cueing.every)
+        let rest = draw_if(mut seed, c.cueing.rest)
+        let variant: Option<f64> = .None
+        if c.cueing.variant is .Some(r) { variant = .Some(draw_variant(mut seed, r)) }
+        out.push(Voice {
+            name: c.sounds[if c.sounds.len() > 1 { pick_number(mut seed, c.sounds.len()) } else { 0 }].clone(),
+            link, every, rest: rest.unwrap_or(0.0), over: c.cueing.over,
+            volume: draw(mut seed, Range { low: c.volume_low, high: c.volume_high }),
+            speed: draw(mut seed, Range { low: c.speed_low, high: c.speed_high }),
+            side: draw(mut seed, Range { low: c.side, high: c.cueing.side_high }),
+            from, length: if c.cueing.whole { .None } else { .Some(c.length) }, fade_in: c.fade_in, fade_out: c.fade_out,
+            variant, looped: c.looped
+        })
+    }
+}
+
+/// Every whole number of the range comes equally often.
+fn draw_variant(mut seed: u64, r: Range) -> f64 {
+    r.low + pick_number(mut seed, (r.high - r.low).max(0.0).to_u64() + 1).to_f64()
+}
+
+/// Lays the sounds of a cue in time, one after another.
+@derive(Copy)
+pub struct CueClock {
+    previous: f64 = 0.0,
+    free: f64 = 0.0,
+    /// The moment the latest of the sounds so far is over.
+    pub end: f64 = 0.0
+}
+
+/// When the next sound starts.
+pub fn CueClock.start(c: CueClock, v: Voice) -> f64 {
+    match v.link {
+        .At(time) => time
+        .After(gap) => c.previous + gap
+        .Then(gap) => c.free + gap
+    }
+}
+
+/// Takes note of a sound that starts at `start` and whose recording lasts `lasting` seconds.
+pub fn CueClock.heard(mut c: CueClock, v: Voice, start: f64, lasting: f64) {
+    c.previous = start
+    c.free = if v.every is .Some(gap) { start + gap } else { start + lasting * v.over + v.rest }
+    c.end = c.end.max(c.free)
 }

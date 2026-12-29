@@ -1,0 +1,192 @@
+namespace bleed.vm
+
+// The global object `Particles` of scripts: smoke, breath, sparks, crumbs and whatever else is made of many small pieces.
+// What an effect is like stands in data; a script only says where and when. The pieces themselves live on the graphics card.
+
+@derive(Copy, Eq, Part)
+pub enum ParticlesFun {
+    /// describe(effects, textures): Reads what the effects are like (data/effects.json).
+    Describe
+    /// release(name, x, y, z, changes): Lets an effect go at a place; `changes` may give other numbers than its description.
+    Release
+    /// run(sources): Keeps effects going: each source has `effect`, `x`, `y`, `z`, may have a `condition` and changes of its own.
+    Run
+    /// step(scene, dt): Time passes for all the pieces; what falls meets the floors of the scene. Another scene starts empty.
+    Step
+    /// wind(x, y, z): The speed of the air, which carries light pieces.
+    Wind
+    /// paint(what, how, dim): Draws "squares", "blocks" or "far" pieces; `dim` weakens the light of squares.
+    Paint
+}
+
+struct Effects {
+    names: Map<u32, bleed.particles.Effect>
+    /// The scene whose floors catch what falls. Scenes stay as long as the game, so its number is enough.
+    place: u64 = UNDEF
+    pieces: bleed.draw.Pieces
+    clock: f64 = 0.0
+    wind: [f64; 3] = [0.0; 3]
+    effect: u32 = 0
+    floor_y: u32 = 0
+    scene: u32 = 0
+    /// Kept in a source: when its next piece comes.
+    comes_at: u32 = 0
+    daylight: u32 = 0
+    lamp_light: u32 = 0
+}
+
+fn Effects.new() -> Effects { Effects { names: Map.new(), pieces: bleed.draw.Pieces.new() } }
+
+fn Vm.make_particles(mut vm: Vm) {
+    vm.effects.effect = vm.st.word("effect")
+    vm.effects.floor_y = vm.st.word("floorY")
+    vm.effects.scene = vm.st.word("scene")
+    vm.effects.comes_at = vm.st.word("comesAt")
+    vm.effects.daylight = vm.st.word("daylight")
+    vm.effects.lamp_light = vm.st.word("lampLight")
+    vm.engine_part("Particles", ParticlesFun.descriptions(), [Fun.Particles { f } for f in ParticlesFun.functions()])
+}
+
+fn Vm.native_particles(mut vm: Vm, f: ParticlesFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    match f {
+        .Describe => vm.describe_effects(a, vm.arg(at, n, 1))?
+        .Release => {
+            let place = [vm.num_arg(at, n, 1)?, vm.num_arg(at, n, 2)?, vm.num_arg(at, n, 3)?]
+            let effect = vm.changed_effect(vm.effect_named(a)?, vm.arg(at, n, 4), UNDEF)?
+            let count = std.f64.round(effect.count).to_u64()
+            for _ in 0..count { vm.bear(effect, place, vm.effects.clock)? }
+        }
+        .Run => for i in 0..vm.list_length(a)? { vm.run_source(vm.bat(a, i)?)? }
+        .Step => {
+            if vm.effects.place != a { vm.effects.pieces.clear() }
+            vm.effects.place = a
+            vm.effects.clock += vm.num_arg(at, n, 1)?
+        }
+        .Wind => vm.effects.wind = [vm.num_arg(at, n, 0)?, vm.num_arg(at, n, 1)?, vm.num_arg(at, n, 2)?]
+        .Paint => vm.paint_effects(a, vm.arg(at, n, 1), vm.arg(at, n, 2))?
+    }
+    UNDEF
+}
+
+fn Vm.describe_effects(mut vm: Vm, all: u64, textures: u64) needs { Page } fails { Thrown } {
+    for name in vm.bkeys(all) {
+        let effect = vm.changed_effect(bleed.particles.Effect {}, vm.bf(all, name)?, textures)?
+        vm.effects.names.insert(name, effect)
+    }
+}
+
+fn Vm.effect_named(mut vm: Vm, name: u64) -> bleed.particles.Effect needs { Page } fails { Thrown } {
+    if vm.effects.names.get_cloned(vm.batom(name)) is .Some(effect) { return effect }
+    fail vm.error("There is no effect called “${vm.string_text(name)}”")
+}
+
+/// An effect with the numbers that an object changes. A description, which comes with `textures`, has to know every field it
+/// finds; in a source there may be others.
+fn Vm.changed_effect(mut vm: Vm, before: bleed.particles.Effect, changes: u64, textures: u64) -> bleed.particles.Effect needs { Page } fails { Thrown } {
+    let e = before
+    if !vm.truthy(changes) { return e }
+    for field in vm.bkeys(changes) {
+        let v = vm.bf(changes, field)?
+        if is_nullish(v) { continue }
+        let name = vm.atom_text(field)
+        match name {
+            "picture" => {
+                let layer = vm.get_index(textures, v)?
+                if is_nullish(layer) { fail vm.error("There is no texture called “${vm.string_text(v)}”") }
+                e.picture = vm.number_of(layer)?
+            }
+            "block" => e.block = .Some(vm.triple(v)?)
+            "count" => e.count = vm.number_of(v)?
+            "lasts" => e.lasts = vm.range_of(v)?
+            "spread" => e.spread = if is_num(v) { [as_num(v); 3] } else { vm.triple(v)? }
+            "size" => e.size = vm.range_of(v)?
+            "grows" => e.grows = vm.number_of(v)?
+            "motion" => e.motion = vm.triple(v)?
+            "flies" => e.flies = vm.range_of(v)?
+            "rises" => e.rises = vm.range_of(v)?
+            "gravity" => e.gravity = vm.number_of(v)?
+            "wind" => e.wind = vm.number_of(v)?
+            "spins" => e.spins = vm.number_of(v)?
+            "rests" => e.rests = vm.number_of(v)?
+            "color" => e.color = vm.triple(v)?
+            "brightness" => e.brightness = vm.number_of(v)?
+            "appears" => e.appears = vm.number_of(v)?
+            "fades" => e.fades = vm.number_of(v)?
+            "every" => e.every = vm.range_of(v)?
+            "far" => e.far = vm.truthy(v)
+            _ => if textures != UNDEF { fail vm.error("Effects know no field “${name}”") }
+        }
+    }
+    e
+}
+
+/// A single number, or the least and the most.
+fn Vm.range_of(mut vm: Vm, v: u64) -> bleed.particles.Range needs { Page } fails { Thrown } {
+    if is_num(v) { return bleed.particles.Range.both(as_num(v)) }
+    bleed.particles.Range { least: vm.batn(v, 0)?, most: vm.batn(v, 1)? }
+}
+
+/// One new piece. A heavy one learns now where it will touch the floor.
+fn Vm.bear(mut vm: Vm, effect: bleed.particles.Effect, at: [f64; 3], born: f64) needs { Page } fails { Thrown } {
+    let dice = bleed.people.Rng { seed: vm.seed }
+    let piece = effect.piece(at, born, vm.effects.wind, mut dice)
+    vm.seed = dice.seed
+    if effect.block is .None {
+        vm.effects.pieces.add(if effect.far { bleed.draw.PieceKind.Far } else { bleed.draw.PieceKind.Squares }, piece)
+        return
+    }
+    if effect.gravity > 0.0 && vm.floor_below([piece.at[0], piece.at[2]], piece.at[1])? is .Some(under) {
+        // It may fly over an edge: the floor is asked for again where it would land.
+        let there = piece.flown(bleed.people.smaller(3.0, bleed.people.larger(0.0, piece.falls_for(under))))
+        let floor = vm.floor_below(there, piece.at[1])? ?? under
+        piece.land_after(piece.falls_for(floor))
+    }
+    vm.effects.pieces.add(.Blocks, piece)
+}
+
+/// The floor of the scene under a height at a point.
+fn Vm.floor_below(mut vm: Vm, at: [f64; 2], height: f64) -> Option<f64> needs { Page } fails { Thrown } {
+    let scene = vm.effects.place
+    if !vm.truthy(scene) { return .None }
+    let floor = vm.bmethod(scene, vm.effects.floor_y, [num(at[0]), num(at[1]), num(height + 0.4)])?
+    if !vm.truthy(floor) { return .None }
+    .Some(vm.bn(floor, vm.bind.y)?)
+}
+
+/// A source that goes on: lets out the pieces whose time has come. One that has been away for long starts with the pieces
+/// it would have let out meanwhile, so that a chimney smokes at once.
+fn Vm.run_source(mut vm: Vm, source: u64) needs { Page } fails { Thrown } {
+    if !vm.allows(source)? { return }
+    let name = vm.bf(source, vm.effects.effect)?
+    let effect = vm.changed_effect(vm.effect_named(name)?, source, UNDEF)?
+    let now = vm.effects.clock
+    let known = vm.bf(source, vm.effects.comes_at)?
+    let next = if is_nullish(known) { now - effect.lasts.most } else { bleed.people.larger(vm.number_of(known)?, now - effect.lasts.most) }
+    if next > now { return }
+    let at = vm.coords(source)?
+    while next <= now {
+        for _ in 0..std.f64.round(effect.count).to_u64() { vm.bear(effect, at, next)? }
+        next += bleed.people.larger(0.004, effect.every.at(vm.random()))
+    }
+    vm.bset(source, vm.effects.comes_at, next)?
+}
+
+/// Draws one kind of pieces. New solid ones get the light of their place first; `how` says `scene`, `daylight` and `lampLight`.
+fn Vm.paint_effects(mut vm: Vm, what: u64, how: u64, dim: u64) needs { Page } fails { Thrown } {
+    let kind = if vm.same(what, vm.word_value("squares")) { bleed.draw.PieceKind.Squares } else if vm.same(what, vm.word_value("blocks")) {
+        bleed.draw.PieceKind.Blocks
+    } else { bleed.draw.PieceKind.Far }
+    if kind == bleed.draw.PieceKind.Blocks && vm.effects.pieces.unlit() > 0 {
+        let scene = vm.bf(how, vm.effects.scene)?
+        let daylight = vm.triple(vm.bf(how, vm.effects.daylight)?)?
+        let lamps = vm.triple(vm.bf(how, vm.effects.lamp_light)?)?
+        for i in 0..vm.effects.pieces.unlit() {
+            let at = vm.effects.pieces.place_of_unlit(i)
+            vm.effects.pieces.give_light(i, vm.light_at_point(scene, [at[0], at[1] + 0.15, at[2]], daylight, lamps)?)
+        }
+    }
+    let light = vm.or_number(dim, 1.0)?
+    let around = vm.draw.around
+    vm.draw.renderer.draw_pieces(mut vm.effects.pieces, kind, around, vm.effects.clock, light)
+}
