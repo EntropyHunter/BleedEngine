@@ -44,6 +44,8 @@ function glForEngine(gl, machine, pictures) {
     gl = context;
     usedArray = null;
     usedTextures.length = 0;
+    usedProgram = usedBlend = usedDepth = usedView = null;
+    switched.clear();
     gl.activeTexture(gl.TEXTURE0 + BENCH);
     empty = gl.createVertexArray();
     const whole = (set) => (place, values) => gl[set](place, Int32Array.from(values));
@@ -58,7 +60,26 @@ function glForEngine(gl, machine, pictures) {
 
   /* What the card uses now; telling it the same again takes time in every frame. */
   let usedArray = null;
+  let usedProgram = null;
+  let usedBlend = null;
+  let usedDepth = null;
+  let usedView = null;
   const usedTextures = [];
+  const switched = new Map();
+
+  /** Switches a feature of the card on or off. */
+  function turn(feature, on) {
+    if (switched.get(feature) === on) return;
+    switched.set(feature, on);
+    if (on) gl.enable(feature);
+    else gl.disable(feature);
+  }
+
+  function useView(x, y, width, height) {
+    if (usedView && usedView[0] === x && usedView[1] === y && usedView[2] === width && usedView[3] === height) return;
+    usedView = [x, y, width, height];
+    gl.viewport(x, y, width, height);
+  }
 
   function useArray(array) {
     if (array !== usedArray) gl.bindVertexArray(array);
@@ -116,7 +137,10 @@ function glForEngine(gl, machine, pictures) {
         return 0;
       }
     },
-    gl_use_program: (program) => gl.useProgram(things[program]),
+    gl_use_program(program) {
+      if (usedProgram !== program) gl.useProgram(things[program]);
+      usedProgram = program;
+    },
     gl_uniform(program, at, n) {
       const name = text(at, n);
       const place = gl.getUniformLocation(things[program], name);
@@ -339,18 +363,17 @@ function glForEngine(gl, machine, pictures) {
       useTexture(slot, things[texture]);
     },
 
-    gl_viewport: (width, height) => gl.viewport(0, 0, width, height),
+    gl_viewport: (width, height) => useView(0, 0, width, height),
     gl_clear() {
       gl.clearColor(0, 0, 0, 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     },
     gl_clear_depth: () => gl.clear(gl.DEPTH_BUFFER_BIT),
-    gl_viewport_at: (x, y, width, height) => gl.viewport(x, y, width, height),
+    gl_viewport_at: useView,
     /** Draws only inside a rectangle; an empty one lets draw everywhere. */
     gl_scissor(x, y, width, height) {
-      if (!width) return gl.disable(gl.SCISSOR_TEST);
-      gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(x, y, width, height);
+      turn(gl.SCISSOR_TEST, width > 0);
+      if (width) gl.scissor(x, y, width, height);
     },
     gl_depth_range: (near, far) => gl.depthRange(near, far),
     /** Every point gets darker once at most: `power` is written into the transparency and the first one takes it. */
@@ -359,18 +382,20 @@ function glForEngine(gl, machine, pictures) {
       gl.clearColor(0, 0, 0, power);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.colorMask(true, true, true, true);
-      gl.enable(gl.BLEND);
+      turn(gl.BLEND, true);
+      usedBlend = null;
       gl.blendFuncSeparate(gl.DST_ALPHA, gl.ONE_MINUS_DST_ALPHA, gl.ZERO, gl.ZERO);
     },
     gl_blend(mode) {
-      if (!mode) return gl.disable(gl.BLEND);
-      gl.enable(gl.BLEND);
+      turn(gl.BLEND, mode > 0);
+      if (!mode || mode === usedBlend) return;
+      usedBlend = mode;
       gl.blendFunc(mode === 2 ? gl.ONE : gl.SRC_ALPHA, mode === 2 ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
     },
     gl_depth(test, write) {
-      if (test) gl.enable(gl.DEPTH_TEST);
-      else gl.disable(gl.DEPTH_TEST);
-      gl.depthMask(!!write);
+      turn(gl.DEPTH_TEST, !!test);
+      if (usedDepth !== !!write) gl.depthMask(!!write);
+      usedDepth = !!write;
     },
     gl_depth_equal: (on) => gl.depthFunc(on ? gl.LEQUAL : gl.LESS),
     /** The colour of one point of the picture: red, green and blue in one number. */

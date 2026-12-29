@@ -22,6 +22,8 @@ pub extern service Js {
     /// The value a call from the page gives back.
     fn answer(words: [u64]) = "js_answer"
     fn address_of_text(units: [u16]) -> u32 = "js_address_of_text"
+    /// Leads settings of sounds to new values: a setting, the value, since when and how slowly – four numbers each.
+    fn aim(settings: [f64]) = "js_aim"
     /// The clock in milliseconds.
     fn now() -> f64 = "js_now"
 }
@@ -104,7 +106,7 @@ pub fn Vm.put_word_out(mut vm: Vm, v: u64, depth: u32) needs { Page } {
     match vm.objs[i].kind {
         .Host | .Regex => vm.out.push(W_THING | vm.objs[i].x.to_u64())
         .Func | .Native | .Bound | .HostMethod => {
-            vm.objs[i].pinned = 1
+            vm.pin(o)
             vm.out.push(W_FUNC | o.to_u64())
         }
         .Typed => {
@@ -244,7 +246,7 @@ pub fn Vm.take_word(mut vm: Vm, mut at: u64) -> u64 needs { Page } {
     }
     if w == W_PROMISE {
         let p = vm.new_promise()
-        vm.objs[p.to_u64()].pinned = 1
+        vm.pin(p)
         // The browser gets the number of our promise in the answer to this very word.
         let _ = Js.op(OP_WATCH, vm.inbox[at].to_u32(), p, [], mut vm.inbox)
         at += 1
@@ -315,6 +317,9 @@ fn Vm.host_get(mut vm: Vm, o: u32, atom: u32) -> u64 needs { Page } fails { Thro
     let v = vm.ask(OP_GET, vm.objs[o.to_u64()].x, atom)?
     // Constants of WebGL never change, so they are remembered here.
     if is_num(v) && vm.is_constant_name(atom) { vm.put_own(o, atom, v) }
+    // The settings of a sound node are the same things as long as the node lives.
+    let n = vm.hearing_names
+    if (atom == n.gain || atom == n.pan || atom == n.frequency) && vm.kind_of(v) == Kind.Host && vm.objs[o.to_u64()].kind == Kind.Host { vm.put_own(o, atom, v) }
     v
 }
 
@@ -329,7 +334,7 @@ fn Vm.host_set(mut vm: Vm, o: u32, atom: u32, v: u64) needs { Page } fails { Thr
     // Objects of scripts stay on this side, so they are still the same when read again.
     let k = vm.kind_of(v)
     if is_obj(v) && k != Kind.Host && k != Kind.Regex && k != Kind.Typed && !vm.callable(v) {
-        vm.objs[o.to_u64()].pinned = 1
+        vm.pin(o)
         return vm.put_own(o, atom, v)
     }
     vm.send_atom(atom)
@@ -376,7 +381,7 @@ fn Vm.host_method_name(mut vm: Vm, atom: u32) -> u64 {
     if vm.host_methods.get_cloned(atom) is .Some(o) { return obj_value(o) }
     let o = vm.new_obj(Kind.HostMethod, vm.protos.function)
     vm.objs[o.to_u64()].x = atom
-    vm.objs[o.to_u64()].pinned = 1
+    vm.pin(o)
     vm.host_methods.insert(atom, o)
     obj_value(o)
 }
@@ -407,7 +412,25 @@ fn Vm.host_text(mut vm: Vm, v: u64, name: str, args: [u64]) -> u64 needs { Page 
     vm.ask(OP_TEXT, 0, a)?
 }
 
+/// A regular expression that doesn't remember its place in a text is made once and used again.
 fn Vm.make_regex(mut vm: Vm, source: u64, flags: u64) -> u64 needs { Page } fails { Thrown } {
+    if !is_str(source) || !(flags == UNDEF || is_str(flags)) { return vm.new_regex(source, flags)? }
+    let how: u32 = 0
+    if is_str(flags) {
+        for c in vm.st.units(id_of(flags)) { if c == 'g' || c == 'y' { return vm.new_regex(source, flags)? } }
+        how = vm.st.atom_of(id_of(flags))
+    }
+    let key = (vm.st.atom_of(id_of(source)).to_u64() << 32) | how.to_u64()
+    if vm.regexes.get_cloned(key) is .Some(r) { return r }
+    let r = vm.new_regex(source, flags)?
+    if vm.regexes.len() < 1000 {
+        vm.pin(id_of(r))
+        vm.regexes.insert(key, r)
+    }
+    r
+}
+
+fn Vm.new_regex(mut vm: Vm, source: u64, flags: u64) -> u64 needs { Page } fails { Thrown } {
     vm.put_word_out(source, 0)
     vm.put_word_out(flags, 0)
     let r = vm.ask(OP_REGEX, 0, 0)?

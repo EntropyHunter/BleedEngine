@@ -13,6 +13,9 @@ const FOURS: u64 = 34
 /// At most this many pairs, shadows in one field of the picture, bright lamps and walls near the torch.
 pub const MOST_PAIRS: u64 = 256
 const MOST_IN_FIELD: u64 = 40
+/// At most this many fields, and the numbers that describe one of them in fours: its corners, how many shadows, which.
+const MOST_FIELDS: u64 = 96
+const FIELD_FOURS: u64 = 2 + MOST_IN_FIELD / 4
 const MOST_LAMPS: u64 = 10
 const MOST_WALLS: u64 = 20
 
@@ -76,9 +79,12 @@ pub struct Shadows {
     small: u64
     sheet: u32 = 0
     pairs_map: u32 = 0
+    fields_map: u32 = 0
     depth: CasterProgram = CasterProgram {}
     darken: Dark = Dark {}
     data: Vec<f32> = []
+    /// The numbers of the fields, laid out for the graphics card.
+    field_data: Vec<f32> = []
 }
 
 @derive(Copy)
@@ -87,7 +93,7 @@ struct CasterProgram { id: u32 = 0, uVP: u32 = 0, uM: u32 = 0, uT: u32 = 0, uT2:
 @derive(Copy)
 struct Dark {
     id: u32 = 0, uD: u32 = 0, uK: u32 = 0, uPairs: u32 = 0, uOk: u32 = 0, uAhead: u32 = 0, uX: u32 = 0, uU: u32 = 0, uF: u32 = 0, uMg: u32 = 0,
-    uLt: u32 = 0, uMn: u32 = 0, uLr: u32 = 0, uMu: u32 = 0, uLn: u32 = 0, uLa: u32 = 0, uLs: u32 = 0, uN: u32 = 0, uI: u32 = 0
+    uLt: u32 = 0, uMn: u32 = 0, uLr: u32 = 0, uMu: u32 = 0, uLn: u32 = 0, uLa: u32 = 0, uLs: u32 = 0, uFields: u32 = 0
 }
 
 /// Free tiles in three strips: big ones for what moves, small ones for what stands and big ones for cars, trees and
@@ -119,14 +125,14 @@ fn add_tiles(mut tiles: Vec<Tile>, from: u32, to: u32, side: u32) {
 fn Shadows.start(mut s: Shadows) needs { bleed.gl.Gl } {
     s.sheet = bleed.gl.Gl.shadow_target(SHEET)
     s.pairs_map = bleed.gl.Gl.map(FOURS.to_u32(), MOST_PAIRS.to_u32(), false)
+    s.fields_map = bleed.gl.Gl.map(FIELD_FOURS.to_u32(), MOST_FIELDS.to_u32(), false)
     let id = program_of(SHADOW_VERTEX, SHADOW_FRAGMENT, "aP aU aL")
     s.depth = CasterProgram { id, uVP: place_of(id, "uVP"), uM: place_of(id, "uM"), uT: place_of(id, "uT"), uT2: place_of(id, "uT2"), uT3: place_of(id, "uT3"), uT4: place_of(id, "uT4") }
-    let d = program_of(WHOLE_VERTEX, DARKEN_FRAGMENT, "")
+    let d = program_of(FIELDS_VERTEX, DARKEN_FRAGMENT, "")
     s.darken = Dark {
         id: d, uD: place_of(d, "uD"), uK: place_of(d, "uK"), uPairs: place_of(d, "uPairs"), uOk: place_of(d, "uOk"), uAhead: place_of(d, "uAhead"),
         uX: place_of(d, "uX"), uU: place_of(d, "uU"), uF: place_of(d, "uF"), uMg: place_of(d, "uMg"), uLt: place_of(d, "uLt"), uMn: place_of(d, "uMn"),
-        uLr: place_of(d, "uLr"), uMu: place_of(d, "uMu"), uLn: place_of(d, "uLn"), uLa: place_of(d, "uLa"), uLs: place_of(d, "uLs"), uN: place_of(d, "uN"),
-        uI: place_of(d, "uI")
+        uLr: place_of(d, "uLr"), uMu: place_of(d, "uMu"), uLn: place_of(d, "uLn"), uLa: place_of(d, "uLa"), uLs: place_of(d, "uLs"), uFields: place_of(d, "uFields")
     }
 }
 
@@ -243,12 +249,35 @@ fn Shadows.describe(mut s: Shadows, shadows: Vec<Shadow>) {
     }
 }
 
-/// Ends painting of tiles and darkens the picture of the renderer field by field.
+/// Lays the fields out for the graphics card; gives back how many there are.
+fn Shadows.describe_fields(mut s: Shadows, r: Renderer, fields: Vec<Field>) -> u64 {
+    let row = FIELD_FOURS * 4
+    let count = if fields.len() > MOST_FIELDS { MOST_FIELDS } else { fields.len() }
+    while s.field_data.len() < count * row { s.field_data.push(0.0) }
+    let across = 2.0 / r.width.to_f64()
+    let up = 2.0 / r.height.to_f64()
+    for i in 0..count {
+        let at = i * row
+        s.field_data[at] = (fields[i].x.to_f64() * across - 1.0).to_f32()
+        s.field_data[at + 1] = (fields[i].y.to_f64() * up - 1.0).to_f32()
+        s.field_data[at + 2] = ((fields[i].x + fields[i].width).to_f64() * across - 1.0).to_f32()
+        s.field_data[at + 3] = ((fields[i].y + fields[i].height).to_f64() * up - 1.0).to_f32()
+        let inside = if fields[i].shadows.len() > MOST_IN_FIELD { MOST_IN_FIELD } else { fields[i].shadows.len() }
+        s.field_data[at + 4] = inside.to_f64().to_f32()
+        for k in 0..inside { s.field_data[at + 8 + k] = fields[i].shadows[k].to_f32() }
+    }
+    count
+}
+
+/// Ends painting of tiles and darkens the picture of the renderer, all fields in one drawing.
 pub fn Shadows.darken_picture(mut s: Shadows, r: Renderer, shadows: Vec<Shadow>, light: Light, fields: Vec<Field>) needs { bleed.gl.Gl } {
     bleed.gl.Gl.scissor(0, 0, 0, 0)
     if !r.look.has_shadows() { r.back_to_scene(); return }
     s.describe(shadows)
     if shadows.len() > 0 { bleed.gl.Gl.fill_map(s.pairs_map, shadows.len().to_u32(), s.data[0..shadows.len() * FOURS * 4]) }
+    let count = s.describe_fields(r, fields)
+    if count == 0 { r.back_to_scene(); return }
+    bleed.gl.Gl.fill_map(s.fields_map, count.to_u32(), s.field_data[0..count * FIELD_FOURS * 4])
     let p = s.darken
     bleed.gl.Gl.use_colour(r.target)
     bleed.gl.Gl.viewport(r.width, r.height)
@@ -258,6 +287,7 @@ pub fn Shadows.darken_picture(mut s: Shadows, r: Renderer, shadows: Vec<Shadow>,
     bleed.gl.Gl.set_texture(p.uD, 6, bleed.gl.Gl.depth_of(r.target))
     bleed.gl.Gl.set_texture(p.uK, 7, s.sheet)
     bleed.gl.Gl.set_texture(p.uPairs, 8, s.pairs_map)
+    bleed.gl.Gl.set_texture(p.uFields, 9, s.fields_map)
     let v = r.view
     let m = v.body.m
     set_point(p.uOk, v.eye)
@@ -269,17 +299,8 @@ pub fn Shadows.darken_picture(mut s: Shadows, r: Renderer, shadows: Vec<Shadow>,
     set_1(p.uLt, light.torch)
     set_light(p, light)
     bleed.gl.Gl.bind_mesh(0)
-    for f in fields {
-        bleed.gl.Gl.scissor(f.x, f.y, f.width, f.height)
-        let numbers: Vec<f32> = [n.to_f32() for n in f.shadows]
-        numbers.truncate(MOST_IN_FIELD)
-        bleed.gl.Gl.uniform_int(p.uN, numbers.len().to_i32())
-        if numbers.len() > 0 { bleed.gl.Gl.set(p.uI, numbers) }
-        bleed.gl.Gl.draw(4, 0, 3)
-    }
-    bleed.gl.Gl.scissor(0, 0, 0, 0)
+    bleed.gl.Gl.draw_many(4, 6, count.to_u32())
     bleed.gl.Gl.free_slot(6)
-    bleed.gl.Gl.free_slot(8)
     r.back_to_scene()
 }
 

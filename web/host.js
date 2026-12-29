@@ -64,7 +64,7 @@ const Bleed = (() => {
       this.pending = null;
       this.onError = (text) => console.error(text);
       const env = {
-        js_op: (...a) => this.operation(...a),
+        js_op: (op, a, b, at, count, inbox, size) => this.operation(op, a, b, at, count, inbox, size),
         js_atom: (id, at, n) => {
           const text = this.text(at, n);
           this.atoms[id] = text;
@@ -73,6 +73,12 @@ const Bleed = (() => {
         js_release: (h) => this.release(h),
         js_address: (at) => at,
         js_address_of_text: (at) => at,
+        js_aim: (at, n) => {
+          this.refresh();
+          for (let i = at >> 3; i < (at >> 3) + n; i += 4) {
+            this.things[this.F64[i]].setTargetAtTime(this.F64[i + 1], this.F64[i + 2], this.F64[i + 3]);
+          }
+        },
         js_now: () => performance.now(),
         js_address_of_words: (at) => at,
         js_answer: (at, n) => {

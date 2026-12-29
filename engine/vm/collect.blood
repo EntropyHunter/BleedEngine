@@ -1,11 +1,20 @@
 namespace bleed.vm
 
 // Cleaning up: everything that can be reached from the variables and registers is marked, the rest is given back.
-// It runs only when no built-in function is half way through its work, because those hold values nobody else sees.
+// Marking runs only when no built-in function is half way through its work, because those hold values nobody else sees.
+// Giving back the many forgotten objects takes longer than marking, so it is done in pieces, a piece after every call
+// from the page. What is made meanwhile is marked if the clean-up has yet to pass it.
 
-/// Cleans up when enough was made since the last time.
+const SWEEP_A_CALL: u64 = 8192
+const SWEEP_ON_DEMAND: u64 = 2048
+
+/// Goes on with the last clean-up; starts a new one when enough was made since.
 pub fn Vm.collect_if_needed(mut vm: Vm) needs { Page } {
     if vm.native_depth != 0 { return }
+    if vm.sweep_end != 0 {
+        vm.sweep_objs(SWEEP_A_CALL)
+        if vm.sweep_at == vm.sweep_end { vm.end_sweep() }
+    }
     if vm.made > vm.allowed || vm.st.grown > 60_000_000 { vm.collect() }
     // What was cleaned in the middle of building a scene still held the arrays the building used.
     else if vm.bytes_kept > vm.bytes_needed + 30_000_000 {
@@ -108,17 +117,33 @@ fn Vm.mark_roots(mut vm: Vm, mut todo: Todo) {
         vm.mark_obj(mut todo, o)
     }
     for o in vm.typed_protos.clone() { vm.mark_obj(mut todo, o) }
-    for i in 1..vm.objs.len() { if vm.objs[i].pinned != 0 { vm.mark_obj(mut todo, i.to_u32()) } }
+    let pins: Vec<u32> = []
+    for o in std.mem.take(mut vm.pins) {
+        if vm.objs[o.to_u64()].pinned == 0 { continue }
+        vm.mark_obj(mut todo, o)
+        pins.push(o)
+    }
+    vm.pins = move pins
 }
 
 pub fn Vm.collect(mut vm: Vm) needs { Page } {
+    // The marks of the last clean-up have to be gone before the next.
+    if vm.sweep_end != 0 {
+        vm.sweep_objs(vm.sweep_end)
+        vm.end_sweep()
+    }
     for i in 0..vm.bufs.len() { vm.bufs[i].used = false }
     let todo = Todo { objs: [] }
     vm.mark_roots(mut todo)
-    while todo.objs.try_pop() is .Some(o) { vm.mark_inside(mut todo, o) }
+    let live: u64 = 0
+    while todo.objs.try_pop() is .Some(o) {
+        vm.mark_inside(mut todo, o)
+        live += 1
+    }
     vm.forget_dead_tracks()
     vm.forget_casters()
-    let live = vm.sweep_objs()
+    vm.let_go_of_things()
+    vm.sweep_bufs()
     for i in 1..vm.cells.len() {
         if vm.cell_marks[i] == 0 {
             if vm.cells[i] != TAG_CELL { vm.free_cells.push(i.to_u32()) }
@@ -130,13 +155,33 @@ pub fn Vm.collect(mut vm: Vm) needs { Page } {
         let m = vm.st.list[i].mark
         if m == 0 { vm.st.release(i.to_u32()) } else if m == 1 { vm.st.list[i].mark = 0 }
     }
-    vm.forget_sites()
     vm.tables.forget()
-    vm.shapes.forget_all()
+    vm.sweep_at = 1
+    vm.sweep_end = vm.objs.len()
     vm.cleanups += 1
     vm.made = 0
     vm.st.grown = 0
     vm.allowed = 1_000_000 + live
+}
+
+/// Things of the browser nobody here can reach go at once: the browser may hand over the same thing again any moment.
+fn Vm.let_go_of_things(mut vm: Vm) needs { Page } {
+    for h in 1..vm.hosts.len() {
+        let o = vm.hosts[h].to_u64()
+        if o == 0 || vm.objs[o].mark != 0 { continue }
+        let kind = vm.objs[o].kind
+        if kind != Kind.Host && kind != Kind.Regex { continue }
+        vm.hosts[h] = 0
+        Js.release(h.to_u32())
+    }
+}
+
+/// All objects were looked at. Numbers of shapes that went with them may be used again only now, between calls.
+fn Vm.end_sweep(mut vm: Vm) {
+    vm.sweep_at = 0
+    vm.sweep_end = 0
+    vm.forget_sites()
+    vm.shapes.forget_all()
 }
 
 /// Scripts forget where fields lay in shapes that are gone; only then may the numbers of those shapes be used again.
@@ -151,13 +196,13 @@ fn Vm.forget_sites(mut vm: Vm) {
     vm.shapes.give_back()
 }
 
-/// Gives back objects without a mark; returns how many stay.
-fn Vm.sweep_objs(mut vm: Vm) -> u64 needs { Page } {
-    let live: u64 = 0
-    for i in 1..vm.objs.len() {
+/// Looks at the next `count` objects and gives back those without a mark.
+fn Vm.sweep_objs(mut vm: Vm, count: u64) {
+    let from = vm.sweep_at
+    vm.sweep_at = if from + count < vm.sweep_end { from + count } else { vm.sweep_end }
+    for i in from..vm.sweep_at {
         if vm.objs[i].mark != 0 {
             vm.objs[i].mark = 0
-            live += 1
             continue
         }
         let kind = vm.objs[i].kind
@@ -176,10 +221,6 @@ fn Vm.sweep_objs(mut vm: Vm) -> u64 needs { Page } {
                 vm.proms[x.to_u64()] = Prom { then: [] }
                 vm.free_proms.push(x)
             }
-            .Host | .Regex => {
-                vm.hosts[x.to_u64()] = 0
-                Js.release(x)
-            }
             _ => {}
         }
         if vm.objs[i].shape != 0 { vm.shapes.drop_single(vm.objs[i].shape) }
@@ -187,13 +228,10 @@ fn Vm.sweep_objs(mut vm: Vm) -> u64 needs { Page } {
         vm.objs[i] = Obj { kind: Kind.Free, slots: [], list: [] }
         vm.free_objs.push(i.to_u32())
     }
-    vm.sweep_bufs()
-    live
 }
 
 /// Arrays that share bytes keep them together, so bytes are given back only when no array uses them.
 fn Vm.sweep_bufs(mut vm: Vm) needs { Page } {
-    for i in 1..vm.objs.len() { if vm.objs[i].kind == Kind.Buffer || vm.objs[i].kind == Kind.Typed { vm.bufs[vm.objs[i].x.to_u64()].used = true } }
     let kept: Vec<u32> = []
     for m in vm.mirrors.clone() {
         if vm.bufs[m.to_u64()].used {
