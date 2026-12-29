@@ -25,12 +25,20 @@ pub fn App.line_takes(mut s: App, msg: Msg) -> bool needs { krew.gl.Gl } {
 
 /// After any message: auto key, and the view follows the timeline.
 pub fn App.line_after(mut s: App) needs { krew.gl.Gl } {
+    s.line_measure()
     if s.line.released {
         s.line.released = false
         if s.line_shown() && s.line.auto_key && s.line.file.len() > 0 { s.auto_key() }
     }
     s.line.scene_seen = s.studio.version_of(s.studio.scene)
     s.line_preview()
+}
+
+/// Keeps the size of the painted area as the window lays it out, for hits and scales.
+fn App.line_measure(mut s: App) {
+    let middle = s.height - BAR - FOOT
+    s.line.width = (s.width - s.left_width - s.right_width - 8.0).to_f64()
+    s.line.height = (s.dock_high(middle) - DOCK_HEAD - LINE_BAR).to_f64().max(40.0)
 }
 
 /// Whether the timeline is the panel under the view.
@@ -44,6 +52,7 @@ pub const LINE_BAR: f32 = 60.0
 
 pub fn App.line_update(mut s: App, msg: LineMsg) needs { krew.gl.Gl } {
     s.line.focused = true
+    s.line_measure()
     match msg {
         .Down(button, x, y, shift, ctrl, clicks) => s.line_down(button, x.to_f64(), y.to_f64(), shift, ctrl, clicks)
         .Move(x, y) => s.line_move(x.to_f64(), y.to_f64())
@@ -264,18 +273,22 @@ fn App.key_camera(mut s: App) {
     s.give_line(move d)
 }
 
-fn App.key_thing(mut s: App, path: str) {
+pub fn App.key_thing(mut s: App, path: str) {
     let node = s.studio.value_at(s.studio.scene, path)
     let lamp = path.starts_with("lights/")
     let person = path.starts_with("persons/")
     let id = krew.editor.track_id(node)
-    if person && id.len() == 0 { id = path[8..].clone() }
+    // People go by their name in the scene file.
+    if person { id = path[8..].clone() }
+    if !lamp && !person && !s.moves(path) { s.say("Najpierw włącz tej rzeczy „Porusza się w scenkach” (panel po prawej).", true); return }
     if id.len() == 0 { s.say("Tego nie da się animować: wybierz osobę, lampę albo bryłę z numerem", true); return }
     let name = node.text_or("name", node.text_or("firstName", id))
     let .Some(d) = s.lend_line("Klucz obiektu") else { return }
     let t = s.track_for(mut d, if lamp { "lamp" } else if person { "person" } else { "actor" }, id, name)
     let time = s.line.position
     if lamp {
+        // The game numbers its lamps differently: it finds this one by where it stands.
+        if node.find("at") is .Some(at) { let _ = krew.timeline.add_key(mut d, t, "near", time, at.clone(), "hold") }
         let _ = krew.timeline.add_key(mut d, t, "power", time, krew.data.number(number_in(node, "power", 1.0)), "line")
         if node.find("tint") is .Some(tint) { let _ = krew.timeline.add_key(mut d, t, "tint", time, tint.clone(), "line") }
     } else {
@@ -286,8 +299,27 @@ fn App.key_thing(mut s: App, path: str) {
         let turn = number_in(node, if person { "rotation" } else { "turn" }, 0.0)
         let _ = krew.timeline.add_key(mut d, t, "turn", time, krew.data.number(turn), "inOut")
         if node.find("scale") is .Some(scale) { let _ = krew.timeline.add_key(mut d, t, "scale", time, scale.clone(), "inOut") }
+        if person {
+            let pose = node.text_or("posture", node.text_or("beyond", ""))
+            if pose.len() > 0 { let _ = krew.timeline.add_key(mut d, t, "pose", time, krew.data.text(move pose), "hold") }
+            if s.looked_at(path) is .Some(point) { let _ = krew.timeline.add_key(mut d, t, "lookAt", time, move point, "inOut") }
+        }
     }
     s.give_line(move d)
+}
+
+/// With a second thing chosen next to a person, the person looks at it.
+fn App.looked_at(s: App, person: str) -> Option<krew.data.Value> {
+    for path in s.studio.chosen {
+        if path == person { continue }
+        let node = s.studio.value_at(s.studio.scene, path)
+        if node.find("at") is .Some(at) { return .Some(at.clone()) }
+        if !node.has("x") { continue }
+        // A person is looked in the face.
+        let up = if path.starts_with("persons/") { 1.4 } else { 0.0 }
+        return .Some(point3(number_in(node, "x", 0.0), number_in(node, "y", 0.0) + up, number_in(node, "z", 0.0)))
+    }
+    .None
 }
 
 /// Auto key: what was just moved in the view (or where the camera was flown) becomes a key, and the scene itself stays
@@ -344,6 +376,8 @@ fn App.scene_changes(s: App, q: krew.timeline.Sequence) -> Vec<(str, krew.data.V
         }
         for c in 0..q.tracks[t].channels.len() {
             let name = q.tracks[t].channels[c].name.clone()
+            // Neither is a field of the scene: where the lamp stands, and where a person looks.
+            if name == "near" || name == "lookAt" { continue }
             let .Some(v) = q.tracks[t].at(name, s.line.position) else { continue }
             let value = if v.numbers.len() == 1 { krew.data.number(v.numbers[0]) }
                 else if v.numbers.len() > 1 { krew.data.list([krew.data.number(x) for x in v.numbers]) }

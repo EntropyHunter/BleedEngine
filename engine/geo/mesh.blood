@@ -50,12 +50,15 @@ pub struct Mesh {
     pub layer_gap: f64 = 0.002
     /// Texture number of the ceiling, which hides under whatever lies on it.
     pub ceiling_layer: f64 = -1.0
-    /// Occupied rectangles by axis, side and centimetre.
-    pub planes: Map<u64, Vec<Taken>>
+    pub planes: Planes
+    /// Which textures leave notes for the game: panes with a painted view, and walls one can write on.
+    pub noting: Noting = Noting {}
+    pub panes: Vec<Pane>
+    pub walls: Vec<GroundWall>
 }
 
 pub fn Mesh.new() -> Mesh {
-    Mesh { vertices: [], glass: [], solids: [], floors: [], covers: [], saved: [], planes: Map.new() }
+    Mesh { vertices: [], glass: [], solids: [], floors: [], covers: [], saved: [], planes: Planes.new(), panes: [], walls: [] }
 }
 
 /// Goes into a shifted, turned (radians) and scaled frame; `leave` comes back.
@@ -68,44 +71,11 @@ pub fn Mesh.leave(mut m: Mesh) {
     if m.saved.try_pop() is .Some(before) { m.place = before }
 }
 
-fn plane_key(axis: u64, side: f64, centimetres: f64) -> u64 {
-    let c = (centimetres.to_i64() + 1_000_000_000).to_u64()
-    c * 8 + axis * 2 + (if side > 0.0 { 0 } else { 1 })
-}
-
-fn Mesh.nearest_taken(m: Mesh, f: Footprint, from: f64, to: f64, at: f64) -> Option<f64> {
-    let best: Option<f64> = .None
-    let c = drawer(from)
-    let last = drawer(to)
-    while c <= last {
-        if m.planes.get_view(plane_key(f.axis, f.side, c)) is .Some(list) {
-            for t in list {
-                if t.level >= from && t.level <= to && f.covers(t) {
-                    if best is .Some(b) {
-                        if (t.level - at).abs() < (b - at).abs() { best = .Some(t.level) }
-                    } else {
-                        best = .Some(t.level)
-                    }
-                }
-            }
-        }
-        c += 1.0
-    }
-    best
-}
-
 /// Pushes a new straight wall away from the ones it covers and notes the place it takes.
 fn Mesh.spread(mut m: Mesh, mut corners: [[f64; 3]; 4], normal: [f64; 3], turn: f64, layer: f64) {
     let found = footprint(corners, normal, turn, layer, m.ceiling_layer, m.layer_gap)
     if found is .Some(f) {
-        let level = free_level(f) { from, to, at => m.nearest_taken(f, from, to, at) }
-        let key = plane_key(f.axis, f.side, drawer(level))
-        let taken = Taken { x0: f.x0, x1: f.x1, y0: f.y0, y1: f.y1, level }
-        if m.planes.get_view(key) is .None { m.planes.insert(key, []) }
-        if m.planes.get_cloned(key) is .Some(list) {
-            list.push(taken)
-            m.planes.insert(key, move list)
-        }
+        let level = m.planes.take_level(f)
         if level != f.level {
             for k in 0..4 { corners[k][f.axis] += level - f.level }
         }
@@ -118,7 +88,13 @@ pub fn Mesh.quad(mut m: Mesh, local: [[f64; 3]; 4], layer: f64, o: Options) {
     let piece = (if o.piece == 0.0 { m.detail } else { o.piece }) * m.detail_factor
     let repeat = o.repeat ?? [1.0, 1.0]
     let plan = plan_quad(corners, Cut { uv: o.uv, metres: o.metres, repeat, piece, flip: o.flip })
-    if !o.glass { m.spread(mut corners, plan.normal, plan.facing, layer) }
+    if layer == m.noting.pane && is_pane(local) { m.panes.push(Pane { corner: corners[0], along: corners[1], up: corners[3] }) }
+    if !o.glass {
+        if m.noting.walls.contains(layer) {
+            if ground_wall(corners, plan.normal, plan.facing) is .Some(wall) { m.walls.push(wall) }
+        }
+        m.spread(mut corners, plan.normal, plan.facing, layer)
+    }
     let surface = Surface { layer, tint: o.tint, glow: o.glow }
     if o.glass { emit_quad(mut m.glass, corners, plan, surface) } else { emit_quad(mut m.vertices, corners, plan, surface) }
 }

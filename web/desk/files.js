@@ -3,15 +3,25 @@ const encoder = new TextEncoder();
 
 export class Files {
   constructor() {
-    /** Everything saved here since the page was opened: these files can be taken out. */
-    this.saved = new Set();
-    this.pending = new Set();
     this.textures = [];
     this.pictures = [];
   }
 
   async open(packs, module) {
     await Packs.open(packs, { engine: module });
+  }
+
+  /**
+   * The name in the packs of a file of the editor. The editor names data files without their folder
+   * (`scenes/house.json`); the packs of a built game keep them under `data/`.
+   */
+  at(name) {
+    if (/^(scripts|textures|sounds|data)\//.test(name)) return name;
+    const inData = `data/${name}`;
+    if (Packs.info(inData)) return inData;
+    if (Packs.info(name)) return name;
+    this.dataFolder ??= Packs.list('data/').length > 0;
+    return this.dataFolder ? inData : name;
   }
 
   /** Reads all textures; gives what the window wants to know about them. */
@@ -28,31 +38,54 @@ export class Files {
     return textures;
   }
 
+  /** The points of a texture, row by row. */
+  async points(name) {
+    const picture = await createImageBitmap(new Blob([await Packs.bytes(name)], { type: 'image/png' }));
+    const canvas = document.createElement('canvas');
+    canvas.width = picture.width;
+    canvas.height = picture.height;
+    const ink = canvas.getContext('2d');
+    ink.drawImage(picture, 0, 0);
+    const bytes = new Uint8Array(ink.getImageData(0, 0, picture.width, picture.height).data.buffer);
+    return { width: picture.width, height: picture.height, bytes };
+  }
+
+  /** Puts the painted picture on its layer; `save` writes it into the packs too. Gives the list of textures. */
+  async wear(name, layer, painted, save) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = this.side;
+    canvas.getContext('2d').drawImage(painted, 0, 0, this.side, this.side);
+    this.pictures[layer] = canvas;
+    if (save) {
+      const png = await new Promise((done) => painted.toBlob(done, 'image/png'));
+      Packs.put(name, new Uint8Array(await png.arrayBuffer()), Packs.info(name));
+      await Packs.save();
+    }
+    return Packs.list('textures/').map((file) => ({ name: Packs.info(file).texture ?? file.slice(9, -4), layer: Packs.info(file).layer, coverage: Packs.info(file).coverage ?? 1 }));
+  }
+
   list() {
-    return Packs.list('').map((file) => ({ file, size: Packs.info(file)?.size ?? 0 }));
+    return Packs.list('').map((file) => ({ file: file.replace(/^data\//, ''), size: Packs.info(file)?.size ?? 0 }));
   }
 
   read(name) {
-    return Packs.bytes(name);
+    return Packs.bytes(this.at(name));
   }
 
   write(name, text) {
-    Packs.put(name, encoder.encode(text), Packs.info(name));
-    this.pending.add(name);
+    Packs.put(this.at(name), encoder.encode(text), Packs.info(this.at(name)));
   }
 
   async save() {
     await Packs.save();
-    for (const name of this.pending) this.saved.add(name);
-    const changed = new Set([...(await this.changedBefore()), ...this.pending]);
-    (await this.store('readwrite')).put([...changed], 'changed');
-    this.pending.clear();
   }
 
-  /** Writes the saved files into a folder that the person points at; says how many. */
+  /** Writes the changed files into a folder that the person points at; says how many. */
   async toFolder() {
     const root = await window.showDirectoryPicker({ mode: 'readwrite' });
-    for (const name of this.saved) {
+    let count = 0;
+    for (const name of await Packs.changed()) {
+      if (!Packs.info(name)) continue;
       const steps = name.split('/');
       const file = steps.pop();
       let folder = root;
@@ -60,41 +93,46 @@ export class Files {
       const out = await (await folder.getFileHandle(file, { create: true })).createWritable();
       await out.write(await Packs.bytes(name));
       await out.close();
+      count += 1;
     }
-    return this.saved.size;
+    return count;
+  }
+
+  /** Gives a file to the person. */
+  offer(name, blob) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+
+  /** Asks for a file; nothing when the person gives up. */
+  pick(accept) {
+    return new Promise((done) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = accept;
+      input.onchange = () => done(input.files[0]);
+      input.oncancel = () => done(undefined);
+      input.click();
+    });
   }
 
   /** Downloads the changed containers and the list of them; says how many. */
   async download() {
-    const files = new Set([...this.saved].map((name) => Packs.fileOf(name)).filter(Boolean));
+    const files = new Set((await Packs.changed()).map((name) => Packs.fileOf(name)).filter(Boolean));
     if (!files.size) return 0;
-    const link = (name, blob) => {
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = name;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-    };
-    for (const file of files) link(file, await Packs.blob(file));
-    link('packs.json', new Blob([JSON.stringify(Packs.manifest)], { type: 'application/json' }));
+    for (const file of files) this.offer(file, await Packs.blob(file));
+    this.offer('packs.json', new Blob([JSON.stringify(Packs.manifest)], { type: 'application/json' }));
     return files.size + 1;
-  }
-
-  /** Names of the files that were ever saved in this browser. */
-  async changedBefore() {
-    const store = await this.store('readonly');
-    return new Promise((done) => {
-      const get = store.get('changed');
-      get.onsuccess = () => done(get.result ?? []);
-      get.onerror = () => done([]);
-    });
   }
 
   /** Saved changes as the game wants them: the served files are replaced by these. */
   async forGame() {
     const texts = {};
-    for (const name of await this.changedBefore()) {
-      if ((name.endsWith('.json') || name.endsWith('.krew')) && Packs.info(name)) texts[name] = new TextDecoder().decode(await this.read(name));
+    for (const name of await Packs.changed()) {
+      if ((name.endsWith('.json') || name.endsWith('.krew')) && Packs.info(name)) texts[name] = new TextDecoder().decode(await Packs.bytes(name));
     }
     return inGame(texts);
   }
@@ -126,7 +164,6 @@ export class Files {
 
   async reset() {
     await Packs.reset();
-    (await this.store('readwrite')).delete('changed');
   }
 
   async play(name) {

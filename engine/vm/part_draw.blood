@@ -1,0 +1,574 @@
+namespace krew.vm
+
+// The global object `Draw` of scripts: everything that is drawn goes through here. Scripts and nodes say what to draw and
+// how it mixes with the picture; the graphics card is known only to `engine/draw/` and `engine/gl/`.
+
+@derive(Copy, Eq, Part)
+pub enum DrawFun {
+    /// start(): Compiles the programs of the engine; the page must have opened a canvas before.
+    Start
+    /// resize(width, height): The size of the picture in its big, visible points.
+    Resize
+    /// textures(pictures, side): Gives all textures at once: canvases as many points wide as `side`.
+    Textures
+    /// changeTexture(number, picture): Paints a texture anew while the game runs.
+    ChangeTexture
+    /// mesh(lit): Makes a mesh from lit vertices; gives back what `draw` takes.
+    Mesh
+    /// squares(lit, side): Cuts a big mesh into squares, so that only those in the picture are drawn.
+    Squares
+    /// dropMesh(mesh): Frees the memory of a mesh that will not be drawn again.
+    DropMesh
+    /// begin(camera, around, time, view): Starts a frame and paints the sky; writes into `view` where the camera is and what it sees.
+    Begin
+    /// draw(mesh, matrix, light, lampLight): Draws a mesh; the tints multiply the light that is always on and that of lamps.
+    Draw
+    /// record(list, onlyRecord): From now on every drawn mesh is put on the list as [mesh, matrix]; without a list it stops.
+    Record
+    /// blend(mode, cover): How next meshes mix with the picture: 0 cover it, 1 see-through, 2 add light.
+    Blend
+    /// ghost(cover, paint): Draws what the function draws as one see-through thing.
+    Ghost
+    /// clearAir(on): Without fog and blown snow, for things that have to be seen anyway.
+    ClearAir
+    /// fogRange(from, to): Where the fog begins and where nothing more is seen.
+    FogRange
+    /// blownSnow(on): Whether snow lies where the wind has blown it.
+    BlownSnow
+    /// roofs(map, area, skippedTexture): Where a roof keeps the snow away.
+    Roofs
+    /// air(around): Fog, its colours, the torch and the fear for next meshes.
+    Air
+    /// cover(amount): How much the next see-through meshes cover, 0 to 1.
+    Cover
+    /// torch(power): The strength of the torch for next meshes.
+    Torch
+    /// snowOnTop(amount): Snow on hats and shoulders of next meshes.
+    SnowOnTop
+    /// anchor(point): In a room that narrows in fear the next meshes move in one piece with this point; without a point it stops.
+    Anchor
+    /// background(on): Next meshes are a far background, behind everything.
+    Background
+    /// inFront(): Next meshes stand in front of all that is there already.
+    InFront
+    /// depthRange(near, far): Squeezes the depth of next meshes, 0 to 1.
+    DepthRange
+    /// dimOnce(power): Next meshes only darken the picture, every point once at most.
+    DimOnce
+    /// firstTextures(pictures): Other pictures in place of the first 256 textures; without them the usual ones are back.
+    FirstTextures
+    /// snow(tint, amount, tempo): Snowflakes around the eye; tempo 0 stops them in the air.
+    Snow
+    /// end(brightness, tint, body, rime): Ends a frame and shows the picture.
+    End
+    /// sees(bounds): Whether a box may be in the picture.
+    Sees
+    /// isNear(bounds, range): Whether a box is closer to the eye than so many metres.
+    IsNear
+    /// colourAt(point): The colour the picture has now where this point of the world is, from 0 to 1.
+    ColourAt
+    /// program(vertexCode, pixelCode, inputs): A program of one's own for `paint`, in the language of graphics cards.
+    Program
+    /// layout(numbers, sizes): Data for things drawn many times at once: how many numbers go to each input.
+    Layout
+    /// map(numbers, width, height): A map with four numbers in every point, for programs.
+    Map
+    /// pictures(list, side): Pictures given as bytes, for `firstTextures`.
+    Pictures
+    /// dropTexture(texture): Frees the memory of a map or pictures.
+    DropTexture
+    /// paint(program, values, options): Draws with one's own program; options: count, copies, layout, points, addsLight.
+    Paint
+    /// shadows(shadows, scene, pairs, view, frame): Paints the shadows of the pairs of things and lamps on the picture.
+    Shadows
+    /// leaveTile(pair): A pair that has no shadow any more gives its place back.
+    LeaveTile
+}
+
+/// What the engine remembers for drawing.
+pub struct Drawing {
+    renderer: krew.draw.Renderer
+    around: krew.draw.Surroundings
+    shadows: krew.draw.Shadows
+    programs: Vec<OwnProgram>
+    names: DrawNames
+    /// Whether drawn meshes are put on a list, and whether they are drawn too.
+    recording: bool = false
+    hidden: bool = false
+    snow_at: f64 = -1.0
+    /// The number of the next pair of a thing and a lamp, and of the next lamp.
+    pairs: u32 = 0
+    lamps: u32 = 0
+    numbers: Vec<f32> = []
+}
+
+/// A program of a script and the places of its values by name.
+struct OwnProgram { id: u32, places: Map<u32, u32> }
+
+fn Drawing.new() -> Drawing {
+    Drawing { renderer: krew.draw.Renderer.empty(), around: krew.draw.Surroundings {}, shadows: krew.draw.Shadows.new(), programs: [], names: DrawNames {} }
+}
+
+/// Names of fields that only drawing reads.
+@derive(Copy)
+struct DrawNames {
+    mesh: u32 = 0
+    count: u32 = 0
+    texture: u32 = 0
+    program: u32 = 0
+    // The camera and what it tells.
+    position: u32 = 0
+    pitch: u32 = 0
+    roll: u32 = 0
+    fov: u32 = 0
+    right: u32 = 0
+    up: u32 = 0
+    tangents: u32 = 0
+    camera_matrix: u32 = 0
+    // Surroundings.
+    fog_tint: u32 = 0
+    sky_tint: u32 = 0
+    glow: u32 = 0
+    fog: u32 = 0
+    fog_power: u32 = 0
+    low: u32 = 0
+    patches: u32 = 0
+    outlines: u32 = 0
+    stars: u32 = 0
+    clouds: u32 = 0
+    moon: u32 = 0
+    sun: u32 = 0
+    torch: u32 = 0
+    torch_yellow: u32 = 0
+    sway: u32 = 0
+    blown: u32 = 0
+    trees: u32 = 0
+    wave: u32 = 0
+    room: u32 = 0
+    stretch: u32 = 0
+    fading: u32 = 0
+    blinking: u32 = 0
+    // Options of `paint`.
+    layout: u32 = 0
+    copies: u32 = 0
+    points: u32 = 0
+    adds_light: u32 = 0
+    // Pairs of shadows.
+    pair: u32 = 0
+    tile: u32 = 0
+    version: u32 = 0
+    moved: u32 = 0
+    meshes: u32 = 0
+    lamp_number: u32 = 0
+    size: u32 = 0
+    torch_lamp: u32 = 0
+    background: u32 = 0
+}
+
+fn Vm.make_draw(mut vm: Vm) {
+    let n = DrawNames {}
+    n.mesh = vm.st.word("meshNumber")
+    n.count = vm.st.word("vertexCount")
+    n.texture = vm.st.word("textureNumber")
+    n.program = vm.st.word("programNumber")
+    n.position = vm.st.word("position")
+    n.pitch = vm.st.word("pitch")
+    n.roll = vm.st.word("roll")
+    n.fov = vm.st.word("fov")
+    n.right = vm.st.word("X")
+    n.up = vm.st.word("upward")
+    n.tangents = vm.st.word("tan")
+    n.camera_matrix = vm.st.word("cameraMatrix")
+    n.fog_tint = vm.st.word("fogTint")
+    n.sky_tint = vm.st.word("zenithTint")
+    n.glow = vm.st.word("glow")
+    n.fog = vm.st.word("fog")
+    n.fog_power = vm.st.word("fogDensity")
+    n.low = vm.st.word("low")
+    n.patches = vm.st.word("benches")
+    n.outlines = vm.st.word("silhouetteSharpness")
+    n.stars = vm.st.word("starBrightness")
+    n.clouds = vm.st.word("clouds")
+    n.moon = vm.st.word("moonLight")
+    n.sun = vm.st.word("sun")
+    n.torch = vm.st.word("torchPower")
+    n.torch_yellow = vm.st.word("fogYellow")
+    n.sway = vm.st.word("sway")
+    n.blown = vm.st.word("driftedSnow")
+    n.trees = vm.st.word("branch")
+    n.wave = vm.st.word("wave")
+    n.room = vm.st.word("room")
+    n.stretch = vm.st.word("stretch")
+    n.fading = vm.st.word("fading")
+    n.blinking = vm.st.word("lampBrightnesses")
+    n.layout = vm.st.word("layout")
+    n.copies = vm.st.word("copies")
+    n.points = vm.st.word("points")
+    n.adds_light = vm.st.word("addsLight")
+    n.pair = vm.st.word("pairNumber")
+    n.tile = vm.st.word("tileNumber")
+    n.version = vm.st.word("version")
+    n.moved = vm.st.word("move")
+    n.meshes = vm.st.word("meshes")
+    n.lamp_number = vm.st.word("shadowNumber")
+    n.size = vm.st.word("magnitude")
+    n.torch_lamp = vm.st.word("torch")
+    n.background = vm.st.word("backgroundBrightness")
+    vm.draw.names = n
+    vm.engine_part("Draw", DrawFun.descriptions(), [Fun.Draw { f } for f in DrawFun.functions()])
+}
+
+fn Vm.native_draw(mut vm: Vm, f: DrawFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    let b = vm.arg(at, n, 1)
+    let c = vm.arg(at, n, 2)
+    let d = vm.arg(at, n, 3)
+    match f {
+        .Start => vm.draw.renderer = krew.draw.Renderer.new()
+        .Resize => {
+            let width = vm.number_of(a)?.to_u32()
+            let height = vm.number_of(b)?.to_u32()
+            if width > 0 && height > 0 { vm.draw.renderer.resize(width, height) }
+        }
+        .Textures => vm.give_textures(a, vm.number_of(b)?.to_u32())?
+        .ChangeTexture => vm.draw.renderer.change_texture(vm.number_of(a)?.to_u32(), vm.thing_number(b)?)
+        .Mesh => return vm.mesh_of(a)?
+        .Squares => return vm.square_meshes(a, vm.number_of(b)?)?
+        .DropMesh => {
+            if !vm.truthy(a) { return UNDEF }
+            krew.gl.Gl.drop_mesh(vm.whole(a, vm.draw.names.mesh)?)
+            vm.bset(a, vm.draw.names.mesh, 0.0)?
+            vm.bset(a, vm.draw.names.count, 0.0)?
+        }
+        .Begin => vm.begin_frame(a, b, vm.number_of(c)?, d)?
+        .Draw => vm.draw_mesh(a, b, c, d)?
+        .Record => {
+            vm.draw.recording = vm.truthy(a)
+            vm.draw.hidden = vm.draw.recording && vm.truthy(b)
+            vm.keep("drawn meshes", if vm.draw.recording { a } else { UNDEF })
+        }
+        .Blend => {
+            let mode = vm.number_of(a)?
+            let cover = if b == UNDEF { 1.0 } else { vm.number_of(b)? }
+            vm.draw.renderer.mix(if mode == 0.0 || mode != mode { .Solid } else if mode == 2.0 { .AddLight } else { .SeeThrough }, cover)
+        }
+        .Ghost => {
+            let cover = vm.number_of(a)?
+            vm.draw.renderer.ghost(.Depth, cover)
+            let _ = vm.call(b, UNDEF, [])?
+            vm.draw.renderer.ghost(.Colour, cover)
+            let _ = vm.call(b, UNDEF, [])?
+            vm.draw.renderer.ghost(.Done, cover)
+        }
+        .ClearAir => vm.draw.renderer.fog(vm.draw.around, !vm.truthy(a))
+        .FogRange => vm.draw.renderer.fog_range(vm.number_of(a)?, vm.number_of(b)?)
+        .BlownSnow => vm.draw.renderer.blown_snow(vm.draw.around, vm.truthy(a))
+        .Roofs => {
+            let map = if vm.truthy(a) { vm.whole(a, vm.draw.names.texture)? } else { 0 }
+            vm.draw.renderer.roofs(map, vm.four_of(b, [0.0; 4])?, vm.number_of(c)?)
+        }
+        .Air => {
+            let around = krew.draw.Surroundings {}
+            vm.read_air(a, mut around)?
+            vm.draw.renderer.air(around)
+        }
+        .Cover => vm.draw.renderer.cover(vm.number_of(a)?)
+        .Torch => vm.draw.renderer.torch(vm.number_of(a)?)
+        .SnowOnTop => vm.draw.renderer.snow_on_top(vm.number_of(a)?)
+        .Anchor => vm.draw.renderer.anchor(if vm.truthy(a) { let p = vm.triple(a)?; [p[0], p[1], p[2], 1.0] } else { [0.0; 4] })
+        .Background => vm.draw.renderer.background(vm.truthy(a))
+        .InFront => vm.draw.renderer.in_front()
+        .DepthRange => krew.gl.Gl.depth_range(vm.number_of(a)?.to_f32(), vm.number_of(b)?.to_f32())
+        .DimOnce => vm.draw.renderer.dim_once(vm.number_of(a)?)
+        .FirstTextures => vm.draw.renderer.first_stack(if vm.truthy(a) { vm.whole(a, vm.draw.names.texture)? } else { 0 })
+        .Snow => {
+            let passed = if vm.draw.snow_at < 0.0 { 0.0 } else { (vm.draw.renderer.time - vm.draw.snow_at).clamp(0.0, 0.1) }
+            vm.draw.snow_at = vm.draw.renderer.time
+            vm.draw.renderer.snow(vm.triple(a)?, vm.number_of(b)?, if c == UNDEF { 1.0 } else { vm.number_of(c)? }, passed)
+        }
+        .End => {
+            let tint: [f64; 3] = if vm.truthy(b) { vm.triple(b)? } else { [1.0; 3] }
+            let rime: [f64; 2] = if vm.truthy(d) { [vm.batn(d, 0)?, vm.batn(d, 1)?] } else { [0.0; 2] }
+            vm.draw.renderer.end(krew.draw.Finish { brightness: vm.number_of(a)?, tint, body: vm.four_of(c, [0.0; 4])?, rime })
+        }
+        .Sees => return boolean(vm.draw.renderer.view.sees(vm.bounds_value(a)?))
+        .IsNear => {
+            let box = vm.bounds_value(a)?
+            let eye = vm.draw.renderer.view.eye
+            let away = krew.space.Vec3.new(gap(box.low.x, eye.x, box.high.x), gap(box.low.y, eye.y, box.high.y), gap(box.low.z, eye.z, box.high.z))
+            return boolean(away.length() < vm.number_of(b)?)
+        }
+        .ColourAt => {
+            let at = vm.triple(a)?
+            return vm.blist(vm.draw.renderer.colour_at(krew.space.Vec3.new(at[0], at[1], at[2])))
+        }
+        .Program => return vm.own_program(a, b, c)?
+        .Layout => {
+            let sizes: Vec<u32> = []
+            for x in vm.floats(b)? { sizes.push(x.to_u32()) }
+            let numbers = vm.floats32_of(a)?
+            return vm.numbered(vm.draw.names.mesh, krew.gl.Gl.layout(numbers, sizes))
+        }
+        .Map => {
+            let numbers = vm.floats32_of(a)?
+            let width = vm.number_of(b)?.to_u32()
+            let height = vm.number_of(c)?.to_u32()
+            if numbers.len() != width.to_u64() * height.to_u64() * 4 { fail vm.error("Mapa musi mieć po cztery liczby w każdym punkcie") }
+            let map = krew.gl.Gl.map(width, height, true)
+            krew.gl.Gl.fill_map(map, height, numbers)
+            return vm.numbered(vm.draw.names.texture, map)
+        }
+        .Pictures => return vm.byte_pictures(a, vm.number_of(b)?.to_u32())?
+        .DropTexture => if vm.truthy(a) {
+            krew.gl.Gl.drop_texture(vm.whole(a, vm.draw.names.texture)?)
+            vm.bset(a, vm.draw.names.texture, 0.0)?
+        }
+        .Paint => vm.paint_own(a, b, c)?
+        .Shadows => vm.paint_shadows(a, b, c, vm.number_of(vm.arg(at, n, 4))?)?
+        .LeaveTile => vm.leave_tile(a)?
+    }
+    UNDEF
+}
+
+/// How far a point is from a stretch of a line.
+fn gap(low: f64, x: f64, high: f64) -> f64 { if x < low { low - x } else if x > high { x - high } else { 0.0 } }
+
+// ---------- reading ----------
+
+/// A whole number, 0 or more, in a field.
+fn Vm.whole(mut vm: Vm, v: u64, atom: u32) -> u32 needs { Page } fails { Thrown } {
+    let x = vm.bor(v, atom, 0.0)?
+    if x > 0.0 { x.to_u32() } else { 0 }
+}
+
+/// A list of four numbers, or `otherwise` when there is none.
+fn Vm.four_of(mut vm: Vm, v: u64, otherwise: [f64; 4]) -> [f64; 4] needs { Page } fails { Thrown } {
+    if !vm.truthy(v) { return otherwise }
+    [vm.batn(v, 0)?, vm.batn(v, 1)?, vm.batn(v, 2)?, vm.batn(v, 3)?]
+}
+
+fn Vm.four_in(mut vm: Vm, v: u64, atom: u32, otherwise: [f64; 4]) -> [f64; 4] needs { Page } fails { Thrown } {
+    let x = vm.of(v, atom)?
+    vm.four_of(x, otherwise)?
+}
+
+fn Vm.bounds_value(mut vm: Vm, v: u64) -> krew.space.Bounds needs { Page } fails { Thrown } {
+    let b = vm.box_of(v)?
+    krew.space.Bounds { low: krew.space.Vec3.new(b[0], b[1], b[2]), high: krew.space.Vec3.new(b[3], b[4], b[5]) }
+}
+
+fn Vm.space_matrix(mut vm: Vm, v: u64) -> krew.space.Matrix needs { Page } fails { Thrown } {
+    if !vm.truthy(v) { return krew.space.Matrix.identity() }
+    krew.space.Matrix { m: vm.matrix_of(v)?.m }
+}
+
+/// The number under which the page keeps a thing, for example a canvas.
+fn Vm.thing_number(mut vm: Vm, v: u64) -> u32 needs { Page } fails { Thrown } {
+    if vm.kind_of(v) != Kind.Host { fail vm.error("To nie jest obraz przeglądarki") }
+    vm.objs[id_of(v).to_u64()].x
+}
+
+/// `{ name: number }`
+fn Vm.numbered(mut vm: Vm, atom: u32, number: u32) -> u64 {
+    let o = vm.plain()
+    vm.put_own(o, atom, num(number.to_f64()))
+    obj_value(o)
+}
+
+// ---------- meshes and textures ----------
+
+fn Vm.give_textures(mut vm: Vm, pictures: u64, side: u32) needs { Page } fails { Thrown } {
+    let count = vm.list_length(pictures)?
+    vm.draw.renderer.make_textures(count.to_u32(), side)
+    for i in 0..count {
+        let picture = vm.bat(pictures, i)?
+        vm.draw.renderer.set_texture(i.to_u32(), vm.thing_number(picture)?)
+    }
+    vm.draw.renderer.textures_ready()
+}
+
+fn Vm.byte_pictures(mut vm: Vm, list: u64, side: u32) -> u64 needs { Page } fails { Thrown } {
+    let count = vm.list_length(list)?
+    let stack = krew.gl.Gl.byte_stack(side, count.to_u32())
+    for i in 0..count {
+        let picture = vm.bat(list, i)?
+        let (buf, from, to) = vm.byte_range(picture)
+        if to - from != side.to_u64() * side.to_u64() * 4 { fail vm.error("Obrazek ma zły rozmiar") }
+        krew.gl.Gl.put_bytes(stack, i.to_u32(), vm.bufs[buf].bytes[from..to])
+    }
+    vm.numbered(vm.draw.names.texture, stack)
+}
+
+/// Lit vertices go to the graphics card; back comes `{ meshNumber, vertexCount, bounds }`, or null when there are none.
+fn Vm.mesh_of(mut vm: Vm, lit: u64) -> u64 needs { Page } fails { Thrown } {
+    let data = vm.floats32_of(lit)?
+    if data.len() == 0 { return NULL }
+    vm.new_mesh(data, vm.byte_field(lit, vm.geo.blink)?, vm.byte_field(lit, vm.geo.shade)?, krew.geo.bounds(data))
+}
+
+fn Vm.new_mesh(mut vm: Vm, data: [f32], blink: [u8], shade: [u8], bounds: [f64]) -> u64 needs { Page } {
+    let number = krew.gl.Gl.mesh(krew.geo.pack_vertices(data, blink, shade))
+    let mesh = vm.numbered(vm.draw.names.mesh, number)
+    vm.put_own(id_of(mesh), vm.draw.names.count, num((data.len() / 12).to_f64()))
+    let box = vm.numbers_value(bounds)
+    vm.put_own(id_of(mesh), vm.bind.bounds, box)
+    mesh
+}
+
+fn Vm.square_meshes(mut vm: Vm, lit: u64, side: f64) -> u64 needs { Page } fails { Thrown } {
+    let data = vm.floats32_of(lit)?
+    let squares = krew.geo.cut_into_squares(data, vm.byte_field(lit, vm.geo.blink)?, vm.byte_field(lit, vm.geo.shade)?, side)
+    let out: Vec<u64> = []
+    for i in 0..squares.len() {
+        let mesh = vm.new_mesh(squares[i].data, squares[i].blink, squares[i].shade, squares[i].bounds)
+        let record = vm.plain()
+        vm.put_own(record, vm.bind.mesh_obj, mesh)
+        vm.put_own(record, vm.bind.bounds, vm.get(mesh, vm.bind.bounds)?)
+        out.push(obj_value(record))
+    }
+    vm.array(move out)
+}
+
+fn Vm.draw_mesh(mut vm: Vm, mesh: u64, matrix: u64, light: u64, lamp_light: u64) needs { Page } fails { Thrown } {
+    if !vm.truthy(mesh) { return }
+    if vm.draw.recording {
+        let list = vm.kept("drawn meshes")?
+        let place = if vm.truthy(matrix) { matrix } else { vm.matrix_value(krew.people.Mat { m: krew.space.Matrix.identity().m }) }
+        let entry = vm.array([mesh, place])
+        vm.set_index(list, int(vm.list_length(list)?), entry)?
+        if vm.draw.hidden { return }
+    }
+    let gl = vm.whole(mesh, vm.draw.names.mesh)?
+    let count = vm.whole(mesh, vm.draw.names.count)?
+    if count == 0 { return }
+    let place = vm.space_matrix(matrix)?
+    vm.draw.renderer.draw(krew.draw.Drawable { gl, count, bounds: krew.space.Bounds.nothing() }, place, vm.triple(light)?, vm.triple(lamp_light)?)
+}
+
+// ---------- a frame ----------
+
+fn Vm.begin_frame(mut vm: Vm, camera: u64, around: u64, time: f64, view: u64) needs { Page } fails { Thrown } {
+    let position = vm.bf(camera, vm.draw.names.position)?
+    let at = vm.triple(position)?
+    let eye = krew.draw.Camera {
+        at: krew.space.Vec3.new(at[0], at[1], at[2]), turn: vm.bn(camera, vm.bind.yaw)?, tilt: vm.bn(camera, vm.draw.names.pitch)?,
+        lean: vm.bor(camera, vm.draw.names.roll, 0.0)?, angle: vm.bn(camera, vm.draw.names.fov)?
+    }
+    // The textures of trees stay from the last frame that told them.
+    let read = krew.draw.Surroundings { tree_layers: vm.draw.around.tree_layers }
+    vm.read_air(around, mut read)?
+    vm.read_sky(around, mut read)?
+    vm.draw.around = read
+    vm.draw.renderer.begin(eye, vm.draw.around, time)
+    let v = vm.draw.renderer.view
+    vm.set(view, vm.bind.eye, position)?
+    for (atom, p) in [(vm.bind.forward, v.ahead), (vm.draw.names.right, v.right), (vm.draw.names.up, v.up)] {
+        let list = vm.blist([p.x, p.y, p.z])
+        vm.set(view, atom, list)?
+    }
+    let tangents = vm.blist([v.half_width, v.half_height])
+    vm.set(view, vm.draw.names.tangents, tangents)?
+    let whole = vm.matrix_value(krew.people.Mat { m: v.whole.m })
+    vm.set(view, vm.bind.view_matrix, whole)?
+    let body = vm.matrix_value(krew.people.Mat { m: v.body.m })
+    vm.set(view, vm.draw.names.camera_matrix, body)?
+}
+
+/// Fog, its colours, the torch and the fear that stretches the space.
+fn Vm.read_air(mut vm: Vm, s: u64, mut a: krew.draw.Surroundings) needs { Page } fails { Thrown } {
+    let n = vm.draw.names
+    a.fog_tint = vm.field_point(s, n.fog_tint, [0.0; 3])?
+    a.sky_tint = vm.field_point(s, n.sky_tint, a.fog_tint)?
+    a.glow = vm.field_point(s, n.glow, [0.0; 3])?
+    let fog = vm.of(s, n.fog)?
+    a.fog = [vm.batn(fog, 0)?, vm.batn(fog, 1)?]
+    a.fog_power = vm.bor(s, n.fog_power, 2.0)?
+    a.torch = vm.bor(s, n.torch, 0.0)?
+    a.torch_yellow = vm.bor(s, n.torch_yellow, 0.0)?
+    a.outlines = vm.bor(s, n.outlines, 0.0)?
+    a.stretch = vm.four_in(s, n.stretch, [1.0, 0.0, 1.0, 0.0])?
+    a.blackout = vm.four_in(s, n.fading, [0.0, 0.0, 1.0, 1.0])?
+    let low = vm.of(s, n.low)?
+    a.ground_fog = if vm.truthy(low) { [vm.batn(low, 0)?, vm.batn(low, 1)?, vm.batn(low, 2)?, 0.0] } else { [0.0; 4] }
+}
+
+/// The sky, the wind and all that moves the world.
+fn Vm.read_sky(mut vm: Vm, s: u64, mut a: krew.draw.Surroundings) needs { Page } fails { Thrown } {
+    let n = vm.draw.names
+    a.stars = vm.bor(s, n.stars, 0.0)?
+    a.clouds = vm.four_in(s, n.clouds, [-1.0, 0.0, 0.0, 0.0])?
+    a.moon = vm.four_in(s, n.moon, [0.0; 4])?
+    a.sun_side = vm.field_point(s, n.sun, [0.0; 3])?
+    a.fog_patches = vm.four_in(s, n.patches, [0.0; 4])?
+    a.sway = vm.four_in(s, n.sway, [0.0; 4])?
+    a.blown_snow = vm.four_in(s, n.blown, [0.0; 4])?
+    a.wave = vm.four_in(s, n.wave, [0.0; 4])?
+    a.squeeze = vm.four_in(s, n.room, [0.0; 4])?
+    a.tree_layers = vm.four_in(s, n.trees, a.tree_layers)?
+    let blinking = vm.of(s, n.blinking)?
+    if vm.truthy(blinking) { for i in 0..48 { a.blinking[i] = vm.batn(blinking, i)? } }
+}
+
+// ---------- programs of scripts ----------
+
+fn Vm.own_program(mut vm: Vm, vertex: u64, pixel: u64, inputs: u64) -> u64 needs { Page } fails { Thrown } {
+    let names = ""
+    for i in 0..vm.list_length(inputs)? {
+        let name = vm.bat(inputs, i)?
+        names = if i == 0 { vm.string_text(name) } else { "${names} ${vm.string_text(name)}" }
+    }
+    let head = "#version 300 es\nprecision highp float;\n"
+    let first = "${head}${vm.string_text(vertex)}"
+    let second = "${head}precision highp sampler2DArray;\n${vm.string_text(pixel)}"
+    let id = krew.gl.Gl.program(std.bytes.of_str(first), std.bytes.of_str(second), std.bytes.of_str(names))
+    if id == 0 { fail vm.error("Program rysujący ma błąd; szczegóły są w konsoli przeglądarki") }
+    vm.draw.programs.push(OwnProgram { id, places: Map.new() })
+    vm.numbered(vm.draw.names.program, vm.draw.programs.len().to_u32())
+}
+
+/// Draws with a program of a script: gives it the values by their names, draws and goes back to the scene.
+fn Vm.paint_own(mut vm: Vm, program: u64, values: u64, options: u64) needs { Page } fails { Thrown } {
+    let n = vm.draw.names
+    let which = vm.whole(program, n.program)?.to_u64()
+    if which == 0 || which > vm.draw.programs.len() { fail vm.error("Draw.paint potrzebuje programu z Draw.program") }
+    krew.gl.Gl.use_program(vm.draw.programs[which - 1].id)
+    // Slots up to 5 belong to the scene.
+    let slot: u32 = 6
+    for atom in vm.bkeys(values) {
+        let place = vm.place_in(which - 1, atom)
+        if place == 0 { continue }
+        let v = vm.get(values, atom)?
+        if is_num(v) {
+            krew.gl.Gl.set(place, [as_num(v).to_f32()])
+            continue
+        }
+        if vm.kind_of(v) == Kind.Plain {
+            krew.gl.Gl.set_texture(place, slot, vm.whole(v, n.texture)?)
+            slot += 1
+            continue
+        }
+        vm.draw.numbers.clear()
+        for i in 0..vm.list_length(v)? { vm.draw.numbers.push(vm.batn(v, i)?.to_f32()) }
+        krew.gl.Gl.set(place, vm.draw.numbers)
+    }
+    krew.gl.Gl.depth(true, false)
+    krew.gl.Gl.blend(if vm.bt(options, n.adds_light)? { 2 } else { 1 })
+    let layout = vm.of(options, n.layout)?
+    krew.gl.Gl.bind_mesh(if vm.truthy(layout) { vm.whole(layout, n.mesh)? } else { 0 })
+    let mode: u32 = if vm.bt(options, n.points)? { 0 } else { 4 }
+    let count = vm.whole(options, vm.st.word("count"))?
+    let copies = vm.of(options, n.copies)?
+    if copies == UNDEF { krew.gl.Gl.draw(mode, 0, count) } else { krew.gl.Gl.draw_many(mode, count, vm.number_of(copies)?.to_u32()) }
+    for s in 6..slot { krew.gl.Gl.free_slot(s) }
+    krew.gl.Gl.blend(0)
+    krew.gl.Gl.depth(true, true)
+    krew.gl.Gl.use_program(vm.draw.renderer.scene.id)
+}
+
+/// The place of a value of a program; asked once.
+fn Vm.place_in(mut vm: Vm, program: u64, atom: u32) -> u32 needs { Page } {
+    if vm.draw.programs[program].places.get_cloned(atom) is .Some(place) { return place }
+    let place = krew.gl.Gl.uniform(vm.draw.programs[program].id, std.bytes.of_str(vm.atom_text(atom)))
+    vm.draw.programs[program].places.insert(atom, place)
+    place
+}

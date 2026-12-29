@@ -1,0 +1,420 @@
+namespace krew.vm
+
+// The builder of meshes for scripts. A mesh of a script is an object with lists; for the time of one call the engine
+// takes it over as its own `krew.geo.Mesh`, builds, and puts what came out on the lists. Whole scenes and models are
+// built the same way from their files.
+
+/// What the builder knows besides the meshes: files by name and which textures leave notes.
+struct Level {
+    scenes: Map<str, krew.data.Value>
+    models: Map<str, krew.data.Value>
+    noting: krew.geo.Noting = krew.geo.Noting {}
+    /// Number of the ceiling's texture, -1 until it is known.
+    ceiling: f64 = -1.0
+}
+
+fn Level.new() -> Level { Level { scenes: Map.new(), models: Map.new() } }
+
+// ---- textures and files ----
+
+/// The number of a texture; an unknown one is reported and gives -1, which leaves the face out.
+fn Vm.texture_number(mut vm: Vm, name: u64) -> f64 needs { Page } fails { Thrown } {
+    if !vm.truthy(name) { return -1.0 }
+    let numbers = vm.kept("textures")?
+    if !is_obj(numbers) { fail vm.error("Budowanie brył nie zna jeszcze tekstur: najpierw Geo.textures(…)") }
+    let n = vm.get_index(numbers, name)?
+    if n == UNDEF {
+        let console = vm.global_value("console")?
+        let warn = vm.field(console, "warn")?
+        let words = vm.text("brak tekstury")
+        if vm.callable(warn) { let _ = vm.call(warn, console, [words, name])? }
+        return -1.0
+    }
+    vm.number_of(n)?
+}
+
+/// A global of the page or of the scripts.
+fn Vm.global_value(mut vm: Vm, name: str) -> u64 needs { Page } fails { Thrown } {
+    let atom = vm.st.word(name)
+    let g = vm.global_of(atom).to_u64()
+    if vm.globals[g] == HOLE { return vm.global_from_browser(g, false)? }
+    vm.globals[g]
+}
+
+/// All textures by name, for files.
+fn Vm.texture_numbers(mut vm: Vm) -> Map<str, u64> needs { Page } fails { Thrown } {
+    let out: Map<str, u64> = Map.new()
+    let numbers = vm.kept("textures")?
+    if !is_obj(numbers) { fail vm.error("Budowanie brył nie zna jeszcze tekstur: najpierw Geo.textures(…)") }
+    for k in vm.keys(numbers)? {
+        let n = vm.number_of(vm.get(numbers, k)?)?
+        out.insert(vm.atom_text(k), n.to_u64())
+    }
+    out
+}
+
+fn Vm.geo_notes(mut vm: Vm, pane: u64, walls: u64) -> u64 needs { Page } fails { Thrown } {
+    let noting = krew.geo.Noting { pane: vm.texture_number(pane)? }
+    for w in vm.list_of(walls)? {
+        let n = vm.texture_number(w)?
+        if n >= 0.0 { noting.walls.push(n) }
+    }
+    vm.level.noting = noting
+    UNDEF
+}
+
+fn Vm.geo_load(mut vm: Vm, name: u64, text: u64) -> u64 needs { Page } fails { Thrown } {
+    let path = vm.name_of(name)
+    let source = vm.string_text(text)
+    let file = match try krew.data.parse(std.bytes.of_str(source)) {
+        .Ok(data) => data
+        .Err(e) => fail vm.error("Błąd w pliku „$path”: ${e.message}")
+    }
+    if path.len() <= 7 { fail vm.error("Geo.load: nazwa pliku to „scenes/…” albo „models/…”, a nie „$path”") }
+    let rest = file.clone()
+    for part in ["actors", "lights", "parts"] { let _ = rest.take(part) }
+    if path.starts_with("models/") {
+        vm.level.models.insert(path[7..].clone(), file)
+    } else {
+        vm.level.scenes.insert(path[7..].clone(), file)
+    }
+    vm.object_of(rest)?
+}
+
+// ---- lending a mesh to the engine ----
+
+fn Vm.geo_placement(mut vm: Vm, mesh: u64) -> krew.geo.Placement needs { Page } fails { Thrown } {
+    let p = vm.of(mesh, vm.geo.place)?
+    krew.geo.Placement {
+        x: vm.field_number(p, vm.geo.x)?, y: vm.field_number(p, vm.geo.y)?, z: vm.field_number(p, vm.geo.z)?,
+        cosine: vm.field_number(p, vm.geo.cosine)?, sine: vm.field_number(p, vm.geo.sine)?, scale: vm.field_number(p, vm.geo.scale)?,
+    }
+}
+
+/// Appends vertices to the solid or the see-through list of a mesh.
+fn Vm.append_vertices(mut vm: Vm, mesh: u64, glass: bool, vertices: [f64]) needs { Page } fails { Thrown } {
+    let list = vm.of(mesh, if glass { vm.geo.glass } else { vm.geo.vertices })?
+    if vm.kind_of(list) != Kind.Array { fail vm.error("Lista wierzchołków siatki to nie lista") }
+    let o = id_of(list).to_u64()
+    vm.objs[o].list.reserve(vertices.len())
+    for x in vertices { vm.objs[o].list.push(num(x)) }
+}
+
+/// Takes a script's mesh over: its frame, its settings and the places taken in its planes.
+fn Vm.lend_mesh(mut vm: Vm, mesh: u64) -> krew.geo.Mesh needs { Page } fails { Thrown } {
+    let out = krew.geo.Mesh.new()
+    out.place = vm.geo_placement(mesh)?
+    out.detail = vm.field_number(mesh, vm.geo.detail)?
+    out.detail_factor = vm.field_or(mesh, vm.geo.detail_factor, 1.0)?
+    out.layer_gap = vm.field_number(mesh, vm.geo.layer_gap)?
+    if vm.level.ceiling < 0.0 {
+        let n = vm.field(vm.kept("textures")?, "ceiling")?
+        if is_num(n) { vm.level.ceiling = as_num(n) }
+    }
+    out.ceiling_layer = vm.level.ceiling
+    out.noting = vm.level.noting.clone()
+    let planes = vm.mesh_planes(mesh)?
+    if vm.maps[planes].planes.try_pop() is .Some(p) { out.planes = move p }
+    out
+}
+
+/// Where the taken places of a mesh are kept: beside the entries of its map `takenPlanes`.
+fn Vm.mesh_planes(mut vm: Vm, mesh: u64) -> u64 needs { Page } fails { Thrown } {
+    let map = vm.of(mesh, vm.geo.planes)?
+    if vm.kind_of(map) != Kind.Map { fail vm.error("Spis zajętych płaszczyzn siatki to nie Map") }
+    vm.objs[id_of(map).to_u64()].x.to_u64()
+}
+
+/// Puts what was built on the lists of the script's mesh.
+fn Vm.return_mesh(mut vm: Vm, mesh: u64, mut built: krew.geo.Mesh) needs { Page } fails { Thrown } {
+    let planes = vm.mesh_planes(mesh)?
+    let taken: Vec<krew.geo.Planes> = [krew.geo.Planes.new()]
+    std.mem.swap(mut taken[0], mut built.planes)
+    vm.maps[planes].planes = move taken
+    if built.vertices.len() != 0 { vm.append_vertices(mesh, false, built.vertices)? }
+    if built.glass.len() != 0 { vm.append_vertices(mesh, true, built.glass)? }
+    for s in built.solids {
+        let o = vm.plain()
+        for (atom, x) in [(vm.geo.x0, s.x0), (vm.geo.z0, s.z0), (vm.geo.x1, s.x1), (vm.geo.z1, s.z1), (vm.geo.y0, s.y0), (vm.geo.y1, s.y1)] { vm.put_own(o, atom, num(x)) }
+        if s.limit { vm.put_own(o, vm.geo.limit, TRUE) }
+        vm.add_to(mesh, vm.geo.solids, obj_value(o))?
+    }
+    for f in built.floors {
+        let o = vm.plain()
+        for (atom, x) in [(vm.geo.x0, f.x0), (vm.geo.z0, f.z0), (vm.geo.x1, f.x1), (vm.geo.z1, f.z1), (vm.geo.y, f.y), (vm.geo.y2, f.y2)] { vm.put_own(o, atom, num(x)) }
+        let axis = vm.text(f.axis)
+        vm.put_own(o, vm.geo.axis, axis)
+        let ground = vm.text(f.ground)
+        vm.put_own(o, vm.geo.ground, ground)
+        vm.add_to(mesh, vm.geo.floors, obj_value(o))?
+    }
+    for k in 0..built.covers.len() / 6 {
+        let box = vm.numbers_value(built.covers[k * 6..k * 6 + 6])
+        vm.add_to(mesh, vm.geo.covers, box)?
+    }
+    for p in built.panes {
+        let corners = [vm.numbers_value(p.corner), vm.numbers_value(p.along), vm.numbers_value(p.up)]
+        let pane = vm.array([corners[0], corners[1], corners[2]])
+        vm.add_to(mesh, vm.geo.panes, pane)?
+    }
+    for w in built.walls {
+        let o = vm.plain()
+        let at = vm.numbers_value(w.at)
+        let side = vm.text(w.side)
+        vm.give(o, "position", at)
+        vm.give(o, "whichSide", side)
+        vm.give(o, "width", num(w.width))
+        vm.give(o, "height", num(w.height))
+        vm.add_to(mesh, vm.geo.walls, obj_value(o))?
+    }
+}
+
+/// Adds to a list of an object; a missing list is made.
+fn Vm.add_to(mut vm: Vm, to: u64, list: u32, x: u64) needs { Page } fails { Thrown } {
+    let l = vm.of(to, list)?
+    if vm.kind_of(l) != Kind.Array {
+        l = vm.array([])
+        vm.set(to, list, l)?
+    }
+    vm.objs[id_of(l).to_u64()].list.push(x)
+}
+
+fn Vm.geo_planes(mut vm: Vm, mesh: u64, place: [u64; 4]) -> u64 needs { Page } fails { Thrown } {
+    let axis = vm.number_of(place[0])?
+    let side = vm.number_of(place[1])?
+    let from = vm.number_of(place[2])?
+    let to = vm.number_of(place[3])?
+    let planes = vm.mesh_planes(mesh)?
+    let found: Vec<krew.geo.Taken> = if vm.maps[planes].planes.len() == 0 { [] } else { vm.maps[planes].planes[0].between(axis.to_u64(), side, from, to) }
+    let out: Vec<u64> = []
+    for t in found {
+        let o = vm.plain()
+        for (atom, x) in [(vm.geo.x0, t.x0), (vm.geo.x1, t.x1), (vm.geo.y0, t.y0), (vm.geo.y1, t.y1), (vm.geo.level, t.level)] { vm.put_own(o, atom, num(x)) }
+        out.push(obj_value(o))
+    }
+    vm.array(move out)
+}
+
+// ---- single solids ----
+
+/// The settings of a surface a script gives.
+fn Vm.surface_options(mut vm: Vm, options: u64) -> krew.geo.Options needs { Page } fails { Thrown } {
+    let o = krew.geo.Options {}
+    if !is_obj(options) { return o }
+    o.tint = vm.field_point(options, vm.geo.tint, o.tint)?
+    o.glow = vm.field_or(options, vm.geo.glow, 0.0)?
+    o.glass = vm.field_true(options, vm.geo.see_through)?
+    o.metres = vm.field_or(options, vm.geo.metres, 0.0)?
+    o.piece = vm.field_or(options, vm.geo.piece, 0.0)?
+    o.flip = vm.field_true(options, vm.geo.flip)?
+    let uv = vm.of(options, vm.geo.uv)?
+    if vm.truthy(uv) { o.uv = .Some([vm.number_of(vm.entry(uv, 0)?)?, vm.number_of(vm.entry(uv, 1)?)?, vm.number_of(vm.entry(uv, 2)?)?, vm.number_of(vm.entry(uv, 3)?)?]) }
+    let repeats = vm.of(options, vm.geo.repeats)?
+    if vm.truthy(repeats) { o.repeat = .Some([vm.number_of(vm.entry(repeats, 0)?)?, vm.number_of(vm.entry(repeats, 1)?)?]) }
+    o
+}
+
+fn Vm.geo_quad(mut vm: Vm, mesh: u64, local: [u64; 4], layer: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
+    let corners: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    for k in 0..4 { corners[k] = vm.point3(local[k])? }
+    let o = vm.surface_options(options)?
+    let number = vm.number_of(layer)?
+    let m = vm.lend_mesh(mesh)?
+    m.quad(corners, number, o)
+    vm.return_mesh(mesh, mut m)?
+    mesh
+}
+
+/// Letters of the sides under a field: a text, or a list of them put together.
+fn Vm.sides_text(mut vm: Vm, options: u64, atom: u32) -> str needs { Page } fails { Thrown } {
+    let v = vm.of(options, atom)?
+    if is_str(v) { return vm.string_text(v) }
+    let out: str = ""
+    if vm.kind_of(v) == Kind.Array {
+        for x in vm.list_of(v)? { out = "$out${vm.name_of(x)}" }
+    }
+    out
+}
+
+/// A box: `bounds` holds x0 y0 z0 x1 y1 z1, `names` a texture name or a record of names by side.
+fn Vm.geo_box(mut vm: Vm, mesh: u64, bounds: [u64; 6], names: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
+    let low = [vm.number_of(bounds[0])?, vm.number_of(bounds[1])?, vm.number_of(bounds[2])?]
+    let high = [vm.number_of(bounds[3])?, vm.number_of(bounds[4])?, vm.number_of(bounds[5])?]
+    let extra = krew.geo.BoxOptions {
+        skip: vm.sides_text(options, vm.geo.skip)?, whole: vm.field_true(options, vm.geo.whole)?,
+        whole_on: vm.sides_text(options, vm.geo.whole_on)?, solid: vm.field_true(options, vm.geo.collide)?, cover: vm.field_true(options, vm.geo.covers)?,
+    }
+    let layers: [f64; 6] = [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0]
+    let one: f64 = if is_str(names) { vm.texture_number(names)? } else { -1.0 }
+    for side in 0..6 {
+        let word = krew.geo.BOX_SIDES[side]
+        if extra.skip.contains(word) { continue }
+        if is_str(names) {
+            layers[side] = one
+            continue
+        }
+        let name = vm.of(names, vm.st.word(word))?
+        if is_nullish(name) { name = vm.of(names, vm.geo.all)? }
+        layers[side] = vm.texture_number(name)?
+    }
+    let o = vm.surface_options(options)?
+    let m = vm.lend_mesh(mesh)?
+    m.box(low, high, layers, o, extra)
+    vm.return_mesh(mesh, mut m)?
+    mesh
+}
+
+fn Vm.geo_ring(mut vm: Vm, v: u64) -> krew.geo.Ring needs { Page } fails { Thrown } {
+    let radius = vm.of(v, vm.geo.radius)?
+    let rx = vm.of(v, vm.geo.rx)?
+    let rz = vm.of(v, vm.geo.rz)?
+    let row = vm.of(v, vm.geo.texture_row)?
+    krew.geo.Ring {
+        y: vm.field_number(v, vm.geo.y)?,
+        rx: vm.number_of(if rx == UNDEF { radius } else { rx })?,
+        rz: vm.number_of(if rz == UNDEF { radius } else { rz })?,
+        v: if row == UNDEF { .None } else { .Some(vm.number_of(row)?) },
+        dx: vm.field_or(v, vm.geo.shift_x, 0.0)?,
+        dz: vm.field_or(v, vm.geo.shift_z, 0.0)?,
+    }
+}
+
+/// A turned body; the script gives the numbers of its textures and whether it is snow.
+fn Vm.geo_lathe(mut vm: Vm, mesh: u64, sections: u64, sides: u64, layer: u64, cap_layer: u64, snow: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
+    let rings: Vec<krew.geo.Ring> = []
+    for v in vm.list_of(sections)? { rings.push(vm.geo_ring(v)?) }
+    let cap: Option<f64> = if vm.field_true(options, vm.geo.cap)? { .Some(vm.number_of(cap_layer)?) } else { .None }
+    let turned = krew.geo.Turned {
+        sides: vm.number_of(sides)?.ceil().to_u64(),
+        surface: krew.geo.Surface {
+            layer: vm.number_of(layer)?, tint: vm.field_point(options, vm.geo.tint, [1.0, 1.0, 1.0])?, glow: vm.field_or(options, vm.geo.glow, 0.0)?,
+        },
+        cap, bulge: vm.field_or(options, vm.geo.bulge, 0.0)?, repeat_u: vm.field_or(options, vm.geo.repeat_u, 1.0)?,
+        repeat_v: vm.field_or(options, vm.geo.repeat_v, 1.0)?, turn: vm.field_or(options, vm.geo.ring_turn, 0.0)?, snow: vm.truthy(snow),
+    }
+    if turned.sides > 4096 { fail vm.error("Za dużo boków bryły obrotowej") }
+    let out: Vec<f64> = []
+    krew.geo.emit_turned(mut out, vm.geo_placement(mesh)?, rings, turned)
+    vm.append_vertices(mesh, vm.field_true(options, vm.geo.see_through)?, out)?
+    mesh
+}
+
+fn Vm.geo_tube(mut vm: Vm, mesh: u64, from: u64, to: u64, radius: u64, name: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
+    let layer = vm.texture_number(name)?
+    if layer < 0.0 { return mesh }
+    let o = vm.surface_options(options)?
+    // A pipe is wound the other way round than a wall, so its normals are turned unless the script says otherwise.
+    if vm.of(options, vm.geo.flip)? == UNDEF { o.flip = true }
+    let start = vm.point3(from)?
+    let end = vm.point3(to)?
+    let r = vm.number_of(radius)?
+    let sides = vm.field_or(options, vm.geo.sides, 4.0)?
+    let m = vm.lend_mesh(mesh)?
+    m.tube(start, end, r, sides, layer, o)
+    vm.return_mesh(mesh, mut m)?
+    mesh
+}
+
+/// Crossed planes: `shape` holds x y z width height.
+fn Vm.geo_cross(mut vm: Vm, mesh: u64, shape: [u64; 5], name: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
+    let layer = vm.texture_number(name)?
+    if layer < 0.0 { return mesh }
+    let o = vm.surface_options(options)?
+    let at = [vm.number_of(shape[0])?, vm.number_of(shape[1])?, vm.number_of(shape[2])?]
+    let width = vm.number_of(shape[3])?
+    let height = vm.number_of(shape[4])?
+    let count = vm.field_or(options, vm.geo.sides, 2.0)?
+    let turn = vm.field_or(options, vm.geo.turn, 0.0)?
+    let m = vm.lend_mesh(mesh)?
+    m.cross(at, width, height, count, turn, layer, o)
+    vm.return_mesh(mesh, mut m)?
+    mesh
+}
+
+// ---- scenes and models from files ----
+
+/// Builds a file into the script's mesh and notes on its lists what the game needs besides the vertices.
+fn Vm.build_file(mut vm: Vm, mesh: u64, file: krew.data.Value, changes: Option<krew.data.Value>) -> krew.geo.Built needs { Page } fails { Thrown } {
+    let textures = vm.texture_numbers()?
+    let m = vm.lend_mesh(mesh)?
+    let first = vm.objs[id_of(vm.of(mesh, vm.geo.vertices)?).to_u64()].list.len()
+    let built = krew.geo.build_into(move m, file, changes, vm.level.models, textures)
+    vm.return_mesh(mesh, mut built.mesh)?
+    vm.note_entries(mesh, first, built.entries)?
+    for item in built.listed {
+        let atom = vm.st.word(item.list)
+        let p = item.place
+        let turn = std.f64.atan2(p.sine, p.cosine)
+        let value = if item.form == "place" { vm.numbers_value([p.x, p.y, p.z, turn]) } else if item.form == "ground" { vm.numbers_value([p.x, p.z]) } else { vm.object_of(item.value)? }
+        vm.add_to(mesh, atom, value)?
+    }
+    built
+}
+
+/// The tree of objects, which small shadows are chosen from; only a mesh that keeps one gets it.
+fn Vm.note_entries(mut vm: Vm, mesh: u64, first: u64, entries: Vec<krew.geo.Entry>) needs { Page } fails { Thrown } {
+    let list = vm.of(mesh, vm.geo.entries)?
+    if vm.kind_of(list) != Kind.Array { return }
+    let words = [vm.text("at"), vm.text("box"), vm.text("lathe"), vm.text("tube"), vm.text("cross")]
+    let parts: Vec<u64> = []
+    for e in entries {
+        let o = vm.plain()
+        let inside = vm.array([])
+        let word = match e.made { .At => words[0], .Box => words[1], .Lathe => words[2], .Tube => words[3], .Cross => words[4] }
+        vm.put_own(o, vm.geo.made, word)
+        vm.put_own(o, vm.geo.from, num((first + e.from * krew.geo.VERTEX).to_f64()))
+        vm.put_own(o, vm.geo.to, num((first + e.to * krew.geo.VERTEX).to_f64()))
+        vm.put_own(o, vm.geo.parts, inside)
+        parts.push(inside)
+        let into = if e.parent < 0 { list } else { parts[e.parent.to_u64()] }
+        vm.objs[id_of(into).to_u64()].list.push(obj_value(o))
+    }
+}
+
+fn Vm.geo_scene(mut vm: Vm, mesh: u64, name: u64) -> u64 needs { Page } fails { Thrown } {
+    let id = vm.name_of(name)
+    let .Some(file) = vm.level.scenes.get_cloned(id) else { return NULL }
+    let actors = file.find("actors") ?? krew.data.list([])
+    let detail = file.number_or("detail", 0.0)
+    if detail != 0.0 { vm.set(mesh, vm.geo.detail, num(detail))? }
+    let built = vm.build_file(mesh, actors, .None)?
+    let out = vm.plain()
+    let lights = vm.object_of(file.find("lights") ?? krew.data.list([]))?
+    vm.give(out, "lights", lights)
+    let moving: Vec<u64> = []
+    for a in built.apart { moving.push(vm.apart_value(a)) }
+    let things = vm.array(move moving)
+    vm.give(out, "moving", things)
+    let problems: Vec<u64> = []
+    for p in built.problems { problems.push(vm.text(p)) }
+    let list = vm.array(move problems)
+    vm.give(out, "problems", list)
+    obj_value(out)
+}
+
+/// A thing that a sequence moves: { id, x, y, z, ry, vertices, transparentOnes }, round its own middle.
+fn Vm.apart_value(mut vm: Vm, a: krew.geo.Apart) -> u64 {
+    let o = vm.plain()
+    let id = vm.text(a.id)
+    vm.give(o, "id", id)
+    vm.give(o, "x", num(a.place.x))
+    vm.give(o, "y", num(a.place.y))
+    vm.give(o, "z", num(a.place.z))
+    vm.give(o, "ry", num(std.f64.atan2(a.place.sine, a.place.cosine)))
+    for (name, list) in [("vertices", a.mesh.vertices.clone()), ("transparentOnes", a.mesh.glass.clone())] {
+        let sized = list.clone()
+        for i in 0..sized.len() { if i % krew.geo.VERTEX < 3 { sized[i] = sized[i] * a.place.scale } }
+        let values = vm.numbers_value(sized)
+        vm.give(o, name, values)
+    }
+    obj_value(o)
+}
+
+fn Vm.geo_model(mut vm: Vm, mesh: u64, name: u64, changes: u64) -> u64 needs { Page } fails { Thrown } {
+    let id = vm.name_of(name)
+    let .Some(file) = vm.level.models.get_cloned(id) else { fail vm.error("Nie ma modelu „$id”") }
+    let own: Option<krew.data.Value> = if vm.truthy(changes) { .Some(vm.data_of(changes)?) } else { .None }
+    let built = vm.build_file(mesh, file, own)?
+    if built.problems.len() != 0 { fail vm.error("Model „$id”: ${built.problems[0]}") }
+    mesh
+}

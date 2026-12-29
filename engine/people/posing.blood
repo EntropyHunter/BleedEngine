@@ -1,0 +1,460 @@
+namespace krew.people
+
+// Setting up a pose by hand: a `Shape` is what the file of poses keeps, the joints come out of the same skeleton the
+// game draws with, and a joint can be pulled to a place. All places here are counted from the person: the ground is
+// at height 0, the person looks along +z and the left side is +x.
+
+/// Lengths of an arm and a leg from joint to joint; the leg ends at the sole.
+const UPPER_LEG: f64 = 0.41
+const LOWER_LEG: f64 = 0.435
+
+/// A pose as the file keeps it. Arms are [shoulder, elbow, to the side], the left one first.
+pub struct Shape {
+    pub label: str
+    pub hips: f64 = 0.845
+    pub lean: f64 = 0.02
+    pub thighs: [f64; 2]
+    pub shins: [f64; 2]
+    pub arms: [[f64; 3]; 2]
+    /// Turn to the side and tilt down.
+    pub head: [f64; 2]
+    /// The hips follow the seat the person sits on.
+    pub seat: bool = false
+}
+
+/// Someone standing still.
+pub fn Shape.standing() -> Shape {
+    Shape { label: "", thighs: [0.0; 2], shins: [0.0; 2], arms: [[0.05, -0.14, 0.09], [0.05, -0.14, -0.09]], head: [0.0; 2] }
+}
+
+/// Reads an entry of the file; what is missing is taken from standing.
+pub fn Shape.from(v: krew.data.Value) -> Shape {
+    let s = Shape.standing()
+    s.label = v.text_or("label", "")
+    s.hips = v.number_or("hips", s.hips)
+    s.lean = v.number_or("lean", s.lean)
+    let thighs = v.find("thighs") ?? krew.data.nothing()
+    let shins = v.find("shins") ?? krew.data.nothing()
+    let arms = v.find("arms") ?? krew.data.nothing()
+    let head = v.find("head") ?? krew.data.nothing()
+    for i in 0..2 {
+        s.thighs[i] = number_at(thighs, i, s.thighs[i])
+        s.shins[i] = number_at(shins, i, s.shins[i])
+        s.head[i] = number_at(head, i, 0.0)
+        if i < arms.items.len() { for k in 0..3 { s.arms[i][k] = number_at(arms.items[i], k, s.arms[i][k]) } }
+    }
+    s.seat = v.truth_or("seat", false)
+    s
+}
+
+fn number_at(list: krew.data.Value, i: u64, otherwise: f64) -> f64 { if i < list.items.len() { list.items[i].x } else { otherwise } }
+
+fn rounded(x: f64) -> krew.data.Value { krew.data.number((x * 1000.0).round() / 1000.0) }
+
+fn pair_value(p: [f64; 2]) -> krew.data.Value { krew.data.list([rounded(p[0]), rounded(p[1])]) }
+
+/// The entry for the file, with numbers rounded to thousandths.
+pub fn Shape.to(s: Shape) -> krew.data.Value {
+    let arms = [krew.data.list([rounded(s.arms[i][0]), rounded(s.arms[i][1]), rounded(s.arms[i][2])]) for i in 0..2]
+    let v = krew.data.record().with("label", krew.data.text(s.label.clone())).with("hips", rounded(s.hips)).with("lean", rounded(s.lean))
+        .with("thighs", pair_value(s.thighs)).with("shins", pair_value(s.shins)).with("arms", krew.data.list(move arms))
+    if s.head[0] != 0.0 || s.head[1] != 0.0 { v = (move v).with("head", pair_value(s.head)) }
+    if s.seat { v = (move v).with("seat", krew.data.truth(true)) }
+    v
+}
+
+/// The twelve numbers the game moves a body with: [hips, lean, thighs ×2, shins ×2, left arm ×3, right arm ×3].
+pub fn Shape.angles(s: Shape) -> [f64; 12] {
+    [s.hips, s.lean, s.thighs[0], s.thighs[1], s.shins[0], s.shins[1],
+        s.arms[0][0], s.arms[0][1], s.arms[0][2], s.arms[1][0], s.arms[1][1], s.arms[1][2]]
+}
+
+fn Shape.body(s: Shape) -> Body {
+    let b = Body.of(s.angles())
+    b.head_turn = s.head[0]
+    b.head_down = s.head[1]
+    b
+}
+
+/// The matrices of the whole body of a pose.
+pub struct Posed { pub trunk: Trunk, pub arms: [Arm; 2], pub legs: [Leg; 2] }
+
+/// Builds the body of the pose around `person`, the matrix of the whole person.
+pub fn Shape.posed(s: Shape, person: Mat, frame: Frame) -> Posed {
+    let b = s.body()
+    let trunk = b.trunk(person, 0.0, 0.0, 0.0, 0.0)
+    let straight = Mat.identity()
+    let arms = [b.arm(0, trunk.chest, straight, frame.shoulder(0)), b.arm(1, trunk.chest, straight, frame.shoulder(1))]
+    let legs = [b.leg(0, trunk.hips, frame.girth, 0.0), b.leg(1, trunk.hips, frame.girth, 0.0)]
+    Posed { trunk, arms, legs }
+}
+
+/// Where a point given in the frame of a part is.
+pub fn Mat.point(m: Mat, x: f64, y: f64, z: f64) -> [f64; 3] {
+    [m.m[0] * x + m.m[4] * y + m.m[8] * z + m.m[12], m.m[1] * x + m.m[5] * y + m.m[9] * z + m.m[13], m.m[2] * x + m.m[6] * y + m.m[10] * z + m.m[14]]
+}
+
+/// The way back for a matrix that only turns and moves.
+pub fn Mat.inverse_point(m: Mat, p: [f64; 3]) -> [f64; 3] {
+    let d: [f64; 3] = [p[0] - m.m[12], p[1] - m.m[13], p[2] - m.m[14]]
+    let out: [f64; 3] = [0.0; 3]
+    for j in 0..3 { out[j] = m.m[j * 4] * d[0] + m.m[j * 4 + 1] * d[1] + m.m[j * 4 + 2] * d[2] }
+    out
+}
+
+/// Places of the joints.
+pub struct Joints {
+    pub head: [f64; 3]
+    pub chest: [f64; 3]
+    pub hips: [f64; 3]
+    pub shoulders: [[f64; 3]; 2]
+    pub elbows: [[f64; 3]; 2]
+    pub hands: [[f64; 3]; 2]
+    pub sockets: [[f64; 3]; 2]
+    pub knees: [[f64; 3]; 2]
+    /// The soles.
+    pub feet: [[f64; 3]; 2]
+}
+
+/// Where every joint of the pose is.
+pub fn Shape.joints(s: Shape, frame: Frame) -> Joints {
+    let p = s.posed(Mat.identity(), frame)
+    Joints {
+        head: p.trunk.head.point(0.0, 0.1, 0.25), chest: p.trunk.chest.point(0.0, 0.4, 0.0), hips: p.trunk.hips.point(0.0, 0.0, 0.0),
+        shoulders: [p.arms[0].upper.point(0.0, 0.0, 0.0), p.arms[1].upper.point(0.0, 0.0, 0.0)],
+        elbows: [p.arms[0].fore.point(0.0, 0.0, 0.0), p.arms[1].fore.point(0.0, 0.0, 0.0)],
+        hands: [p.arms[0].fore.point(0.0, -0.31, 0.0), p.arms[1].fore.point(0.0, -0.31, 0.0)],
+        sockets: [p.legs[0].thigh.point(0.0, 0.0, 0.0), p.legs[1].thigh.point(0.0, 0.0, 0.0)],
+        knees: [p.legs[0].shin.point(0.0, 0.0, 0.0), p.legs[1].shin.point(0.0, 0.0, 0.0)],
+        feet: [p.legs[0].shin.point(0.0, -LOWER_LEG, 0.0), p.legs[1].shin.point(0.0, -LOWER_LEG, 0.0)],
+    }
+}
+
+/// What can be pulled.
+@derive(Copy, Eq)
+pub enum Handle {
+    Head
+    Chest
+    Hips
+    Elbow { side: u64 }
+    Hand { side: u64 }
+    Knee { side: u64 }
+    Foot { side: u64 }
+}
+
+/// All handles with their names, as the requests of the editor call them.
+pub fn handles() -> Vec<(str, Handle)> {
+    [("head", Handle.Head), ("chest", Handle.Chest), ("hips", Handle.Hips),
+        ("left elbow", Handle.Elbow { side: 0 }), ("right elbow", Handle.Elbow { side: 1 }),
+        ("left hand", Handle.Hand { side: 0 }), ("right hand", Handle.Hand { side: 1 }),
+        ("left knee", Handle.Knee { side: 0 }), ("right knee", Handle.Knee { side: 1 }),
+        ("left foot", Handle.Foot { side: 0 }), ("right foot", Handle.Foot { side: 1 })]
+}
+
+/// The place of one handle.
+pub fn Joints.of(j: Joints, h: Handle) -> [f64; 3] {
+    match h {
+        .Head => j.head
+        .Chest => j.chest
+        .Hips => j.hips
+        .Elbow { side } => j.elbows[side]
+        .Hand { side } => j.hands[side]
+        .Knee { side } => j.knees[side]
+        .Foot { side } => j.feet[side]
+    }
+}
+
+/// Keeps every joint within what a person can do.
+pub fn Shape.limit(mut s: Shape) {
+    s.hips = clamp(s.hips, 0.15, 0.95)
+    s.lean = clamp(s.lean, -0.5, 1.3)
+    for i in 0..2 {
+        let side = if i == 1 { -1.0 } else { 1.0 }
+        s.thighs[i] = clamp(s.thighs[i], -2.4, 0.9)
+        s.shins[i] = clamp(s.shins[i], 0.0, 2.6)
+        s.arms[i][0] = clamp(s.arms[i][0], -3.1, 1.2)
+        s.arms[i][1] = clamp(s.arms[i][1], -2.6, 0.0)
+        s.arms[i][2] = side * clamp(side * s.arms[i][2], -0.6, 2.4)
+    }
+    s.head[0] = clamp(s.head[0], -1.4, 1.4)
+    s.head[1] = clamp(s.head[1], -0.8, 0.9)
+}
+
+/// Pulls a joint towards a place, as far as the body allows. With `ground` feet that stand stay on the ground.
+pub fn Shape.pull(mut s: Shape, h: Handle, to: [f64; 3], frame: Frame, ground: bool) {
+    match h {
+        .Head => s.pull_head(to, frame)
+        .Chest => {
+            let from = s.joints(frame).hips
+            s.lean = std.f64.atan2(to[2] - from[2], larger(0.01, to[1] - from[1]))
+        }
+        .Hips => s.move_hips(to[1], ground)
+        .Hand { side } => s.hold(to, side, frame)
+        .Elbow { side } => s.pull_elbow(side, to, frame)
+        .Knee { side } => s.pull_knee(side, to, frame)
+        .Foot { side } => {
+            let hip = s.joints(frame).hips
+            let height = if ground { s.hips } else { hip[1] - to[1] }
+            let legs = leg_angles(height, to[2] - hip[2])
+            s.thighs[side] = legs[0]
+            s.shins[side] = legs[1]
+        }
+    }
+    s.limit()
+}
+
+fn Shape.pull_head(mut s: Shape, to: [f64; 3], frame: Frame) {
+    let p = s.posed(Mat.identity(), frame)
+    let at = p.trunk.chest.inverse_point(to)
+    let y = at[1] - 0.63
+    let z = at[2] - 0.01
+    s.head[0] = std.f64.atan2(at[0], z)
+    s.head[1] = std.f64.atan2(0.1, 0.25) - std.f64.atan2(y, std.f64.hypot(at[0], z)) + s.lean * 0.6
+}
+
+/// Moves the hips up or down; feet that stand keep their places, if asked to.
+pub fn Shape.move_hips(mut s: Shape, height: f64, ground: bool) {
+    let new = clamp(height, 0.15, 0.95)
+    if ground {
+        for i in 0..2 {
+            let knee = s.thighs[i]
+            let ankle = s.thighs[i] + s.shins[i]
+            let sole = s.hips - UPPER_LEG * std.f64.cos(knee) - LOWER_LEG * std.f64.cos(ankle)
+            if sole > 0.05 { continue }
+            let legs = leg_angles(new, -(UPPER_LEG * std.f64.sin(knee) + LOWER_LEG * std.f64.sin(ankle)))
+            s.thighs[i] = legs[0]
+            s.shins[i] = legs[1]
+        }
+    }
+    s.hips = new
+}
+
+/// Puts a hand at a place, such as a point of a thing it holds.
+pub fn Shape.hold(mut s: Shape, point: [f64; 3], side: u64, frame: Frame) {
+    let p = s.posed(Mat.identity(), frame)
+    let angles = frame.hold(side, Mat.identity(), point, p.trunk.chest, 0.0)
+    // The same hand can be reached with the side angle half a turn away; the one nearer to the body is meant.
+    s.arms[side] = angles
+    s.limit()
+}
+
+/// Looks for numbers that make the cost small, one at a time, with ever smaller steps.
+fn settle(start: [f64; 3], cost: |[f64; 3]| -> f64) -> [f64; 3] {
+    let x = start
+    let best = cost(x)
+    let step: f64 = 0.4
+    while step > 0.002 {
+        let better = false
+        for i in 0..3 {
+            for way in 0..2 {
+                let trial = x
+                trial[i] += if way == 0 { step } else { -step }
+                let c = cost(trial)
+                if c < best - 0.0000001 {
+                    best = c
+                    x = trial
+                    better = true
+                }
+            }
+        }
+        if !better { step /= 2.0 }
+    }
+    x
+}
+
+fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d: [f64; 3] = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    dot(d, d)
+}
+
+/// The elbow goes towards the place while the hand moves as little as it can.
+fn Shape.pull_elbow(mut s: Shape, side: u64, to: [f64; 3], frame: Frame) {
+    let p = s.posed(Mat.identity(), frame)
+    let at = p.trunk.chest.inverse_point(to)
+    let want: [f64; 3] = [at[0] - frame.shoulder(side), at[1] - 0.47, at[2]]
+    let hand = arm_points(s.arms[side]).hand
+    s.arms[side] = settle(s.arms[side]) { angles =>
+        let r = arm_points(angles)
+        apart(r.elbow, want) + 3.0 * apart(r.hand, hand)
+    }
+}
+
+/// The knee goes towards the place; the foot stays near where it was.
+fn Shape.pull_knee(mut s: Shape, side: u64, to: [f64; 3], frame: Frame) {
+    let joints = s.joints(frame)
+    let socket = joints.sockets[side]
+    let knee: [f64; 3] = [0.0, to[1] - socket[1], to[2] - socket[2]]
+    let foot: [f64; 3] = [0.0, joints.feet[side][1] - socket[1], joints.feet[side][2] - socket[2]]
+    let found = settle([s.thighs[side], s.shins[side], 0.0]) { legs =>
+        let k: [f64; 3] = [0.0, -UPPER_LEG * std.f64.cos(legs[0]), -UPPER_LEG * std.f64.sin(legs[0])]
+        let both = legs[0] + legs[1]
+        let f: [f64; 3] = [0.0, k[1] - LOWER_LEG * std.f64.cos(both), k[2] - LOWER_LEG * std.f64.sin(both)]
+        let bent = if legs[1] < 0.0 { legs[1] * legs[1] } else { 0.0 }
+        apart(k, knee) + 0.3 * apart(f, foot) + bent
+    }
+    s.thighs[side] = found[0]
+    s.shins[side] = found[1]
+}
+
+/// The same pose seen in a mirror.
+pub fn Shape.mirror(mut s: Shape) {
+    s.thighs = [s.thighs[1], s.thighs[0]]
+    s.shins = [s.shins[1], s.shins[0]]
+    let left = s.arms[0]
+    let right = s.arms[1]
+    s.arms = [[right[0], right[1], -right[2]], [left[0], left[1], -left[2]]]
+    s.head[0] = -s.head[0]
+}
+
+/// A pose between two: `t` 0 is `a`, 1 is `b`.
+pub fn Shape.mix(a: Shape, b: Shape, t: f64) -> Shape {
+    let out = Shape.standing()
+    let near = if t < 0.5 { a.label.clone() } else { b.label.clone() }
+    out.label = near
+    out.hips = mix(a.hips, b.hips, t)
+    out.lean = mix(a.lean, b.lean, t)
+    for i in 0..2 {
+        out.thighs[i] = mix(a.thighs[i], b.thighs[i], t)
+        out.shins[i] = mix(a.shins[i], b.shins[i], t)
+        out.head[i] = mix(a.head[i], b.head[i], t)
+        for k in 0..3 { out.arms[i][k] = mix(a.arms[i][k], b.arms[i][k], t) }
+    }
+    out.seat = if t < 0.5 { a.seat } else { b.seat }
+    out
+}
+
+/// How high the middle of a sitting thigh is above the seat, as the game has it: a skirt adds to it.
+pub fn Frame.thigh(f: Frame) -> f64 { if f.skirt != 0.0 { 0.1 } else { 0.074 * f.girth.sqrt() } }
+
+/// Sits down on a seat `level` metres high: the thighs rest on it and the feet stay on the ground. `stature` is the
+/// height of the person, 1 an ordinary one.
+pub fn Shape.seat_at(mut s: Shape, level: f64, frame: Frame, stature: f64) {
+    if s.thighs[0] > -1.0 {
+        s.thighs = [-1.5, -1.42]
+        s.shins = [1.5, 1.38]
+        s.lean = 0.06
+    }
+    let b = s.body()
+    b.sit(level, 0.0, frame.thigh(), stature)
+    s.hips = b.hips
+    s.thighs = b.thighs
+    s.shins = b.shins
+    s.seat = true
+}
+
+/// The limbs that go into the body, by name.
+pub fn Shape.inside(s: Shape, frame: Frame) -> Vec<str> {
+    let out: Vec<str> = []
+    let names: [str; 2] = ["left arm", "right arm"]
+    for i in 0..2 {
+        if frame.arm_depth(frame.shoulder(i), arm_points(s.arms[i]), false) > 0.012 { out.push(names[i].clone()) }
+    }
+    out
+}
+
+fn plain() -> Frame { Frame { female: false } }
+
+fn near_to(a: [f64; 3], b: [f64; 3], by: f64) -> bool { apart(a, b) <= by * by }
+
+test "a pose survives the file" {
+    let s = Shape.standing()
+    s.label = "Stoi"
+    s.seat = true
+    s.head = [0.5, -0.25]
+    let again = Shape.from(s.to())
+    assert again.angles() == s.angles()
+    assert again.head == s.head
+    assert again.seat
+    assert again.label == "Stoi"
+}
+
+test "standing on the ground" {
+    let j = Shape.standing().joints(plain())
+    assert j.feet[0][1].abs() < 0.001
+    assert j.head[1] > 1.4
+    assert j.hands[0][0] > 0.0
+    assert j.hands[1][0] < 0.0
+}
+
+test "a hand goes where it is pulled" {
+    let s = Shape.standing()
+    let want: [f64; 3] = [0.2, 1.1, 0.35]
+    s.pull(.Hand { side: 0 }, want, plain(), true)
+    assert near_to(s.joints(plain()).hands[0], want, 0.03)
+}
+
+test "an elbow swings towards where it is pulled and the hand stays near" {
+    let s = Shape.standing()
+    s.pull(.Hand { side: 0 }, [0.25, 1.1, 0.35], plain(), true)
+    let before = s.joints(plain())
+    let want: [f64; 3] = [before.elbows[0][0] + 0.2, before.elbows[0][1], before.elbows[0][2]]
+    s.pull(.Elbow { side: 0 }, want, plain(), true)
+    let after = s.joints(plain())
+    assert apart(after.elbows[0], want) < apart(before.elbows[0], want)
+    assert near_to(after.hands[0], before.hands[0], 0.15)
+}
+
+test "hips go down and the feet stay" {
+    let s = Shape.standing()
+    s.pull(.Hips, [0.0, 0.55, 0.0], plain(), true)
+    let j = s.joints(plain())
+    assert (j.hips[1] - 0.55).abs() < 0.001
+    assert j.feet[0][1].abs() < 0.01
+    assert j.knees[0][2] > 0.1
+}
+
+test "a foot and a knee follow the pull" {
+    let s = Shape.standing()
+    s.pull(.Foot { side: 1 }, [0.0, 0.2, 0.3], plain(), false)
+    assert near_to(s.joints(plain()).feet[1], [-0.09, 0.2, 0.3], 0.03)
+    s.pull(.Knee { side: 0 }, [0.09, 0.7, 0.35], plain(), true)
+    assert s.joints(plain()).knees[0][2] > 0.2
+}
+
+test "the head turns after the handle" {
+    let s = Shape.standing()
+    let head = s.joints(plain()).head
+    s.pull(.Head, [head[0] + 0.2, head[1], head[2]], plain(), true)
+    assert s.head[0] > 0.3
+}
+
+test "a mirrored pose twice is the same pose" {
+    let s = Shape.standing()
+    s.pull(.Hand { side: 0 }, [0.3, 1.2, 0.3], plain(), true)
+    let angles = s.angles()
+    s.mirror()
+    assert s.angles() != angles
+    assert s.arms[1][0] == angles[6]
+    s.mirror()
+    assert s.angles() == angles
+}
+
+test "half way between two poses" {
+    let a = Shape.standing()
+    let b = Shape.standing()
+    b.hips = 0.445
+    assert (Shape.mix(a, b, 0.5).hips - 0.645).abs() < 1e-12
+}
+
+test "sitting on a seat" {
+    let s = Shape.standing()
+    s.seat_at(0.46, plain(), 1.0)
+    let j = s.joints(plain())
+    assert (j.hips[1] - 0.534).abs() < 0.001
+    assert s.seat
+    assert j.feet[0][1] < 0.1
+}
+
+test "a stout person reaches further forward than a thin one" {
+    let thin = Frame { female: false, girth: 0.8 }
+    let stout = Frame { female: false, girth: 1.4 }
+    assert thin.depth(0.0, 0.1, 0.16, 0.0) < 0.0
+    assert stout.depth(0.0, 0.1, 0.16, 0.0) > 0.0
+}
+
+test "an arm in the belly is found" {
+    let s = Shape.standing()
+    assert s.inside(plain()).len() == 0
+    s.arms[0] = [-0.2, -1.6, -0.5]
+    assert s.inside(plain()) == ["left arm"]
+}

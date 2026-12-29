@@ -28,6 +28,9 @@ async function situations() {
 }
 
 async function start() {
+  // The letters must be there before the first text is measured and drawn.
+  const letters = [300, 400, 500, 600, 700].map((weight) => `${weight} 13px EditorSans`);
+  await Promise.all([...letters, '400 13px EditorMono'].map((font) => document.fonts.load(font, 'aąę')));
   const { overlayBack, overlayLabels, accessOverlay } = ensureOverlayCanvases(surface, access);
   ensureHostStyle();
   const files = new Files();
@@ -91,6 +94,42 @@ async function start() {
       if (state & 2) step();
       if (state & 1 || pictured) look();
     });
+  }
+
+  /** The whole project or only the changes, out to a file and back from one. */
+  async function project(what) {
+    if (what === 'save') files.offer('projekt.krew', await Packs.exportProject());
+    else if (what === 'saveChanges') files.offer('zmiany.krew', await Packs.exportChanges());
+    else {
+      const file = await files.pick('.krew');
+      if (!file) return;
+      if (what === 'load') await Packs.importProject(file);
+      else await Packs.importChanges(file);
+      // Conflicts that a file brought are worded differently from those a new version of the game brought.
+      localStorage.setItem('krew-editor-conflicts', what === 'load' ? 'game' : 'file');
+      location.reload();
+    }
+  }
+
+  /** Tells the window which files wait for a choice between the person's version and the new one. */
+  async function disputes() {
+    const list = [];
+    const text = async (name, side) => {
+      if (!/\.(json|krew)$/.test(name)) return '';
+      const bytes = await Packs.conflictBytes(name, side);
+      return bytes ? new TextDecoder().decode(bytes) : '';
+    };
+    for (const { name } of Packs.conflicts()) list.push({ name, mine: await text(name, 'mine'), theirs: await text(name, 'theirs') });
+    if (list.length || Packs.problem) hear({ do: 'disputes', list, problem: Packs.problem ?? '', fromFile: localStorage.getItem('krew-editor-conflicts') === 'file' });
+  }
+
+  /** The places of boards remembered on this computer. */
+  function remembered() {
+    try {
+      return JSON.parse(localStorage.getItem('krew-editor-marks')) ?? [];
+    } catch {
+      return [];
+    }
   }
 
   // ---- the running game (see web/PLAY.md) ----
@@ -180,6 +219,22 @@ async function start() {
       const { rate, bytes } = await audio.samples(file);
       editor.file(`wave:${rate}:${file}`, bytes);
       step();
+    } else if (name === 'points') {
+      const { width, height, bytes } = await files.points(file);
+      editor.file(`points:${width}:${height}:${file}`, bytes);
+      step();
+    } else if (name === 'picture') {
+      places.picture(editor.picture(), order.width, order.height, order.part);
+    } else if (name === 'wear') {
+      const textures = await files.wear(file, order.layer, places.last, order.save);
+      hear({ do: 'repaint', textures, side: files.side });
+    } else if (name === 'project') {
+      await project(order.what);
+    } else if (name === 'resolve') {
+      await Packs.resolve(order.name, order.side);
+      location.reload();
+    } else if (name === 'marks') {
+      localStorage.setItem('krew-editor-marks', JSON.stringify(order.list));
     } else if (name === 'sound') {
       const seconds = await files.play(file);
       if (!order.quiet) tell(`${file} – ${seconds.toFixed(1)} s`);
@@ -237,8 +292,9 @@ async function start() {
     if (unsaved) e.preventDefault();
   });
   resize();
-  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '', history: await files.recall(), situations: await situations() });
+  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '', history: await files.recall(), situations: await situations(), marks: remembered() });
   byId('start').hidden = true;
+  await disputes();
   surface.focus();
   // For tests of the page.
   window.desk = { stats, editor };

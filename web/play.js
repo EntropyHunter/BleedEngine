@@ -14,43 +14,21 @@ const Play = (() => {
 
   const listen = EventTarget.prototype.addEventListener;
 
-  /** Baked light by key, kept between starts while the page lives. */
-  const bakes = new Map();
-
-  /** A short key for numbers and settings (two 32-bit FNV hashes over all of them). */
-  function hashOf(numbers, text) {
-    const words = new Uint32Array(numbers.buffer, numbers.byteOffset, numbers.length);
-    let a = 0x811c9dc5;
-    let b = 0x1000193;
-    const mix = (value) => {
-      a = Math.imul(a ^ value, 0x01000193);
-      b = Math.imul(b ^ value, 0x85ebca6b) ^ (b >>> 13);
-    };
-    for (let i = 0; i < words.length; i++) mix(words[i]);
-    for (let i = 0; i < text.length; i++) mix(text.charCodeAt(i));
-    return `${words.length}:${a >>> 0}:${b >>> 0}`;
-  }
-
   /** An object that scripts see as a thing of the page, not as a copy (plain objects are copied into the machine). */
   class Hooks {
     api = null;
     started = false;
     failed = false;
 
+    /** An order that waits for the scripts could not be done. */
+    failure = null;
+
+    orderFailed(message, stack) {
+      this.failure = Object.assign(new Error(String(message)), { stack: String(stack ?? message) });
+    }
+
     offer(api) {
       this.api = api;
-    }
-
-    bakeKey(vertices, settings) {
-      return hashOf(vertices, JSON.stringify(settings) + Game.sources.get('engine/graphics'));
-    }
-
-    baked(key) {
-      return bakes.get(key) ?? null;
-    }
-
-    keepBaked(key, { light, lampIndex, textureBrightnesses }) {
-      bakes.set(key, { light: light.slice(), lampIndex: lampIndex.slice(), textureBrightnesses: textureBrightnesses.slice() });
     }
 
     enter(part) {
@@ -393,7 +371,8 @@ const Play = (() => {
   }
 
   function prepare(files) {
-    machine = new Krew.Machine(module);
+    machine = new Krew.Machine(module, { parts: glForEngine.parts });
+    machine.globals.openDrawing = glForEngine.openDrawing(machine);
     Game.machine = machine;
     Game.sources.clear();
     Game.files = files;
@@ -427,17 +406,24 @@ const Play = (() => {
       }
     };
     Game.givePacks(machine);
+    machine.globals.keptLight = Game.light;
   }
 
   /** Waits for a call from the scripts, passing through their timers at once instead of waiting them out. */
   function hurry(work, what) {
     return new Promise((done, fail) => {
       const mine = machine;
+      script.failure = null;
       const since = performance.now();
       let finished = false;
       const step = () => {
         if (machine !== mine) return fail(new Error('Przerwano start'));
         if (finished) return done();
+        if (script.failure) {
+          const failure = script.failure;
+          script.failure = null;
+          return fail(failure);
+        }
         if (script.failed) return fail(new Error('Błąd w skryptach albo w plikach gry'));
         if (performance.now() - since > 180000) return fail(new Error(`Gra nie skończyła: ${what}`));
         clock.pass(clock.now + 250);
@@ -577,7 +563,9 @@ const Play = (() => {
 
   async function open(engine) {
     module = await Krew.load(engine);
+    Game.light = new KeptLight();
     await Packs.open(Game.packs, { engine: module });
+    await Game.light.open();
     firstPage = {
       body: document.body.innerHTML,
       bodyClass: document.body.className,

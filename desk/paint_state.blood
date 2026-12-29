@@ -1,0 +1,137 @@
+namespace desk
+
+// Painting a texture: the picture and the tools are krew.picture's, the page only shows the points and writes the file.
+
+pub struct Paint {
+    /// The painter stands in the middle of the window.
+    pub open: bool,
+    /// The painter of the open picture, when its points have arrived (none or one).
+    pub painter: Vec<krew.picture.Painter>,
+    pub name: str,
+    pub file: str,
+    pub layer: u64,
+    /// Colours offered: those of the picture and a few plain ones.
+    pub palette: Vec<u32>,
+    pub held: bool,
+    /// The version of the picture that was last written into the file.
+    pub kept: u64,
+    /// Points for the page: width, height, then nothing but the bytes, row by row.
+    pub bytes: Vec<u8>
+}
+
+pub fn Paint.new() -> Paint { Paint { open: false, painter: [], name: "", file: "", layer: 0, palette: [], held: false, kept: 1, bytes: [] } }
+
+/// Opens a texture for painting: asks the page for its points.
+pub fn App.open_paint(mut s: App, layer: u64) {
+    s.menu = Menu.Closed
+    s.map.open = false
+    for t in s.textures {
+        if t.layer != layer { continue }
+        s.paint = Paint.new()
+        s.paint.open = true
+        s.paint.name = t.name.clone()
+        s.paint.file = t.file.clone()
+        s.paint.layer = layer
+        s.order(file_deed("points", t.file))
+        return
+    }
+}
+
+/// The points of the texture arrived as "points:64:64:textures/x.png".
+pub fn App.paint_arrived(mut s: App, name: str, content: [u8]) -> bool {
+    if !name.starts_with("points:") { return false }
+    let parts = name.split(":")
+    if parts.len() < 4 || parts[3] != s.paint.file { return true }
+    let width = (try krew.data.parse(std.bytes.of_str(parts[1]))).ok() ?? krew.data.number(0.0)
+    let height = (try krew.data.parse(std.bytes.of_str(parts[2]))).ok() ?? krew.data.number(0.0)
+    let (w, h) = (width.x.to_u64(), height.x.to_u64())
+    if content.len() < w * h * 4 || w == 0 { return true }
+    let picture = krew.picture.Picture.of_bytes(w, h, content)
+    let palette = picture.palette(16)
+    for c in [0x000000FFu32, 0xFFFFFFFFu32, 0xB02020FFu32, 0x2F5D46FFu32, 0x2C4A72FFu32, 0xC9A060FFu32, 0x808080FFu32, 0x5A3A20FFu32] { palette.push(c) }
+    let painter = krew.picture.Painter.new(move picture)
+    if palette.len() > 0 { painter.colour = palette[0] }
+    s.paint.palette = palette
+    s.paint.painter = [painter]
+    s.show_picture()
+    true
+}
+
+/// Sends the points to the page's two pictures: the enlarged one and the tiled one.
+pub fn App.show_picture(mut s: App) {
+    if s.paint.painter.len() == 0 { return }
+    s.paint.bytes = s.paint.painter[0].picture.bytes()
+    let order = file_deed("picture", s.paint.file).with("width", krew.data.number(s.paint.painter[0].picture.width.to_f64()))
+        .with("height", krew.data.number(s.paint.painter[0].picture.height.to_f64()))
+    if s.paint.painter[0].chosen is .Some(r) {
+        order = (move order).with("part", krew.data.list([krew.data.number(r.x.to_f64()), krew.data.number(r.y.to_f64()), krew.data.number(r.width.to_f64()), krew.data.number(r.height.to_f64())]))
+    }
+    s.order(move order)
+}
+
+/// Puts the picture on the walls of the view (and of the next game), without saving it yet.
+fn App.wear_picture(mut s: App, save: bool) {
+    s.order(file_deed("wear", s.paint.file).with("layer", krew.data.number(s.paint.layer.to_f64())).with("save", krew.data.truth(save)))
+}
+
+fn App.point_at(s: App, x: f32, y: f32) -> (i64, i64) {
+    let w = s.paint.painter[0].picture.width.to_f32()
+    let h = s.paint.painter[0].picture.height.to_f32()
+    ((x * w).floor().to_i64(), (y * h).floor().to_i64())
+}
+
+/// The button on the enlarged picture; x and y are parts of its width and height.
+pub fn App.paint_down(mut s: App, x: f32, y: f32) {
+    if s.paint.painter.len() == 0 { return }
+    let (px, py) = s.point_at(x, y)
+    s.paint.painter[0].press(px, py)
+    s.paint.held = true
+    s.show_picture()
+}
+
+pub fn App.paint_move(mut s: App, x: f32, y: f32) {
+    if !s.paint.held || s.paint.painter.len() == 0 { return }
+    let (px, py) = s.point_at(x, y)
+    s.paint.painter[0].go_on(px, py)
+    s.show_picture()
+}
+
+pub fn App.paint_up(mut s: App) {
+    if !s.paint.held || s.paint.painter.len() == 0 { return }
+    s.paint.held = false
+    s.paint.painter[0].let_go()
+    s.show_picture()
+    s.wear_picture(false)
+}
+
+/// The buttons beside the picture.
+pub fn App.paint_tool(mut s: App, what: str) {
+    if s.paint.painter.len() == 0 { return }
+    match what {
+        "undo" => { let _ = s.paint.painter[0].undo() }
+        "redo" => { let _ = s.paint.painter[0].redo() }
+        "bigger" => { if s.paint.painter[0].size < 32 { s.paint.painter[0].size += 1 }; return }
+        "smaller" => { if s.paint.painter[0].size > 1 { s.paint.painter[0].size -= 1 }; return }
+        "round" => { s.paint.painter[0].round = !s.paint.painter[0].round; return }
+        "full" => { s.paint.painter[0].full = !s.paint.painter[0].full; return }
+        "wraps" => { s.paint.painter[0].wraps = !s.paint.painter[0].wraps; return }
+        "mirror" => { s.paint.painter[0].mirror = !s.paint.painter[0].mirror; return }
+        "few" => { let p = s.paint.painter[0].picture.in_few_colours(16, true); s.paint.painter[0].become(move p) }
+        "flip" => { let p = s.paint.painter[0].picture.mirrored(true); s.paint.painter[0].become(move p) }
+        "turn" => { let p = s.paint.painter[0].picture.turned(); s.paint.painter[0].become(move p) }
+        "lighter" => { let p = s.paint.painter[0].picture.tuned(1.1, 1.0, 1.0); s.paint.painter[0].become(move p) }
+        "darker" => { let p = s.paint.painter[0].picture.tuned(0.9, 1.0, 1.0); s.paint.painter[0].become(move p) }
+        "save" => { s.paint.kept = s.paint.painter[0].version; s.wear_picture(true); s.say("Tekstura „${s.paint.name}” zapisana.", false); return }
+        _ => return
+    }
+    s.show_picture()
+    s.wear_picture(false)
+}
+
+pub fn App.paint_brush(mut s: App, brush: krew.picture.Brush) {
+    if s.paint.painter.len() > 0 { s.paint.painter[0].brush = brush }
+}
+
+pub fn App.paint_colour(mut s: App, colour: u32) {
+    if s.paint.painter.len() > 0 { s.paint.painter[0].colour = colour }
+}

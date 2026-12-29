@@ -66,6 +66,13 @@ export class Editor {
   }
 
   /** What the window asks of the page. */
+  /** The points of the painted picture. */
+  picture() {
+    const answer = BigInt.asUintN(64, this.wasm.desk_picture(this.handle));
+    if (!answer) return new Uint8Array(0);
+    return new Uint8Array(this.wasm.memory.buffer, Number(answer & 0xffffffffn), Number(answer >> 32n)).slice();
+  }
+
   take() {
     const answer = BigInt.asUintN(64, this.wasm.desk_take(this.handle));
     if (!answer) return [];

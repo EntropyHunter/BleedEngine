@@ -26,6 +26,9 @@ pub extern service Js {
     fn now() -> f64 = "js_now"
 }
 
+/// All that the machine needs from the page: its things and its graphics card.
+pub bundle Page = { Js, krew.gl.Gl }
+
 const OP_GLOBAL: u32 = 0
 const OP_GET: u32 = 1
 const OP_SET: u32 = 2
@@ -62,7 +65,7 @@ const W_MATCH: u64 = 0xFFF9_0000_0000_0014
 // ---- to the browser ----
 
 /// Makes sure the browser knows the text of the atom.
-fn Vm.send_atom(mut vm: Vm, a: u32) needs { Js } {
+fn Vm.send_atom(mut vm: Vm, a: u32) needs { Page } {
     let i = a.to_u64()
     while vm.sent.len() <= i { vm.sent.push(0) }
     if vm.sent[i] == 1 { return }
@@ -70,14 +73,14 @@ fn Vm.send_atom(mut vm: Vm, a: u32) needs { Js } {
     Js.atom(a, vm.st.atom_units(a))
 }
 
-fn Vm.address_of(mut vm: Vm, buf: u32) -> u32 needs { Js } {
+fn Vm.address_of(mut vm: Vm, buf: u32) -> u32 needs { Page } {
     let i = buf.to_u64()
     if vm.bufs[i].address == 0 && vm.bufs[i].bytes.len() != 0 { vm.bufs[i].address = Js.address(vm.bufs[i].bytes) }
     vm.bufs[i].address
 }
 
 /// Adds a value to the words for the browser.
-pub fn Vm.put_word_out(mut vm: Vm, v: u64, depth: u32) needs { Js } {
+pub fn Vm.put_word_out(mut vm: Vm, v: u64, depth: u32) needs { Page } {
     if is_num(v) || (!is_str(v) && !is_obj(v)) {
         vm.out.push(if v == HOLE { UNDEF } else { v })
         return
@@ -145,7 +148,7 @@ pub fn Vm.put_word_out(mut vm: Vm, v: u64, depth: u32) needs { Js } {
 }
 
 /// Sends arrays that the browser gave and a script changed back to it, when they or their owner take part.
-fn Vm.send_changes(mut vm: Vm, a: u32) needs { Js } {
+fn Vm.send_changes(mut vm: Vm, a: u32) needs { Page } {
     if vm.mirrors.len() == 0 { return }
     for m in vm.mirrors.clone() {
         let own = vm.bufs[m.to_u64()].owner
@@ -156,7 +159,7 @@ fn Vm.send_changes(mut vm: Vm, a: u32) needs { Js } {
     }
 }
 
-fn Vm.copy_back(mut vm: Vm, buf: u32) needs { Js } {
+fn Vm.copy_back(mut vm: Vm, buf: u32) needs { Page } {
     let i = buf.to_u64()
     let at = vm.address_of(buf)
     let words: Vec<u64> = [W_TYPED | 9, at.to_u64() | (vm.bufs[i].bytes.len() << 32)]
@@ -164,7 +167,7 @@ fn Vm.copy_back(mut vm: Vm, buf: u32) needs { Js } {
 }
 
 /// Asks the browser and reads the answer.
-fn Vm.ask(mut vm: Vm, op: u32, a: u32, b: u32) -> u64 needs { Js } fails { Thrown } {
+fn Vm.ask(mut vm: Vm, op: u32, a: u32, b: u32) -> u64 needs { Page } fails { Thrown } {
     if op != OP_GET { vm.send_changes(a) }
     let n = Js.op(op, a, b, vm.out, mut vm.inbox)
     if n < -1 {
@@ -201,7 +204,7 @@ fn Vm.take_units(vm: Vm, mut at: u64, n: u64) -> Vec<u16> {
 }
 
 /// Reads one value from `inbox`.
-pub fn Vm.take_word(mut vm: Vm, mut at: u64) -> u64 needs { Js } {
+pub fn Vm.take_word(mut vm: Vm, mut at: u64) -> u64 needs { Page } {
     let w = vm.inbox[at]
     at += 1
     if w < W_LIST { return w }
@@ -294,7 +297,7 @@ fn Vm.take_typed(mut vm: Vm, mut at: u64, kind: u32) -> u64 {
 
 // ---- what scripts do with things of the browser ----
 
-fn Vm.global_from_browser(mut vm: Vm, g: u64, must: bool) -> u64 needs { Js } fails { Thrown } {
+fn Vm.global_from_browser(mut vm: Vm, g: u64, must: bool) -> u64 needs { Page } fails { Thrown } {
     let atom = vm.global_names[g]
     vm.send_atom(atom)
     let v = vm.ask(OP_GLOBAL, atom, 0)?
@@ -307,7 +310,7 @@ fn Vm.global_from_browser(mut vm: Vm, g: u64, must: bool) -> u64 needs { Js } fa
     v
 }
 
-fn Vm.host_get(mut vm: Vm, o: u32, atom: u32) -> u64 needs { Js } fails { Thrown } {
+fn Vm.host_get(mut vm: Vm, o: u32, atom: u32) -> u64 needs { Page } fails { Thrown } {
     vm.send_atom(atom)
     let v = vm.ask(OP_GET, vm.objs[o.to_u64()].x, atom)?
     // Constants of WebGL never change, so they are remembered here.
@@ -322,7 +325,7 @@ fn Vm.is_constant_name(vm: Vm, atom: u32) -> bool {
     true
 }
 
-fn Vm.host_set(mut vm: Vm, o: u32, atom: u32, v: u64) needs { Js } fails { Thrown } {
+fn Vm.host_set(mut vm: Vm, o: u32, atom: u32, v: u64) needs { Page } fails { Thrown } {
     // Objects of scripts stay on this side, so they are still the same when read again.
     let k = vm.kind_of(v)
     if is_obj(v) && k != Kind.Host && k != Kind.Regex && k != Kind.Typed && !vm.callable(v) {
@@ -334,19 +337,19 @@ fn Vm.host_set(mut vm: Vm, o: u32, atom: u32, v: u64) needs { Js } fails { Throw
     let _ = vm.ask(OP_SET, vm.objs[o.to_u64()].x, atom)?
 }
 
-fn Vm.host_item(mut vm: Vm, o: u32, n: u32) -> u64 needs { Js } fails { Thrown } { vm.ask(OP_ITEM, vm.objs[o.to_u64()].x, n)? }
+fn Vm.host_item(mut vm: Vm, o: u32, n: u32) -> u64 needs { Page } fails { Thrown } { vm.ask(OP_ITEM, vm.objs[o.to_u64()].x, n)? }
 
-fn Vm.host_has(mut vm: Vm, o: u32, atom: u32) -> bool needs { Js } fails { Thrown } {
+fn Vm.host_has(mut vm: Vm, o: u32, atom: u32) -> bool needs { Page } fails { Thrown } {
     vm.send_atom(atom)
     vm.ask(OP_HAS, vm.objs[o.to_u64()].x, atom)? == TRUE
 }
 
-fn Vm.host_delete(mut vm: Vm, o: u32, atom: u32) needs { Js } fails { Thrown } {
+fn Vm.host_delete(mut vm: Vm, o: u32, atom: u32) needs { Page } fails { Thrown } {
     vm.send_atom(atom)
     let _ = vm.ask(OP_DELETE, vm.objs[o.to_u64()].x, atom)?
 }
 
-fn Vm.host_keys(mut vm: Vm, o: u32) -> Vec<u32> needs { Js } fails { Thrown } {
+fn Vm.host_keys(mut vm: Vm, o: u32) -> Vec<u32> needs { Page } fails { Thrown } {
     let l = vm.ask(OP_KEYS, vm.objs[o.to_u64()].x, 0)?
     let out: Vec<u32> = []
     for k in vm.objs[id_of(l).to_u64()].list.clone() { out.push(vm.st.atom_of(id_of(k))) }
@@ -354,19 +357,19 @@ fn Vm.host_keys(mut vm: Vm, o: u32) -> Vec<u32> needs { Js } fails { Thrown } {
     out
 }
 
-fn Vm.host_primitive(mut vm: Vm, o: u32, number: bool) -> u64 needs { Js } fails { Thrown } { vm.ask(OP_PRIMITIVE, vm.objs[o.to_u64()].x, if number { 1 } else { 0 })? }
+fn Vm.host_primitive(mut vm: Vm, o: u32, number: bool) -> u64 needs { Page } fails { Thrown } { vm.ask(OP_PRIMITIVE, vm.objs[o.to_u64()].x, if number { 1 } else { 0 })? }
 
-fn Vm.host_is(mut vm: Vm, v: u64, class: u32) -> bool needs { Js } fails { Thrown } {
+fn Vm.host_is(mut vm: Vm, v: u64, class: u32) -> bool needs { Page } fails { Thrown } {
     let k = vm.kind_of(v)
     if k != Kind.Host && k != Kind.Regex { return false }
     vm.put_word_out(v, 0)
     vm.ask(OP_IS, vm.objs[class.to_u64()].x, 0)? == TRUE
 }
 
-fn Vm.host_list(mut vm: Vm, o: u32) -> u64 needs { Js } fails { Thrown } { vm.ask(OP_LIST, vm.objs[o.to_u64()].x, 0)? }
+fn Vm.host_list(mut vm: Vm, o: u32) -> u64 needs { Page } fails { Thrown } { vm.ask(OP_LIST, vm.objs[o.to_u64()].x, 0)? }
 
 /// The bytes of an ArrayBuffer kept by the browser.
-fn Vm.host_bytes(mut vm: Vm, o: u32) -> u64 needs { Js } fails { Thrown } { vm.ask(OP_BYTES, vm.objs[o.to_u64()].x, 0)? }
+fn Vm.host_bytes(mut vm: Vm, o: u32) -> u64 needs { Page } fails { Thrown } { vm.ask(OP_BYTES, vm.objs[o.to_u64()].x, 0)? }
 
 /// Stands for the method with this name of any thing of the browser.
 fn Vm.host_method_name(mut vm: Vm, atom: u32) -> u64 {
@@ -378,25 +381,25 @@ fn Vm.host_method_name(mut vm: Vm, atom: u32) -> u64 {
     obj_value(o)
 }
 
-fn Vm.host_method(mut vm: Vm, me: u64, atom: u32, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+fn Vm.host_method(mut vm: Vm, me: u64, atom: u32, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
     vm.send_atom(atom)
     for i in 0..n { vm.put_word_out(vm.regs[at + i], 0) }
     vm.ask(OP_CALL, vm.objs[id_of(me).to_u64()].x, atom)?
 }
 
-fn Vm.host_call(mut vm: Vm, f: u32, me: u64, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+fn Vm.host_call(mut vm: Vm, f: u32, me: u64, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
     vm.put_word_out(me, 0)
     for i in 0..n { vm.put_word_out(vm.regs[at + i], 0) }
     vm.ask(OP_CALL_VALUE, vm.objs[f.to_u64()].x, 0)?
 }
 
-fn Vm.host_new(mut vm: Vm, f: u32, at: u64, n: u64) -> u64 needs { Js } fails { Thrown } {
+fn Vm.host_new(mut vm: Vm, f: u32, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
     for i in 0..n { vm.put_word_out(vm.regs[at + i], 0) }
     vm.ask(OP_NEW, vm.objs[f.to_u64()].x, 0)?
 }
 
 /// A method of a text or a number that the browser knows better.
-fn Vm.host_text(mut vm: Vm, v: u64, name: str, args: [u64]) -> u64 needs { Js } fails { Thrown } {
+fn Vm.host_text(mut vm: Vm, v: u64, name: str, args: [u64]) -> u64 needs { Page } fails { Thrown } {
     let a = vm.st.word(name)
     vm.send_atom(a)
     vm.put_word_out(v, 0)
@@ -404,7 +407,7 @@ fn Vm.host_text(mut vm: Vm, v: u64, name: str, args: [u64]) -> u64 needs { Js } 
     vm.ask(OP_TEXT, 0, a)?
 }
 
-fn Vm.make_regex(mut vm: Vm, source: u64, flags: u64) -> u64 needs { Js } fails { Thrown } {
+fn Vm.make_regex(mut vm: Vm, source: u64, flags: u64) -> u64 needs { Page } fails { Thrown } {
     vm.put_word_out(source, 0)
     vm.put_word_out(flags, 0)
     let r = vm.ask(OP_REGEX, 0, 0)?
@@ -413,7 +416,7 @@ fn Vm.make_regex(mut vm: Vm, source: u64, flags: u64) -> u64 needs { Js } fails 
     r
 }
 
-fn Vm.regex_op(mut vm: Vm, r: u64, name: str, args: [u64]) -> u64 needs { Js } fails { Thrown } {
+fn Vm.regex_op(mut vm: Vm, r: u64, name: str, args: [u64]) -> u64 needs { Page } fails { Thrown } {
     let a = vm.st.word(name)
     vm.send_atom(a)
     for x in args { vm.put_word_out(x, 0) }
@@ -421,13 +424,13 @@ fn Vm.regex_op(mut vm: Vm, r: u64, name: str, args: [u64]) -> u64 needs { Js } f
 }
 
 /// Every match of a regular expression in a text (only the first without the `g` flag).
-fn Vm.regex_matches(mut vm: Vm, r: u64, s: u64) -> u64 needs { Js } fails { Thrown } {
+fn Vm.regex_matches(mut vm: Vm, r: u64, s: u64) -> u64 needs { Page } fails { Thrown } {
     vm.put_word_out(s, 0)
     vm.ask(OP_MATCHES, vm.objs[id_of(r).to_u64()].x, 0)?
 }
 
 /// Tells the browser about an error nobody caught.
-pub fn Vm.report(mut vm: Vm, v: u64) needs { Js } {
+pub fn Vm.report(mut vm: Vm, v: u64) needs { Page } {
     let k = vm.names.stack
     let text = if vm.kind_of(v) == Kind.Error { vm.peek(id_of(v), k) } else { v }
     vm.put_word_out(text, 0)

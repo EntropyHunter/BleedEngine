@@ -1,0 +1,326 @@
+namespace krew.draw
+
+// Shadows of things in the light of lamps. Every pair of a thing and a lamp that lights it has a tile on one big sheet:
+// the thing as the lamp sees it. Then the picture gets darker wherever something stands between a place and its lamp.
+// Tiles of things that stand still are painted once and wait for the next frames.
+
+/// Points of the side of the sheet.
+const SHEET: u32 = 3072
+const BIG_TILE: u32 = 256
+const SMALL_TILE: u32 = 128
+/// Numbers that describe one pair for the graphics card, in fours.
+const FOURS: u64 = 34
+/// At most this many pairs, shadows in one field of the picture, bright lamps and walls near the torch.
+pub const MOST_PAIRS: u64 = 256
+const MOST_IN_FIELD: u64 = 40
+const MOST_LAMPS: u64 = 10
+const MOST_WALLS: u64 = 20
+
+/// Where a thing gets its tile: people and all that moves, small still things, big still things.
+@derive(Copy, Eq)
+pub enum TileKind { Moving, Small, Big }
+
+@derive(Copy)
+struct Tile { x: u32, y: u32, side: u32, pair: u32 = 0, used: f64 = -1.0 }
+
+/// A shadow of one thing from one lamp, ready to be laid on the picture.
+pub struct Shadow {
+    /// The number of the pair, never 0.
+    pub pair: u32
+    pub tile: u32
+    /// From the world to the view of the lamp.
+    pub matrix: krew.space.Matrix
+    pub lamp: krew.space.Vec3
+    pub strength: f64
+    pub nearest: f64
+    pub farthest: f64
+    /// From the lamp to the thing, and how long the shadow may be behind it.
+    pub distance: f64
+    pub length: f64
+    /// Shadows of one lamp do not add up. 0 is the torch.
+    pub lamp_number: f64
+    /// Half angles of the view as tangents, and how soft the edge may be.
+    pub wide: f64
+    pub tall: f64
+    pub blur: [f64; 2]
+    pub bottom: f64
+    pub range: f64
+    pub lamp_size: f64
+    /// Brightness at the thing: all of it, and from the lamps of `Light.lamps`.
+    pub light: [f64; 2]
+    /// Walls in the way of the light, six numbers each.
+    pub walls: Vec<[f64; 6]>
+}
+
+/// A field of the picture and the numbers of the shadows that may reach it.
+pub struct Field { pub x: u32, pub y: u32, pub width: u32, pub height: u32, pub shadows: Vec<f64> }
+
+/// What lights the picture besides the shadows themselves: it makes them paler.
+pub struct Light {
+    /// The brightest lamps: place, range and strength.
+    pub lamps: Vec<[f64; 5]> = []
+    pub torch: f64 = 0.0
+    pub torch_at: krew.space.Vec3
+    /// Walls near the torch that cast shadows too, six numbers each.
+    pub walls: Vec<[f64; 6]> = []
+    pub background: f64 = 0.0
+    /// Fog: from, to and power; farther than `reach` there are no shadows.
+    pub fog: [f64; 3]
+    pub reach: f64
+}
+
+pub struct Shadows {
+    tiles: Vec<Tile>
+    /// How many tiles of the first two kinds there are; they come first.
+    moving: u64
+    small: u64
+    sheet: u32 = 0
+    pairs_map: u32 = 0
+    depth: Look = Look {}
+    darken: Dark = Dark {}
+    data: Vec<f32> = []
+}
+
+@derive(Copy)
+struct Look { id: u32 = 0, uVP: u32 = 0, uM: u32 = 0, uT: u32 = 0, uT2: u32 = 0, uT3: u32 = 0, uT4: u32 = 0 }
+
+@derive(Copy)
+struct Dark {
+    id: u32 = 0, uD: u32 = 0, uK: u32 = 0, uPairs: u32 = 0, uOk: u32 = 0, uAhead: u32 = 0, uX: u32 = 0, uU: u32 = 0, uF: u32 = 0, uMg: u32 = 0,
+    uLt: u32 = 0, uMn: u32 = 0, uLr: u32 = 0, uMu: u32 = 0, uLn: u32 = 0, uLa: u32 = 0, uLs: u32 = 0, uN: u32 = 0, uI: u32 = 0
+}
+
+/// Free tiles in three strips: big ones for what moves, small ones for what stands and big ones for cars, trees and
+/// street lamps.
+pub fn Shadows.new() -> Shadows {
+    let tiles: Vec<Tile> = []
+    let strip = SHEET / 3
+    add_tiles(mut tiles, 0, strip, BIG_TILE)
+    let moving = tiles.len()
+    add_tiles(mut tiles, strip, strip * 2, SMALL_TILE)
+    let small = tiles.len() - moving
+    add_tiles(mut tiles, strip * 2, SHEET, BIG_TILE)
+    Shadows { tiles, moving, small }
+}
+
+fn add_tiles(mut tiles: Vec<Tile>, from: u32, to: u32, side: u32) {
+    let y = from
+    while y < to {
+        let x: u32 = 0
+        while x < SHEET {
+            tiles.push(Tile { x, y, side })
+            x += side
+        }
+        y += side
+    }
+}
+
+/// Compiles the programs and makes the sheet.
+fn Shadows.start(mut s: Shadows) needs { krew.gl.Gl } {
+    s.sheet = krew.gl.Gl.shadow_target(SHEET)
+    s.pairs_map = krew.gl.Gl.map(FOURS.to_u32(), MOST_PAIRS.to_u32(), false)
+    let id = program_of(SHADOW_VERTEX, SHADOW_FRAGMENT, "aP aU aL")
+    s.depth = Look { id, uVP: place_of(id, "uVP"), uM: place_of(id, "uM"), uT: place_of(id, "uT"), uT2: place_of(id, "uT2"), uT3: place_of(id, "uT3"), uT4: place_of(id, "uT4") }
+    let d = program_of(WHOLE_VERTEX, DARKEN_FRAGMENT, "")
+    s.darken = Dark {
+        id: d, uD: place_of(d, "uD"), uK: place_of(d, "uK"), uPairs: place_of(d, "uPairs"), uOk: place_of(d, "uOk"), uAhead: place_of(d, "uAhead"),
+        uX: place_of(d, "uX"), uU: place_of(d, "uU"), uF: place_of(d, "uF"), uMg: place_of(d, "uMg"), uLt: place_of(d, "uLt"), uMn: place_of(d, "uMn"),
+        uLr: place_of(d, "uLr"), uMu: place_of(d, "uMu"), uLn: place_of(d, "uLn"), uLa: place_of(d, "uLa"), uLs: place_of(d, "uLs"), uN: place_of(d, "uN"),
+        uI: place_of(d, "uI")
+    }
+}
+
+// ---------- tiles ----------
+
+fn Shadows.range_of(s: Shadows, kind: TileKind) -> (u64, u64) {
+    match kind {
+        .Moving => (0, s.moving)
+        .Small => (s.moving, s.moving + s.small)
+        .Big => (s.moving + s.small, s.tiles.len())
+    }
+}
+
+/// An empty tile, or the one that nobody has used for the longest time; none when all are taken in this frame.
+fn Shadows.free_tile(s: Shadows, kind: TileKind, frame: f64) -> Option<u64> {
+    let (from, to) = s.range_of(kind)
+    let found: Option<u64> = .None
+    let oldest = frame
+    for i in from..to {
+        let t = s.tiles[i]
+        if t.pair == 0 { return .Some(i) }
+        if t.used < oldest {
+            oldest = t.used
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// The tile of a pair in this frame, which was `last` before (0 = it had none; tiles count from 1), and whether it is a
+/// new one, so that it has to be painted. None when there is no room.
+pub fn Shadows.tile_for(mut s: Shadows, pair: u32, last: u32, kind: TileKind, frame: f64) -> Option<(u32, bool)> {
+    if last > 0 && last.to_u64() <= s.tiles.len() {
+        let at = last.to_u64() - 1
+        if s.tiles[at].pair == pair {
+            if (kind == .Moving) == (at < s.moving) {
+                s.tiles[at].used = frame
+                return .Some((last, false))
+            }
+            s.tiles[at].pair = 0
+        }
+    }
+    let free = s.free_tile(kind, frame)
+    if free is .None && kind == .Big { free = s.free_tile(.Small, frame) }
+    let at = match free { .Some(i) => i, .None => return .None }
+    s.tiles[at].pair = pair
+    s.tiles[at].used = frame
+    .Some((at.to_u32() + 1, true))
+}
+
+/// The pair needs its tile no more.
+pub fn Shadows.leave_tile(mut s: Shadows, pair: u32, tile: u32) {
+    if tile == 0 || tile.to_u64() > s.tiles.len() { return }
+    if s.tiles[tile.to_u64() - 1].pair == pair { s.tiles[tile.to_u64() - 1].pair = 0 }
+}
+
+// ---------- painting ----------
+
+/// Gets ready to paint tiles.
+pub fn Shadows.begin_tiles(mut s: Shadows) needs { krew.gl.Gl } {
+    if s.sheet == 0 { s.start() }
+    let p = s.depth
+    krew.gl.Gl.use_target(s.sheet)
+    krew.gl.Gl.use_program(p.id)
+    krew.gl.Gl.uniform_int(p.uT, 0)
+    krew.gl.Gl.uniform_int(p.uT2, 2)
+    krew.gl.Gl.uniform_int(p.uT3, 3)
+    krew.gl.Gl.uniform_int(p.uT4, 4)
+    krew.gl.Gl.blend(0)
+    krew.gl.Gl.depth(true, true)
+}
+
+/// Clears a tile for the view of a lamp; then its meshes come with `paint_mesh`.
+pub fn Shadows.clear_tile(s: Shadows, tile: u32, matrix: krew.space.Matrix) needs { krew.gl.Gl } {
+    let t = s.tiles[tile.to_u64() - 1]
+    krew.gl.Gl.viewport_at(t.x, t.y, t.side, t.side)
+    krew.gl.Gl.scissor(t.x, t.y, t.side, t.side)
+    krew.gl.Gl.clear_depth()
+    set_matrix(s.depth.uVP, matrix)
+}
+
+pub fn Shadows.paint_mesh(s: Shadows, mesh: u32, from: u32, count: u32, matrix: krew.space.Matrix) needs { krew.gl.Gl } {
+    set_matrix(s.depth.uM, matrix)
+    krew.gl.Gl.bind_mesh(mesh)
+    krew.gl.Gl.draw(4, from, count)
+}
+
+fn Shadows.put_four(mut s: Shadows, row: u64, four: u64, x: [f64; 4]) {
+    let at = (row * FOURS + four) * 4
+    for i in 0..4 { s.data[at + i] = x[i].to_f32() }
+}
+
+/// Lays the numbers of all shadows out for the graphics card.
+fn Shadows.describe(mut s: Shadows, shadows: Vec<Shadow>) {
+    let size = shadows.len() * FOURS * 4
+    while s.data.len() < size { s.data.push(0.0) }
+    for row in 0..shadows.len() {
+        let h = shadows[row]
+        for i in 0..16 { s.data[row * FOURS * 4 + i] = h.matrix.m[i].to_f32() }
+        let t = s.tiles[h.tile.to_u64() - 1]
+        let side = SHEET.to_f64()
+        let walls = if h.walls.len() > (FOURS - 10) / 2 { (FOURS - 10) / 2 } else { h.walls.len() }
+        s.put_four(row, 4, [h.lamp.x, h.lamp.y, h.lamp.z, h.strength])
+        s.put_four(row, 5, [h.nearest, h.farthest, h.distance, h.length])
+        s.put_four(row, 6, [t.x.to_f64() / side, t.y.to_f64() / side, t.side.to_f64() / side, h.lamp_number])
+        s.put_four(row, 7, [walls.to_f64(), h.tall, h.blur[0], h.blur[1]])
+        s.put_four(row, 8, [h.bottom, h.wide, h.range, h.lamp_size])
+        s.put_four(row, 9, [h.light[0], h.light[1], 0.0, 0.0])
+        for i in 0..walls {
+            let w = h.walls[i]
+            s.put_four(row, 10 + 2 * i, [w[0], w[1], w[2], 0.0])
+            s.put_four(row, 11 + 2 * i, [w[3], w[4], w[5], 0.0])
+        }
+    }
+}
+
+/// Ends painting of tiles and darkens the picture of the renderer field by field.
+pub fn Shadows.darken_picture(mut s: Shadows, r: Renderer, shadows: Vec<Shadow>, light: Light, fields: Vec<Field>) needs { krew.gl.Gl } {
+    krew.gl.Gl.scissor(0, 0, 0, 0)
+    s.describe(shadows)
+    if shadows.len() > 0 { krew.gl.Gl.fill_map(s.pairs_map, shadows.len().to_u32(), s.data[0..shadows.len() * FOURS * 4]) }
+    let p = s.darken
+    krew.gl.Gl.use_colour(r.target)
+    krew.gl.Gl.viewport(r.width, r.height)
+    krew.gl.Gl.use_program(p.id)
+    krew.gl.Gl.depth(false, false)
+    krew.gl.Gl.blend(1)
+    krew.gl.Gl.set_texture(p.uD, 6, krew.gl.Gl.depth_of(r.target))
+    krew.gl.Gl.set_texture(p.uK, 7, s.sheet)
+    krew.gl.Gl.set_texture(p.uPairs, 8, s.pairs_map)
+    let v = r.view
+    let m = v.body.m
+    set_point(p.uOk, v.eye)
+    set_point(p.uAhead, v.ahead)
+    set_3(p.uX, [m[0] * v.half_width, m[4] * v.half_width, m[8] * v.half_width])
+    set_3(p.uU, [m[1] * v.half_height, m[5] * v.half_height, m[9] * v.half_height])
+    set_3(p.uF, [-m[2], -m[6], -m[10]])
+    set_4(p.uMg, [light.fog[0], light.fog[1], light.fog[2], light.reach])
+    set_1(p.uLt, light.torch)
+    set_light(p, light)
+    krew.gl.Gl.bind_mesh(0)
+    for f in fields {
+        krew.gl.Gl.scissor(f.x, f.y, f.width, f.height)
+        let numbers: Vec<f32> = [n.to_f32() for n in f.shadows]
+        numbers.truncate(MOST_IN_FIELD)
+        krew.gl.Gl.uniform_int(p.uN, numbers.len().to_i32())
+        if numbers.len() > 0 { krew.gl.Gl.set(p.uI, numbers) }
+        krew.gl.Gl.draw(4, 0, 3)
+    }
+    krew.gl.Gl.scissor(0, 0, 0, 0)
+    krew.gl.Gl.free_slot(6)
+    krew.gl.Gl.free_slot(8)
+    r.back_to_scene()
+}
+
+fn set_light(p: Dark, light: Light) needs { krew.gl.Gl } {
+    let walls: Vec<f32> = []
+    for i in 0..light.walls.len() { if i < MOST_WALLS { for x in light.walls[i] { walls.push(x.to_f32()) } } }
+    krew.gl.Gl.uniform_int(p.uMn, (walls.len() / 6).to_i32())
+    if walls.len() > 0 {
+        krew.gl.Gl.set(p.uMu, walls)
+        set_4(p.uLr, [light.torch_at.x, light.torch_at.y, light.torch_at.z, light.background])
+    }
+    let places: Vec<f32> = []
+    let strengths: Vec<f32> = []
+    for l in light.lamps {
+        if strengths.len() >= MOST_LAMPS { break }
+        for i in 0..4 { places.push(l[i].to_f32()) }
+        strengths.push(l[4].to_f32())
+    }
+    krew.gl.Gl.uniform_int(p.uLn, strengths.len().to_i32())
+    if strengths.len() > 0 {
+        krew.gl.Gl.set(p.uLa, places)
+        krew.gl.Gl.set(p.uLs, strengths)
+    }
+}
+
+test "a still thing keeps its tile and a moving one gets a big one" {
+    let s = Shadows.new()
+    assert s.moving == 48 && s.small == 192 && s.tiles.len() == 288
+    let (first, painted) = s.tile_for(1, 0, .Small, 1.0) ?? (0, false)
+    assert first == 49 && painted
+    let (again, fresh) = s.tile_for(1, first, .Small, 2.0) ?? (0, true)
+    assert again == first && !fresh
+    let (moved, anew) = s.tile_for(1, first, .Moving, 3.0) ?? (0, false)
+    assert moved == 1 && anew && s.tiles[48].pair == 0
+}
+
+test "when tiles run out, the one that waits the longest goes" {
+    let s = Shadows.new()
+    for i in 0..48u32 { let _ = s.tile_for(i + 1, 0, .Moving, i.to_f64()) }
+    let (tile, _) = s.tile_for(100, 0, .Moving, 60.0) ?? (0, false)
+    assert tile == 1
+    let crowded = Shadows.new()
+    for i in 0..48u32 { let _ = crowded.tile_for(i + 1, 0, .Moving, 5.0) }
+    assert crowded.tile_for(100, 0, .Moving, 5.0) is .None
+}

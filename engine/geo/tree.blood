@@ -35,8 +35,31 @@ pub struct Piece {
     pub bounds: krew.space.Bounds
 }
 
+/// One object of the scene for the list the game picks small shadows from: a frame or a solid, with the vertices it made.
+@derive(Copy)
+pub struct Entry {
+    pub made: Made
+    /// Number of the entry around it, -1 = none.
+    pub parent: i64
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Copy, Eq)
+pub enum Made { At, Box, Lathe, Tube, Cross }
+
+/// A thing kept apart from the rest, because a sequence moves it: a mesh round its own middle and where it stands.
+pub struct Apart { pub id: str, pub place: Placement, pub mesh: Mesh }
+
+/// Something the file puts on a list of the scene, by the place where it stands or as it is.
+pub struct Listed { pub list: str, pub form: str, pub place: Placement, pub value: krew.data.Value }
+
 pub struct Built {
     pub mesh: Mesh
+    /// Entries, things kept apart and lists are gathered only by `build_into`, for the game.
+    pub entries: Vec<Entry>
+    pub apart: Vec<Apart>
+    pub listed: Vec<Listed>
     /// One per node, in the order of a walk that goes into children first.
     pub pieces: Vec<Piece>
     pub lamps: Vec<Lamp>
@@ -58,6 +81,8 @@ struct Walk {
     in_model: bool
     parent: i64
     nodes: u64
+    for_game: bool
+    entry: i64
 }
 
 /// Builds the scene. `models` holds the files of models by name, `textures` the number of every texture.
@@ -68,10 +93,79 @@ pub fn build(scene: krew.data.Value, models: Map<str, krew.data.Value>, textures
     mesh.detail_factor = scene.number_or("detailFactor", if scene.text_or("id", "") == "yard" { 1.0 } else { 0.55 })
     mesh.layer_gap = if outdoors { 0.004 } else { 0.002 }
     if textures.get_cloned("ceiling") is .Some(n) { mesh.ceiling_layer = n.to_f64() }
-    let walk = Walk { out: Built { mesh: move mesh, pieces: [], lamps: [], problems: [], density: [] }, path: "actors", depth: 0, in_model: false, parent: -1, nodes: 0 }
+    let walk = start_walk(move mesh, false)
     if scene.where_is("actors") is .Some(i) { walk.list(scene.items[i], models, textures) }
     if scene.where_is("lights") is .Some(i) { walk.lamps(scene.items[i]) }
     walk.out.clone()
+}
+
+fn start_walk(move mesh: Mesh, for_game: bool) -> Walk {
+    let out = Built { mesh: move mesh, entries: [], apart: [], listed: [], pieces: [], lamps: [], problems: [], density: [] }
+    Walk { out: move out, path: "actors", depth: 0, in_model: for_game, parent: -1, nodes: 0, for_game, entry: -1 }
+}
+
+/// Builds a scene file or a model into a mesh the game has begun, in the frame it is in.
+pub fn build_into(move mesh: Mesh, file: krew.data.Value, changes: Option<krew.data.Value>, models: Map<str, krew.data.Value>, textures: Map<str, u64>) -> Built {
+    let walk = start_walk(move mesh, true)
+    if changes is .Some(c) {
+        let (own, lost) = with_changes(file, c)
+        for path in lost { walk.problem("model nie ma miejsca „$path”, które ten egzemplarz zmienia") }
+        walk.file(own, models, textures)
+    } else {
+        walk.file(file, models, textures)
+    }
+    walk.out.clone()
+}
+
+/// Opens an entry of the list for shadows; `close_entry` drops it again when nothing was built.
+fn Walk.open_entry(mut w: Walk, made: Made) -> i64 {
+    let before = w.entry
+    if w.for_game {
+        let n = w.out.mesh.vertices.len() / VERTEX
+        w.out.entries.push(Entry { made, parent: before, from: n, to: n })
+        w.entry = (w.out.entries.len() - 1).to_i64()
+    }
+    before
+}
+
+fn Walk.close_entry(mut w: Walk, before: i64) {
+    if w.for_game {
+        let e = w.entry.to_u64()
+        let n = w.out.mesh.vertices.len() / VERTEX
+        w.out.entries[e].to = n
+        if w.out.entries[e].from == n { let _ = w.out.entries.try_pop() }
+        w.entry = before
+    }
+}
+
+/// Builds a node that a sequence moves into a mesh of its own; its obstacles, floors and covers stay in the scene.
+fn Walk.apart(mut w: Walk, node: krew.data.Value, models: Map<str, krew.data.Value>, textures: Map<str, u64>) {
+    let at = node.point_or("at", krew.space.Vec3.new(0.0, 0.0, 0.0))
+    let place = w.out.mesh.place.inside([at.x, at.y, at.z], node.number_or("turn", 0.0) * PI / 180.0, node.number_or("scale", 1.0))
+    let own = Mesh.new()
+    own.detail = 9.0
+    own.noting = w.out.mesh.noting.clone()
+    own.ceiling_layer = w.out.mesh.ceiling_layer
+    let inside = start_walk(move own, true)
+    inside.depth = w.depth
+    inside.path = w.path.clone()
+    inside.shapes(node, textures)
+    inside.children(node, models, textures, .None)
+    for p in inside.out.problems { w.out.problems.push(p.clone()) }
+    let made = inside.out.mesh.clone()
+    let before = w.out.mesh.place
+    w.out.mesh.place = place
+    for s in made.solids {
+        w.out.mesh.add_solid(s.x0, s.z0, s.x1, s.z1, s.y0, s.y1)
+        w.out.mesh.solids[w.out.mesh.solids.len() - 1].limit = s.limit
+    }
+    for f in made.floors { w.out.mesh.add_floor(f.clone()) }
+    for k in 0..made.covers.len() / 6 {
+        let c = k * 6
+        w.out.mesh.add_cover([made.covers[c], made.covers[c + 1], made.covers[c + 2]], [made.covers[c + 3], made.covers[c + 4], made.covers[c + 5]])
+    }
+    w.out.mesh.place = before
+    w.out.apart.push(Apart { id: node.text_or("id", ""), place, mesh: move made })
 }
 
 fn Walk.problem(mut w: Walk, message: str) {
@@ -88,7 +182,7 @@ fn Walk.list(mut w: Walk, list: krew.data.Value, models: Map<str, krew.data.Valu
     }
     let base = w.path.clone()
     for k in 0..list.items.len() {
-        if !w.in_model { w.path = "$base/$k" }
+        if !w.in_model || w.for_game { w.path = "$base/$k" }
         w.node(list.items[k], models, textures)
     }
     w.path = base.clone()
@@ -183,18 +277,26 @@ fn Walk.node(mut w: Walk, node: krew.data.Value, models: Map<str, krew.data.Valu
         w.problem("liczby spoza zakresu, część pominięta")
         return
     }
+    if w.for_game && yes(node, "moving") {
+        w.apart(node, models, textures)
+        return
+    }
     let piece: Option<u64> = if w.in_model { .None } else { .Some(w.piece()) }
     let placed = node.has("at") || node.has("turn") || node.has("scale")
     if placed {
         let at = node.point_or("at", krew.space.Vec3.new(0.0, 0.0, 0.0))
         w.out.mesh.enter([at.x, at.y, at.z], node.number_or("turn", 0.0) * PI / 180.0, node.number_or("scale", 1.0))
     }
+    let entry = if placed { w.open_entry(.At) } else { -1 }
     let detail = w.out.mesh.detail
     w.out.mesh.detail = higher(0.02, node.number_or("detail", detail))
     w.shapes(node, textures)
     w.children(node, models, textures, piece)
     w.out.mesh.detail = detail
-    if placed { w.out.mesh.leave() }
+    if placed {
+        w.out.mesh.leave()
+        w.close_entry(entry)
+    }
     if piece is .Some(n) { w.close(n) }
 }
 
@@ -205,7 +307,7 @@ fn Walk.children(mut w: Walk, node: krew.data.Value, models: Map<str, krew.data.
     if node.where_is("parts") is .Some(i) {
         if w.depth < DEEPEST {
             w.depth += 1
-            if !w.in_model { w.path = "$path/parts" }
+            if !w.in_model || w.for_game { w.path = "$path/parts" }
             w.list(node.items[i], models, textures)
             w.depth -= 1
         } else {
@@ -241,11 +343,27 @@ fn Walk.model(mut w: Walk, name: str, changes: Option<krew.data.Value>, models: 
 }
 
 fn Walk.shapes(mut w: Walk, node: krew.data.Value, textures: Map<str, u64>) {
-    if node.where_is("box") is .Some(i) { w.box(node.items[i], textures) }
+    if node.where_is("box") is .Some(i) {
+        let before = w.open_entry(.Box)
+        w.box(node.items[i], textures)
+        w.close_entry(before)
+    }
     if node.where_is("quad") is .Some(i) { w.quad(node.items[i], textures) }
-    if node.where_is("lathe") is .Some(i) { w.lathe(node.items[i], textures) }
-    if node.where_is("tube") is .Some(i) { w.tube(node.items[i], textures) }
-    if node.where_is("cross") is .Some(i) { w.cross(node.items[i], textures) }
+    if node.where_is("lathe") is .Some(i) {
+        let before = w.open_entry(.Lathe)
+        w.lathe(node.items[i], textures)
+        w.close_entry(before)
+    }
+    if node.where_is("tube") is .Some(i) {
+        let before = w.open_entry(.Tube)
+        w.tube(node.items[i], textures)
+        w.close_entry(before)
+    }
+    if node.where_is("cross") is .Some(i) {
+        let before = w.open_entry(.Cross)
+        w.cross(node.items[i], textures)
+        w.close_entry(before)
+    }
     if node.where_is("solid") is .Some(i) {
         if w.ends(node.items[i], "solid") is .Some(e) { w.out.mesh.add_solid(e.0[0], e.0[2], e.1[0], e.1[2], e.0[1], e.1[1]) }
     }
@@ -256,6 +374,10 @@ fn Walk.shapes(mut w: Walk, node: krew.data.Value, textures: Map<str, u64>) {
         if w.ends(node.items[i], "cover") is .Some(e) { w.out.mesh.add_cover(e.0, e.1) }
     }
     if node.where_is("floor") is .Some(i) { w.floor(node.items[i]) }
+    if w.for_game && node.where_is("item") is .Some(i) {
+        let place = w.out.mesh.place
+        w.out.listed.push(Listed { list: node.items[i].text_or("list", ""), form: node.items[i].text_or("form", ""), place, value: node.items[i].find("value") ?? krew.data.nothing() })
+    }
 }
 
 /// Three numbers under the name.

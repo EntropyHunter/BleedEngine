@@ -1,0 +1,112 @@
+namespace desk
+
+// The whole project: taking it out, bringing it in, and the files that both the person and a new version of the game
+// changed, shown side by side until one side is chosen.
+
+pub struct Disputes {
+    /// {name, mine, theirs} for each file; the texts are "" for a picture or a sound.
+    pub list: Vec<krew.data.Value>,
+    pub open: bool,
+    pub chosen: u64,
+    /// The other side came from a file the person loaded, not from a new version of the game.
+    pub from_file: bool,
+    /// Rows of the two versions: the line of mine, the line of the new one and whether they differ.
+    pub rows: Vec<(str, str, bool)>,
+    pub first: u64
+}
+
+pub fn Disputes.new() -> Disputes { Disputes { list: [], open: false, chosen: 0, from_file: false, rows: [], first: 0 } }
+
+/// The page says which files wait for a choice, and what stops the person's changes from being used.
+pub fn App.disputes_told(mut s: App, what: krew.data.Value) {
+    s.disputes.list = []
+    for x in (what.find("list") ?? krew.data.nothing()).items { s.disputes.list.push(x.clone()) }
+    s.disputes.open = s.disputes.list.len() > 0
+    s.disputes.from_file = what.truth_or("fromFile", false)
+    s.look_at_dispute(0)
+    let problem = what.text_or("problem", "")
+    if problem.len() > 0 { s.say(problem, true) }
+}
+
+pub fn App.look_at_dispute(mut s: App, k: u64) {
+    s.disputes.rows = []
+    s.disputes.first = 0
+    if k >= s.disputes.list.len() { return }
+    s.disputes.chosen = k
+    let mine = s.disputes.list[k].text_or("mine", "")
+    let theirs = s.disputes.list[k].text_or("theirs", "")
+    // Lines only of mine wait on the left for lines only of the new one on the right.
+    let waiting: Vec<str> = []
+    let used: u64 = 0
+    let rows: Vec<(str, str, bool)> = []
+    for line in krew.project.compare(mine, theirs, 3) {
+        match line.side {
+            .Gone => waiting.push(line.text.clone())
+            .New => {
+                if used < waiting.len() { rows.push((waiting[used].clone(), line.text.clone(), true)); used += 1 }
+                else { rows.push(("", line.text.clone(), true)) }
+            }
+            .Same => {
+                while used < waiting.len() { rows.push((waiting[used].clone(), "", true)); used += 1 }
+                rows.push((line.text.clone(), line.text.clone(), false))
+            }
+        }
+    }
+    while used < waiting.len() { rows.push((waiting[used].clone(), "", true)); used += 1 }
+    s.disputes.rows = rows
+}
+
+/// Keeps the person's version ("mine") or takes the new one ("theirs") of the file looked at.
+pub fn App.settle(mut s: App, side: str) {
+    if s.disputes.chosen >= s.disputes.list.len() { return }
+    let name = s.disputes.list[s.disputes.chosen].text_or("name", "")
+    s.order(deed("resolve").with("name", krew.data.text(name)).with("side", krew.data.text(side.clone())))
+}
+
+pub fn disputes_area(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(BACK)), clip_children: true })
+    v.col("disputes", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, gap: 3.0, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        text(mut v, "what", "Te pliki zmieniono w dwóch miejscach naraz. Dla każdego wybierz, która wersja zostaje.", AMBER)
+        v.row("names", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 3.0 }) { mut v =>
+            for k in 0..s.disputes.list.len() {
+                if k >= 8 { break }
+                v.row_ix(k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+                    small(mut v, "name", short_name(s.disputes.list[k].text_or("name", "")), k == s.disputes.chosen, Msg.Dispute(k))
+                }
+            }
+        }
+        v.row("choose", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 8.0 }) { mut v =>
+            small(mut v, "mine", if s.disputes.from_file { "Zostaw z pliku" } else { "Zostaw moją" }, false, Msg.Settle("mine"))
+            small(mut v, "theirs", if s.disputes.from_file { "Zostaw z tego komputera" } else { "Weź nową" }, false, Msg.Settle("theirs"))
+        }
+        let half = (width - 24.0) / 2.0
+        v.row("heads", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 20.0 }, gap: 8.0 }) { mut v =>
+            let dim = ink(mut v, DIM)
+            v.text_box("left", if s.disputes.from_file { "z wczytanego pliku (tej używa teraz edytor)" } else { "moja (tej używa teraz edytor)" }, ui.Sizing.Fixed { pt: half }, ui.Sizing.Hug, dim)
+            v.text_box("right", if s.disputes.from_file { "z tego komputera (sprzed wczytania)" } else { "nowa wersja gry" }, ui.Sizing.Fixed { pt: half }, ui.Sizing.Hug, dim)
+        }
+        let count = ((height - 110.0) / 18.0).max(1.0).to_u64()
+        for k in 0..count {
+            if s.disputes.first + k >= s.disputes.rows.len() { break }
+            let (mine, theirs, differs) = s.disputes.rows[s.disputes.first + k].clone()
+            v.row_ix(k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 18.0 }, gap: 8.0 }) { mut v =>
+                dispute_side(mut v, "left", mine, half, if differs { 0x3A2326 } else { BACK })
+                dispute_side(mut v, "right", theirs, half, if differs { 0x21352A } else { BACK })
+            }
+        }
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Wheel { dx, dy, precise } => .Send(Msg.DisputeScroll(dy > 0.0))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+/// One line of one version, on its own background.
+fn dispute_side(mut v: ui.View<Msg>, key: str, line: str, width: f32, back: u32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(back)), color: .Some(rgb(INK)), font: face(12.0, false), clip_children: true })
+    v.row(key, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 18.0 } }) { mut v =>
+        v.text_box("t", line.replace("\t", "    "), ui.Sizing.Fixed { pt: width }, ui.Sizing.Hug, style)
+    }
+}

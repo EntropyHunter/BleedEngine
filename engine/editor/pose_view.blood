@@ -1,0 +1,394 @@
+namespace krew.editor
+
+// Posing a person: a plain mannequin at the chosen person's place (or on an empty floor) with round handles that the
+// mouse drags in the plane facing the eye. Every change goes to the file of poses, so it can be taken back.
+
+/// The pose that is open and where its mannequin stands.
+pub struct Posing {
+    pub open: bool = false
+    pub name: str
+    /// Path of the person in the scene it stands in for; "" on an empty floor.
+    pub person: str
+    pub base: krew.space.Vec3
+    /// Radians.
+    pub yaw: f64
+    /// The character whose build the mannequin has, "" for an ordinary one.
+    pub character: str = ""
+    pub build: Build = Build {}
+    /// Feet that stand stay on the ground.
+    pub ground: bool = true
+    pub hover: Option<krew.people.Handle> = .None
+    pub held: Option<krew.people.Handle> = .None
+    /// From where the mouse took the handle to the handle itself.
+    offset: krew.space.Vec3
+    /// The state of the file last told to the page.
+    told: u64 = 0
+}
+
+/// What the game knows about how a character is built, from data/looks.json.
+@derive(Copy)
+pub struct Build {
+    pub female: bool = false
+    pub girth: f64 = 1.0
+    pub skirt: f64 = 0.0
+    /// 1 is an ordinary height.
+    pub height: f64 = 1.0
+    /// Old people lean more when they stand.
+    pub old: bool = false
+}
+
+fn Build.frame(b: Build) -> krew.people.Frame { krew.people.Frame { female: b.female, girth: b.girth, skirt: b.skirt } }
+
+/// The meshes of the mannequin: a rounded stick from height 0 down to -1 and a ball, both of radius 1.
+pub struct Mannequin { bone: krew.draw.Drawable, ball: krew.draw.Drawable, made: bool = false }
+
+const BODY_TINT: [f64; 3] = [0.8, 0.76, 0.7]
+const LEFT_TINT: [f64; 3] = [0.5, 0.65, 0.9]
+const RIGHT_TINT: [f64; 3] = [0.9, 0.65, 0.45]
+const WRONG_TINT: [f64; 3] = [1.2, 0.12, 0.08]
+
+/// Size of a handle as a part of the distance from the eye.
+const KNOB: f64 = 0.012
+
+/// No pose is open.
+pub fn Posing.none() -> Posing {
+    let zero = krew.space.Vec3.new(0.0, 0.0, 0.0)
+    Posing { name: "", person: "", base: zero, yaw: 0.0, offset: zero }
+}
+
+/// The open file that keeps the poses.
+pub fn Studio.poses_file(s: Studio) -> Option<str> {
+    for name in s.names { if name == "poses.json" || name.ends_with("/poses.json") { return .Some(name.clone()) } }
+    .None
+}
+
+/// The build of a character; ordinary when the page hasn't opened the file of looks or it lacks the name.
+fn Studio.build_of(s: Studio, character: str) -> Build {
+    let out = Build {}
+    if character.len() == 0 { return out }
+    for i in 0..s.names.len() {
+        if !(s.names[i] == "looks.json" || s.names[i].ends_with("/looks.json")) { continue }
+        let .Some(v) = s.documents[i].value.find(character) else { continue }
+        out.female = v.truth_or("female", false)
+        out.girth = v.number_or("girth", 1.0)
+        out.skirt = v.number_or("skirt", 0.0)
+        out.height = v.number_or("height", 1.0)
+        out.old = v.truth_or("old", false)
+    }
+    out
+}
+
+/// How much more the chosen person leans in this pose than the file says, as the game does for old people.
+fn Studio.age_lean(s: Studio, shape: krew.people.Shape) -> f64 {
+    let name = s.posing.name
+    let own_lean = shape.seat || name == "crouches" || name == "shopCounter" || name == "table"
+    if !s.posing.build.old || own_lean { 0.0 } else { krew.people.OLD_LEAN }
+}
+
+/// The open pose as the chosen person takes it.
+fn Studio.shown_shape(s: Studio) -> Option<krew.people.Shape> {
+    let .Some(shape) = s.shape() else { return .None }
+    shape.lean += s.age_lean(shape)
+    .Some(shape)
+}
+
+/// The open pose as the file has it now.
+fn Studio.shape(s: Studio) -> Option<krew.people.Shape> {
+    if !s.posing.open { return .None }
+    let .Some(file) = s.poses_file() else { return .None }
+    let .Some(i) = s.number_of(file) else { return .None }
+    let .Some(entry) = s.documents[i].value.find(s.posing.name) else { return .None }
+    .Some(krew.people.Shape.from(entry))
+}
+
+/// Writes the pose to the file as a step that can be taken back; with `go_on` it joins the step before.
+fn Studio.keep_shape(mut s: Studio, shape: krew.people.Shape, title: str, go_on: bool) -> bool {
+    if !s.posing.open { return false }
+    let .Some(file) = s.poses_file() else { return false }
+    let .Some(i) = s.number_of(file) else { return false }
+    s.documents[i].start(title, go_on)
+    let done = s.documents[i].put(s.posing.name.clone(), shape.to())
+    if !go_on { s.documents[i].finish() }
+    s.tell_changed(file)
+    done
+}
+
+fn Studio.stance(s: Studio) -> krew.people.Mat {
+    let p = s.posing.base
+    let h = s.posing.build.height
+    krew.people.Mat.translation(p.x, p.y, p.z).times(krew.people.Mat.turn_y(s.posing.yaw)).times(krew.people.Mat.scaling(h, h, h))
+}
+
+fn as_vec(p: [f64; 3]) -> krew.space.Vec3 { krew.space.Vec3.new(p[0], p[1], p[2]) }
+
+/// Where a handle of the open pose is in the world.
+fn Studio.handle_place(s: Studio, h: krew.people.Handle) -> Option<krew.space.Vec3> {
+    let .Some(shape) = s.shown_shape() else { return .None }
+    let local = shape.joints(s.posing.build.frame()).of(h)
+    let w = s.stance().point(local[0], local[1], local[2])
+    .Some(as_vec(w))
+}
+
+/// A place of the world as the pose counts it.
+fn Studio.in_person(s: Studio, w: krew.space.Vec3) -> [f64; 3] {
+    let at = s.posing.base
+    let turned = krew.people.Mat.translation(at.x, at.y, at.z).times(krew.people.Mat.turn_y(s.posing.yaw)).inverse_point([w.x, w.y, w.z])
+    let h = s.posing.build.height
+    [turned[0] / h, turned[1] / h, turned[2] / h]
+}
+
+/// Opens a pose by name, making a new one of a standing person when the file has none. Answers like `pose_state`.
+pub fn Studio.open_pose(mut s: Studio, name: str, ground: bool) -> krew.data.Value needs { krew.gl.Gl } {
+    let .Some(file) = s.poses_file() else { return wrong("Plik z pozami (poses.json) nie jest otwarty") }
+    if name.len() == 0 || name.contains("/") { return wrong("Poza musi mieć nazwę bez znaku „/”") }
+    let .Some(i) = s.number_of(file) else { return wrong("Plik z pozami nie jest otwarty") }
+    if s.documents[i].value.find(name) is .None {
+        let fresh = krew.people.Shape.standing()
+        fresh.label = name.clone()
+        s.documents[i].start("Nowa poza", false)
+        let _ = s.documents[i].put(name.clone(), fresh.to())
+        s.documents[i].finish()
+        s.tell_changed(file)
+    }
+    s.posing = s.place_of_mannequin(name)
+    s.posing.ground = ground
+    s.look_at_mannequin()
+    s.pose_state()
+}
+
+/// The chosen person lends its place to the mannequin; without one it stands on an empty floor.
+fn Studio.place_of_mannequin(s: Studio, name: str) -> Posing {
+    let zero = krew.space.Vec3.new(0.0, 0.0, 0.0)
+    let out = Posing { open: true, name: name.clone(), person: "", base: krew.space.Vec3.new(s.viewer.middle.x, 0.0, s.viewer.middle.z), yaw: 0.0, offset: zero }
+    if s.chosen.len() != 1 { return out }
+    let path = s.chosen[0].clone()
+    let .Some(node) = s.node(path) else { return out }
+    if !node.has("character") { return out }
+    let .Some(at) = s.world_place(path) else { return out }
+    out.person = path
+    out.base = at
+    out.yaw = node.number_or("rotation", node.number_or("turn", 0.0)) * 0.017453292519943295
+    out.character = node.text_or("character", "")
+    out.build = s.build_of(out.character)
+    out
+}
+
+/// The eye goes a little to the side of the front of the mannequin.
+fn Studio.look_at_mannequin(mut s: Studio) {
+    let base = s.posing.base
+    s.viewer.camera.turn = -s.posing.yaw + 0.5
+    s.viewer.camera.tilt = -0.15
+    s.viewer.show(krew.space.Bounds { low: base.plus(krew.space.Vec3.new(-0.6, 0.0, -0.6)), high: base.plus(krew.space.Vec3.new(0.6, 1.8, 0.6)) })
+}
+
+/// Whether feet that stand stay on the ground while a handle is pulled.
+pub fn Studio.pose_ground(mut s: Studio, on: bool) { s.posing.ground = on }
+
+/// Ends posing.
+pub fn Studio.close_pose(mut s: Studio) {
+    s.posing = Posing.none()
+    s.tell("pose", krew.data.nothing())
+}
+
+/// What the page shows about the open pose: its numbers, the limbs inside the body and where the handles are in the
+/// view (parts of it from the top left corner).
+pub fn Studio.pose_state(mut s: Studio) -> krew.data.Value needs { krew.gl.Gl } {
+    if !s.posing.open { return wrong("Żadna poza nie jest otwarta") }
+    let .Some(shape) = s.shape() else { return wrong("Nie ma pozy „${s.posing.name}”") }
+    let view = s.viewer.camera.view(s.renderer.width, s.renderer.height)
+    let knobs = krew.data.record()
+    for h in krew.people.handles() {
+        let .Some(at) = s.handle_place(h.1) else { continue }
+        let on = view.place(at)
+        let _ = knobs.put(h.0, krew.data.list([krew.data.number(tidy((on.x + 1.0) / 2.0)), krew.data.number(tidy((1.0 - on.y) / 2.0))]))
+    }
+    yes(true).with("name", krew.data.text(s.posing.name.clone())).with("value", shape.to()).with("person", krew.data.text(s.posing.person.clone())).with("character", krew.data.text(s.posing.character.clone()))
+        .with("ground", krew.data.truth(s.posing.ground)).with("inside", krew.data.list([krew.data.text(n.clone()) for n in s.shown_shape().unwrap_or(krew.people.Shape.standing()).inside(s.posing.build.frame())]))
+        .with("handles", knobs)
+}
+
+fn handle_named(name: str) -> Option<krew.people.Handle> {
+    for h in krew.people.handles() { if h.0 == name { return .Some(h.1) } }
+    .None
+}
+
+/// Where the mouse points on the plane that faces the eye and goes through `through`.
+fn Studio.facing(s: Studio, x: f64, y: f64, through: krew.space.Vec3) -> Option<krew.space.Vec3> {
+    let view = s.viewer.camera.view(s.renderer.width, s.renderer.height)
+    ray_to_plane(view.eye, s.ray(x, y), through, view.ahead)
+}
+
+/// Pulls a handle to the place of the view, in the plane facing the eye.
+pub fn Studio.pull_handle(mut s: Studio, name: str, x: f64, y: f64, go_on: bool) -> bool {
+    let .Some(h) = handle_named(name) else { return false }
+    let .Some(now) = s.handle_place(h) else { return false }
+    let .Some(to) = s.facing(x, y, now) else { return false }
+    s.pull_to(h, to, go_on)
+}
+
+fn Studio.pull_to(mut s: Studio, h: krew.people.Handle, to: krew.space.Vec3, go_on: bool) -> bool {
+    let .Some(shape) = s.shown_shape() else { return false }
+    let age = s.age_lean(shape)
+    shape.pull(h, s.in_person(to), s.posing.build.frame(), s.posing.ground)
+    shape.lean -= age
+    s.keep_shape(shape, "Ustawienie pozy", go_on)
+}
+
+/// Swaps the left and the right side.
+pub fn Studio.mirror_pose(mut s: Studio) -> bool {
+    let .Some(shape) = s.shape() else { return false }
+    shape.mirror()
+    s.keep_shape(shape, "Lustro pozy", false)
+}
+
+/// Sits the mannequin on the surface under the mouse.
+pub fn Studio.seat_pose(mut s: Studio, x: f64, y: f64) -> bool {
+    let .Some(shape) = s.shape() else { return false }
+    let .Some(surface) = s.surface(x, y) else { return false }
+    let height = surface.at.y - s.posing.base.y
+    if height < 0.05 { return false }
+    shape.seat_at(height, s.posing.build.frame(), s.posing.build.height)
+    s.posing.base = krew.space.Vec3.new(surface.at.x, s.posing.base.y, surface.at.z)
+    s.keep_shape(shape, "Posadzenie", false)
+}
+
+/// Sets one field of the pose, such as "lean" or "arms/0/1".
+pub fn Studio.set_pose(mut s: Studio, path: str, value: krew.data.Value) -> bool {
+    if !s.posing.open { return false }
+    let .Some(file) = s.poses_file() else { return false }
+    let .Some(i) = s.number_of(file) else { return false }
+    if path.len() == 0 { return false }
+    let name = s.posing.name.clone()
+    s.documents[i].start("Zmiana pozy", false)
+    // Fields left out of the file because they are zero are made first.
+    if path.starts_with("head") && s.documents[i].value.find("$name/head") is .None {
+        let _ = s.documents[i].put("$name/head", krew.data.list([krew.data.number(0.0), krew.data.number(0.0)]))
+    }
+    let done = s.documents[i].put("$name/$path", value.clone())
+    s.documents[i].finish()
+    s.tell_changed(file)
+    done
+}
+
+// ---- the mouse ----
+
+/// The handle under the mouse, the nearest to the eye first.
+fn Studio.handle_under(s: Studio, x: f64, y: f64) -> Option<krew.people.Handle> {
+    let from = s.viewer.camera.at
+    let way = s.ray(x, y)
+    let best: Option<krew.people.Handle> = .None
+    let nearest: f64 = 1.0e9
+    for h in krew.people.handles() {
+        let .Some(at) = s.handle_place(h.1) else { continue }
+        let ahead = at.minus(from).dot(way)
+        if ahead <= 0.0 || ahead >= nearest { continue }
+        if at.minus(from.plus(way.times(ahead))).length() < ahead * KNOB * 1.6 {
+            nearest = ahead
+            best = .Some(h.1)
+        }
+    }
+    best
+}
+
+/// Takes hold of the handle under the mouse. `false`: there is none.
+fn Studio.grab_pose(mut s: Studio, x: f64, y: f64) -> bool {
+    if !s.posing.open { return false }
+    let .Some(h) = s.handle_under(x, y) else { return false }
+    let .Some(at) = s.handle_place(h) else { return false }
+    let .Some(hit) = s.facing(x, y, at) else { return false }
+    s.posing.held = .Some(h)
+    s.posing.offset = at.minus(hit)
+    // The whole drag is one step to undo.
+    if s.poses_file() is .Some(file) && s.number_of(file) is .Some(i) { s.documents[i].finish() }
+    true
+}
+
+fn Studio.drag_pose(mut s: Studio, x: f64, y: f64) {
+    let .Some(h) = s.posing.held else { return }
+    let .Some(at) = s.handle_place(h) else { return }
+    let .Some(hit) = s.facing(x, y, at.minus(s.posing.offset)) else { return }
+    let _ = s.pull_to(h, hit.plus(s.posing.offset), true)
+}
+
+fn Studio.release_pose(mut s: Studio) {
+    s.posing.held = .None
+    if s.poses_file() is .Some(file) && s.number_of(file) is .Some(i) { s.documents[i].finish() }
+}
+
+// ---- drawing ----
+
+fn Studio.make_mannequin(mut s: Studio) needs { krew.gl.Gl } {
+    if s.mannequin.made { return }
+    // The plain white texture; it is the first one of the packs.
+    let white = (s.textures.get_cloned("whiteness") ?? 0).to_f64()
+    let stick: [[f64; 2]; 6] = [[-1.06, 0.0], [-1.0, 0.75], [-0.85, 1.0], [-0.15, 1.0], [0.0, 0.75], [0.06, 0.0]]
+    let round: [[f64; 2]; 7] = [[-1.0, 0.0], [-0.87, 0.5], [-0.5, 0.87], [0.0, 1.0], [0.5, 0.87], [0.87, 0.5], [1.0, 0.0]]
+    s.mannequin.bone = drawable(turned_body([krew.geo.Ring { y: p[0], rx: p[1], rz: p[1] } for p in stick], white))
+    s.mannequin.ball = drawable(turned_body([krew.geo.Ring { y: p[0], rx: p[1], rz: p[1] } for p in round], white))
+    s.mannequin.made = true
+}
+
+fn turned_body(rings: [krew.geo.Ring], texture: f64) -> krew.geo.Baked {
+    let vertices: Vec<f64> = []
+    let how = krew.geo.Turned { sides: 10, surface: krew.geo.Surface { layer: texture } }
+    krew.geo.emit_turned(mut vertices, krew.geo.Placement {}, rings, how)
+    krew.geo.bake_model(vertices)
+}
+
+fn Studio.part(s: Studio, mesh: krew.draw.Drawable, frame: krew.people.Mat, middle: [f64; 3], size: [f64; 3], tint: [f64; 3]) needs { krew.gl.Gl } {
+    let m = frame.times(krew.people.Mat.translation(middle[0], middle[1], middle[2])).times(krew.people.Mat.scaling(size[0], size[1], size[2]))
+    s.renderer.draw(mesh, krew.space.Matrix { m: m.m }, tint, [0.0, 0.0, 0.0])
+}
+
+fn Studio.draw_mannequin(mut s: Studio) needs { krew.gl.Gl } {
+    let .Some(shape) = s.shown_shape() else { return }
+    let frame = s.posing.build.frame()
+    s.make_mannequin()
+    let bone = s.mannequin.bone
+    let ball = s.mannequin.ball
+    let body = shape.posed(s.stance(), frame)
+    let wrong = shape.inside(frame)
+    // The trunk has the sizes that decide whether an arm is inside it.
+    let chest = frame.outline(0.4) ?? [0.2, 0.15]
+    let waist = frame.outline(0.0) ?? [0.2, 0.15]
+    let thick = frame.girth.sqrt()
+    s.part(bone, body.trunk.drawn, [0.0, 0.52, 0.0], [chest[0] * 0.92, 0.48, chest[1] * 0.9], BODY_TINT)
+    s.part(bone, body.trunk.hips, [0.0, 0.08, 0.0], [waist[0] * 0.92, 0.15, waist[1] * 0.9], BODY_TINT)
+    if frame.skirt > 0.0 && shape.thighs[0] > -0.8 { s.part(bone, body.trunk.hips, [0.0, 0.0, 0.0], [waist[0] * 1.1, frame.skirt, waist[1] * 1.05], BODY_TINT) }
+    s.part(ball, body.trunk.head, [0.0, 0.11, 0.0], [0.11, 0.13, 0.12], BODY_TINT)
+    s.part(ball, body.trunk.head, [0.0, 0.09, 0.12], [0.022, 0.022, 0.03], BODY_TINT)
+    for i in 0..2 {
+        let own = if i == 0 { LEFT_TINT } else { RIGHT_TINT }
+        let arm = if wrong.contains(if i == 0 { "left arm" } else { "right arm" }) { WRONG_TINT } else { own }
+        s.part(bone, body.arms[i].upper, [0.0, 0.0, 0.0], [0.05 * thick, 0.29, 0.05 * thick], arm)
+        s.part(bone, body.arms[i].fore, [0.0, 0.0, 0.0], [0.042 * thick, 0.29, 0.042 * thick], arm)
+        s.part(ball, body.arms[i].fore, [0.0, -0.32, 0.0], [0.045, 0.055, 0.03], arm)
+        s.part(bone, body.legs[i].thigh, [0.0, 0.0, 0.0], [0.075 * thick, 0.41, 0.075 * thick], own)
+        s.part(bone, body.legs[i].shin, [0.0, 0.0, 0.0], [0.058 * thick, 0.39, 0.058 * thick], own)
+        s.part(ball, body.legs[i].shin, [0.0, -0.405, 0.05], [0.055, 0.035, 0.11], own)
+    }
+}
+
+/// Round handles, always facing the eye and seen through the body.
+fn Studio.add_knobs(mut s: Studio) {
+    let view = s.viewer.camera.view(s.renderer.width, s.renderer.height)
+    for h in krew.people.handles() {
+        let .Some(at) = s.handle_place(h.1) else { continue }
+        let lit = if s.posing.held is .Some(held) { held == h.1 } else if s.posing.hover is .Some(over) { over == h.1 } else { false }
+        let size = at.minus(view.eye).length() * KNOB
+        let colour: u32 = if lit { 0xFFD84D } else { 0xFFFFFF }
+        s.lines.add_circle(at, view.ahead, size, colour)
+        s.lines.add_circle(at, view.ahead, size * 0.6, colour)
+    }
+}
+
+/// Tells the page about the pose when its file has changed.
+fn Studio.watch_pose(mut s: Studio) needs { krew.gl.Gl } {
+    if !s.posing.open { return }
+    let .Some(file) = s.poses_file() else { s.close_pose(); return }
+    let .Some(i) = s.number_of(file) else { return }
+    if s.posing.told == s.documents[i].version { return }
+    s.posing.told = s.documents[i].version
+    let state = s.pose_state()
+    s.tell("pose", state)
+}

@@ -3,14 +3,24 @@ namespace desk
 // The mouse on the timeline: choosing, dragging keys and clips with snapping, the popups.
 
 pub const CHOICE_HIGH: f64 = 21.0
-pub const CHOICE_WIDE: f64 = 250.0
+pub const CHOICE_WIDE: f64 = 260.0
 
-/// Where a popup of the panel stands: inside the painted area.
-pub fn App.menu_place(s: App) -> (f64, f64) {
-    let high = s.line.menu.len().to_f64() * CHOICE_HIGH
-    let x = s.line.menu_x.min(s.line.width - CHOICE_WIDE).max(0.0)
+/// Where a popup of the panel stands and how many of its lines go into one column: inside the painted area, in as many
+/// columns as its height asks for.
+@derive(Copy)
+pub struct Popup { pub x: f64, pub y: f64, pub rows: u64, pub wide: f64, pub high: f64 }
+
+pub fn App.menu_place(s: App) -> Popup {
+    let fit = (s.line.height / CHOICE_HIGH).trunc().to_u64()
+    if fit < 1 { fit = 1 }
+    let n = s.line.menu.len()
+    let rows = if n < fit { n } else { fit }
+    let columns = if rows == 0 { 0u64 } else { (n + rows - 1) / rows }
+    let wide = columns.to_f64() * CHOICE_WIDE
+    let high = rows.to_f64() * CHOICE_HIGH
+    let x = s.line.menu_x.min(s.line.width - wide).max(0.0)
     let y = s.line.menu_y.min(s.line.height - high).max(0.0)
-    (x, y)
+    Popup { x, y, rows, wide, high }
 }
 
 /// The rows of the shown sequence, where they are drawn now.
@@ -40,9 +50,10 @@ fn App.put_playhead(mut s: App, x: f64) {
 /// Button: 0 left, 1 middle, 2 right.
 pub fn App.line_down(mut s: App, button: u32, x: f64, y: f64, shift: bool, ctrl: bool, clicks: u32) needs { krew.gl.Gl } {
     if s.line.menu.len() > 0 {
-        let (mx, my) = s.menu_place()
-        if x >= mx && x < mx + CHOICE_WIDE && y >= my {
-            let i = ((y - my) / CHOICE_HIGH).trunc().to_u64()
+        let at = s.menu_place()
+        if x >= at.x && x < at.x + at.wide && y >= at.y && y < at.y + at.high {
+            let column = ((x - at.x) / CHOICE_WIDE).trunc().to_u64()
+            let i = column * at.rows + ((y - at.y) / CHOICE_HIGH).trunc().to_u64()
             if i < s.line.menu.len() {
                 let code = s.line.menu[i].code
                 s.line.menu = []
@@ -57,7 +68,7 @@ pub fn App.line_down(mut s: App, button: u32, x: f64, y: f64, shift: bool, ctrl:
     if button == 1u32 { s.hold(LineGrab.Pan, x, y); return }
     if s.line.trimming { s.trim_down(x, y); return }
     let q = s.sequence()
-    if s.line.curves && y >= krew.timeline.RULER && x >= krew.timeline.NAMES { s.curve_down(button, x, y); return }
+    if s.line.curves && y >= krew.timeline.RULER { s.curve_down(button, x, y); return }
     let rows = s.line_rows(q)
     let span = s.line.span
     let hit = krew.timeline.hit(q, rows, span, x, y)
@@ -87,12 +98,14 @@ pub fn App.line_down(mut s: App, button: u32, x: f64, y: f64, shift: bool, ctrl:
                 s.open_trim(track, index)
                 return
             }
-            let what = if part == 0 { LineGrab.Items } else if part == 1 { LineGrab.LeftEdge } else if part == 2 { LineGrab.RightEdge }
+            let what = if part >= krew.timeline.VOLUME_POINT { LineGrab.VolumePoint } else if part == 5 { LineGrab.VolumeLine }
+                else if part == 0 { LineGrab.Items } else if part == 1 { LineGrab.LeftEdge } else if part == 2 { LineGrab.RightEdge }
                 else if part == 3 { LineGrab.FadeIn } else { LineGrab.FadeOut }
             s.hold(what, x, y)
             s.line.held.track = track
             s.line.held.index = index
             s.line.held.time = q.tracks[track].clips[index].start
+            if part >= krew.timeline.VOLUME_POINT { s.line.held.part = part - krew.timeline.VOLUME_POINT }
         }
         .Space { row } => {
             s.line.curve_track = rows[row].track
@@ -192,6 +205,8 @@ pub fn App.line_move(mut s: App, x: f64, y: f64) {
         .Handle => if far || s.line.held.applied { s.drag_handle(x, y) }
         .TrimStart => s.drag_trim(x)
         .TrimEnd => s.drag_trim(x)
+        .VolumeLine => if far || s.line.held.applied { s.drag_volume(y) }
+        .VolumePoint => if far || s.line.held.applied { s.drag_volume_point(x, y) }
         .Nothing => ()
     }
 }
@@ -243,6 +258,68 @@ fn App.drag_clip(mut s: App, x: f64) {
     s.studio.give_back(s.line.file, move d)
 }
 
+/// The place down the row of the dragged clip.
+fn App.volume_under(s: App, q: krew.timeline.Sequence, y: f64) -> f64 {
+    for r in s.line_rows(q) {
+        if r.track == s.line.held.track && r.kind == krew.timeline.RowKind.Clips { return krew.timeline.volume_at_y(y - r.top, r.high) }
+    }
+    1.0
+}
+
+/// The whole volume of a clip, dragged by its line; keys of the line keep their shape.
+fn App.drag_volume(mut s: App, y: f64) {
+    s.drag_again()
+    let q = s.sequence()
+    let t = s.line.held.track
+    let i = s.line.held.index
+    if krew.timeline.is_locked_track(q, t) || i >= q.tracks[t].clips.len() { return }
+    let old = q.tracks[t].clips[i].volume_low
+    let change = s.volume_under(q, y) - s.volume_under(q, s.line.held.y0)
+    let applied = s.line.held.applied
+    s.put_value("Głośność klipu", "tracks/$t/clips/$i/volume", krew.data.number(rounded((old + change).max(0.0).min(1.0))), mut applied)
+    s.line.held.applied = applied
+}
+
+/// One key of the volume line, moved in time between its neighbours and up or down.
+fn App.drag_volume_point(mut s: App, x: f64, y: f64) {
+    s.drag_again()
+    let q = s.sequence()
+    let t = s.line.held.track
+    let i = s.line.held.index
+    let k = s.line.held.part
+    if krew.timeline.is_locked_track(q, t) || i >= q.tracks[t].clips.len() || k >= q.tracks[t].clips[i].volume_keys.len() { return }
+    let c = q.tracks[t].clips[i].clone()
+    let low = if k > 0 { c.volume_keys[k - 1].time + 0.001 } else { 0.0 }
+    let high = if k + 1 < c.volume_keys.len() { c.volume_keys[k + 1].time - 0.001 } else { c.length }
+    let time = rounded((s.line.span.time(x) - c.start).max(low).min(high))
+    let share = s.volume_under(q, y) / c.volume_low.max(0.01)
+    let key = s.studio.value_at(s.line.file, "tracks/$t/clips/$i/volumeKeys/$k")
+    let _ = key.put("time", krew.data.number(time))
+    let _ = key.put("value", krew.data.number(rounded(share)))
+    let applied = s.line.held.applied
+    s.put_value("Punkt głośności", "tracks/$t/clips/$i/volumeKeys/$k", move key, mut applied)
+    s.line.held.applied = applied
+}
+
+/// Adds a key to a clip's volume line, on the line as it is at this moment.
+fn App.add_volume_point(mut s: App, t: u64, i: u64, time: f64) {
+    let q = s.sequence()
+    if krew.timeline.is_locked_track(q, t) || i >= q.tracks[t].clips.len() { return }
+    let c = q.tracks[t].clips[i].clone()
+    let local = rounded((time - c.start).max(0.0).min(c.length))
+    let share = krew.timeline.volume_line(c, local) / c.volume_low.max(0.01)
+    let keys: Vec<krew.data.Value> = []
+    let placed = false
+    let added = krew.data.record().with("time", krew.data.number(local)).with("value", krew.data.number(rounded(share)))
+    for k in 0..c.volume_keys.len() {
+        if !placed && c.volume_keys[k].time > local { keys.push(added.clone()); placed = true }
+        keys.push(s.studio.value_at(s.line.file, "tracks/$t/clips/$i/volumeKeys/$k"))
+    }
+    if !placed { keys.push(move added) }
+    let applied = false
+    s.put_value("Punkt głośności", "tracks/$t/clips/$i/volumeKeys", krew.data.list(move keys), mut applied)
+}
+
 fn App.drag_marker(mut s: App, x: f64) {
     s.drag_again()
     let i = s.line.held.index
@@ -268,8 +345,16 @@ pub fn App.line_wheel(mut s: App, x: f64, dx: f64, dy: f64, ctrl: bool) {
         return
     }
     if dx.abs() > 0.0 { s.line.span.from = (s.line.span.from + dx / s.line.span.zoom).max(0.0) }
-    if x < krew.timeline.NAMES { s.line.scroll = (s.line.scroll + dy).max(0.0); return }
+    if x < krew.timeline.NAMES { s.scroll_rows(dy); return }
     s.line.span.from = (s.line.span.from + dy / s.line.span.zoom).max(0.0)
+}
+
+/// Scrolls the tracks up and down, never past the last one.
+fn App.scroll_rows(mut s: App, dy: f64) {
+    let q = s.sequence()
+    let end = krew.timeline.RULER
+    for r in s.line_rows(q) { end = end.max(r.top + r.high + s.line.scroll) }
+    s.line.scroll = (s.line.scroll + dy).min(end - s.line.height).max(0.0)
 }
 
 // ---- popups ----
@@ -307,6 +392,9 @@ fn App.context_menu(mut s: App, q: krew.timeline.Sequence, rows: Vec<krew.timeli
             let found: Vec<krew.timeline.Pick> = [krew.timeline.pick(track, "clips", index)]
             s.choose_on_line(move found, false)
             choice(mut menu, "Podziel pod głowicą", 3u32)
+            if part >= krew.timeline.VOLUME_POINT { s.line.held.part = part - krew.timeline.VOLUME_POINT; choice(mut menu, "Usuń punkt głośności", 43u32) }
+            else if q.tracks[track].clips[index].sounds.len() > 0 { choice(mut menu, "Punkt głośności tutaj", 42u32) }
+            s.line.held.index = index
             if q.tracks[track].clips[index].sounds.len() > 0 { choice(mut menu, "Przytnij w nagraniu", 41u32) }
         }
         .Space { row } => {
@@ -349,6 +437,10 @@ fn App.context_menu(mut s: App, q: krew.timeline.Sequence, rows: Vec<krew.timeli
 pub fn App.line_add_menu(mut s: App) {
     let menu: Vec<Choice> = []
     if s.in_scene() && s.studio.chosen.len() > 0 { choice(mut menu, "Zaznaczony obiekt", 57u32) }
+    if s.in_scene() {
+        let movers = s.movers()
+        for i in 0..movers.len() { if i < 12 { choice(mut menu, "Rzecz: ${movers[i].1}", 2000u32 + i.to_u32()) } }
+    }
     choice(mut menu, "Kamera", 50u32)
     choice(mut menu, "Ściemnienie", 51u32)
     choice(mut menu, "Dźwięk", 52u32)
@@ -362,6 +454,12 @@ pub fn App.line_add_menu(mut s: App) {
 }
 
 pub fn App.line_choose(mut s: App, code: u32) needs { krew.gl.Gl } {
+    if code >= 2000u32 {
+        let movers = s.movers()
+        let i = (code - 2000u32).to_u64()
+        if i < movers.len() { s.key_thing(movers[i].0) }
+        return
+    }
     if code >= 1000u32 {
         let i = (code - 1000u32).to_u64()
         if i < s.line.menu_files.len() { s.line_open(s.line.menu_files[i].clone()) }
@@ -379,6 +477,19 @@ pub fn App.line_choose(mut s: App, code: u32) needs { krew.gl.Gl } {
         4u32 => s.line_update(.Copy)
         5u32 => s.line_update_paste()
         41u32 => { if s.line.picks.len() > 0 { s.open_trim(s.line.picks[0].track, s.line.picks[0].index) } }
+        42u32 => { if s.line.picks.len() > 0 { s.add_volume_point(s.line.picks[0].track, s.line.picks[0].index, s.line.menu_time) } }
+        43u32 => {
+            if s.line.picks.len() > 0 {
+                let t = s.line.picks[0].track
+                let i = s.line.picks[0].index
+                let k = s.line.held.part
+                let .Some(d) = s.studio.lend(s.line.file) else { return }
+                d.start("Usuń punkt głośności", false)
+                let _ = d.take("tracks/$t/clips/$i/volumeKeys/$k")
+                d.finish()
+                s.studio.give_back(s.line.file, move d)
+            }
+        }
         50u32 => s.key_camera()
         _ => s.line_change(code)
     }

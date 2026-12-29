@@ -5,6 +5,8 @@ namespace krew.timeline
 
 /// How far ahead sounds are scheduled, in seconds.
 pub const AHEAD: f64 = 0.25
+/// Two moments closer than this are the same one.
+const AT: f64 = 0.000001
 
 /// A sound for the speaker.
 pub struct Audible {
@@ -37,7 +39,9 @@ pub struct Running {
     /// Happenings before this moment are done.
     done_to: f64,
     /// The sound clips already given out: (track, clip).
-    given: Vec<(u64, u64)>
+    given: Vec<(u64, u64)>,
+    /// The moment time does not pass while something of the game is going on; negative when there is none.
+    pub gate: f64 = -1.0
 }
 
 /// Starts at the given moment; what is before it does not happen.
@@ -47,10 +51,17 @@ pub fn Running.new(move sequence: Sequence, from: f64) -> Running {
 
 /// Moves on to the moment `to`.
 pub fn Running.advance(mut r: Running, to: f64) -> Due {
+    let to = to
+    if r.gate < 0.0 && r.next_wait() is .Some(found) {
+        let (start, end) = found
+        if start <= to { r.gate = end }
+    }
+    if r.gate >= 0.0 { to = to.min(r.gate) }
     r.position = to.max(r.position)
-    let finished = r.position >= r.sequence.length
+    let finished = r.position >= r.sequence.length && r.gate < 0.0
     // At the end everything that is left happens, also what stands exactly at the end.
-    let limit = if finished { 1.0e18 } else { r.position }
+    // At a gate what stands exactly there happens before the waiting.
+    let limit = if finished { 1.0e18 } else if r.gate >= 0.0 && r.position >= r.gate { r.gate + AT } else { r.position + AT }
     let happenings: Vec<Happening> = []
     for h in between(r.sequence, r.done_to, limit) {
         if track_plays(r.sequence, h.track) { happenings.push(h) }
@@ -71,6 +82,36 @@ pub fn Running.advance(mut r: Running, to: f64) -> Due {
     Due { sounds: move sounds, happenings: move happenings, finished }
 }
 
+/// The first talk or waiting call that has not started: when it starts and where time stops for it.
+fn Running.next_wait(r: Running) -> Option<(f64, f64)> {
+    let best: f64 = 1.0e18
+    let end: f64 = -1.0
+    for t in 0..r.sequence.tracks.len() {
+        if !track_plays(r.sequence, t) { continue }
+        for i in 0..r.sequence.tracks[t].clips.len() {
+            let start = r.sequence.tracks[t].clips[i].start
+            if r.sequence.tracks[t].clips[i].talk.len() == 0 || start < r.done_to || start >= best { continue }
+            best = start
+            end = start + r.sequence.tracks[t].clips[i].length
+        }
+        for i in 0..r.sequence.tracks[t].events.len() {
+            let start = r.sequence.tracks[t].events[i].time
+            if !r.sequence.tracks[t].events[i].wait || start < r.done_to || start >= best { continue }
+            best = start
+            end = start + r.sequence.tracks[t].events[i].seconds
+        }
+    }
+    if end < 0.0 { return .None }
+    .Some((best, end))
+}
+
+/// What time was waiting for is done: time goes on from the gate.
+pub fn Running.release(mut r: Running) {
+    if r.gate < 0.0 { return }
+    r.position = r.position.max(r.gate)
+    r.gate = -1.0
+}
+
 fn Running.was_given(r: Running, track: u64, clip: u64) -> bool {
     for i in 0..r.given.len() { if r.given[i].0 == track && r.given[i].1 == clip { return true } }
     false
@@ -81,10 +122,19 @@ pub fn Running.hush(mut r: Running) { r.given.clear() }
 
 /// Jumps to the end. Returns the calls that had not happened yet, because they may change the state of the game;
 /// sounds and lines of the skipped part do not happen.
+/// Talks and waiting calls are not skipped: the jump goes only as far as the next one.
 pub fn Running.skip(mut r: Running) -> Vec<Happening> {
     let out: Vec<Happening> = []
-    for h in between(r.sequence, r.done_to, 1.0e18) {
+    let stop: f64 = 1.0e18
+    if r.gate >= 0.0 { return move out }
+    if r.next_wait() is .Some(found) { stop = found.0 }
+    for h in between(r.sequence, r.done_to, stop) {
         if h.what == What.Call && track_plays(r.sequence, h.track) { out.push(h) }
+    }
+    if stop < 1.0e18 {
+        r.position = r.position.max(stop)
+        r.done_to = stop
+        return move out
     }
     r.position = r.sequence.length
     r.done_to = 1.0e18

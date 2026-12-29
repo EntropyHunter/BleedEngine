@@ -91,10 +91,15 @@ const Game = {
     if (new URLSearchParams(location.search).has('play')) return Game.startPlay(engine);
     const module = await Krew.load(engine);
     await Packs.open(Game.packs, { engine: module });
-    const machine = new Krew.Machine(module);
+    const machine = new Krew.Machine(module, { parts: glForEngine.parts });
+    machine.globals.openDrawing = glForEngine.openDrawing(machine);
     Game.machine = machine;
     machine.globals.runScripts = Game.runScripts;
     Game.givePacks(machine);
+    // baked light from earlier starts, for keptLight.krew
+    Game.light = new KeptLight();
+    await Game.light.open();
+    machine.globals.keptLight = Game.light;
     await Game.runScripts(['start']);
   },
 

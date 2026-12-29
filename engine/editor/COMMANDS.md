@@ -34,3 +34,20 @@ by}, `set wall` {path, side, name, value}: `tile` (metres), `shift` [u, v], `tin
 - `moment`: `on`, `night` 0–1, `power` 0–1, `blackSky` 0–1, `snow` 0–1; `cover`: `none`, `dark` (red where Tomek is most
   afraid), `triangles` (red where triangles are smallest).
 - `faults` → `faults` [{kind: hanging/flicker/blocked/ground/lamp, path, message, at}] for the list of problems.
+
+## Poses
+
+The page first opens `data/poses.json` and `data/looks.json` (the builds of the characters) with `open`. While a pose is open the 3D view shows a mannequin at the place of
+the chosen person, built like them (or on an empty floor, ordinary), `undo`, `redo`, `text` and `saved` without `file` are about the file of poses,
+and the left button drags the handles. The news has `pose`: what `pose` answers.
+
+| `do` | fields | what it does |
+| --- | --- | --- |
+| `open pose` | `name`, `ground` (feet stay on the ground, default true) | opens it, makes a standing one when new; answers like `pose` |
+| `close pose` | | |
+| `pose` | | `name`, `value`, `person`, `character`, `ground`, `inside` (limbs in the body), `handles` {name: [x, y]} |
+| `pose ground` | `on` | |
+| `pull` | `handle`, `x`, `y`, `more` (join the step before) | handles: head, chest, hips, left/right elbow, hand, knee, foot |
+| `mirror pose` | | swaps the sides |
+| `seat pose` | `x`, `y` | sits on the surface under the mouse |
+| `set pose` | `path` (`lean`, `arms/0/1`, `label`…), `value` | |

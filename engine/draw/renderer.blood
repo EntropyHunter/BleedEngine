@@ -18,6 +18,10 @@ pub struct Drawable { pub gl: u32 = 0, pub count: u32 = 0, pub bounds: krew.spac
 @derive(Copy, Eq)
 pub enum Mix { Solid, SeeThrough, AddLight }
 
+/// Steps of drawing a thing that is see-through as a whole, so that its parts do not add up.
+@derive(Copy, Eq)
+pub enum GhostPass { Depth, Colour, Done }
+
 @derive(Copy)
 struct SceneProgram {
     id: u32, uVP: u32, uM: u32, uKA: u32, uKB: u32, uEye: u32, uKM: u32, uAff: u32, uRoz: u32, uGas: u32, uGl: u32,
@@ -111,6 +115,22 @@ pub fn next_random(mut state: u32) -> f64 {
     (t ^ (t >> 14)).to_f64() / 4294967296.0
 }
 
+/// A renderer that draws nothing yet, for a page that has no canvas so far.
+pub fn Renderer.empty() -> Renderer {
+    let camera = Camera { at: krew.space.Vec3.new(0.0, 1.0, 0.0) }
+    Renderer {
+        scene: SceneProgram {
+            id: 0, uVP: 0, uM: 0, uKA: 0, uKB: 0, uEye: 0, uKM: 0, uAff: 0, uRoz: 0, uGas: 0, uGl: 0, uWi: 0, uFa: 0, uPk: 0, uKt: 0, uT: 0,
+            uT2: 0, uT3: 0, uT4: 0, uFogC: 0, uFd: 0, uZ: 0, uG: 0, uFog: 0, uFp: 0, uFl: 0, uAl: 0, uAdd: 0, uMip: 0, uOst: 0, uMn: 0,
+            uNa: 0, uMb: 0, uDr: 0, uOp: 0, uFw: 0, uDa: 0, uOs: 0
+        }
+        sky: SkyProgram { id: 0, uR: 0, uU: 0, uF: 0, uH: 0, uZ: 0, uG: 0, uTan: 0, uSt: 0, uTm: 0, uNb: 0, uKs: 0, uKo: 0 }
+        flakes_program: SnowProgram { id: 0, uVP: 0, uEye: 0, uTm: 0, uC: 0 }
+        picture: PictureProgram { id: 0, uS: 0, uFade: 0, uTm: 0, uNz: 0, uGr: 0, uCia: 0, uSz: 0 }
+        stacks: [], flakes: 0, target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, snow_time: 0.0
+    }
+}
+
 /// Compiles the programs. Call once for a page.
 pub fn Renderer.new() -> Renderer needs { krew.gl.Gl } {
     let flakes = krew.gl.Gl.simple_mesh(3)
@@ -143,6 +163,11 @@ pub fn Renderer.make_textures(mut r: Renderer, count: u32, side: u32) needs { kr
 /// Puts a picture kept by the page on the layer; call `textures_ready` after the last one.
 pub fn Renderer.set_texture(r: Renderer, layer: u32, picture: u32) needs { krew.gl.Gl } {
     krew.gl.Gl.put_picture(r.stacks[(layer / LAYERS_IN_STACK).to_u64()], layer % LAYERS_IN_STACK, picture)
+}
+
+/// Changes a picture that is already in use, with its smaller copies.
+pub fn Renderer.change_texture(r: Renderer, layer: u32, picture: u32) needs { krew.gl.Gl } {
+    krew.gl.Gl.change_picture(r.stacks[(layer / LAYERS_IN_STACK).to_u64()], layer % LAYERS_IN_STACK, picture)
 }
 
 pub fn Renderer.textures_ready(r: Renderer) needs { krew.gl.Gl } { for s in r.stacks { krew.gl.Gl.make_smaller(s) } }
@@ -204,15 +229,7 @@ fn Renderer.prepare_scene(r: Renderer, around: Surroundings) needs { krew.gl.Gl 
     set_matrix(p.uVP, r.view.whole)
     set_point(p.uEye, r.view.eye)
     set_1(p.uAff, 0.3)
-    set_3(p.uFogC, around.fog_tint)
-    set_3(p.uZ, around.sky_tint)
-    set_3(p.uG, around.glow)
-    set_1(p.uFp, around.fog_power)
-    set_point(p.uFd, r.view.ahead)
-    set_1(p.uFw, around.torch_yellow)
-    set_1(p.uOst, around.outlines)
-    set_4(p.uRoz, around.stretch)
-    set_4(p.uGas, around.blackout)
+    r.air(around)
     set_4(p.uDr, [0.0; 4])
     set_1(p.uOp, -1.0)
     set_4(p.uMb, around.fog_patches)
@@ -228,7 +245,44 @@ fn Renderer.prepare_scene(r: Renderer, around: Surroundings) needs { krew.gl.Gl 
     let lamps: [f32; 48] = [0.0; 48]
     for i in 0..48 { lamps[i] = around.blinking[i].to_f32() }
     krew.gl.Gl.uniform_list(p.uKM, 3, lamps)
-    r.fog(around, true)
+    r.blown_snow(around, true)
+}
+
+/// Colours of the fog and the sky in it, how thick it is, the torch and the fear that stretches the space.
+pub fn Renderer.air(r: Renderer, around: Surroundings) needs { krew.gl.Gl } {
+    let p = r.scene
+    set_3(p.uFogC, around.fog_tint)
+    set_3(p.uZ, around.sky_tint)
+    set_3(p.uG, around.glow)
+    set_2(p.uFog, around.fog)
+    set_1(p.uFp, around.fog_power)
+    set_point(p.uFd, r.view.ahead)
+    set_1(p.uFl, around.torch)
+    set_1(p.uFw, around.torch_yellow)
+    set_1(p.uOst, around.outlines)
+    set_4(p.uRoz, around.stretch)
+    set_4(p.uGas, around.blackout)
+    set_4(p.uMn, r.low_fog(around))
+}
+
+/// The fog on the ground depends on how high the eye is.
+fn Renderer.low_fog(r: Renderer, around: Surroundings) -> [f64; 4] {
+    let low = around.ground_fog
+    if low[0] != 0.0 { low[3] = r.view.eye.y }
+    low
+}
+
+/// Snow that the wind left on trees and walls.
+pub fn Renderer.blown_snow(r: Renderer, around: Surroundings, on: bool) needs { krew.gl.Gl } {
+    set_4(r.scene.uNa, if on { around.blown_snow } else { [0.0; 4] })
+}
+
+/// Where a roof keeps the snow away: a map of heights over `area` (x, z of its corner and 1/size in x and z). The
+/// texture on `skipped` never gets snow.
+pub fn Renderer.roofs(r: Renderer, map: u32, area: [f64; 4], skipped: f64) needs { krew.gl.Gl } {
+    if map != 0 { krew.gl.Gl.set_texture(r.scene.uDa, 5, map) }
+    set_4(r.scene.uDr, if map != 0 { area } else { [0.0; 4] })
+    set_1(r.scene.uOp, skipped)
 }
 
 fn Renderer.bind_textures(r: Renderer) needs { krew.gl.Gl } {
@@ -250,11 +304,75 @@ fn Renderer.bind_textures(r: Renderer) needs { krew.gl.Gl } {
 pub fn Renderer.fog(r: Renderer, around: Surroundings, on: bool) needs { krew.gl.Gl } {
     let p = r.scene
     set_2(p.uFog, if on { around.fog } else { [900.0, 1000.0] })
-    let low = around.ground_fog
-    low[3] = r.view.eye.y
-    set_4(p.uMn, if on { low } else { [0.0; 4] })
-    set_4(p.uNa, if on { around.blown_snow } else { [0.0; 4] })
+    set_4(p.uMn, if on { r.low_fog(around) } else { [0.0; 4] })
+    r.blown_snow(around, on)
     set_1(p.uFl, if on { around.torch } else { around.torch * 0.16 })
+}
+
+/// Where the fog begins and where nothing more is seen, for what is drawn next.
+pub fn Renderer.fog_range(r: Renderer, from: f64, to: f64) needs { krew.gl.Gl } { set_2(r.scene.uFog, [from, to]) }
+
+/// How much of what is behind the next meshes they cover, 0 to 1.
+pub fn Renderer.cover(r: Renderer, cover: f64) needs { krew.gl.Gl } { set_1(r.scene.uAl, cover) }
+
+/// The strength of the torch for what is drawn next.
+pub fn Renderer.torch(r: Renderer, power: f64) needs { krew.gl.Gl } { set_1(r.scene.uFl, power) }
+
+/// How much snow lies on hats and shoulders, on all that looks up.
+pub fn Renderer.snow_on_top(r: Renderer, amount: f64) needs { krew.gl.Gl } { set_1(r.scene.uOs, amount) }
+
+/// When a room narrows in fear, what is drawn next moves in one piece with this point; the last number switches it on.
+pub fn Renderer.anchor(r: Renderer, at: [f64; 4]) needs { krew.gl.Gl } { set_4(r.scene.uKt, at) }
+
+/// A far background: always behind everything and with sharp textures.
+pub fn Renderer.background(r: Renderer, on: bool) needs { krew.gl.Gl } {
+    krew.gl.Gl.depth(true, !on)
+    set_1(r.scene.uMip, if on { 0.0 } else { 1.0 })
+}
+
+/// Things drawn next stand in front of all that is there already.
+pub fn Renderer.in_front(r: Renderer) needs { krew.gl.Gl } { krew.gl.Gl.clear_depth() }
+
+/// The two passes of a thing that is see-through as a whole: first only its depth, then its colour. `Done` goes back.
+pub fn Renderer.ghost(r: Renderer, pass: GhostPass, cover: f64) needs { krew.gl.Gl } {
+    match pass {
+        .Depth => {
+            krew.gl.Gl.color_write(false)
+            krew.gl.Gl.depth(true, true)
+            r.cover(1.0)
+        }
+        .Colour => {
+            krew.gl.Gl.color_write(true)
+            krew.gl.Gl.depth(true, false)
+            krew.gl.Gl.depth_equal(true)
+            r.cover(cover)
+        }
+        .Done => krew.gl.Gl.depth_equal(false)
+    }
+}
+
+/// What is drawn next only darkens the picture, and every point once at most, by `power`. `stack` holds the textures of
+/// the first 256 numbers meanwhile, 0 = the usual ones.
+pub fn Renderer.dim_once(r: Renderer, power: f64) needs { krew.gl.Gl } {
+    krew.gl.Gl.dim_once(power.to_f32())
+    krew.gl.Gl.depth(true, false)
+    set_1(r.scene.uAdd, 0.0)
+    set_1(r.scene.uAl, 1.0)
+    set_1(r.scene.uMip, 0.0)
+}
+
+/// Other textures in place of the first 256; 0 = the usual ones.
+pub fn Renderer.first_stack(r: Renderer, stack: u32) needs { krew.gl.Gl } {
+    krew.gl.Gl.bind_texture(0, if stack != 0 { stack } else { r.stacks[0] })
+}
+
+/// The target of the scene and its program again, after something else was drawn.
+pub fn Renderer.back_to_scene(r: Renderer) needs { krew.gl.Gl } {
+    krew.gl.Gl.use_target(r.target)
+    krew.gl.Gl.viewport(r.width, r.height)
+    krew.gl.Gl.use_program(r.scene.id)
+    krew.gl.Gl.blend(0)
+    krew.gl.Gl.depth(true, true)
 }
 
 /// Draws a mesh. `lit` multiplies the light that is always on, `electric` the light of lamps.
@@ -299,6 +417,19 @@ pub fn Renderer.snow(mut r: Renderer, tint: [f64; 3], thickness: f64, speed: f64
     krew.gl.Gl.draw(0, 0, (FLAKES.to_f64() * thickness.clamp(0.0, 1.0)).to_u32())
     krew.gl.Gl.depth(true, true)
     krew.gl.Gl.blend(0)
+    krew.gl.Gl.use_program(r.scene.id)
+}
+
+/// The colour the picture has now where this point of the world is, or at the nearest edge.
+pub fn Renderer.colour_at(r: Renderer, at: krew.space.Vec3) -> [f64; 3] needs { krew.gl.Gl } {
+    let m = r.view.whole.m
+    let row: [f64; 4] = [0.0; 4]
+    for i in 0..4 { row[i] = m[i] * at.x + m[4 + i] * at.y + m[8 + i] * at.z + m[12 + i] }
+    let depth = if row[3] > 0.1 { row[3] } else { 0.1 }
+    let across = (row[0] / depth * 0.5 + 0.5) * r.width.to_f64()
+    let up = (row[1] / depth * 0.5 + 0.5) * r.height.to_f64()
+    let colour = krew.gl.Gl.colour(across.clamp(0.0, r.width.to_f64() - 1.0).to_u32(), up.clamp(0.0, r.height.to_f64() - 1.0).to_u32())
+    [(colour % 256).to_f64() / 255.0, (colour / 256 % 256).to_f64() / 255.0, (colour / 65536).to_f64() / 255.0]
 }
 
 /// Ends a frame: the finished picture goes to the screen.

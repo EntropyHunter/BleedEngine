@@ -1,7 +1,10 @@
 /* The page's side of engine/gl/gl.blood: WebGL2 for the engine. */
 'use strict';
 
-/** Functions for the engine; `machine` gives its memory, `pictures` are images waiting for textures. */
+/**
+ * Functions for the engine; `machine` gives its memory, `pictures` are images waiting for textures. When the page has
+ * no canvas yet, `gl` is null and `open(gl)` gives it later.
+ */
 function glForEngine(gl, machine, pictures) {
   const things = [null];
   const free = [];
@@ -16,7 +19,14 @@ function glForEngine(gl, machine, pictures) {
   };
   const text = (at, n) => new TextDecoder().decode(new Uint8Array(machine.wasm.memory.buffer, at, n).slice());
   const numbers = (at, n) => new Float32Array(machine.wasm.memory.buffer, at, n);
-  const empty = gl.createVertexArray();
+  const bytes = (at, n) => new Uint8Array(machine.wasm.memory.buffer, at, n);
+  /** The slot in which textures are made and changed, so that those of the scene stay in theirs. */
+  const BENCH = 15;
+  let empty = null;
+  // Smaller copies of a single picture are drawn on these.
+  let copies = null;
+  /** Setters of uniforms by their kind, for `gl_set`. */
+  let setters = null;
 
   function shader(kind, source) {
     const s = gl.createShader(kind);
@@ -30,7 +40,42 @@ function glForEngine(gl, machine, pictures) {
     for (const v of values) gl.texParameteri(target, v[0], v[1]);
   }
 
+  function open(context) {
+    gl = context;
+    gl.activeTexture(gl.TEXTURE0 + BENCH);
+    empty = gl.createVertexArray();
+    const whole = (set) => (place, values) => gl[set](place, Int32Array.from(values));
+    const plain = (set) => (place, values) => gl[set](place, values);
+    setters = new Map([
+      [gl.FLOAT, plain('uniform1fv')], [gl.FLOAT_VEC2, plain('uniform2fv')], [gl.FLOAT_VEC3, plain('uniform3fv')],
+      [gl.FLOAT_VEC4, plain('uniform4fv')], [gl.FLOAT_MAT4, (place, values) => gl.uniformMatrix4fv(place, false, values)],
+      [gl.INT, whole('uniform1iv')], [gl.INT_VEC2, whole('uniform2iv')], [gl.INT_VEC3, whole('uniform3iv')],
+      [gl.INT_VEC4, whole('uniform4iv')],
+    ]);
+  }
+
+  /** Remembers the kinds of all uniforms of a program by name. */
+  function noteKinds(program) {
+    program.kinds = new Map();
+    const count = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < count; i++) {
+      const { name, type } = gl.getActiveUniform(program, i);
+      program.kinds.set(name.replace('[0]', ''), type);
+    }
+  }
+
+  /** A texture with this depth of colour that takes the nearest point, or mixes the neighbours. */
+  function flatTexture(kind, mixed) {
+    const filter = mixed ? gl.LINEAR : gl.NEAREST;
+    setting(kind, [
+      [gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter],
+      [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
+    ]);
+  }
+
+  if (gl) open(gl);
   return {
+    open,
     gl_program(vertexAt, vertexSize, fragmentAt, fragmentSize, namesAt, namesSize) {
       try {
         const program = gl.createProgram();
@@ -40,6 +85,7 @@ function glForEngine(gl, machine, pictures) {
         if (names) names.split(' ').forEach((name, i) => gl.bindAttribLocation(program, i, name));
         gl.linkProgram(program);
         if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+        noteKinds(program);
         return keep(program);
       } catch (error) {
         console.error(error);
@@ -48,8 +94,23 @@ function glForEngine(gl, machine, pictures) {
     },
     gl_use_program: (program) => gl.useProgram(things[program]),
     gl_uniform(program, at, n) {
-      const place = gl.getUniformLocation(things[program], text(at, n));
-      return place ? keep(place) : 0;
+      const name = text(at, n);
+      const place = gl.getUniformLocation(things[program], name);
+      if (!place) return 0;
+      place.set = setters.get(things[program].kinds.get(name)) ?? ((where, values) => gl.uniform1i(where, values[0]));
+      return keep(place);
+    },
+    /** Any uniform from plain numbers; a texture takes the number of its slot. */
+    gl_set(place, at, n) {
+      const where = things[place];
+      if (where) where.set(where, numbers(at, n));
+    },
+    gl_set_texture(place, slot, texture) {
+      const thing = things[texture];
+      gl.activeTexture(gl.TEXTURE0 + slot);
+      gl.bindTexture(thing.kind, thing.texture);
+      gl.activeTexture(gl.TEXTURE0 + BENCH);
+      if (things[place]) gl.uniform1i(things[place], slot);
     },
     gl_uniform_int: (place, x) => gl.uniform1i(things[place], x),
     gl_uniform_1: (place, x) => gl.uniform1f(things[place], x),
@@ -97,6 +158,24 @@ function glForEngine(gl, machine, pictures) {
     },
     gl_bind_mesh: (mesh) => gl.bindVertexArray(mesh ? things[mesh].array : empty),
     gl_draw: (mode, first, count) => gl.drawArrays(mode, first, count),
+    gl_layout(at, n, sizesAt, sizesCount) {
+      const sizes = Array.from(new Uint32Array(machine.wasm.memory.buffer, sizesAt, sizesCount));
+      const array = gl.createVertexArray();
+      const buffer = gl.createBuffer();
+      gl.bindVertexArray(array);
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, numbers(at, n), gl.STATIC_DRAW);
+      const whole = sizes.reduce((sum, size) => sum + size, 0) * 4;
+      let from = 0;
+      sizes.forEach((size, i) => {
+        gl.enableVertexAttribArray(i);
+        gl.vertexAttribPointer(i, size, gl.FLOAT, false, whole, from);
+        gl.vertexAttribDivisor(i, 1);
+        from += size * 4;
+      });
+      return keep({ array, buffer });
+    },
+    gl_draw_many: (mode, count, copies) => gl.drawArraysInstanced(mode, 0, count, copies),
 
     gl_texture_stack(side, layers) {
       const texture = gl.createTexture();
@@ -117,10 +196,83 @@ function glForEngine(gl, machine, pictures) {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, things[stack].texture);
       gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
     },
+    /** One picture of a stack changes, together with its smaller copies. */
+    gl_change_picture(stack, layer, picture) {
+      const { texture, side } = things[stack];
+      if (copies?.[0].width !== side >> 1) {
+        copies = [1, 2, 3, 4, 5].map((step) => {
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = side >> step;
+          return canvas;
+        });
+      }
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
+      const put = (step, image) => gl.texSubImage3D(
+        gl.TEXTURE_2D_ARRAY, step, 0, 0, layer, side >> step, side >> step, 1, gl.RGBA, gl.UNSIGNED_BYTE, image,
+      );
+      put(0, pictures[picture]);
+      copies.forEach((canvas, i) => {
+        const pen = canvas.getContext('2d', { willReadFrequently: true });
+        pen.clearRect(0, 0, canvas.width, canvas.width);
+        pen.drawImage(i ? copies[i - 1] : pictures[picture], 0, 0, canvas.width, canvas.width);
+        put(i + 1, canvas);
+      });
+    },
+    /** A stack of pictures without smaller copies, given as bytes. */
+    gl_byte_stack(side, layers) {
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, side, side, Math.max(1, layers));
+      flatTexture(gl.TEXTURE_2D_ARRAY, true);
+      return keep({ texture, kind: gl.TEXTURE_2D_ARRAY, side });
+    },
+    gl_put_bytes(stack, layer, at, n) {
+      const { texture, side } = things[stack];
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
+      gl.texSubImage3D(
+        gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, side, side, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes(at, n),
+      );
+    },
+    /** A map of numbers, four in every point; `mixed` maps are read between their points too. */
+    gl_map(width, height, mixed) {
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, mixed ? gl.RGBA16F : gl.RGBA32F, width, height);
+      flatTexture(gl.TEXTURE_2D, mixed);
+      return keep({ texture, kind: gl.TEXTURE_2D, width });
+    },
+    gl_fill_map(map, rows, at, n) {
+      const { texture, width } = things[map];
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, gl.RGBA, gl.FLOAT, numbers(at, n));
+    },
+    gl_drop_texture(texture) {
+      if (!texture) return;
+      gl.deleteTexture(things[texture].texture);
+      drop(texture);
+    },
+    /** Depth alone, compared when it is read: a sheet for shadows. */
+    gl_shadow_target(side) {
+      const texture = gl.createTexture();
+      const frame = gl.createFramebuffer();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texImage2D(
+        gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, side, side, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null,
+      );
+      flatTexture(gl.TEXTURE_2D, true);
+      setting(gl.TEXTURE_2D, [
+        [gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL],
+      ]);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, texture, 0);
+      gl.drawBuffers([gl.NONE]);
+      return keep({ texture, frame, kind: gl.TEXTURE_2D });
+    },
     gl_target(width, height) {
       const texture = gl.createTexture();
       const depth = gl.createTexture();
       const frame = gl.createFramebuffer();
+      const colour = gl.createFramebuffer();
       const sharp = [
         [gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST],
         [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
@@ -136,26 +288,58 @@ function glForEngine(gl, machine, pictures) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
-      return keep({ texture, depth, frame, kind: gl.TEXTURE_2D });
+      gl.bindFramebuffer(gl.FRAMEBUFFER, colour);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+      return keep({ texture, depth: keep({ texture: depth, kind: gl.TEXTURE_2D }), frame, colour, kind: gl.TEXTURE_2D });
     },
     gl_drop_target(target) {
       if (!target) return;
-      const { texture, depth, frame } = things[target];
+      const { texture, depth, frame, colour } = things[target];
       gl.deleteTexture(texture);
-      gl.deleteTexture(depth);
+      gl.deleteTexture(things[depth].texture);
       gl.deleteFramebuffer(frame);
+      gl.deleteFramebuffer(colour);
+      drop(depth);
       drop(target);
+    },
+    /** The depth of a target as a texture. */
+    gl_depth_of: (target) => things[target].depth,
+    /** Draws only the colour of a target, so that its depth can be read meanwhile. */
+    gl_use_colour: (target) => gl.bindFramebuffer(gl.FRAMEBUFFER, things[target].colour),
+    gl_free_slot(slot) {
+      gl.activeTexture(gl.TEXTURE0 + slot);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE0 + BENCH);
     },
     gl_use_target: (target) => gl.bindFramebuffer(gl.FRAMEBUFFER, target ? things[target].frame : null),
     gl_bind_texture(slot, texture) {
       gl.activeTexture(gl.TEXTURE0 + slot);
       gl.bindTexture(things[texture].kind, things[texture].texture);
+      gl.activeTexture(gl.TEXTURE0 + BENCH);
     },
 
     gl_viewport: (width, height) => gl.viewport(0, 0, width, height),
     gl_clear() {
       gl.clearColor(0, 0, 0, 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    },
+    gl_clear_depth: () => gl.clear(gl.DEPTH_BUFFER_BIT),
+    gl_viewport_at: (x, y, width, height) => gl.viewport(x, y, width, height),
+    /** Draws only inside a rectangle; an empty one lets draw everywhere. */
+    gl_scissor(x, y, width, height) {
+      if (!width) return gl.disable(gl.SCISSOR_TEST);
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(x, y, width, height);
+    },
+    gl_depth_range: (near, far) => gl.depthRange(near, far),
+    /** Every point gets darker once at most: `power` is written into the transparency and the first one takes it. */
+    gl_dim_once(power) {
+      gl.colorMask(false, false, false, true);
+      gl.clearColor(0, 0, 0, power);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.colorMask(true, true, true, true);
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.DST_ALPHA, gl.ONE_MINUS_DST_ALPHA, gl.ZERO, gl.ZERO);
     },
     gl_blend(mode) {
       if (!mode) return gl.disable(gl.BLEND);
@@ -168,8 +352,24 @@ function glForEngine(gl, machine, pictures) {
       gl.depthMask(!!write);
     },
     gl_depth_equal: (on) => gl.depthFunc(on ? gl.LEQUAL : gl.LESS),
+    /** The colour of one point of the picture: red, green and blue in one number. */
+    gl_colour(x, y) {
+      const point = new Uint8Array(4);
+      gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, point);
+      return point[0] | (point[1] << 8) | (point[2] << 16);
+    },
     gl_color_write: (on) => gl.colorMask(!!on, !!on, !!on, !!on),
   };
 }
+
+/** Where the engine of this machine draws; the canvas comes later, with `openDrawing` of the page. */
+glForEngine.parts = (machine) => (machine.drawing = glForEngine(null, machine, machine.things));
+
+/** Gives the canvas to the machine; false when the browser cannot draw in three dimensions. */
+glForEngine.openDrawing = (machine) => (canvas) => {
+  const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false });
+  if (gl) machine.drawing.open(gl);
+  return !!gl;
+};
 
 if (typeof module !== 'undefined') module.exports = { glForEngine };

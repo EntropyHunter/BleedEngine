@@ -10,7 +10,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const { PackDesk } = require('../web/packs.js');
+const { PackDesk, sumOf } = require('../web/packs.js');
 
 const ENGINE = path.join(__dirname, '../web/krew.wasm');
 const INFO = '.info.json';
@@ -64,7 +64,8 @@ async function makePacks(folder, out, groups = [{ name: 'pack', folders: [''] }]
       const file = `${group.name}-${i}.pak`;
       const pack = Buffer.concat(desk.build(part, (entry) => fs.readFileSync(path.join(folder, entry.name))));
       fs.writeFileSync(path.join(out, file), pack);
-      manifest.packs.push(PackDesk.manifestLine(file, pack.length, part));
+      // the sum changes whenever anything inside does: the page then lays the person's changes on the new version
+      manifest.packs.push({ ...PackDesk.manifestLine(file, pack.length, part), sum: sumOf(pack) });
     });
   }
   fs.writeFileSync(path.join(out, 'packs.json'), JSON.stringify(manifest));

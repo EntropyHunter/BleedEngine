@@ -19,7 +19,7 @@ The code: `web/play.js` (the page: clock, restart, messages), `web/editorPlay.kr
 | `eject` | `on` | Free camera (WASD, E/Q, Shift, wheel, drag to look) / back into Tomek |
 | `focus` | | Keys go to the game |
 | `state` | | Answer `state` |
-| `setState` | `state` | Sets the fields given, answer `state` |
+| `setState` | `state` | Sets the fields given, answer `state`; `refused` at once when it cannot be done (a stage the story does not have), with an `error` |
 | `watch` | `watch: {file, from, to}`, `stops: [{file, at}]` | As `engine/vm/trace.blood`; needs `start` with `marks: true`. `at`, `from`, `to` count bytes of the file |
 | `go` | | Goes on after `caught` |
 | `changes` | | Answer `changes`: what moved since the start |

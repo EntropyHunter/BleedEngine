@@ -7,6 +7,12 @@
  *   await Packs.bytes(name) / image(name) / sound(name, audioContext)
  *   await Packs.load(folder)                         loads ahead
  *   Packs.put / remove / rename, await Packs.save()  for the editor; saved changes stay in IndexedDB
+ *   await Packs.exportProject() / importProject(file)  the whole project as one file
+ *   await Packs.exportChanges() / importChanges(file)  only what differs from the published game
+ *   await Packs.reset()                                back to the published game
+ *
+ * What the person changes is never lost when the game gets a new version: their changes are laid on it, and files
+ * changed on both sides are in Packs.conflicts() until Packs.resolve(name, 'mine' | 'theirs').
  *
  * The tools in node use `PackDesk` from here too.
  */
@@ -48,9 +54,9 @@ class PackDesk {
   }
 
   /** The index of a whole container: [{ name, start, size, …extra }]. */
-  index(pack) {
+  index(pack, call = 'krew_pack_index') {
     const head = pack.length < 12 ? pack : pack.subarray(0, Math.min(pack.length, PackDesk.dataStart(pack)));
-    const answer = this.call('krew_pack_index', head, pack.length);
+    const answer = this.call(call, head, pack.length);
     return JSON.parse(new TextDecoder().decode(answer));
   }
 
@@ -68,9 +74,9 @@ class PackDesk {
    * The parts of one container, in order. `entries` are [{ name, size, …extra }] and `data` gives the bytes of an
    * entry. `new Blob(parts)` or `Buffer.concat(parts)` is the file.
    */
-  build(entries, data) {
+  build(entries, data, header = 'krew_pack_header') {
     const request = new TextEncoder().encode(JSON.stringify(entries));
-    const parts = [this.call('krew_pack_header', request)];
+    const parts = [this.call(header, request)];
     let written = 0;
     entries.forEach((entry, i) => {
       const gap = (16 - (written % 16)) % 16;
@@ -106,6 +112,22 @@ function prefixOf(folder) {
   return folder === '' || folder.endsWith('/') ? folder : `${folder}/`;
 }
 
+/** A check sum (FNV-1a) that tells a damaged file. */
+function sumOf(bytes) {
+  let value = 2166136261;
+  for (let i = 0; i < bytes.length; i++) value = Math.imul(value ^ bytes[i], 16777619);
+  return value >>> 0;
+}
+
+function sameBytes(a, b) {
+  return a.length === b.length && a.every((value, i) => value === b[i]);
+}
+
+/** The members of an entry in one order, so that two entries can be compared as texts. */
+function plainValues(entry) {
+  return Object.keys(entry).sort().map((key) => [key, entry[key]]);
+}
+
 const Packs = (() => {
   const DATABASE = 'krew-packs';
 
@@ -114,6 +136,8 @@ const Packs = (() => {
   let url = '';
   let signature = '';
   let manifest = { packs: [] };
+  /** The list as the server has it, without the changes made on this computer. */
+  let published = { packs: [] };
   /** name → { file, entry } as saved in the packs. */
   let entries = new Map();
   /** name → { bytes, entry } for a file that was put, or null for a removed one; not saved yet. */
@@ -122,6 +146,14 @@ const Packs = (() => {
   let loaded = new Map();
   /** Containers changed on this computer: file → Blob. */
   let local = new Map();
+  /** For every file the person changed: name → { base }, the version their change was made on (null: a new file). */
+  let ledger = new Map();
+  /** Files changed both by the person and by a new version of the game: name → { base, theirs }. */
+  let conflicts = new Map();
+  /** Why the person's changes could not be laid on this version; while it is set nothing is written over them. */
+  let problem = null;
+  /** file → the container as the server has it. */
+  let originals = new Map();
 
   // ---- what stays on this computer ----
 
@@ -154,13 +186,139 @@ const Packs = (() => {
     return value.toString(36);
   }
 
-  /** Saved changes are used only while the packs on the server are the ones they were made from. */
+  // ---- versions of one file: { entry, bytes }, or null when there is no such file ----
+
+  function same(a, b) {
+    if (!a || !b) return a === b;
+    return JSON.stringify(plainValues(a.entry)) === JSON.stringify(plainValues(b.entry)) && sameBytes(a.bytes, b.bytes);
+  }
+
+  function cut(buffer, entry) {
+    const found = desk.index(new Uint8Array(buffer)).find((other) => other.name === entry.name);
+    return { entry: plainEntry(entry), bytes: new Uint8Array(buffer.slice(found.start, found.start + found.size)) };
+  }
+
+  /** The file as it is now, unsaved changes included. */
+  async function current(name) {
+    const known = info(name);
+    return known ? { entry: plainEntry(known), bytes: new Uint8Array(await bytes(name)) } : null;
+  }
+
+  /** The file as it was last saved. */
+  async function committed(name) {
+    const known = entries.get(name);
+    return known ? cut((await pack(known.file)).buffer, known.entry) : null;
+  }
+
+  /** The file as the game on the server has it. */
+  async function publishedVersion(name) {
+    for (const line of published.packs) {
+      const entry = line.entries.find((other) => other.name === name);
+      if (!entry) continue;
+      if (!originals.has(line.file)) {
+        const answer = await fetch(base + line.file);
+        if (!answer.ok) throw new Error(`Nie ma kontenera ${line.file} (${answer.status})`);
+        originals.set(line.file, await answer.arrayBuffer());
+      }
+      return cut(originals.get(line.file), entry);
+    }
+    return null;
+  }
+
+  // ---- what stays on this computer, laid on each new version of the game ----
+
+  /** Takes what was kept; after a new version of the game, lays the person's changes on it. */
   async function restore() {
     if (typeof indexedDB === 'undefined') return;
-    const saved = await stored('readonly', (store) => store.get(url)).catch(() => undefined);
-    if (!saved || saved.signature !== signature) return;
-    manifest = saved.manifest;
-    local = saved.files;
+    const record = await stored('readonly', (store) => store.get(url)).catch(() => undefined);
+    if (!record) return;
+    if (record.signature === signature && record.ledger) {
+      ({ manifest, files: local, ledger, conflicts } = record);
+      return;
+    }
+    try {
+      await layOn(await changesOf(record), record);
+    } catch (error) {
+      manifest = published;
+      local = new Map();
+      loaded = new Map();
+      changes = new Map();
+      ledger = new Map();
+      conflicts = new Map();
+      problem = `Nie udało się przenieść Twoich zmian na nową wersję gry (${error.message}). Są zachowane; otwórz grę ponownie z siecią.`;
+      console.warn(problem);
+    }
+  }
+
+  /** The person's changes in a kept record: [{ name, base, mine }]. */
+  async function changesOf(record) {
+    const lines = record.manifest.packs;
+    const mine = async (name) => {
+      const line = lines.find((other) => other.entries.some((entry) => entry.name === name));
+      const kept = line && record.files.get(line.file);
+      return kept ? cut(await kept.arrayBuffer(), line.entries.find((entry) => entry.name === name)) : null;
+    };
+    if (record.ledger) {
+      const list = [];
+      for (const [name, { base }] of record.ledger) list.push({ name, base, mine: await mine(name) });
+      return list;
+    }
+    // A record from before changes were written down: nobody knows what a file was based on.
+    const names = new Set();
+    for (const line of lines) if (record.files.has(line.file)) line.entries.forEach((entry) => names.add(entry.name));
+    const known = new Set(lines.flatMap((line) => line.entries.map((entry) => entry.name)));
+    for (const line of published.packs) line.entries.forEach((e) => known.has(e.name) || names.add(e.name));
+    const sameGame = record.signature === signature;
+    const list = [];
+    for (const name of names) {
+      const base = sameGame ? await publishedVersion(name) : undefined;
+      list.push({ name, base, mine: await mine(name) });
+    }
+    return list;
+  }
+
+  /**
+   * Lays changes on the published game: a file only the person changed stays theirs, a file only the game changed
+   * comes new, a file both changed stays theirs and is noted in the conflicts with the other versions. `record` is what
+   * was kept before; with conflicts a copy of it stays until they are resolved.
+   */
+  async function layOn(list, record) {
+    const plan = [];
+    for (const change of list) plan.push({ ...change, theirs: await publishedVersion(change.name) });
+    const before = record?.conflicts ?? new Map();
+    manifest = published;
+    local = new Map();
+    loaded = new Map();
+    changes = new Map();
+    ledger = new Map();
+    conflicts = new Map();
+    read();
+    for (const { name, base, mine, theirs } of plan) {
+      if (same(mine, theirs) || (base !== undefined && same(mine, base))) continue;
+      const old = before.get(name);
+      const both = base === undefined || !same(theirs, base);
+      if (both || old) conflicts.set(name, { base: old ? old.base : (base ?? null), theirs });
+      ledger.set(name, { base: theirs });
+      if (mine) put(name, mine.bytes, mine.entry);
+      else if (info(name)) remove(name);
+    }
+    if (record && conflicts.size) await backUp(record, record.signature);
+    const { files, packs } = await written();
+    await keep({ packs }, new Map(Object.entries(files)), ledger, conflicts);
+  }
+
+  /** Keeps a copy of a record beside the one in use; `label` says what it was kept before. */
+  async function backUp(record, label) {
+    const name = `${url}#before-${label}`;
+    await stored('readwrite', (store) => store.put(record, name));
+  }
+
+  /** Once nothing is left to resolve, the copies are not needed any more. */
+  async function dropBackUps() {
+    const names = await stored('readonly', (store) => store.getAllKeys());
+    for (const name of names) {
+      if (String(name).startsWith(`${url}#before-`)) await stored('readwrite', (store) => store.delete(name));
+    }
   }
 
   // ---- reading ----
@@ -189,9 +347,14 @@ const Packs = (() => {
     desk = new PackDesk(module);
     signature = hash(text);
     manifest = JSON.parse(text);
+    published = manifest;
     changes = new Map();
     loaded = new Map();
     local = new Map();
+    ledger = new Map();
+    conflicts = new Map();
+    originals = new Map();
+    problem = null;
     await restore();
     read();
   }
@@ -331,11 +494,8 @@ const Packs = (() => {
     });
   }
 
-  /**
-   * Writes the changed containers. Gives { files: { name: Blob }, removed: [names], manifest } and keeps them on this
-   * computer, so that the changes are there after a reload.
-   */
-  async function save() {
+  /** The containers as they would be with the changes written in: { files: { name: Blob }, removed, packs }. */
+  async function written() {
     const byFile = new Map();
     for (const [name, change] of changes) {
       const file = entries.get(name)?.file ?? packFor(name);
@@ -345,28 +505,50 @@ const Packs = (() => {
     const taken = new Set(manifest.packs.map((line) => line.file));
     const files = {};
     const removed = [];
-    const lines = [...manifest.packs];
+    const packs = [...manifest.packs];
     for (const [file, edits] of byFile) {
-      const written = await rewrite(file, edits, taken);
-      const at = lines.findIndex((line) => line.file === file);
-      lines.splice(at < 0 ? lines.length : at, at < 0 ? 0 : 1, ...written.map((w) => w.line));
-      if (!written.length) removed.push(file);
-      for (const w of written) files[w.file] = w.blob;
+      const parts = await rewrite(file, edits, taken);
+      const at = packs.findIndex((line) => line.file === file);
+      packs.splice(at < 0 ? packs.length : at, at < 0 ? 0 : 1, ...parts.map((part) => part.line));
+      if (!parts.length) removed.push(file);
+      for (const part of parts) files[part.file] = part.blob;
     }
-    manifest = { packs: lines };
-    for (const [name, blob] of Object.entries(files)) {
-      local.set(name, blob);
-      loaded.delete(name);
+    return { files, removed, packs };
+  }
+
+  /** Keeps a list, its changed containers and the notes on them on this computer, and only then uses them. */
+  async function keep(next, files, nextLedger, nextConflicts) {
+    if (problem) throw new Error(problem);
+    if (typeof indexedDB !== 'undefined') {
+      const record = { signature, manifest: next, files, ledger: nextLedger, conflicts: nextConflicts };
+      await stored('readwrite', (store) => store.put(record, url));
     }
-    for (const name of removed) {
-      local.delete(name);
-      loaded.delete(name);
-    }
+    manifest = next;
+    local = files;
+    ledger = nextLedger;
+    conflicts = nextConflicts;
+    loaded = new Map();
     changes = new Map();
     read();
-    if (typeof indexedDB !== 'undefined') {
-      await stored('readwrite', (store) => store.put({ signature, manifest, files: local }, url));
+  }
+
+  /**
+   * Writes the changed containers. Gives { files: { name: Blob }, removed: [names], manifest } and keeps them on this
+   * computer, so that the changes are there after a reload.
+   */
+  async function save() {
+    if (problem) throw new Error(problem);
+    const notes = new Map(ledger);
+    for (const name of changes.keys()) {
+      if (!notes.has(name)) notes.set(name, { base: await committed(name) });
+      // back to what it was made from: no change of the person's any more
+      if (!conflicts.has(name) && same(await current(name), notes.get(name).base)) notes.delete(name);
     }
+    const { files, removed, packs } = await written();
+    const next = new Map(local);
+    for (const [name, blob] of Object.entries(files)) next.set(name, blob);
+    for (const name of removed) next.delete(name);
+    await keep({ packs }, next, notes, conflicts);
     return { files, removed, manifest };
   }
 
@@ -380,13 +562,233 @@ const Packs = (() => {
     return local.get(file) ?? new Blob([(await pack(file)).buffer]);
   }
 
-  /** Forgets all changes made on this computer. */
+  /** Forgets all changes made on this computer. With conflicts unresolved a copy of them stays. */
   async function reset() {
+    const record = await stored('readonly', (store) => store.get(url));
+    if (record && (conflicts.size || problem)) await backUp(record, 'reset');
     await stored('readwrite', (store) => store.delete(url));
     await open(url, { engine: desk.module });
   }
 
+  // ---- conflicts ----
+
+  /** Files changed on both sides: [{ name, base, mine, theirs }], each version an entry or null. */
+  function conflictList() {
+    return [...conflicts].map(([name, { base, theirs }]) => ({
+      name,
+      base: base?.entry ?? null,
+      theirs: theirs?.entry ?? null,
+      mine: info(name) ?? null,
+    }));
+  }
+
+  /** The bytes of one side of a conflict: 'base', 'theirs' or 'mine'; null when that side has no file. */
+  async function conflictBytes(name, side) {
+    if (!conflicts.has(name)) throw new Error(`„${name}” nie ma sporu o zmiany`);
+    if (side === 'mine') return info(name) ? bytes(name) : null;
+    return conflicts.get(name)[side]?.bytes.slice().buffer ?? null;
+  }
+
+  /** Settles a conflict with 'mine' or 'theirs', and saves. */
+  async function resolve(name, side) {
+    const conflict = conflicts.get(name);
+    if (!conflict) throw new Error(`„${name}” nie ma sporu o zmiany`);
+    if (side === 'theirs') {
+      if (conflict.theirs) put(name, conflict.theirs.bytes, conflict.theirs.entry);
+      else if (info(name)) remove(name);
+    }
+    conflicts.delete(name);
+    await save();
+    if (!conflicts.size) await dropBackUps();
+  }
+
+  // ---- the project in one file ----
+
+  /** Puts files into one project file; `header` is what its first entry, project.json, says. */
+  async function box(header, files) {
+    const sums = Object.fromEntries(files.map(([name, bytes]) => [name, sumOf(bytes)]));
+    const about = new TextEncoder().encode(JSON.stringify({ ...header, sums }));
+    const contents = [['project.json', about], ...files];
+    const list = contents.map(([name, bytes]) => ({ name, size: bytes.length }));
+    return new Blob(desk.build(list, (_, i) => contents[i][1], 'krew_pack_project_header'));
+  }
+
+  /** Opens a project file of one kind and checks that nothing in it is damaged: { about, files: name → bytes }. */
+  async function unbox(file, format) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const files = new Map();
+    let inside;
+    try {
+      inside = desk.index(bytes, 'krew_pack_project_index');
+    } catch (error) {
+      throw new Error(`Nie można odczytać pliku projektu. ${error.message}`);
+    }
+    for (const entry of inside) files.set(entry.name, bytes.subarray(entry.start, entry.start + entry.size));
+    let about;
+    try {
+      about = JSON.parse(new TextDecoder().decode(files.get('project.json')));
+    } catch {
+      throw new Error('To nie jest plik projektu: brakuje w nim opisu project.json');
+    }
+    if (about?.format !== format) {
+      const wanted = format === 'krew-project' ? 'całego projektu' : 'zmian w projekcie';
+      throw new Error(`To nie jest plik ${wanted}`);
+    }
+    if (about.version !== 2) throw new Error('Ten plik zrobiła inna wersja edytora i nie umiem go odczytać');
+    files.delete('project.json');
+    for (const [name, sum] of Object.entries(about.sums)) {
+      if (!files.has(name) || sumOf(files.get(name)) !== sum) throw new Error(`Plik jest uszkodzony: „${name}”`);
+    }
+    return { about, files };
+  }
+
+  /** Writes versions of files into a project: their entries for project.json, their bytes under `folder`. */
+  function describeVersions(folder, versions, contents) {
+    const described = {};
+    for (const [name, version] of versions) {
+      described[name] = version?.entry ?? null;
+      if (version) contents.push([`${folder}/${name}`, version.bytes]);
+    }
+    return described;
+  }
+
+  /** Reads them back: name → version or null. */
+  function readVersions(folder, described, files) {
+    return new Map(
+      Object.entries(described).map(([name, entry]) => {
+        if (!entry) return [name, null];
+        const data = files.get(`${folder}/${name}`);
+        if (!data || data.length !== entry.size) throw new Error(`W pliku brakuje „${name}”`);
+        return [name, { entry, bytes: data.slice() }];
+      }),
+    );
+  }
+
+  /** The person's changed files with what each was made from: name → base. */
+  async function basesOfChanges() {
+    const bases = new Map();
+    for (const [name, { base }] of ledger) bases.set(name, base);
+    for (const name of changes.keys()) if (!bases.has(name)) bases.set(name, await committed(name));
+    return new Map([...bases].sort(([a], [b]) => (a < b ? -1 : 1)));
+  }
+
+  /** What both kinds of project files say about the person's changes and the unresolved conflicts. */
+  async function notesInto(contents) {
+    return {
+      changed: describeVersions('base', await basesOfChanges(), contents),
+      conflictBases: describeVersions('was', [...conflicts].map(([name, c]) => [name, c.base]), contents),
+      conflictTheirs: describeVersions('theirs', [...conflicts].map(([name, c]) => [name, c.theirs]), contents),
+    };
+  }
+
+  function conflictsFrom(about, files) {
+    const was = readVersions('was', about.conflictBases, files);
+    const theirs = readVersions('theirs', about.conflictTheirs, files);
+    return new Map([...was].map(([name, base]) => [name, { base, theirs: theirs.get(name) }]));
+  }
+
+  /** The whole project, with the changes made here, as one Blob. */
+  async function exportProject() {
+    const { files, packs } = await written();
+    const contents = [];
+    for (const line of packs) {
+      const container = files[line.file] ?? (await blob(line.file));
+      contents.push([`packs/${line.file}`, new Uint8Array(await container.arrayBuffer())]);
+    }
+    const notes = await notesInto(contents);
+    return box({ format: 'krew-project', version: 2, from: signature, manifest: { packs }, ...notes }, contents);
+  }
+
+  /**
+   * Takes a whole project from a file: from now on the page reads it, after a reload too. A project made over another
+   * version of the game brings only its own changes, laid on this one.
+   */
+  async function importProject(file) {
+    const { about, files } = await unbox(file, 'krew-project');
+    const containers = new Map();
+    for (const line of about.manifest.packs) {
+      const bytes = files.get(`packs/${line.file}`);
+      if (!bytes) throw new Error(`W pliku projektu brakuje kontenera „${line.file}”`);
+      const inside = new Map(desk.index(bytes).map((entry) => [entry.name, entry.size]));
+      const agrees = line.entries.length === inside.size && line.entries.every((e) => inside.get(e.name) === e.size);
+      if (!agrees) throw new Error(`Kontener „${line.file}” nie zgadza się ze spisem projektu`);
+      containers.set(line.file, new Blob([bytes]));
+    }
+    const bases = readVersions('base', about.changed, files);
+    const theirs = conflictsFrom(about, files);
+    const previous = await stored('readonly', (store) => store.get(url));
+    if (previous?.ledger?.size || previous?.conflicts?.size) await backUp(previous, 'import');
+    if (about.from === signature) {
+      const notes = new Map([...bases].map(([name, base]) => [name, { base }]));
+      await keep(about.manifest, containers, notes, theirs);
+      return;
+    }
+    const record = { manifest: about.manifest, files: containers, ledger: new Map(), conflicts: theirs };
+    for (const [name, base] of bases) record.ledger.set(name, { base });
+    await layOn(await changesOf(record), { ...record, signature: about.from });
+  }
+
+  /** Only what the person changed, with what it was made from, as a small project file. */
+  /** Names of the files that differ from the published game on this computer. */
+  async function changed() {
+    const out = [];
+    for (const [name, base] of await basesOfChanges()) {
+      if (!same(await current(name), base)) out.push(name);
+    }
+    return out;
+  }
+
+  async function exportChanges() {
+    const contents = [];
+    const mine = [];
+    for (const [name, base] of await basesOfChanges()) {
+      const now = await current(name);
+      if (!same(now, base)) mine.push([name, now]);
+    }
+    const described = describeVersions('files', mine, contents);
+    const bases = describeVersions('base', await basesOfChanges(), contents);
+    return box({ format: 'krew-changes', version: 2, from: signature, files: described, changed: bases }, contents);
+  }
+
+  /**
+   * Puts the changes of a file over what is here and saves. A file changed here and there stays as in the file and is
+   * noted as a conflict. Gives { put, removed, conflicts, otherGame }.
+   */
+  async function importChanges(file) {
+    const { about, files } = await unbox(file, 'krew-changes');
+    const mine = readVersions('files', about.files, files);
+    const bases = readVersions('base', about.changed, files);
+    const puts = [...mine].filter(([, version]) => version);
+    desk.change([], puts.map(([, v]) => ['put', v.entry])); // refuses bad names and sizes before anything changes
+    const unsaved = new Map(changes);
+    const known = new Map(conflicts);
+    const result = { put: 0, removed: 0, conflicts: 0, otherGame: about.from !== signature };
+    try {
+      for (const [name, version] of mine) {
+        const here = await current(name);
+        if (same(here, version)) continue;
+        if (!same(here, bases.get(name))) {
+          conflicts.set(name, { base: bases.get(name), theirs: here });
+          result.conflicts++;
+        }
+        if (version) put(name, version.bytes, version.entry);
+        else remove(name);
+        result[version ? 'put' : 'removed']++;
+      }
+      await save();
+    } catch (error) {
+      changes = unsaved;
+      conflicts = known;
+      throw error;
+    }
+    return result;
+  }
+
+  /** The entries of a container that is not part of the list, as its bytes say: [{ name, start, size }]. */
+  const entriesOf = (bytes) => desk.index(bytes);
+
   return {
+    entriesOf,
     open,
     info,
     list,
@@ -401,10 +803,21 @@ const Packs = (() => {
     fileOf,
     blob,
     reset,
+    conflicts: conflictList,
+    conflictBytes,
+    resolve,
+    exportProject,
+    importProject,
+    exportChanges,
+    importChanges,
+    changed,
+    get problem() {
+      return problem;
+    },
     get manifest() {
       return manifest;
     },
   };
 })();
 
-if (typeof module !== 'undefined') module.exports = { PackDesk, folderOf };
+if (typeof module !== 'undefined') module.exports = { PackDesk, folderOf, sumOf, Packs };

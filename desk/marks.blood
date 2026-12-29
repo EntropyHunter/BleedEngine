@@ -1,0 +1,132 @@
+namespace desk
+
+// Finding the way on a large board: up to nine remembered places (Ctrl+1…9 remembers, 1…9 goes back) and a small map
+// of the whole board in the corner.
+
+const MAP_WIDE: f32 = 190.0
+const MAP_HIGH: f32 = 130.0
+
+pub struct Mark { pub key: u64, pub file: str, pub piece: u64, pub x: f64, pub y: f64, pub zoom: f64 }
+
+pub struct Marks {
+    pub list: Vec<Mark> = [],
+    /// The button is held down on the small map.
+    pub held: bool = false
+}
+
+pub fn Marks.new() -> Marks { Marks {} }
+
+/// Takes the places remembered on this computer.
+pub fn App.load_marks(mut s: App, what: krew.data.Value) {
+    s.marks.list = []
+    for m in what.items {
+        s.marks.list.push(Mark { key: m.number_or("key", 1.0).to_u64(), file: m.text_or("file", ""), piece: m.number_or("piece", 0.0).to_u64(), x: m.number_or("x", 0.0), y: m.number_or("y", 0.0), zoom: m.number_or("zoom", 1.0) })
+    }
+}
+
+fn App.keep_marks(mut s: App) {
+    let out: Vec<krew.data.Value> = []
+    for m in s.marks.list {
+        out.push(krew.data.record().with("key", krew.data.number(m.key.to_f64())).with("file", krew.data.text(m.file.clone())).with("piece", krew.data.number(m.piece.to_f64())).with("x", krew.data.number(m.x)).with("y", krew.data.number(m.y)).with("zoom", krew.data.number(m.zoom)))
+    }
+    s.order(deed("marks").with("list", krew.data.list(move out)))
+}
+
+/// Remembers what the board shows now under this number.
+pub fn App.set_mark(mut s: App, key: u64) {
+    if !s.graph_shown() { return }
+    let made = Mark { key, file: s.boards[0].file.clone(), piece: s.boards[0].piece, x: s.canvas.x, y: s.canvas.y, zoom: s.canvas.zoom }
+    let list: Vec<Mark> = []
+    for m in s.marks.list { if m.key != key { list.push(Mark { key: m.key, file: m.file.clone(), piece: m.piece, x: m.x, y: m.y, zoom: m.zoom }) } }
+    list.push(move made)
+    s.marks.list = move list
+    s.keep_marks()
+    s.say("Zapamiętano miejsce $key.", false)
+}
+
+pub fn App.go_mark(mut s: App, key: u64) {
+    for i in 0..s.marks.list.len() {
+        if s.marks.list[i].key != key { continue }
+        let file = s.marks.list[i].file.clone()
+        let piece = s.marks.list[i].piece
+        let (x, y, zoom) = (s.marks.list[i].x, s.marks.list[i].y, s.marks.list[i].zoom)
+        if !s.graph_shown() || s.boards[0].file != file || s.boards[0].piece != piece { s.open_graph(file, piece) }
+        s.canvas.x = x
+        s.canvas.y = y
+        s.canvas.zoom = zoom
+        return
+    }
+}
+
+/// The smallest rectangle of the board that holds all nodes: left, top, right, bottom.
+fn App.board_bounds(s: App) -> (f64, f64, f64, f64) {
+    let (left, top, right, bottom) = (0.0f64, 0.0f64, 1.0f64, 1.0f64)
+    for i in 0..s.boards[0].graph.nodes.len() {
+        let x = s.boards[0].graph.nodes[i].x
+        let y = s.boards[0].graph.nodes[i].y
+        let far = x + s.boards[0].looks[i].wide
+        let low = y + s.boards[0].looks[i].high
+        if i == 0 || x < left { left = x }
+        if i == 0 || y < top { top = y }
+        if i == 0 || far > right { right = far }
+        if i == 0 || low > bottom { bottom = low }
+    }
+    (left, top, right, bottom)
+}
+
+/// Board places per point of the small map, and the board place of its corner.
+fn App.map_scale(s: App) -> (f64, f64, f64) {
+    let (left, top, right, bottom) = s.board_bounds()
+    let per = ((right - left) / (MAP_WIDE.to_f64() - 8.0)).max((bottom - top) / (MAP_HIGH.to_f64() - 8.0)).max(0.5)
+    (per, (left + right) / 2.0 - per * MAP_WIDE.to_f64() / 2.0, (top + bottom) / 2.0 - per * MAP_HIGH.to_f64() / 2.0)
+}
+
+/// Puts the place under the mouse in the middle of the board.
+pub fn App.mini_to(mut s: App, x: f32, y: f32) {
+    if !s.graph_shown() { return }
+    let (per, left, top) = s.map_scale()
+    s.canvas.x = left + x.to_f64() * per - s.board_width().to_f64() / s.canvas.zoom / 2.0
+    s.canvas.y = top + y.to_f64() * per - s.board_height().to_f64() / s.canvas.zoom / 2.0
+}
+
+/// The small map in the lower right corner of the board.
+pub fn mini_map(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.boards[0].graph.nodes.len() < 2 || width < MAP_WIDE * 2.0 || height < MAP_HIGH * 2.0 { return }
+    v.col("corner", ui.Box { w: ui.Sizing.Fixed { pt: width - 8.0 }, h: ui.Sizing.Fixed { pt: height - 8.0 }, justify: ui.Justify.End, align: ui.Align.End }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(PANEL, 0.92)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 4.0, clip_children: true })
+        v.stack("mini", ui.Box { style, w: ui.Sizing.Fixed { pt: MAP_WIDE }, h: ui.Sizing.Fixed { pt: MAP_HIGH } }) { mut v =>
+            let (per, left, top) = s.map_scale()
+            for i in 0..s.boards[0].graph.nodes.len() {
+                let x = ((s.boards[0].graph.nodes[i].x - left) / per).to_f32()
+                let y = ((s.boards[0].graph.nodes[i].y - top) / per).to_f32()
+                let w = (s.boards[0].looks[i].wide / per).to_f32().max(2.0)
+                let h = (s.boards[0].looks[i].high / per).to_f32().max(2.0)
+                box_mark(mut v, x, y, w, h, rgb(s.boards[0].looks[i].colour), 1.0)
+            }
+            let x = ((s.canvas.x - left) / per).to_f32()
+            let y = ((s.canvas.y - top) / per).to_f32()
+            let w = (s.board_width().to_f64() / s.canvas.zoom / per).to_f32()
+            let h = (s.board_height().to_f64() / s.canvas.zoom / per).to_f32()
+            line_mark(mut v, x, y, w, h, ui.Color.from_rgb(AMBER, 0.08), 2.0, rgb(AMBER), 1.0)
+        }
+        let held = s.marks.held
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button, clicks } => .Send(Msg.MiniDown(ev.x, ev.y))
+                .Move => if held { .Send(Msg.MiniMove(ev.x, ev.y)) } else { .Pass }
+                .Up { button } => .Send(Msg.MiniUp)
+                _ => .Pass
+            }
+        })
+    }
+}
+
+/// The remembered places, in the bar of the graph.
+pub fn mark_chips(s: App, mut v: ui.View<Msg>) {
+    for key in 1..10u64 {
+        for m in s.marks.list {
+            if m.key != key { continue }
+            v.row_ix(100 + key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => small(mut v, "mark", "$key", false, Msg.MarkGo(key)) }
+        }
+    }
+}

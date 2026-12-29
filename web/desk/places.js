@@ -8,6 +8,8 @@ export class Places {
     this.view3d = view3d;
     this.game = game;
     this.thumbs = thumbs;
+    this.big = pictureCanvas(thumbs.parentNode);
+    this.tiled = pictureCanvas(thumbs.parentNode);
     this.pictures = new Map();
     /** Small pictures of models, drawn once. */
     this.portraits = new Map();
@@ -16,12 +18,36 @@ export class Places {
     this.size = '';
   }
 
+  /** Shows the points of the painted picture: enlarged with what is chosen, and laid three by three. */
+  picture(bytes, width, height, part) {
+    const small = document.createElement('canvas');
+    small.width = width;
+    small.height = height;
+    small.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes), width, height), 0, 0);
+    this.last = small;
+    const grain = Math.max(1, Math.floor(768 / Math.max(width, height)));
+    for (const [canvas, times] of [[this.big, 1], [this.tiled, 3]]) {
+      const scale = times === 1 ? grain : Math.max(1, Math.floor(384 / (3 * Math.max(width, height))));
+      canvas.width = width * scale * times;
+      canvas.height = height * scale * times;
+      const ink = canvas.getContext('2d');
+      ink.imageSmoothingEnabled = false;
+      for (let x = 0; x < times; x++) for (let y = 0; y < times; y++) ink.drawImage(small, x * width * scale, y * height * scale, width * scale, height * scale);
+      if (times === 1 && part) {
+        ink.strokeStyle = '#ffb224';
+        ink.lineWidth = 2;
+        ink.strokeRect(part[0] * scale, part[1] * scale, part[2] * scale, part[3] * scale);
+      }
+    }
+  }
+
   /** `surfaces` of a frame; `resize(width, height)` hears the new size of the 3D picture in pixels. */
   put(surfaces, resize) {
     const seen = new Set();
     let view = false;
     let game = false;
     let long = false;
+    const painting = new Set();
     for (const s of surfaces) {
       if (!s.visible) continue;
       if (s.slotId === 1) {
@@ -36,12 +62,19 @@ export class Places {
           this.view3d.height = height;
           resize(width, height);
         }
+      } else if (s.slotId >= 5 && s.slotId <= 8) {
+        // The painter's two pictures; 7 and 8: under a menu, so out of sight.
+        const canvas = s.slotId === 5 || s.slotId === 7 ? this.big : this.tiled;
+        painting.add(canvas);
+        this.box(canvas, s);
+        canvas.style.visibility = s.slotId < 7 ? '' : 'hidden';
       } else if (s.slotId === 3) {
         long = true;
         this.box(this.long, s);
-      } else if (s.slotId === 2) {
+      } else if (s.slotId === 2 || s.slotId === 4) {
         game = true;
         this.box(this.game, s);
+        this.game.style.visibility = s.slotId === 2 ? '' : 'hidden';
       } else {
         seen.add(s.slotId);
         this.thumbnail(s);
@@ -50,6 +83,7 @@ export class Places {
     this.view3d.style.display = view ? 'block' : 'none';
     this.game.style.display = game ? 'block' : 'none';
     this.long.style.display = long ? 'block' : 'none';
+    for (const canvas of [this.big, this.tiled]) canvas.style.display = painting.has(canvas) ? 'block' : 'none';
     for (const [id, canvas] of this.pictures) {
       if (seen.has(id)) continue;
       canvas.remove();
@@ -97,4 +131,11 @@ export class Places {
     canvas.style.zIndex = s.overlay ? '2' : '';
     this.thumbs.style.zIndex = [...this.pictures.values()].some((c) => c.style.zIndex) ? '5' : '';
   }
+}
+
+function pictureCanvas(parent) {
+  const canvas = document.createElement('canvas');
+  canvas.style.cssText = 'position:absolute;display:none;pointer-events:none;image-rendering:pixelated;background:repeating-conic-gradient(#2a2d31 0 25%,#1d2023 0 50%) 0 0/16px 16px';
+  parent.append(canvas);
+  return canvas;
 }

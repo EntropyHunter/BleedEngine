@@ -110,9 +110,25 @@ pub enum Hit {
     Switch { track: u64, which: u64 },
     Key { row: u64, time: f64 },
     Event { track: u64, index: u64 },
-    /// A clip: 0 its middle, 1 the left edge, 2 the right edge, 3 the fade in handle, 4 the fade out handle.
+    /// A clip: 0 its middle, 1 the left edge, 2 the right edge, 3 the fade in handle, 4 the fade out handle,
+    /// 5 its volume line, `VOLUME_POINT + n` the n-th key of that line.
     Clip { track: u64, index: u64, part: u64 },
     Space { row: u64 }
+}
+
+/// Parts of a clip from here on are keys of its volume line.
+pub const VOLUME_POINT: u64 = 100
+
+/// Where a volume stands down a row of clips: 1 (and louder) at the top, silence at the bottom.
+pub fn volume_y(level: f64, high: f64) -> f64 { high - 5.0 - level.max(0.0).min(1.0) * (high - 9.0) }
+
+/// The volume a place down a row of clips stands for.
+pub fn volume_at_y(y: f64, high: f64) -> f64 { ((high - 5.0 - y) / (high - 9.0)).max(0.0).min(1.0) }
+
+/// The clip's volume line `local` seconds into it, without the fades.
+pub fn volume_line(c: Clip, local: f64) -> f64 {
+    if value_at(c.volume_keys, local, false) is .Some(v) && v.numbers.len() > 0 { return c.volume_low * v.numbers[0] }
+    c.volume_low
 }
 
 /// Where the switches start, from the right edge of the names column.
@@ -134,7 +150,7 @@ pub fn hit(s: Sequence, rows: Vec<Row>, span: Span, x: f64, y: f64) -> Hit {
             return Hit.Name { track }
         }
         match rows[n].kind {
-            .Clips => return hit_clip(s.tracks[track], track, n, span, x, y - rows[n].top)
+            .Clips => return hit_clip(s.tracks[track], track, n, span, x, y - rows[n].top, rows[n].high)
             .Events => {
                 for i in 0..s.tracks[track].events.len() {
                     if (span.x(s.tracks[track].events[i].time) - x).abs() <= GRIP { return Hit.Event { track, index: i } }
@@ -155,7 +171,7 @@ pub fn hit(s: Sequence, rows: Vec<Row>, span: Span, x: f64, y: f64) -> Hit {
     Hit.Nothing
 }
 
-fn hit_clip(t: Track, track: u64, row: u64, span: Span, x: f64, down: f64) -> Hit {
+fn hit_clip(t: Track, track: u64, row: u64, span: Span, x: f64, down: f64, high: f64) -> Hit {
     let i = t.clips.len()
     // The one drawn last is on top.
     while i > 0 {
@@ -168,8 +184,20 @@ fn hit_clip(t: Track, track: u64, row: u64, span: Span, x: f64, down: f64) -> Hi
             if (x - span.x(t.clips[i].start + t.clips[i].length - t.clips[i].fade_out)).abs() <= GRIP { return Hit.Clip { track, index: i, part: 4 } }
         }
         let edge = GRIP.min((right - left) / 3.0)
+        let sound = t.clips[i].sounds.len() > 0
+        if sound {
+            for k in 0..t.clips[i].volume_keys.len() {
+                let key = t.clips[i].volume_keys[k].time
+                if (x - span.x(t.clips[i].start + key)).abs() <= GRIP && (down - volume_y(volume_line(t.clips[i], key), high)).abs() <= GRIP {
+                    return Hit.Clip { track, index: i, part: VOLUME_POINT + k }
+                }
+            }
+        }
         if x <= left + edge { return Hit.Clip { track, index: i, part: 1 } }
         if x >= right - edge { return Hit.Clip { track, index: i, part: 2 } }
+        if sound && (down - volume_y(volume_line(t.clips[i], span.time(x) - t.clips[i].start), high)).abs() <= 3.0 {
+            return Hit.Clip { track, index: i, part: 5 }
+        }
         return Hit.Clip { track, index: i, part: 0 }
     }
     Hit.Space { row }
@@ -219,10 +247,11 @@ pub fn ruler_step(zoom: f64) -> f64 {
 }
 
 /// The lowest and highest of the values of the channels of a track, a little apart, for the curve view.
-pub fn value_range(t: Track) -> (f64, f64) {
+pub fn value_range(t: Track, only: str) -> (f64, f64) {
     let low: f64 = 1.0e18
     let high: f64 = -1.0e18
     for c in 0..t.channels.len() {
+        if only.len() > 0 && t.channels[c].name != only { continue }
         for i in 0..t.channels[c].keys.len() {
             for x in t.channels[c].keys[i].value.numbers {
                 low = low.min(x)

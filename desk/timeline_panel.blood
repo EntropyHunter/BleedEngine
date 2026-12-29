@@ -113,8 +113,9 @@ fn line_area(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
         line_layer(s, mut v, lines, width, height)
         v.stack("top", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
             if ready && !s.line.trimming { paint_ruler(s, mut v, q, w, h) }
-            paint_menu(s, mut v)
         }
+        // A layer of its own, so that no label of the ruler shows through the popup.
+        v.stack("popup", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => paint_menu(s, mut v) }
         line_input(s, mut v)
     }
 }
@@ -235,21 +236,32 @@ fn paint_clip(s: App, mut v: ui.View<Msg>, mut lines: Vec<LineStroke>, q: krew.t
         if q.tracks[t].clips[i].fade_out > 0.0 { stroke(mut lines, fade_out, top, right, bottom, INK) }
         if fade_in >= krew.timeline.NAMES && fade_in <= w { tl_box(mut v, fade_in - 3.0, top - 1.0, 6.0, 6.0, INK, 3.0) }
         if fade_out >= krew.timeline.NAMES && fade_out <= w { tl_box(mut v, fade_out - 3.0, top - 1.0, 6.0, 6.0, INK, 3.0) }
-        if q.tracks[t].clips[i].volume_keys.len() > 0 {
-            let steps = ((seen_right - seen_left) / 12.0).max(1.0).trunc().to_u64()
-            let before_x = seen_left
-            let before_y: f64 = -1.0
-            for k in 0..steps + 1 {
-                let x = seen_left + (seen_right - seen_left) * k.to_f64() / steps.to_f64()
-                let level = krew.timeline.clip_gain(q.tracks[t].clips[i], span.time(x) - start).min(1.0)
-                let y = bottom - (bottom - top) * level
-                if before_y >= 0.0 { stroke(mut lines, before_x, before_y, x, y, AMBER) }
-                before_x = x
-                before_y = y
-            }
-        }
+        paint_volume(s, mut v, mut lines, q, r, i, seen_left, seen_right)
     }
     tl_text(mut v, title, seen_left + 5.0, r.top + 4.0, seen_right - seen_left - 8.0, INK)
+}
+
+/// The volume line of a sound clip and its keys, which can be dragged.
+fn paint_volume(s: App, mut v: ui.View<Msg>, mut lines: Vec<LineStroke>, q: krew.timeline.Sequence, r: krew.timeline.Row, i: u64, left: f64, right: f64) {
+    let t = r.track
+    let span = s.line.span
+    let start = q.tracks[t].clips[i].start
+    let steps = ((right - left) / 8.0).max(1.0).trunc().to_u64()
+    let before_x: f64 = left
+    let before_y: f64 = -1.0
+    for k in 0..steps + 1 {
+        let x = left + (right - left) * k.to_f64() / steps.to_f64()
+        let y = r.top + krew.timeline.volume_y(krew.timeline.volume_line(q.tracks[t].clips[i], span.time(x) - start), r.high)
+        if before_y >= 0.0 { stroke(mut lines, before_x, before_y, x, y, AMBER) }
+        before_x = x
+        before_y = y
+    }
+    for k in 0..q.tracks[t].clips[i].volume_keys.len() {
+        let time = q.tracks[t].clips[i].volume_keys[k].time
+        let x = span.x(start + time)
+        if x < left || x > right { continue }
+        tl_box(mut v, x - 4.0, r.top + krew.timeline.volume_y(krew.timeline.volume_line(q.tracks[t].clips[i], time), r.high) - 4.0, 8.0, 8.0, AMBER, 4.0)
+    }
 }
 
 fn paint_ruler(s: App, mut v: ui.View<Msg>, q: krew.timeline.Sequence, w: f64, h: f64) {
@@ -290,12 +302,12 @@ fn paint_ruler(s: App, mut v: ui.View<Msg>, q: krew.timeline.Sequence, w: f64, h
 
 fn paint_menu(s: App, mut v: ui.View<Msg>) {
     if s.line.menu.len() == 0 { return }
-    let (x, y) = s.menu_place()
-    let high = s.line.menu.len().to_f64() * CHOICE_HIGH
-    tl_box(mut v, x - 1.0, y - 1.0, CHOICE_WIDE + 2.0, high + 2.0, AMBER, 4.0)
-    tl_box(mut v, x, y, CHOICE_WIDE, high, RAISED, 4.0)
+    let at = s.menu_place()
+    tl_box(mut v, at.x - 1.0, at.y - 1.0, at.wide + 2.0, at.high + 2.0, AMBER, 4.0)
+    tl_box(mut v, at.x, at.y, at.wide, at.high, RAISED, 4.0)
     for i in 0..s.line.menu.len() {
-        tl_text(mut v, s.line.menu[i].label, x + 10.0, y + i.to_f64() * CHOICE_HIGH + 3.0, CHOICE_WIDE - 14.0, INK)
+        let x = at.x + (i / at.rows).to_f64() * CHOICE_WIDE
+        tl_text(mut v, s.line.menu[i].label, x + 10.0, at.y + (i % at.rows).to_f64() * CHOICE_HIGH + 3.0, CHOICE_WIDE - 14.0, INK)
     }
 }
 
@@ -318,14 +330,15 @@ fn paint_curves(s: App, mut v: ui.View<Msg>, mut lines: Vec<LineStroke>, q: krew
         tl_box(mut v, names, scale.y(value), w - names, 1.0, LINE, 0.0)
         tl_text(mut v, "${rounded(value)}", names - 52.0, scale.y(value) - 8.0, 50.0, DIM)
     }
-    let row: u64 = 0
+    let only = s.shown_channel(q)
     for c in 0..q.tracks[t].channels.len() {
         let name = q.tracks[t].channels[c].name.clone()
+        let shown = only.len() == 0 || only == name
+        tl_text(mut v, name, 8.0, krew.timeline.RULER + 6.0 + c.to_f64() * CHANNEL_LINE, 110.0, if shown { channel_color(c, 0) } else { DIM })
+        if !shown { continue }
         let parts = if q.tracks[t].channels[c].keys.len() > 0 { q.tracks[t].channels[c].keys[0].value.numbers.len() } else { 0 }
         for part in 0..parts {
             let color = channel_color(c, part)
-            tl_text(mut v, if parts > 1 { "$name ${part + 1}" } else { name.clone() }, 8.0, krew.timeline.RULER + 6.0 + row.to_f64() * 16.0, 110.0, color)
-            row += 1
             let steps = ((w - names) / 6.0).max(1.0).trunc().to_u64()
             let before_x: f64 = -1.0
             let before_y: f64 = 0.0

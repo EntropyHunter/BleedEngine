@@ -1,0 +1,188 @@
+namespace krew.vm
+
+// Shadows of a frame: reads the chosen pairs of things and lamps, gets each of them a tile and gives the rest to
+// `engine/draw/shadows.blood`. A pair keeps between frames what its tile was painted with, so that things that stand
+// still are not painted again.
+
+/// `pairs` are sorted here by lamp, because shadows of one lamp do not add up.
+fn Vm.paint_shadows(mut vm: Vm, shadows: u64, scene: u64, pairs: u64, frame: f64) needs { Page } fails { Thrown } {
+    let ordered: Vec<u64> = []
+    let lamps: Vec<f64> = []
+    for i in 0..vm.list_length(pairs)? {
+        let pair = vm.bat(pairs, i)?
+        let lamp = vm.bf(pair, vm.bind.lamp)?
+        let number = vm.lamp_number(lamp)?
+        let at = lamps.len()
+        while at > 0 && lamps[at - 1] > number { at -= 1 }
+        put_number(mut lamps, at, number)
+        put_word(mut ordered, at, pair)
+    }
+    let eye = vm.draw.renderer.view.eye
+    let eye_value = vm.blist([eye.x, eye.y, eye.z])
+    let bright = vm.brightening(shadows, scene, pairs, eye_value)?
+    vm.draw.shadows.begin_tiles()
+    let drawn: Vec<u64> = []
+    let ready: Vec<krew.draw.Shadow> = []
+    for i in 0..ordered.len() {
+        if ready.len() >= krew.draw.MOST_PAIRS { break }
+        let tile = vm.paint_tile(shadows, scene, ordered[i], frame)?
+        if tile == 0 { continue }
+        drawn.push(ordered[i])
+        ready.push(vm.shadow_ready(shadows, ordered[i], tile, lamps[i], bright)?)
+    }
+    let walls = vm.boxes_in(vm.bf(shadows, vm.bind.walls)?)?
+    if ready.len() == 0 && walls.len() == 0 {
+        krew.gl.Gl.scissor(0, 0, 0, 0)
+        vm.draw.renderer.back_to_scene()
+        return
+    }
+    let light = vm.light_on_picture(shadows, scene, bright, walls)?
+    let fields = vm.fields_ready(shadows, vm.array(move drawn))?
+    vm.draw.shadows.darken_picture(vm.draw.renderer, ready, light, fields)
+}
+
+/// The torch is 0; every lamp gets its number when it first casts a shadow.
+fn Vm.lamp_number(mut vm: Vm, lamp: u64) -> f64 needs { Page } fails { Thrown } {
+    if vm.bt(lamp, vm.bind.is_torch)? { return 0.0 }
+    let number = vm.whole(lamp, vm.draw.names.lamp_number)?
+    if number == 0 {
+        vm.draw.lamps += 1
+        number = vm.draw.lamps
+        vm.bset(lamp, vm.draw.names.lamp_number, number.to_f64())?
+    }
+    number.to_f64()
+}
+
+/// Finds a tile for the pair and paints the thing in it as the lamp sees it. 0 when this shadow cannot be counted.
+fn Vm.paint_tile(mut vm: Vm, shadows: u64, scene: u64, pair: u64, frame: f64) -> u32 needs { Page } fails { Thrown } {
+    let n = vm.draw.names
+    let thing = vm.bf(pair, vm.bind.thing)?
+    let lamp = vm.bf(pair, vm.bind.lamp)?
+    let moved = vm.bf(thing, n.moved)?
+    let moving = vm.bt(thing, vm.bind.alive)? || (moved != UNDEF && frame - vm.number_of(moved)? < 30.0)
+    let kind: krew.draw.TileKind = if moving { .Moving } else if vm.bn(thing, vm.bind.radius)? > 1.9 { .Big } else { .Small }
+    let number = vm.whole(pair, n.pair)?
+    if number == 0 {
+        vm.draw.pairs += 1
+        number = vm.draw.pairs
+        vm.bset(pair, n.pair, number.to_f64())?
+    }
+    let last = vm.whole(pair, n.tile)?
+    let (tile, fresh) = match vm.draw.shadows.tile_for(number, last, kind, frame) { .Some(t) => t, .None => return 0 }
+    if tile != last { vm.bset(pair, n.tile, tile.to_f64())? }
+    let version = vm.bf(thing, n.version)?
+    let torch = vm.bt(lamp, vm.bind.is_torch)?
+    if !(fresh || moving || torch || vm.bf(pair, n.version)? != version) { return tile }
+    let middle = vm.coords(thing)?
+    let moon = vm.bt(lamp, vm.bind.is_moon)?
+    let at: [f64; 3] = if moon {
+        let way = vm.triple(vm.bf(lamp, vm.bind.facing)?)?
+        [middle[0] + way[0] * 60.0, middle[1] + way[1] * 60.0, middle[2] + way[2] * 60.0]
+    } else { vm.coords(lamp)? }
+    vm.bset(pair, vm.bind.lamp_x, at[0])?
+    vm.bset(pair, vm.bind.lamp_y, at[1])?
+    vm.bset(pair, vm.bind.lamp_z, at[2])?
+    let towards: [f64; 3] = [middle[0] - at[0], middle[1] - at[1], middle[2] - at[2]]
+    let distance = krew.people.length3(towards[0], towards[1], towards[2])
+    if !moon && vm.lamp_in_thing(thing, at, distance)? { return 0 }
+    let size = if moon { vm.bor(lamp, n.size, 0.4)? } else if torch { 0.03 } else if vm.bt(scene, vm.bind.is_outdoors)? { 0.15 } else { 0.09 }
+    vm.bset(pair, vm.bind.lamp_size, size)?
+    let way = vm.blist(towards)
+    let _ = vm.eye_of_lamp(pair, thing, way, distance)?
+    let walls = vm.walls_in_the_way(shadows, scene, pair, way)?
+    vm.set(pair, vm.bind.wall_list, walls)?
+    vm.paint_meshes(pair, thing, tile)?
+    vm.set(pair, n.version, version)?
+    tile
+}
+
+fn Vm.paint_meshes(mut vm: Vm, pair: u64, thing: u64, tile: u32) needs { Page } fails { Thrown } {
+    let matrix = vm.bf(pair, vm.bind.matrix)?
+    vm.draw.shadows.clear_tile(tile, vm.space_matrix(matrix)?)
+    let meshes = vm.bf(thing, vm.draw.names.meshes)?
+    for i in 0..vm.list_length(meshes)? {
+        let entry = vm.bat(meshes, i)?
+        let mesh = vm.bat(entry, 0)?
+        let from = vm.bat(entry, 2)?
+        let count = vm.bat(entry, 3)?
+        let first = if vm.truthy(from) { vm.number_of(from)?.to_u32() } else { 0 }
+        let many = if vm.truthy(count) { vm.number_of(count)?.to_u32() } else { vm.whole(mesh, vm.draw.names.count)? }
+        let place = vm.bat(entry, 1)?
+        vm.draw.shadows.paint_mesh(vm.whole(mesh, vm.draw.names.mesh)?, first, many, vm.space_matrix(place)?)
+    }
+}
+
+/// What the graphics card has to know about a pair whose tile is painted.
+fn Vm.shadow_ready(mut vm: Vm, shadows: u64, pair: u64, tile: u32, lamp_number: f64, bright: u64) -> krew.draw.Shadow needs { Page } fails { Thrown } {
+    let thing = vm.bf(pair, vm.bind.thing)?
+    let lamp = vm.bf(pair, vm.bind.lamp)?
+    let bottom = vm.bn(thing, vm.bind.y0)?
+    // A shot with two shadows tells their strengths itself, whatever else shines.
+    let light: [f64; 2] = if vm.bt(pair, vm.bind.far)? { [1000.0, 1000.0] } else {
+        [vm.bn(thing, vm.bind.brightness)?, vm.lamp_light(bright, [vm.bn(thing, vm.bind.x)?, bottom, vm.bn(thing, vm.bind.z)?])?]
+    }
+    let blur = vm.bf(pair, vm.bind.blur_amount)?
+    krew.draw.Shadow {
+        pair: vm.whole(pair, vm.draw.names.pair)?, tile, matrix: vm.space_matrix(vm.bf(pair, vm.bind.matrix)?)?,
+        lamp: krew.space.Vec3.new(vm.bn(pair, vm.bind.lamp_x)?, vm.bn(pair, vm.bind.lamp_y)?, vm.bn(pair, vm.bind.lamp_z)?),
+        strength: vm.bn(pair, vm.bind.strength)?, nearest: vm.bn(pair, vm.bind.nearest)?, farthest: vm.bn(pair, vm.bind.farthest)?,
+        distance: vm.bn(pair, vm.bind.from)?, length: vm.longest_shadow(shadows, pair, thing)?, lamp_number,
+        wide: vm.bn(pair, vm.bind.tangent)?, tall: vm.bn(pair, vm.bind.vertical_tangent)?, blur: [vm.batn(blur, 0)?, vm.batn(blur, 1)?],
+        bottom, range: if vm.bt(lamp, vm.bind.is_moon)? { 100_000.0 } else { vm.bn(lamp, vm.bind.range)? },
+        lamp_size: vm.bn(pair, vm.bind.lamp_size)?, light, walls: vm.boxes_in(vm.bf(pair, vm.bind.wall_list)?)?
+    }
+}
+
+fn Vm.boxes_in(mut vm: Vm, list: u64) -> Vec<[f64; 6]> needs { Page } fails { Thrown } {
+    let out: Vec<[f64; 6]> = []
+    if !vm.truthy(list) { return out }
+    for i in 0..vm.list_length(list)? {
+        let box = vm.bat(list, i)?
+        out.push(vm.box_of(box)?)
+    }
+    out
+}
+
+fn Vm.light_on_picture(mut vm: Vm, shadows: u64, scene: u64, bright: u64, move walls: Vec<[f64; 6]>) -> krew.draw.Light needs { Page } fails { Thrown } {
+    let lamps: Vec<[f64; 5]> = []
+    for i in 0..vm.list_length(bright)? {
+        let entry = vm.bat(bright, i)?
+        let lamp = vm.bf(entry, vm.bind.lamp)?
+        let at = vm.coords(lamp)?
+        lamps.push([at[0], at[1], at[2], vm.bn(lamp, vm.bind.range)?, vm.bn(entry, vm.bind.strength)?])
+    }
+    let torch = vm.bf(shadows, vm.draw.names.torch_lamp)?
+    let at = vm.coords(torch)?
+    let background = if walls.len() > 0 {
+        let answer = vm.bmethod(shadows, vm.draw.names.background, [scene])?
+        vm.number_of(answer)?
+    } else { 0.0 }
+    let a = vm.draw.around
+    krew.draw.Light {
+        lamps, torch: vm.bor(torch, vm.bind.power, 0.0)?, torch_at: krew.space.Vec3.new(at[0], at[1], at[2]), walls, background,
+        fog: [a.fog[0], a.fog[1], a.fog_power], reach: if vm.bt(scene, vm.bind.is_outdoors)? { 44.0 } else { 24.0 }
+    }
+}
+
+fn Vm.fields_ready(mut vm: Vm, shadows: u64, drawn: u64) -> Vec<krew.draw.Field> needs { Page } fails { Thrown } {
+    let view = vm.plain()
+    let matrix = vm.matrix_value(krew.people.Mat { m: vm.draw.renderer.view.whole.m })
+    vm.put_own(view, vm.bind.view_matrix, matrix)
+    vm.put_own(view, vm.bind.width, num(vm.draw.renderer.width.to_f64()))
+    vm.put_own(view, vm.bind.height, num(vm.draw.renderer.height.to_f64()))
+    let list = vm.fields_of(shadows, drawn, obj_value(view))?
+    let out: Vec<krew.draw.Field> = []
+    for i in 0..vm.list_length(list)? {
+        let field = vm.bat(list, i)?
+        let r = vm.floats(vm.bf(field, vm.bind.rectangle)?)?
+        let numbers = vm.floats(vm.bf(field, vm.bind.phone_numbers)?)?
+        out.push(krew.draw.Field { x: r[0].to_u32(), y: r[1].to_u32(), width: r[2].to_u32(), height: r[3].to_u32(), shadows: move numbers })
+    }
+    out
+}
+
+fn Vm.leave_tile(mut vm: Vm, pair: u64) needs { Page } fails { Thrown } {
+    if !vm.truthy(pair) { return }
+    vm.draw.shadows.leave_tile(vm.whole(pair, vm.draw.names.pair)?, vm.whole(pair, vm.draw.names.tile)?)
+    vm.bset(pair, vm.draw.names.tile, 0.0)?
+}

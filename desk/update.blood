@@ -21,8 +21,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .MoveStep(x) => s.studio.handles.step = x
         .TurnStep(x) => s.studio.handles.turn_step = x
         .Show(n) => s.toggle_shown(n)
-        .Undo => { if s.graph_shown() { s.graph_undo(false) } else { let _ = s.studio.undo(s.file) } }
-        .Redo => { if s.graph_shown() { s.graph_undo(true) } else { let _ = s.studio.redo(s.file) } }
+        .Undo => { if s.graph_shown() { s.graph_undo(false) } else { let file = s.edited_file(); let _ = s.studio.undo(file); s.pose_seen() } }
+        .Redo => { if s.graph_shown() { s.graph_undo(true) } else { let file = s.edited_file(); let _ = s.studio.redo(file); s.pose_seen() } }
         .Save => s.save("")
         .Export(n) => s.export(n)
         .Play => s.play()
@@ -34,7 +34,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .RowUp(y) => s.row_up(y)
         .Scroll(side, by) => s.scroll[side] = s.scroll[side] + by
         .ScrollTo(side, y) => s.scroll_drag(side, y)
-        .OpenFile(file) => { s.map.open = false; s.show_file(file) }
+        .OpenFile(file) => { s.map.open = false; s.paint.open = false; s.show_file(file) }
         .CloseTab(file) => s.close_tab(file)
         .PlaceModel(file) => s.place_model(file)
         .Texture(layer) => { if !s.shelf_texture(s.texture_name(layer)) { s.apply_texture(layer) } }
@@ -128,6 +128,35 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .ErrorOpen(k) => s.open_error(k)
         .Walk(forward) => s.walk(forward)
         .GoOn => s.go_on()
+        .Paint(layer) => s.open_paint(layer)
+        .PaintDown(x, y) => s.paint_down(x, y)
+        .PaintMove(x, y) => s.paint_move(x, y)
+        .PaintUp => s.paint_up()
+        .PaintTool(what) => s.paint_tool(what)
+        .PaintBrush(brush) => s.paint_brush(brush)
+        .PaintColour(colour) => s.paint_colour(colour)
+        .PaintClose => s.paint.open = false
+        .Dispute(k) => s.look_at_dispute(k)
+        .DisputeScroll(down) => s.disputes.first = if down { if s.disputes.first + 5 < s.disputes.rows.len() { s.disputes.first + 5 } else { s.disputes.first } } else if s.disputes.first > 5 { s.disputes.first - 5 } else { 0 }
+        .Settle(side) => s.settle(side)
+        .DisputesClose => s.disputes.open = false
+        .MarkSet(key) => s.set_mark(key)
+        .MarkGo(key) => s.go_mark(key)
+        .MiniDown(x, y) => { s.marks.held = true; s.mini_to(x, y) }
+        .MiniMove(x, y) => s.mini_to(x, y)
+        .MiniUp => s.marks.held = false
+        .Moving(on) => { if s.studio.chosen.len() == 1 { let path = s.studio.chosen[0].clone(); s.set_moving(path, on) } }
+        .Poses => { s.menu = Menu.Closed; s.open_poses() }
+        .PoseOpen(name) => s.pose(name)
+        .PoseNew(copy) => s.new_pose(copy)
+        .PoseRename => s.ask(Question.PoseName)
+        .PoseMirror => { let _ = s.studio.mirror_pose(); s.pose_seen() }
+        .PoseGround => { s.poses.ground = !s.poses.ground; s.studio.pose_ground(s.poses.ground) }
+        .PoseSeat => s.poses.seating = !s.poses.seating
+        .PoseTry => { if s.studio.chosen.len() != 1 { s.say("Wybierz najpierw osobę (na drzewie po lewej).", true) } else { let name = s.poses.name.clone(); s.pose(name) } }
+        .PoseGive => s.give_pose()
+        .PoseClose => s.close_poses()
+        .PoseScroll(down) => s.poses.first = if down { if s.poses.first + 3 < s.pose_names().len() { s.poses.first + 3 } else { s.poses.first } } else if s.poses.first > 3 { s.poses.first - 3 } else { 0 }
         .Rehearse => s.start_trial()
         .TrialNext => s.trial_next()
         .TrialAnswer(k) => s.trial_answer(k)
@@ -147,7 +176,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
             s.double = code >= 10u32
             s.looking = button == 2u32
             // The measure takes the left button.
-            if s.build.measuring && button == 0u32 && !alt { s.measure_click(x.to_f64(), y.to_f64()) }
+            if s.poses.seating && button == 0u32 && !alt { s.poses.seating = false; if !s.studio.seat_pose(x.to_f64(), y.to_f64()) { s.say("Pod myszą nie ma na czym usiąść.", true) }; s.pose_seen() }
+            else if s.build.measuring && button == 0u32 && !alt { s.measure_click(x.to_f64(), y.to_f64()) }
             else { s.studio.press(button, x.to_f64(), y.to_f64(), krew.editor.Keys { shift, control: ctrl, alt }) }
         }
         .Move(x, y, shift, ctrl, alt) => s.studio.move_mouse(x.to_f64(), y.to_f64(), krew.editor.Keys { shift, control: ctrl, alt })
@@ -155,6 +185,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
             if s.looking { s.looking = false; s.land() }
             s.studio.let_go(x.to_f64(), y.to_f64(), krew.editor.Keys { shift, control: ctrl, alt }, double)
             if s.studio.handles.tool == krew.editor.Tool.Walls { s.take_wall(x.to_f64(), y.to_f64()) }
+            s.pose_seen()
         }
         .Wheel(dy) => s.studio.wheel(if dy > 0.0 { -1.0 } else { 1.0 })
         .Fly(way, down, fast) => { s.flight[way] = down; s.fast = fast; s.fly() }
@@ -332,11 +363,21 @@ pub fn App.after_saved(mut s: App) {
     s.after_save = ""
     if then == "folder" { s.order(deed("folder")) }
     if then == "download" { s.order(deed("download")) }
+    if then == "project" { s.order(deed("project").with("what", krew.data.text("save"))) }
+    if then == "changes" { s.order(deed("project").with("what", krew.data.text("saveChanges"))) }
 }
 
 fn App.export(mut s: App, n: u32) {
     s.menu = Menu.Closed
-    if n == 1u32 { s.save("folder") } else if n == 2u32 { s.save("download") } else { s.menu = Menu.Sure; s.question = Question.DropChanges }
+    match n {
+        1u32 => s.save("folder")
+        2u32 => s.save("download")
+        3u32 => { s.menu = Menu.Sure; s.question = Question.DropChanges }
+        4u32 => s.save("project")
+        5u32 => s.order(deed("project").with("what", krew.data.text("load")))
+        6u32 => s.save("changes")
+        _ => s.order(deed("project").with("what", krew.data.text("loadChanges")))
+    }
 }
 
 fn App.play(mut s: App) {
@@ -619,6 +660,7 @@ fn App.accept(mut s: App) needs { krew.gl.Gl } {
         return
     }
     if menu != Menu.Ask || s.answer.len() == 0 { return }
+    if s.question == Question.PoseName { let name = s.answer.clone(); s.rename_pose(name) }
     if s.question == Question.NewName { s.ask_rename(s.answer.clone()) }
     if s.question == Question.NewScript { s.new_script(s.answer.clone()) }
     if s.question == Question.MakeModel {
@@ -663,4 +705,10 @@ fn App.new_script(mut s: App, name: str) needs { krew.gl.Gl } {
 fn App.texture_name(s: App, layer: u64) -> str {
     for t in s.textures { if t.layer == layer { return t.name.clone() } }
     ""
+}
+
+/// The file that undo and redo are about.
+fn App.edited_file(s: App) -> str {
+    if s.poses.on { return s.studio.poses_file() ?? s.file.clone() }
+    s.file.clone()
 }

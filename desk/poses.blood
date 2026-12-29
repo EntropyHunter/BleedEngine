@@ -1,0 +1,161 @@
+namespace desk
+
+// The panel of poses (data/poses.json): while it is open the view shows a mannequin with handles to drag, in place of
+// the chosen person or on an empty floor.
+
+pub struct PosePanel {
+    pub on: bool = false,
+    pub name: str = "",
+    /// Path of the person the mannequin stands in for, "" on an empty floor.
+    pub person: str = "",
+    /// Limbs that go into the body.
+    pub inside: str = "",
+    pub ground: bool = true,
+    /// The next click in the view sits the mannequin on what is under the mouse.
+    pub seating: bool = false,
+    pub first: u64 = 0
+}
+
+pub fn PosePanel.new() -> PosePanel { PosePanel {} }
+
+/// The names of all poses, in the order of the file.
+pub fn App.pose_names(s: App) -> Vec<str> {
+    let .Some(file) = s.studio.poses_file() else { return [] }
+    [n.clone() for n in s.studio.value_at(file, "").names]
+}
+
+/// Opens the panel, at the pose of the chosen person when there is one.
+pub fn App.open_poses(mut s: App) needs { krew.gl.Gl } {
+    let names = s.pose_names()
+    let wanted = ""
+    if s.studio.chosen.len() == 1 { wanted = s.studio.value_at(s.studio.scene, s.studio.chosen[0]).text_or("posture", "") }
+    if !has_text(names, wanted) { wanted = if s.poses.name.len() > 0 && has_text(names, s.poses.name) { s.poses.name.clone() } else if names.len() > 0 { names[0].clone() } else { "nowa" } }
+    s.middle_scene()
+    s.pose(wanted)
+}
+
+/// The 3D view takes the middle, so that the mannequin is seen.
+fn App.middle_scene(mut s: App) {
+    s.paint.open = false
+    s.disputes.open = false
+    s.map.open = false
+    if s.graph_shown() { s.file = s.studio.scene.clone() }
+}
+
+/// Shows this pose on the mannequin; a new name makes a standing one.
+pub fn App.pose(mut s: App, name: str) needs { krew.gl.Gl } {
+    let told = s.studio.open_pose(name.clone(), s.poses.ground)
+    if !told.truth_or("ok", false) { s.say(told.text_or("error", "Nie da się otworzyć pozy."), true); return }
+    s.poses.on = true
+    s.poses.name = name.clone()
+    s.poses.seating = false
+    s.pose_seen()
+}
+
+/// Reads again what the panel shows about the mannequin.
+pub fn App.pose_seen(mut s: App) needs { krew.gl.Gl } {
+    if !s.poses.on { return }
+    let told = s.studio.pose_state()
+    if !told.truth_or("ok", false) { return }
+    s.poses.person = told.text_or("person", "")
+    let words = ""
+    for part in (told.find("inside") ?? krew.data.nothing()).items { words = if words.len() == 0 { part.s.clone() } else { "$words, ${part.s}" } }
+    s.poses.inside = words
+}
+
+pub fn App.close_poses(mut s: App) {
+    if !s.poses.on { return }
+    s.studio.close_pose()
+    s.poses.on = false
+    s.poses.seating = false
+}
+
+fn free_name(taken: Vec<str>, base: str) -> str {
+    if !has_text(taken, base) { return base.clone() }
+    let n: u64 = 2
+    while has_text(taken, "$base $n") { n += 1 }
+    "$base $n"
+}
+
+/// A new pose: standing, or the same as the open one.
+pub fn App.new_pose(mut s: App, copy: bool) needs { krew.gl.Gl } {
+    let .Some(file) = s.studio.poses_file() else { s.say("Nie ma pliku z pozami (poses.json).", true); return }
+    let name = free_name(s.pose_names(), if copy { "${s.poses.name} kopia" } else { "nowa" })
+    if copy {
+        let value = s.studio.value_at(file, s.poses.name)
+        let _ = s.studio.put(file, name.clone(), value, "Kopia pozy", false)
+        let _ = s.studio.put(file, "$name/label", krew.data.text(name.clone()), "Nazwa pozy", false)
+    }
+    s.pose(name)
+}
+
+pub fn App.rename_pose(mut s: App, name: str) needs { krew.gl.Gl } {
+    let .Some(file) = s.studio.poses_file() else { return }
+    let old = s.poses.name.clone()
+    if name.len() == 0 || name.contains("/") || has_text(s.pose_names(), name) { s.say("Ta nazwa jest zajęta albo niedozwolona.", true); return }
+    let value = s.studio.value_at(file, old)
+    let _ = s.studio.put(file, name.clone(), value, "Zmiana nazwy pozy", false)
+    let _ = s.studio.put(file, "$name/label", krew.data.text(name.clone()), "Nazwa pozy", false)
+    let _ = s.studio.take(file, [old])
+    s.pose(name)
+}
+
+/// Gives the open pose to the person the mannequin stands for, or else to the chosen one.
+pub fn App.give_pose(mut s: App) {
+    let path = s.poses.person.clone()
+    if path.len() == 0 && s.studio.chosen.len() == 1 { path = s.studio.chosen[0].clone() }
+    if path.len() == 0 || !s.studio.value_at(s.studio.scene, path).has("character") { s.say("Wybierz najpierw osobę.", true); return }
+    let scene = s.studio.scene.clone()
+    let _ = s.studio.put(scene, "$path/posture", krew.data.text(s.poses.name.clone()), "Poza osoby", false)
+    s.say("Nadano pozę „${s.poses.name}”.", false)
+}
+
+pub fn poses_panel(s: App, mut v: ui.View<Msg>, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    let width = s.right_width - 16.0
+    v.col("poses", ui.Box { style, w: ui.Sizing.Fixed { pt: s.right_width }, h: ui.Sizing.Fixed { pt: height }, gap: 4.0, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        text(mut v, "title", "Poza: ${s.poses.name}", AMBER)
+        pose_buttons(mut v, "a") { mut v =>
+            small(mut v, "new", "Nowa", false, Msg.PoseNew(false))
+            small(mut v, "copy", "Kopia", false, Msg.PoseNew(true))
+            small(mut v, "name", "Zmień nazwę…", false, Msg.PoseRename)
+        }
+        pose_buttons(mut v, "b") { mut v =>
+            small(mut v, "mirror", "Lustro", false, Msg.PoseMirror)
+            small(mut v, "ground", if s.poses.ground { "✓ Stopy na ziemi" } else { "Stopy na ziemi" }, s.poses.ground, Msg.PoseGround)
+        }
+        pose_buttons(mut v, "c") { mut v =>
+            small(mut v, "seat", if s.poses.seating { "Kliknij siedzenie…" } else { "Usiądź na…" }, s.poses.seating, Msg.PoseSeat)
+            small(mut v, "try", "Na wybranej osobie", false, Msg.PoseTry)
+        }
+        pose_buttons(mut v, "d") { mut v =>
+            small(mut v, "give", "Nadaj pozę osobie", false, Msg.PoseGive)
+            small(mut v, "close", "Zamknij", false, Msg.PoseClose)
+        }
+        let who = if s.poses.person.len() > 0 { "manekin stoi za: ${s.poses.person}" } else { "manekin na pustej podłodze" }
+        text(mut v, "who", who, DIM)
+        text(mut v, "help", "Lewym przyciskiem przeciągaj kulki.", DIM)
+        if s.poses.inside.len() > 0 { text(mut v, "inside", "W ciele: ${s.poses.inside}", 0xE0645A) }
+        let names = s.pose_names()
+        let count = ((height - 230.0) / 26.0).max(3.0).to_u64()
+        v.col("list", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fill, gap: 2.0 }) { mut v =>
+            for k in 0..count {
+                let i = s.poses.first + k
+                if i >= names.len() { break }
+                v.row_ix(k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
+                    small(mut v, "pose", names[i].clone(), names[i] == s.poses.name, Msg.PoseOpen(names[i].clone()))
+                }
+            }
+            v.on_input({ move ev =>
+                match ev.kind {
+                    .Wheel { dx, dy, precise } => .Send(Msg.PoseScroll(dy > 0.0))
+                    _ => .Pass
+                }
+            })
+        }
+    }
+}
+
+fn pose_buttons(mut v: ui.View<Msg>, key: str, inside: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 4.0 }) { mut v => inside(mut v) }
+}
