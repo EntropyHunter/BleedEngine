@@ -78,7 +78,9 @@ export function listen(surface, send) {
     // A field keeps its keys, but the end of typing is for the window.
     // In the large field Enter makes a new line.
     const ends = e.key === 'Escape' || (e.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement));
-    if (isInput(e.target) && !always && !ends && !through) return;
+    // Tab goes from a typed number to the next field.
+    const next = e.target.getAttribute?.('aria-label') === 'liczba' && e.key === 'Tab';
+    if (isInput(e.target) && !always && !ends && !through && !next) return;
     if (ends && isInput(e.target)) surface.focus({ preventScroll: true });
     const code = keyCode(e);
     if (!code) return;

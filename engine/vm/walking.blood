@@ -1,0 +1,107 @@
+namespace bleed.vm
+
+// The player and others on foot: from the wanted direction to a place on the floor. The maths is in `engine/world/stride.blood`.
+
+/// Names of the fields read here.
+@derive(Copy)
+struct WalkNames { builder: u32 = 0, obstacles: u32 = 0, floors: u32 = 0, characters: u32 = 0, speed_x: u32 = 0, speed_z: u32 = 0, herring: u32 = 0, pitch: u32 = 0, tracking: u32 = 0, position: u32 = 0 }
+
+fn Vm.make_walking(mut vm: Vm) {
+    vm.walking = WalkNames {
+        builder: vm.st.word("builder"), obstacles: vm.st.word("obstacles"), floors: vm.st.word("floors"),
+        characters: vm.st.word("characters"), speed_x: vm.st.word("speedX"), speed_z: vm.st.word("speedZ"),
+        herring: vm.st.word("herring"), pitch: vm.st.word("pitch"), tracking: vm.st.word("trackingAngle"), position: vm.st.word("position"),
+    }
+}
+
+/// Changes the speed of the walking player (kept in `game`) towards the wanted one. Returns whether they still move.
+fn Vm.stride(mut vm: Vm, game: u64, wish: bleed.world.Wish, top: f64, grip: f64, dt: f64) -> bool needs { Page } fails { Thrown } {
+    let n = vm.walking
+    let stands = std.f64.hypot(wish.ahead, wish.right) < 0.1
+    let now = [vm.bn(game, n.speed_x)?, vm.bn(game, n.speed_z)?]
+    let speed = bleed.world.smoothed(now, wish.speed(top), (if stands { 13.0 } else { 10.0 }) * grip, dt)
+    let moves = !stands || std.f64.hypot(speed[0], speed[1]) * dt >= 0.0006
+    vm.bset(game, n.speed_x, if moves { speed[0] } else { 0.0 })?
+    vm.bset(game, n.speed_z, if moves { speed[1] } else { 0.0 })?
+    moves
+}
+
+/// Moves a body over the floors of a scene, out of obstacles and people. Where there is no floor, or `stops(body, x, z)` says
+/// so, it stays where it was. Returns the surface underfoot, or nothing when it could not make any step.
+fn Vm.walk(mut vm: Vm, body: u64, scene: u64, motion: [f64; 2], stops: u64) -> u64 needs { Page } fails { Thrown } {
+    let n = vm.walking
+    let builder = vm.bf(scene, n.builder)?
+    let obstacles = vm.bf(builder, n.obstacles)?
+    let floors = vm.bf(builder, n.floors)?
+    let people = vm.bf(scene, n.characters)?
+    let pieces = bleed.world.steps_in(motion)
+    let part = [motion[0] / pieces.to_f64(), motion[1] / pieces.to_f64()]
+    let surface = UNDEF
+    for _ in 0..pieces {
+        let x = vm.bn(body, vm.bind.x)?
+        let z = vm.bn(body, vm.bind.z)?
+        let y = vm.bn(body, vm.bind.y)?
+        vm.push_out(body, obstacles, people, part)?
+        let floor = vm.floor_under(floors, vm.bn(body, vm.bind.x)?, vm.bn(body, vm.bind.z)?, y)?
+        let height = if is_nullish(floor) { y - 2.0 * bleed.world.DROP } else { vm.bn(floor, vm.bind.y)? }
+        if height < y - bleed.world.DROP || (vm.truthy(stops) && vm.truthy(vm.call(stops, UNDEF, [body, num(x), num(z)])?)) {
+            vm.bset(body, vm.bind.x, x)?
+            vm.bset(body, vm.bind.z, z)?
+            continue
+        }
+        surface = vm.bf(floor, vm.around.surface)?
+        vm.bset(body, vm.bind.y, bleed.world.settled(y, height))?
+    }
+    surface
+}
+
+/// Moves a body by a small step and pushes it out of obstacles (twice, for corners) and of people. The floor is not looked at.
+fn Vm.push_out(mut vm: Vm, body: u64, obstacles: u64, people: u64, motion: [f64; 2]) needs { Page } fails { Thrown } {
+    let n = vm.around
+    let y = vm.bn(body, vm.bind.y)?
+    let at = [vm.bn(body, vm.bind.x)? + motion[0], vm.bn(body, vm.bind.z)? + motion[1]]
+    for _ in 0..2 {
+        for i in 0..vm.list_length(obstacles)? {
+            let one = vm.bat(obstacles, i)?
+            // Below the knees one steps over it, above the head one goes under it.
+            if vm.bn(one, n.y1)? < y + 0.32 || vm.bn(one, n.y0)? > y + 1.25 { continue }
+            at = bleed.world.Block { x0: vm.bn(one, n.x0)?, x1: vm.bn(one, n.x1)?, z0: vm.bn(one, n.z0)?, z1: vm.bn(one, n.z1)? }.push(at)
+        }
+    }
+    for i in 0..vm.list_length(people)? {
+        let person = vm.bat(people, i)?
+        if vm.bt(person, n.ghost)? || vm.bt(person, n.small)? || !vm.allows(person)? { continue }
+        if (vm.bn(person, vm.bind.y)? - y).abs() > 1.0 { continue }
+        at = bleed.world.pushed_by_person(at, [vm.bn(person, vm.bind.x)?, vm.bn(person, vm.bind.z)?])
+    }
+    vm.bset(body, vm.bind.x, at[0])?
+    vm.bset(body, vm.bind.z, at[1])?
+}
+
+/// Looking down, the player leans the head forward, so the camera moves away from the body.
+fn Vm.lean_forward(mut vm: Vm, player: u64, camera: u64) needs { Page } fails { Thrown } {
+    let lean = bleed.world.lean(vm.bn(player, vm.walking.pitch)?)
+    if lean == 0.0 { return }
+    let yaw = vm.bn(player, vm.bind.yaw)?
+    let at = vm.bf(camera, vm.walking.position)?
+    let moved = [std.f64.sin(yaw) * 0.1 * lean, -0.03 * lean, -std.f64.cos(yaw) * 0.1 * lean]
+    for i in 0..3 {
+        let was = vm.batn(at, i)?
+        vm.bset_at(at, i, was + moved[i])?
+    }
+}
+
+/// A shot that follows a moving thing (`herring` of the setting): the camera turns after it smoothly.
+fn Vm.follow_with_camera(mut vm: Vm, setting: u64, from: u64) needs { Page } fails { Thrown } {
+    let n = vm.walking
+    let target = vm.bf(setting, n.herring)?
+    if !vm.truthy(target) { return }
+    let dx = vm.bn(target, vm.bind.x)? - vm.bn(setting, vm.bind.x)?
+    let dz = vm.bn(target, vm.bind.z)? - vm.bn(setting, vm.bind.z)?
+    let known = vm.bf(setting, n.tracking)?
+    let now = if is_nullish(known) { from } else { known }
+    let angle = bleed.world.turned_after(vm.number_of(now)?, std.f64.atan2(dx, -dz))
+    vm.bset(setting, n.tracking, angle)?
+    vm.bset(setting, vm.bind.yaw, angle)?
+    vm.bset(setting, vm.walking.pitch, -0.06)?
+}

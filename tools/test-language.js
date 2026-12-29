@@ -255,15 +255,19 @@ const TESTS = {
             let sill = { x0: 0, x1: 4, y0: 0, y1: 0.1, z0: 0.4, z1: 0.6 }
             let walks = (obstacles, people) => {
                 let tomek = { x: 2, y: 0, z: 0.3 }
-                for i in 0..20 { World.walk(tomek, obstacles, people, 0, 0.1) }
+                let scene = { builder: { obstacles, floors: [{ x0: -9, x1: 9, z0: -9, z1: 9, y: 0, y2: 0, surface: "wood" }] }, characters: people }
+                for i in 0..20 { World.walk(tomek, scene, 0, 0.1) }
                 return [round(tomek.x), round(tomek.z)]
             }
             log(walks([sill], []))
             log(walks([sill, wall], []))
             log(walks([], [{ x: 2, y: 0, z: 1.5 }]))
             log(walks([], [{ x: 2, y: 0, z: 1.5, ghost: 1 }, { x: 2, y: 0, z: 1.5, condition: () => false }]))
+            let edge = { builder: { obstacles: [], floors: [{ x0: -9, x1: 9, z0: -9, z1: 0.55, y: 0, y2: 0, surface: "wood" }] }, characters: [] }
+            let body = { x: 2, y: 0, z: 0.3 }
+            log([World.walk(body, edge, 0, 0.1), World.walk(body, edge, 0, 0.5), World.walk(body, edge, 0, -0.1, () => 1), round(body.z)])
             log(round(World.brightness({ rhythm: "weak", number: 1 }, 0)))`,
-        expect: [[2, 2.3], [2, 0.76], [2, 1.02], [2, 2.3], 0.834],
+        expect: [[2, 2.3], [2, 0.76], [2, 1.02], [2, 2.3], ["wood", "wood", undefined, 0.5], 0.834],
     },
     'a swing sways after a push, tells when it creaks and stops a body': {
         code: `let seat = { x: 0, y: 2.2, z: 0, ry: 0, rx: 0, swinging: {

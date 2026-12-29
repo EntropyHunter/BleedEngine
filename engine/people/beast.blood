@@ -1,0 +1,221 @@
+namespace bleed.people
+
+// Animals: how a cat, a dog or a rat holds itself in each pose, and the matrices of its parts. Meshes are made by scripts;
+// the numbers of a species are in `data/animals.json`.
+
+/// What an animal is doing with its body.
+@derive(Copy, Eq)
+pub enum Posture {
+    Standing
+    Walking
+    Running
+    Sitting
+    Lying
+    Sniffing
+    Eating
+    Peeing
+}
+
+/// The build of a species.
+@derive(Copy)
+pub struct Build {
+    /// How high the back is above the ground.
+    height: f64
+    hind_legs: f64
+    front_legs: f64
+    /// Where a leg hangs from, aside and below the back.
+    rx: f64
+    ry: f64
+    thigh: f64
+    /// Where the head turns; a rat has no head of its own.
+    has_head: bool
+    head: [f64; 3]
+    tail: [f64; 3]
+    tail_links: u64
+    link: f64
+    step_rate: f64
+    cat: bool
+}
+
+/// Height and lean of the trunk and the angles of paws, head and tail at one moment.
+@derive(Copy)
+pub struct Arrangement {
+    height: f64
+    tilt: f64 = 0.0
+    thighs: [f64; 4]
+    shins: [f64; 4]
+    nod: f64
+    turn: f64
+    tail_lift: f64
+    tail_curve: f64
+    tail_swing: f64
+    paw_lift: f64 = 0.0
+    legs: u64 = 4
+}
+
+/// `head_turn` and `head_tilt` are where the animal looks.
+pub fn Build.arrange(b: Build, pose: Posture, moment: f64, head_turn: f64, head_tilt: f64) -> Arrangement {
+    let a = Arrangement {
+        height: b.height, thighs: [0.0, 0.0, -0.36, -0.36], shins: [0.0, 0.0, 0.7, 0.7], nod: head_tilt, turn: head_turn,
+        tail_lift: if b.cat { 0.15 } else if b.has_head { 0.55 } else if pose == .Eating { 0.28 } else { -0.08 },
+        tail_curve: if b.cat { -0.12 } else if b.has_head { 0.1 } else { 0.03 },
+        tail_swing: std.f64.sin(moment * 1.3) * 0.12,
+    }
+    if pose == .Walking || pose == .Running { b.stride(mut a, pose == .Running, moment) }
+    if pose == .Sitting { b.sit_down(mut a) }
+    if pose == .Lying { b.lie_down(mut a, moment) }
+    if pose == .Sniffing || pose == .Eating {
+        a.tilt = if b.has_head { 0.2 } else { 0.0 }
+        a.nod = 0.75 + std.f64.sin(moment * 9.0) * 0.06
+        a.turn = std.f64.sin(moment * 1.7) * 0.3
+        a.thighs[0] = -0.2
+        a.thighs[1] = -0.2
+    }
+    if pose == .Peeing { a.paw_lift = 0.95 }
+    if !b.has_head && pose == .Eating {
+        a.tilt = -0.35 + std.f64.sin(moment * 12.0) * 0.02
+        a.height += 0.012
+    }
+    a
+}
+
+fn Build.stride(b: Build, mut a: Arrangement, running: bool, moment: f64) {
+    let phase = moment * b.step_rate * (if running { 1.7 } else { 1.0 })
+    let reach = if running { 0.85 } else { 0.48 }
+    let swing = std.f64.sin(phase)
+    let hind = std.f64.sin(phase + 1.2)
+    let forth = larger(0.0, std.f64.cos(phase)) * reach
+    let back = larger(0.0, -std.f64.cos(phase)) * reach
+    a.thighs = [swing * reach, -swing * reach, -0.36 - hind * reach * 0.8, -0.36 + hind * reach * 0.8]
+    a.shins = [forth, back, 0.7 + back * 0.5, 0.7 + forth * 0.5]
+    a.height += std.f64.cos(phase).abs() * 0.035 * b.height
+    if b.cat {
+        a.tail_lift = if running { 0.35 } else { 1.15 }
+        a.tail_curve = 0.08
+    }
+    if running { a.tilt = std.f64.sin(phase) * 0.07 }
+}
+
+fn Build.sit_down(b: Build, mut a: Arrangement) {
+    a.tilt = if b.cat { -0.72 } else { -0.68 }
+    a.height = if b.cat { 0.128 } else { 0.285 }
+    a.thighs = [-a.tilt, -a.tilt, -1.35 - a.tilt, -1.35 - a.tilt]
+    a.shins = [0.0, 0.0, 2.0, 2.0]
+    a.nod -= a.tilt
+    a.tail_lift = if b.cat { -0.75 } else { -0.55 }
+    a.tail_curve = if b.cat { 0.02 } else { 0.12 }
+    a.tail_swing += if b.cat { 0.38 } else { 0.0 }
+}
+
+fn Build.lie_down(b: Build, mut a: Arrangement, moment: f64) {
+    a.height = if b.cat { 0.062 } else { 0.11 }
+    a.legs = 2
+    a.thighs[0] = -1.42
+    a.thighs[1] = -1.42
+    a.shins[0] = 0.0
+    a.shins[1] = 0.0
+    a.tail_lift = if b.cat { -0.1 } else { -0.42 }
+    a.tail_curve = if b.cat { 0.0 } else { 0.04 }
+    a.tail_swing = 0.52 + std.f64.sin(moment * 0.9) * 0.05
+}
+
+/// The matrix of the trunk of an animal that stands at `at`, turned by `yaw`, leaning by `pitch` and `scaling` times as big.
+pub fn Arrangement.trunk(a: Arrangement, at: [f64; 3], yaw: f64, pitch: f64, scaling: f64, pose: Posture, moment: f64) -> Mat {
+    let breath = std.f64.sin(moment * (if pose == .Lying { 1.6 } else { 2.4 })) * 0.0025
+    Mat.translation(at[0], at[1], at[2])
+        .times(Mat.turn_y(yaw))
+        .times(Mat.turn_x(pitch))
+        .times(Mat.scaling(scaling, scaling, scaling))
+        .times(Mat.translation(0.0, a.height + breath, 0.0))
+        .times(Mat.turn_x(a.tilt))
+}
+
+pub fn Build.head_matrix(b: Build, a: Arrangement, trunk: Mat) -> Mat {
+    trunk.times(Mat.translation(b.head[0], b.head[1], b.head[2])).times(Mat.turn_y(a.turn)).times(Mat.turn_x(a.nod))
+}
+
+/// Thigh and shin of leg `i` (0 and 1 in front, odd ones on the +x side).
+@derive(Copy)
+pub struct Paw { thigh: Mat, shin: Mat }
+
+pub fn Build.paw(b: Build, a: Arrangement, trunk: Mat, i: u64) -> Paw {
+    let side = if i % 2 == 1 { 1.0 } else { -1.0 }
+    let leg = trunk.times(Mat.translation(side * b.rx, b.ry, if i < 2 { b.front_legs } else { b.hind_legs }))
+    if a.paw_lift != 0.0 && i == 3 { leg = leg.times(Mat.turn_z(a.paw_lift)) }
+    leg = leg.times(Mat.turn_x(a.thighs[i]))
+    Paw { thigh: leg, shin: leg.times(Mat.translation(0.0, -b.thigh, 0.0)).times(Mat.turn_x(a.shins[i])) }
+}
+
+/// Where the tail starts.
+pub fn Build.tail_root(b: Build, a: Arrangement, trunk: Mat, pose: Posture) -> Mat {
+    trunk.times(Mat.translation(b.tail[0], b.tail[1], b.tail[2])).times(Mat.turn_x(a.tail_lift - (if pose == .Sitting { a.tilt } else { 0.0 })))
+}
+
+/// Link `i` of the tail, from the matrix after the link before it. A dog wags it (`wagging` 0–1), a rat writhes it.
+/// The next link starts from `tail_next` of the result.
+pub fn Build.tail_link(b: Build, a: Arrangement, before: Mat, i: u64, moment: f64, wagging: f64) -> Mat {
+    let wag = if wagging != 0.0 && wagging == wagging { std.f64.sin(moment * 15.0) * 0.42 * wagging } else { 0.0 }
+    let turn = if b.has_head { a.tail_swing + wag } else { std.f64.sin(moment * 5.0 + i.to_f64()) * 0.22 }
+    before.times(Mat.turn_y(turn)).times(Mat.turn_x(a.tail_curve))
+}
+
+pub fn Build.tail_next(b: Build, link: Mat) -> Mat { link.times(Mat.translation(0.0, 0.0, -b.link)) }
+
+pub const LEASH_PIECES: u64 = 7
+
+/// The pieces of a leash from the hand to the collar; it droops when it is longer than the way between them and never
+/// goes below `floor`. Each matrix stretches a mesh of length 1 along its z axis.
+pub fn leash_pieces(hand: [f64; 3], collar: [f64; 3], length: f64, floor: f64) -> [Mat; 7] {
+    let span = length3(collar[0] - hand[0], collar[1] - hand[1], collar[2] - hand[2])
+    let droop = smaller(collar[1] - 0.04, larger(0.0, length - span) * 0.5)
+    let out: [Mat; 7] = [Mat.identity(); 7]
+    let before = hand
+    for i in 0..LEASH_PIECES {
+        let part = (i + 1).to_f64() / LEASH_PIECES.to_f64()
+        let at: [f64; 3] = [
+            mix(hand[0], collar[0], part),
+            larger(floor, mix(hand[1], collar[1], part) - std.f64.sin(part * HALF_TURN) * droop),
+            mix(hand[2], collar[2], part),
+        ]
+        let d: [f64; 3] = [at[0] - before[0], at[1] - before[1], at[2] - before[2]]
+        let long = length3(d[0], d[1], d[2])
+        if long == 0.0 { long = 0.01 }
+        out[i] = Mat.translation(before[0], before[1], before[2])
+            .times(Mat.turn_y(std.f64.atan2(d[0], d[2])))
+            .times(Mat.turn_x(-std.f64.asin(clamp(d[1] / long, -1.0, 1.0))))
+            .times(Mat.scaling(1.0, 1.0, long))
+        before = at
+    }
+    out
+}
+
+/// Where the collar of a dog is, on which the leash ends.
+pub fn collar(build_height: f64, at: [f64; 3], yaw: f64, scaling: f64, sitting: bool) -> [f64; 3] {
+    [
+        at[0] + std.f64.sin(yaw) * 0.27 * scaling,
+        at[1] + (build_height + 0.12) * scaling + (if sitting { 0.05 } else { 0.0 }),
+        at[2] + std.f64.cos(yaw) * 0.27 * scaling,
+    ]
+}
+
+/// The arm that holds a leash: calm, and stretched out after a dog that pulls.
+pub const LEASH_ARM_CALM: [f64; 3] = [-0.62, -0.5, 0.14]
+pub const LEASH_ARM_PULLED: [f64; 3] = [-0.5, -0.34, 0.2]
+
+/// The angles of the arm a moment later. `apart` is how far the dog is from the holder, `side` 1 for the arm on the +x side.
+pub fn leash_arm(arm: [f64; 3], apart: f64, length: f64, side: f64) -> [f64; 3] {
+    let winding = clamp((apart - length * 0.55) / (length * 0.4), 0.0, 1.0)
+    let out = arm
+    for k in 0..3 {
+        let goal = mix(LEASH_ARM_CALM[k], LEASH_ARM_PULLED[k], winding) * (if k == 2 { side } else { 1.0 })
+        out[k] += (goal - out[k]) * 0.12
+    }
+    out
+}
+
+/// Where the hand is before the holder has been drawn for the first time.
+pub fn leash_hand_guess(at: [f64; 3], yaw: f64, side: f64) -> [f64; 3] {
+    let c = std.f64.cos(yaw)
+    let s = std.f64.sin(yaw)
+    [at[0] + 0.24 * side * c + 0.28 * s, at[1] + 0.85, at[2] - 0.24 * side * s + 0.28 * c]
+}

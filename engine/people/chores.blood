@@ -1,0 +1,114 @@
+namespace bleed.people
+
+// Work done with a long tool: sweeping with a broom and clearing snow with a shovel. The tool is put where the hands are,
+// the head of it going over the ground; during talk it stands upright and can be leaned on.
+
+/// How a person works right now: how much they have stopped (0–1) and how far the motion has gone.
+pub struct Chore {
+    pub standing_for: f64 = 0.0
+    pub phase: f64 = 0.0
+}
+
+/// Where the person stands, which way they face and how tall they are (1 = ordinary).
+@derive(Copy)
+pub struct Worker {
+    pub at: [f64; 3]
+    pub yaw: f64
+    pub stature: f64
+}
+
+/// Where the tool is, how it is turned and how far the person bends over it.
+@derive(Copy)
+pub struct Held {
+    pub at: [f64; 3]
+    pub rx: f64
+    pub ry: f64
+    pub tilt: f64
+}
+
+/// How a broom is held: the grip nearer to a short person, the handle in front of the jacket.
+@derive(Copy)
+pub struct Broom {
+    pub shorter: f64
+    pub before_jacket: f64
+    pub hand_x: f64
+    pub lift: f64
+    pub angle: f64
+    pub tempo: f64
+}
+
+/// Places a tool so that its end is at `spoon` and the top of the handle at `top`, both as seen by the worker.
+fn placed(w: Worker, spoon: [f64; 3], top: [f64; 3]) -> (f64, f64, f64, f64, f64) {
+    let s = std.f64.sin(w.yaw)
+    let c = std.f64.cos(w.yaw)
+    let dx = top[0] - spoon[0]
+    let dz = top[2] - spoon[2]
+    (w.at[0] + c * spoon[0] + s * spoon[2], w.at[2] - s * spoon[0] + c * spoon[2], w.yaw + std.f64.atan2(-dx, -dz), std.f64.hypot(dx, dz), top[1])
+}
+
+/// One frame of sweeping: the head of the broom goes from side to side.
+pub fn Chore.sweep(mut chore: Chore, w: Worker, broom: Broom, dt: f64, standing: bool) -> Held {
+    chore.standing_for += ((if standing { 1.0 } else { 0.0 }) - chore.standing_for) * smaller(1.0, dt * 5.0)
+    let still = chore.standing_for
+    chore.phase += dt * broom.tempo * (1.0 - still)
+    let sway = std.f64.sin(chore.phase)
+    let spoon = [mix(sway * 0.22 - 0.13, 0.02, still) - broom.hand_x, broom.lift, mix(0.62 - sway * sway * 0.06, 0.4, still) * broom.shorter]
+    let top = [mix(0.02 + sway * 0.03, 0.02, still) - broom.hand_x, 1.13 * w.stature, broom.before_jacket + mix(0.16, 0.13, still)]
+    let (x, z, ry, flat, high) = placed(w, spoon, top)
+    let bounce = larger(0.0, -std.f64.cos(chore.phase))
+    Held {
+        at: [x, w.at[1] + spoon[1] + (1.0 - still) * bounce * 0.012, z], ry,
+        rx: -(std.f64.atan2(flat, high) - broom.angle), tilt: mix(0.16, 0.05, still),
+    }
+}
+
+/// 0 before `from`, 1 after `to`, smoothly in between.
+fn passage(moment: f64, from: f64, to: f64) -> f64 {
+    let m = smaller(1.0, larger(0.0, (moment - from) / (to - from)))
+    m * m * (3.0 - 2.0 * m)
+}
+
+/// One frame of clearing snow.
+pub struct Shovelling {
+    pub held: Held
+    /// How high on the handle the lower hand is (0–1).
+    pub low_hand: f64
+    /// The blade has just started to scrape the ground.
+    pub scraping: bool
+    /// The snow has just slid off the blade.
+    pub tossing: bool
+}
+
+/// The shovel slides over the ground ahead, lifts, dumps the snow aside and comes back. `girth` of the belly pushes the top
+/// of the handle out.
+pub fn Chore.shovel(mut chore: Chore, w: Worker, girth: f64, dt: f64, standing: bool) -> Shovelling {
+    chore.standing_for += ((if standing { 1.0 } else { 0.0 }) - chore.standing_for) * smaller(1.0, dt * 5.0)
+    let still = chore.standing_for
+    let before = chore.phase
+    chore.phase += dt / 3.4 * (1.0 - still)
+    let phase = chore.phase
+    let push = passage(phase, 0.05, 0.42)
+    let up = passage(phase, 0.42, 0.56) * (1.0 - passage(phase, 0.74, 0.92))
+    let tip = passage(phase, 0.5, 0.68) * (1.0 - passage(phase, 0.76, 0.96))
+    let back = passage(phase, 0.78, 1.0)
+    if chore.phase >= 1.0 { chore.phase -= 1.0 }
+    let spoon = [
+        mix(tip * 0.62, -0.2, still), mix(up * 0.27, 0.0, still),
+        mix(0.76 + push * 0.2 * (1.0 - back) - up * 0.14 - tip * 0.12, 0.46, still),
+    ]
+    let belly = girth * 0.17
+    let top = [
+        mix(-0.17 + tip * 0.08, -0.17, still), mix(spoon[1] + 0.92 * w.stature, 1.2 * w.stature, still),
+        mix(0.2 + belly + push * 0.06 * (1.0 - back) + up * 0.04, 0.14 + belly, still),
+    ]
+    let (x, z, ry, flat, high) = placed(w, spoon, top)
+    Shovelling {
+        held: Held {
+            at: [x, w.at[1] + spoon[1], z], ry, rx: 0.151 - std.f64.atan2(flat, high - spoon[1]),
+            tilt: mix(0.34 + push * 0.12 * (1.0 - back) - up * 0.1, 0.04, still),
+        },
+        low_hand: mix(0.68, 0.72, still),
+        scraping: before < 0.06 && phase >= 0.06,
+        tossing: before < 0.66 && phase >= 0.66,
+    }
+}

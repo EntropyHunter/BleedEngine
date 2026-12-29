@@ -1,0 +1,181 @@
+namespace desk
+
+// What the number fields do: reading and writing their values, dragging, stepping and typing.
+
+/// The number a field shows: a value of the file, of a key of the sequence, or a part of a colour.
+pub fn App.field_value(s: App, path: str) -> f64 {
+    if path.starts_with("@key/") { return s.key_number(path) }
+    if path.starts_with("@hsv/") {
+        let (colour, part) = hsv_path(path)
+        return s.colour_parts(colour)[part]
+    }
+    s.studio.value_at(s.file, path).x
+}
+
+/// Writes it; changes of one step are taken back together.
+fn App.set_field(mut s: App, path: str, value: f64) {
+    if path.starts_with("@key/") { s.set_key_number(path.clone(), value); return }
+    if path.starts_with("@hsv/") {
+        let (colour, part) = hsv_path(path)
+        let parts = s.colour_parts(colour)
+        parts[part] = value
+        let rgb_parts = bleed.editor.rgb_of_hsv(parts[0], parts[1], parts[2])
+        for i in 0..3u64 { let _ = s.studio.put(s.file, "$colour/$i", bleed.data.number((rgb_parts[i] * 1000.0).round() / 1000.0), "Zmiana wartości", true) }
+        return
+    }
+    let _ = s.studio.put(s.file, path, bleed.data.number(value), "Zmiana wartości", true)
+}
+
+/// "@hsv/<path of the colour>#<part>".
+fn hsv_path(path: str) -> (str, u64) {
+    let parts = path.split("#")
+    let part: u64 = if parts[1] == "0" { 0 } else if parts[1] == "1" { 1 } else { 2 }
+    (parts[0][5..].clone(), part)
+}
+
+/// Hue, saturation and brightness of a colour of the file.
+pub fn App.colour_parts(s: App, path: str) -> [f64; 3] {
+    let r = s.studio.value_at(s.file, "$path/0").x
+    let g = s.studio.value_at(s.file, "$path/1").x
+    let b = s.studio.value_at(s.file, "$path/2").x
+    bleed.editor.hsv_of(r, g, b)
+}
+
+/// The name of the field a path ends in; for a part of a point the name of the point.
+fn field_of(path: str) -> str {
+    let steps = path.split("/")
+    let n = steps.len()
+    if n > 1 && is_number(steps[n - 1]) { steps[n - 2].clone() } else { steps[n - 1].clone() }
+}
+
+/// One step of the arrows of a field, and the round steps of a drag with Ctrl.
+fn step_of(path: str) -> f64 {
+    let name = field_of(path)
+    if name == "turn" || name == "rotation" || name == "tilt" { return 5.0 }
+    for one in ["id", "number", "count", "sides", "rings"] { if name == one { return 1.0 } }
+    for one in ["tint", "color", "ambient", "above", "below", "volume", "fogColor", "fromTop", "fromBottom"] { if name == one { return 0.05 } }
+    0.1
+}
+
+/// The fields a drag takes: the one pressed, and those glued above or below that the mouse went over.
+fn App.glued_run(s: App, path: str, down: f32) -> Vec<str> {
+    let steps = path.split("/")
+    let n = steps.len()
+    if n < 2 || !is_number(steps[n - 1]) || path.starts_with("@") { return [path.clone()] }
+    let from: u64 = if steps[n - 1] == "0" { 0 } else if steps[n - 1] == "1" { 1 } else if steps[n - 1] == "2" { 2 } else { return [path.clone()] }
+    let stem = path[0..path.len() - 2].clone()
+    let (first, end) = bleed.editor.drag_span(from, down.to_f64(), FIELD_ROW.to_f64(), 3)
+    let out: Vec<str> = []
+    for i in first..end { out.push("$stem/$i") }
+    out
+}
+
+fn App.scrubs(s: App, path: str) -> bool { has_text(s.scrub.paths, path) }
+
+fn App.scrub_start(mut s: App, path: str, x: f32, y: f32, id: ui.Id) {
+    let start = s.field_value(path)
+    s.scrub = Scrub { path: path.clone(), start, at: x, at_y: y, moved: false, id, by: 0.0, paths: [path.clone()], starts: [start] }
+    s.dragging = Dragging.Number
+}
+
+/// The mouse moved with the button held: up or down first takes glued fields too, sideways changes them.
+fn App.scrub_to(mut s: App, x: f32, y: f32, fine: bool, round: bool) {
+    if s.dragging != Dragging.Number { return }
+    let dx = x - s.scrub.at
+    let dy = y - s.scrub.at_y
+    if !s.scrub.moved {
+        if dy.abs() > 6.0 && dy.abs() > dx.abs() && dx.abs() < 12.0 {
+            s.scrub.paths = s.glued_run(s.scrub.path, dy)
+            s.scrub.starts = [s.field_value(p) for p in s.scrub.paths]
+            return
+        }
+        if dx.abs() < 4.0 { return }
+        // The first move of a drag starts a step of its own, the later ones belong to it.
+        s.studio.end_step(s.file)
+        s.scrub.moved = true
+        s.scrub.at = x
+        return
+    }
+    let speed = (s.scrub.start.abs() * 0.005).max(0.005) * if fine { 0.1 } else { 1.0 }
+    s.scrub.by += dx.to_f64() * speed
+    s.scrub.at = x
+    let step = step_of(s.scrub.path)
+    for i in 0..s.scrub.paths.len() {
+        let value = s.scrub.starts[i] + s.scrub.by
+        let rounded = if round { (value / step).round() * step } else { value }
+        s.set_field(s.scrub.paths[i].clone(), (rounded * 1000.0).round() / 1000.0)
+    }
+}
+
+fn App.scrub_end(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    if s.dragging != Dragging.Number { return }
+    s.dragging = Dragging.Nothing
+    // A click without a drag types into the field.
+    if !s.scrub.moved && s.scrub.paths.len() == 1 && !s.scrub.path.starts_with("@hsv/") {
+        s.start_typing(s.scrub.path.clone())
+        cmds.focus(s.scrub.id)
+    }
+    s.scrub.paths = []
+}
+
+/// Esc while dragging or typing takes the old value back.
+fn App.give_up_field(mut s: App) -> bool {
+    if s.dragging == Dragging.Number {
+        if s.scrub.moved { s.studio.end_step(s.file); let _ = s.studio.undo(s.file) }
+        s.dragging = Dragging.Nothing
+        s.scrub.paths = []
+        return true
+    }
+    if s.editing.len() > 0 {
+        if s.typing_joins { s.studio.end_step(s.file); let _ = s.studio.undo(s.file) }
+        s.editing = ""
+        s.typing_joins = false
+        return true
+    }
+    false
+}
+
+fn App.step_number(mut s: App, path: str, times: f64) {
+    s.studio.end_step(s.file)
+    let value = s.field_value(path) + step_of(path) * times
+    s.set_field(path.clone(), (value * 1000.0).round() / 1000.0)
+    s.studio.end_step(s.file)
+}
+
+fn App.negate_field(mut s: App) {
+    let path = s.over_field.clone()
+    if path.len() == 0 { return }
+    s.studio.end_step(s.file)
+    let value = -s.field_value(path)
+    s.set_field(path, value)
+    s.studio.end_step(s.file)
+}
+
+/// The number fields of the properties from the top down.
+fn App.number_paths(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in s.props { if r.kind == PropKind.Number { out.push(r.path.clone()) } }
+    out
+}
+
+/// Tab goes from a typed field to the next one, Shift+Tab to the one before.
+fn App.next_field(mut s: App, forward: bool) {
+    let paths = s.number_paths()
+    if paths.len() == 0 { return }
+    let at: u64 = 0
+    for i in 0..paths.len() { if paths[i] == s.editing { at = i } }
+    let next = if forward { (at + 1) % paths.len() } else { (at + paths.len() - 1) % paths.len() }
+    s.studio.end_step(s.file)
+    s.start_typing(paths[next].clone())
+    // The page puts the keys into the new field when it has appeared.
+    s.typing_in = ""
+}
+
+/// Copies the value under the mouse, or of the field whose menu is open.
+fn App.copy_value(mut s: App, path: str) { s.copied_value = .Some(s.studio.value_at(s.file, path)) }
+
+fn App.paste_value(mut s: App, path: str) {
+    let .Some(value) = s.copied_value.clone() else { return }
+    s.studio.end_step(s.file)
+    let _ = s.studio.put(s.file, path, value, "Zmiana wartości", false)
+}

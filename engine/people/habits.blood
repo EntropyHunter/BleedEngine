@@ -1,0 +1,444 @@
+namespace bleed.people
+
+// What animals do by themselves: a mouse that dashes along a wall, a rat that runs off its food, cats, a dog waiting by a
+// shop and a dog out for a walk. Each habit keeps its own state; scripts hear what happened and say the lines.
+
+/// What an animal is, as far as its habits are concerned.
+@derive(Copy)
+pub struct Beast {
+    x: f64
+    y: f64
+    z: f64
+    yaw: f64
+    pose: Posture
+    visible: bool = true
+    gaze: Gaze
+    wagging: f64 = 0.0
+    /// Whether its eyes are open (a sleeping head has them shut).
+    eyes_open: bool = true
+    /// Seconds it has been moving, for its gait.
+    time: f64 = 0.0
+}
+
+/// What a script is told about.
+@derive(Copy, Eq)
+pub enum Cry {
+    /// It has just shown itself or been startled.
+    Started
+    Squeak
+    Patter
+    /// The run is over.
+    Ended
+    Meow
+    Bark
+    Whimper
+    Sniff
+}
+
+pub fn Beast.away(b: Beast, at: [f64; 3]) -> f64 { std.f64.hypot(at[0] - b.x, at[2] - b.z) }
+
+fn Beast.walk_to(mut b: Beast, x: f64, z: f64, speed: f64, dt: f64, turn_rate: f64) -> bool {
+    let spot = Spot { x: b.x, z: b.z, yaw: b.yaw }
+    let there = spot.walk_to(x, z, speed, dt, turn_rate)
+    b.x = spot.x
+    b.z = spot.z
+    b.yaw = spot.yaw
+    there
+}
+
+fn Beast.watch(mut b: Beast, whom: [f64; 3], dt: f64, range: f64) -> f64 {
+    let gaze = b.gaze
+    let away = gaze.watch([b.x, b.y, b.z], b.yaw, whom, dt, range)
+    b.gaze = gaze
+    away
+}
+
+fn Beast.towards(b: Beast, at: [f64; 3]) -> f64 { std.f64.atan2(at[0] - b.x, at[2] - b.z) }
+
+fn between(mut dice: Rng, low: f64, high: f64) -> f64 { low + dice.next() * (high - low) }
+
+// ---------- a runner: a mouse, a rat or a cat that crosses the way ----------
+
+/// A way to run: it starts when Tomek is within `near[2]` of the point (`near[0]`, `near[1]`). Points are [x, z, y],
+/// a height that is not a number keeps the one before.
+pub struct Route { near: [f64; 3], points: Vec<[f64; 3]> }
+
+@derive(Copy)
+pub struct Running {
+    /// Seconds in the hole.
+    wait: f64
+    /// The route taken now, or `NO_ROUTE`.
+    route: u64
+    point: u64 = 0
+    /// Seconds it still sits still on the way.
+    halt: f64 = 0.0
+    step_sound: f64 = 0.0
+}
+
+pub const NO_ROUTE: u64 = 1000
+
+@derive(Copy)
+pub struct RunnerWays {
+    chance: f64
+    speed: f64
+    /// How often it stops at a point.
+    halting: f64
+    pause: [f64; 2]
+    cat: bool
+}
+
+/// Whether the runner is waiting in its hole and ready to come out, so that it is worth asking whether it may.
+pub fn Running.ready(r: Running, dt: f64) -> bool { r.route == NO_ROUTE && r.wait - dt <= 0.0 }
+
+pub fn Running.step(mut r: Running, mut b: Beast, ways: RunnerWays, routes: [Route], allowed: bool, tomek: [f64; 3], dt: f64, mut dice: Rng, mut cries: Vec<Cry>) {
+    if r.route >= routes.len() {
+        r.wait -= dt
+        if r.wait > 0.0 || !allowed { return }
+        for i in 0..routes.len() {
+            let near = routes[i].near
+            if std.f64.hypot(tomek[0] - near[0], tomek[2] - near[1]) < near[2] && dice.next() < dt * ways.chance {
+                r.route = i
+                r.point = 1
+                r.halt = 0.0
+                let first = routes[i].points[0]
+                let second = routes[i].points[1]
+                b.x = first[0]
+                b.z = first[1]
+                b.y = if first[2] == first[2] { first[2] } else { 0.0 }
+                b.yaw = std.f64.atan2(second[0] - first[0], second[1] - first[1])
+                b.visible = true
+                if dice.next() < 0.55 { cries.push(.Squeak) }
+                cries.push(.Started)
+                return
+            }
+        }
+        return
+    }
+    if r.halt > 0.0 {
+        r.halt -= dt
+        b.pose = .Standing
+        if b.away(tomek) < 1.6 { r.halt = 0.0 }
+        return
+    }
+    b.pose = if ways.cat { .Running } else { .Walking }
+    r.step_sound -= dt
+    if r.step_sound < 0.0 {
+        r.step_sound = 0.26
+        cries.push(.Patter)
+    }
+    let goal = routes[r.route].points[r.point]
+    if !b.walk_to(goal[0], goal[1], ways.speed * (if b.away(tomek) < 1.4 { 1.35 } else { 1.0 }), dt, 14.0) { return }
+    if goal[2] == goal[2] && goal[2] != 0.0 { b.y = goal[2] }
+    r.point += 1
+    if r.point >= routes[r.route].points.len() {
+        b.visible = false
+        r.route = NO_ROUTE
+        r.wait = between(mut dice, ways.pause[0], ways.pause[1])
+        cries.push(.Ended)
+        return
+    }
+    if dice.next() < ways.halting { r.halt = between(mut dice, 0.3, 1.3) }
+}
+
+// ---------- an eater: a rat that runs off its food and comes back ----------
+
+@derive(Copy, Eq)
+pub enum Meal { Eating, Fleeing, Hiding, Returning }
+
+@derive(Copy)
+pub struct Eating {
+    stage: Meal
+    point: u64 = 0
+    wait: f64 = 0.0
+    step_sound: f64 = 0.0
+}
+
+/// `spot` is [x, z, height] where it eats, `way` the points [x, z, height] to its hole.
+pub fn Eating.step(mut e: Eating, mut b: Beast, spot: [f64; 3], way: [[f64; 3]], range: f64, tomek: [f64; 3], dt: f64, mut dice: Rng, mut cries: Vec<Cry>) {
+    let away = b.away(tomek)
+    if e.stage == .Eating {
+        b.visible = true
+        if away < range {
+            e.stage = .Fleeing
+            e.point = 0
+            cries.push(.Squeak)
+            cries.push(.Started)
+        }
+        return
+    }
+    e.step_sound -= dt
+    if b.visible && e.step_sound < 0.0 {
+        e.step_sound = 0.24
+        cries.push(.Patter)
+    }
+    b.pose = .Walking
+    if e.stage == .Fleeing {
+        let goal = way[e.point]
+        if b.walk_to(goal[0], goal[1], 2.5, dt, 16.0) {
+            b.y = height_or_floor(goal[2])
+            e.point += 1
+            if e.point >= way.len() {
+                b.visible = false
+                e.stage = .Hiding
+                e.wait = between(mut dice, 25.0, 50.0)
+            }
+        }
+        return
+    }
+    if e.stage == .Hiding {
+        e.wait -= dt
+        if e.wait < 0.0 && std.f64.hypot(tomek[0] - spot[0], tomek[2] - spot[1]) > range + 2.4 {
+            b.visible = true
+            e.stage = .Returning
+            e.point = way.len() - 1
+        }
+        return
+    }
+    let goal = if e.point > 0 { way[e.point - 1] } else { spot }
+    if !b.walk_to(goal[0], goal[1], 1.1, dt, 12.0) { return }
+    b.y = height_or_floor(goal[2])
+    if e.point > 0 {
+        e.point -= 1
+    } else {
+        b.pose = .Eating
+        e.stage = .Eating
+    }
+}
+
+fn height_or_floor(y: f64) -> f64 { if y == y { y } else { 0.0 } }
+
+// ---------- cats ----------
+
+/// A cat that can be petted.
+@derive(Copy)
+pub struct Purring {
+    /// Seconds it still purrs.
+    purr: f64 = 0.0
+    until_meow: f64
+}
+
+/// `lying` cats sleep and don't meow.
+pub fn Purring.step(mut p: Purring, mut b: Beast, lying: bool, tomek: [f64; 3], dt: f64, mut dice: Rng, mut cries: Vec<Cry>) {
+    let away = b.watch(tomek, dt, 3.2)
+    b.eyes_open = !(p.purr > 0.0) && (!lying || away < 2.6)
+    p.purr = larger(0.0, p.purr - dt)
+    if p.purr > 0.0 {
+        let gaze = b.gaze
+        gaze.tilt = std.f64.sin(b.time * 3.0) * 0.14 - 0.1
+        b.gaze = gaze
+    }
+    p.until_meow -= dt
+    if p.until_meow < 0.0 {
+        p.until_meow = between(mut dice, 16.0, 45.0)
+        if !lying && away < 7.0 { cries.push(.Meow) }
+    }
+}
+
+/// A sleeping cat that opens an eye when somebody comes near.
+pub fn doze(mut b: Beast, tomek: [f64; 3], dt: f64) {
+    let away = b.watch(tomek, dt, 3.0)
+    b.eyes_open = away < 2.4
+}
+
+/// A cat on a wall that moves to the other end of it when somebody comes too close.
+@derive(Copy)
+pub struct Perching {
+    /// Where it is going along the wall.
+    goal: f64
+    until_move: f64
+}
+
+/// The wall: `ends` along x, its `middle` and its `z`.
+@derive(Copy)
+pub struct Wall { ends: [f64; 2], middle: f64, z: f64 }
+
+pub fn Perching.step(mut p: Perching, mut b: Beast, wall: Wall, tomek: [f64; 3], dt: f64, mut dice: Rng, mut cries: Vec<Cry>) {
+    let away = b.watch(tomek, dt, 7.0)
+    p.until_move -= dt
+    if b.pose == .Sitting {
+        if (away < 3.4 && p.until_move < 4.0) || p.until_move < 0.0 {
+            p.goal = if tomek[0] > wall.middle { wall.ends[0] } else { wall.ends[1] }
+            if away >= 6.0 { p.goal = between(mut dice, wall.ends[0], wall.ends[1]) }
+            b.pose = if away < 3.4 { .Running } else { .Walking }
+            if dice.next() < 0.5 { cries.push(.Meow) }
+        } else {
+            b.yaw = turned(b.yaw, if away < 7.0 { b.towards(tomek) } else { 0.0 }, dt, 2.0)
+        }
+    } else if b.walk_to(p.goal, wall.z, if b.pose == .Running { 2.6 } else { 0.7 }, dt, 9.0) {
+        b.pose = .Sitting
+        p.until_move = between(mut dice, 8.0, 22.0)
+    }
+}
+
+// ---------- dogs ----------
+
+/// A dog tied up, waiting for its master.
+@derive(Copy)
+pub struct Waiting {
+    until_voice: f64
+    /// How long somebody has stood right by it.
+    company: f64 = 0.0
+}
+
+/// `house` is the heading it keeps when left alone.
+pub fn Waiting.step(mut w: Waiting, mut b: Beast, house: f64, tomek: [f64; 3], dt: f64, mut dice: Rng, mut cries: Vec<Cry>) {
+    let away = b.watch(tomek, dt, 4.5)
+    b.wagging += ((if away < 3.0 { 1.0 } else { 0.0 }) - b.wagging) * smaller(1.0, dt * 3.0)
+    w.company = if away < 2.0 { w.company + dt } else { 0.0 }
+    b.pose = if w.company > 0.5 { .Standing } else { .Sitting }
+    b.yaw = turned(b.yaw, if away < 3.0 { b.towards(tomek) } else { house }, dt, 2.0)
+    w.until_voice -= dt
+    if w.until_voice < 0.0 {
+        w.until_voice = between(mut dice, 9.0, 26.0)
+        if away < 15.0 { cries.push(if dice.next() < 0.4 { .Whimper } else { .Bark }) }
+    }
+}
+
+/// What a dog on a walk is busy with.
+@derive(Copy, Eq)
+pub enum Business { Nothing, Sniffing, Peeing }
+
+@derive(Copy)
+pub struct Walking {
+    /// The next point of the walk.
+    point: u64
+    until_change: f64
+    business: Business
+    /// Where it does it.
+    goal: [f64; 2] = [0.0, 0.0]
+    until_bark: f64 = 0.0
+    post_x: f64 = 0.0
+}
+
+/// The one who holds the leash.
+@derive(Copy)
+pub struct Walker {
+    x: f64
+    z: f64
+    yaw: f64
+    home: f64
+    walking: bool
+    /// Whether they are looking at Tomek.
+    attending: bool
+}
+
+/// The longest the dog gets from its owner.
+const LEASH_REACH: f64 = 1.9
+
+/// A taut leash keeps the dog near; true when it has tightened.
+fn tauten(mut b: Beast, x: f64, z: f64) -> bool {
+    let dx = b.x - x
+    let dz = b.z - z
+    let away = std.f64.hypot(dx, dz)
+    if away < LEASH_REACH { return false }
+    b.x = x + (dx / away) * LEASH_REACH
+    b.z = z + (dz / away) * LEASH_REACH
+    true
+}
+
+/// One frame of a walk round `route`: the owner goes from point to point, the dog runs ahead, stops at posts and both
+/// stop when Tomek comes. `busy_with_tomek` says that the game holds them (a talk).
+pub fn Walking.step(mut s: Walking, mut b: Beast, mut o: Walker, route: [[f64; 2]], posts: [[f64; 2]], tomek: [f64; 3], busy_with_tomek: bool, dt: f64, mut dice: Rng, mut cries: Vec<Cry>) {
+    let from_owner = std.f64.hypot(tomek[0] - o.x, tomek[2] - o.z)
+    let from_dog = b.away(tomek)
+    let near = from_owner < 1.7 || from_dog < 1.1 || o.attending || (busy_with_tomek && from_owner < 4.0)
+    b.wagging += ((if from_dog < 3.4 { 1.0 } else { 0.0 }) - b.wagging) * smaller(1.0, dt * 3.0)
+    s.until_bark -= dt
+    if from_dog < 5.0 && s.until_bark < 0.0 {
+        s.until_bark = between(mut dice, 25.0, 60.0)
+        cries.push(.Bark)
+    }
+    s.until_change -= dt
+    if s.business != .Nothing && s.until_change < 0.0 {
+        s.business = .Nothing
+        s.until_change = between(mut dice, 7.0, 16.0)
+    } else if s.business == .Nothing && s.until_change < 0.0 && !near {
+        s.find_business(b, posts, mut dice, mut cries)
+    }
+    if near {
+        stand_by(mut b, mut o, tomek, from_dog, dt)
+        if s.until_change < 1.0 { s.until_change = 1.0 }
+        return
+    }
+    let _ = b.watch([1000.0, 0.0, 1000.0], dt, 1.0)
+    if s.business != .Nothing {
+        s.busy(mut b, mut o, dt)
+        return
+    }
+    s.walk_on(mut o, route, dt)
+    lead_beside(o, mut b, dt)
+}
+
+fn Walking.find_business(mut s: Walking, b: Beast, posts: [[f64; 2]], mut dice: Rng, mut cries: Vec<Cry>) {
+    let post: Option<[f64; 2]> = .None
+    for p in posts {
+        if std.f64.hypot(p[0] - b.x, p[1] - b.z) < 2.6 {
+            post = .Some(p)
+            break
+        }
+    }
+    s.business = if post is .Some(_) && dice.next() < 0.7 { .Peeing } else { .Sniffing }
+    s.post_x = if post is .Some(p) { p[0] } else { 0.0 }
+    let angle = b.yaw + between(mut dice, -1.0, 1.0)
+    s.goal = if post is .Some(p) {
+        [p[0] + (if b.x > p[0] { 0.42 } else { -0.42 }), p[1] + 0.1]
+    } else {
+        [b.x + std.f64.sin(angle) * 0.5, b.z + std.f64.cos(angle) * 0.5]
+    }
+    s.until_change = between(mut dice, 2.6, 5.0)
+    if s.business == .Sniffing { cries.push(.Sniff) }
+}
+
+/// The owner stops, and the dog sits and looks at Tomek.
+fn stand_by(mut b: Beast, mut o: Walker, tomek: [f64; 3], from_dog: f64, dt: f64) {
+    o.walking = false
+    o.home = o.yaw
+    b.pose = if from_dog < 1.5 { .Sitting } else { .Standing }
+    b.yaw = turned(b.yaw, b.towards(tomek), dt, 3.0)
+    let _ = b.watch(tomek, dt, 4.0)
+}
+
+/// The dog goes up to the spot it has picked and sniffs there or lifts a leg.
+fn Walking.busy(s: Walking, mut b: Beast, mut o: Walker, dt: f64) {
+    o.walking = false
+    o.home = std.f64.atan2(b.x - o.x, b.z - o.z)
+    if b.walk_to(s.goal[0], s.goal[1], 0.9, dt, 9.0) || tauten(mut b, o.x, o.z) {
+        b.pose = if s.business == .Peeing { .Peeing } else { .Sniffing }
+        if s.business == .Peeing { b.yaw = turned(b.yaw, if s.post_x < b.x { HALF_TURN } else { 0.0 }, dt, 5.0) }
+    } else {
+        b.pose = .Walking
+    }
+}
+
+fn Walking.walk_on(mut s: Walking, mut o: Walker, route: [[f64; 2]], dt: f64) {
+    let goal = route[s.point]
+    let dx = goal[0] - o.x
+    let dz = goal[1] - o.z
+    let away = std.f64.hypot(dx, dz)
+    if away < 0.12 {
+        s.point = (s.point + 1) % route.len()
+    } else {
+        o.yaw = turned(o.yaw, std.f64.atan2(dx, dz), dt, 3.0)
+        o.home = o.yaw
+        o.x += (dx / away) * 0.92 * dt
+        o.z += (dz / away) * 0.92 * dt
+    }
+    o.walking = true
+}
+
+/// The dog runs ahead of its owner, a bit now on the left, now on the right.
+fn lead_beside(o: Walker, mut b: Beast, dt: f64) {
+    let aside = std.f64.sin(b.time * 0.5) * 0.5 + 0.15
+    let c = std.f64.cos(o.yaw)
+    let n = std.f64.sin(o.yaw)
+    let x = o.x + n * 1.35 + c * aside
+    let z = o.z + c * 1.35 - n * aside
+    let away = std.f64.hypot(x - b.x, z - b.z)
+    if away > 0.12 {
+        let _ = b.walk_to(x, z, smaller(2.2, 0.55 + away * 1.4), dt, 5.0)
+        let _ = tauten(mut b, o.x, o.z)
+        b.pose = .Walking
+    } else {
+        b.pose = .Standing
+    }
+}

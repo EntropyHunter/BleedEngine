@@ -1,0 +1,166 @@
+namespace desk
+
+// The controls every panel is made of: number fields and sliders, check boxes, rows of choices.
+
+pub const FIELD_ROW: f32 = 24.0
+const ARROW: f32 = 13.0
+
+/// The side on which a field touches the one next to it; such sides are square and have no gap.
+pub const GLUE_UP: u32 = 1
+pub const GLUE_DOWN: u32 = 2
+
+/// How a number is shown.
+pub struct NumberLook {
+    pub width: f32,
+    pub unit: str,
+    pub glue: u32,
+    /// A number with a natural range is filled up to its value.
+    pub slider: bool,
+    pub low: f64,
+    pub high: f64,
+    /// The name written inside the field, "" when a label column has it.
+    pub name: str
+}
+
+pub fn plain_number(width: f32) -> NumberLook { NumberLook { width, unit: "", glue: 0, slider: false, low: 0.0, high: 0.0, name: "" } }
+
+/// A box of a control with the corners that touch a neighbour left square.
+pub fn control_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, colour: ui.Color, glue: u32) {
+    box_mark(mut v, x, y, w, h, colour, 4.0)
+    if glue & GLUE_UP != 0u32 { box_mark(mut v, x, y, w, 5.0, colour, 0.0) }
+    if glue & GLUE_DOWN != 0u32 {
+        box_mark(mut v, x, y + h - 5.0, w, 5.0, colour, 0.0)
+        box_mark(mut v, x, y + h - 1.0, w, 1.0, rgb(PANEL), 0.0)
+    }
+}
+
+/// The number as written in a field, with its unit.
+fn written(value: f64, unit: str) -> str {
+    let number = bleed.data.number_text((value * 1000.0).round() / 1000.0)
+    if unit.len() == 0 { number } else { "$number$unit" }
+}
+
+/// A number: dragged sideways it changes, clicked it can be typed, its arrows step it.
+pub fn number_field(s: App, mut v: ui.View<Msg>, key: str, path: str, value: f64, look: NumberLook) {
+    let width = look.width
+    if s.editing == path { typing_field(s, mut v, key, width, path); return }
+    let dragging = s.dragging == Dragging.Number && s.scrubs(path)
+    let over = s.over_field == path
+    let glue = look.glue
+    let top: f32 = if glue & GLUE_UP != 0u32 { 0.0 } else { 2.0 }
+    let bottom: f32 = if glue & GLUE_DOWN != 0u32 { FIELD_ROW } else { FIELD_ROW - 2.0 }
+    let middle = (top + bottom) / 2.0
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v =>
+        control_box(mut v, 0.0, top, width, bottom - top, rgb(if dragging { 0x222222 } else if over { 0x656565 } else { FIELD }), glue)
+        if look.slider && look.high > look.low {
+            let share = ((value - look.low) / (look.high - look.low)).max(0.0).min(1.0).to_f32()
+            if share > 0.0 { control_box(mut v, 0.0, top, (width * share).max(6.0), bottom - top, rgb(BLUE), glue) }
+        }
+        if look.name.len() > 0 {
+            words(mut v, look.name, 8.0, middle - 7.5, width - 16.0, 12.0, rgb(INK), .Left, false)
+            words(mut v, written(value, look.unit), 8.0, middle - 7.5, width - 16.0, 12.0, rgb(INK), .Right, false)
+        } else {
+            words(mut v, written(value, look.unit), 3.0, middle - 7.5, width - 6.0, 12.0, rgb(INK), .Center, false)
+        }
+        if over && !dragging && width >= 60.0 {
+            words(mut v, "‹", 3.0, middle - 9.0, 10.0, 13.0, rgb(INK), .Center, true)
+            words(mut v, "›", width - 13.0, middle - 9.0, 10.0, 13.0, rgb(INK), .Center, true)
+        }
+    }
+    let id = v.last_id()
+    let own = path.clone()
+    v.on_input({ move ev =>
+        let held = ev.mods.ctrl || ev.mods.cmd
+        match ev.kind {
+            .Down { button, clicks } => {
+                if button == ui.Button.Right { .Send(Msg.Pick(own.clone(), ev.rect.x + ev.x, ev.rect.y + ev.y, Menu.Field)) }
+                else if over && width >= 60.0 && ev.x < ARROW { .Send(Msg.StepNumber(own.clone(), -1.0)) }
+                else if over && width >= 60.0 && ev.x > width - ARROW { .Send(Msg.StepNumber(own.clone(), 1.0)) }
+                else { .Send(Msg.ScrubStart(own.clone(), ev.rect.x + ev.x, ev.rect.y + ev.y, id)) }
+            }
+            .Move => if dragging { .Send(Msg.ScrubMove(ev.rect.x + ev.x, ev.rect.y + ev.y, ev.mods.shift, held)) }
+                else if !over { .Send(Msg.FieldOver(own.clone())) } else { .Pass }
+            .Leave => if over && !dragging { .Send(Msg.FieldOver("")) } else { .Pass }
+            .Up { button } => .Send(Msg.ScrubEnd)
+            .Wheel { dx, dy, precise } => if held { .Send(Msg.StepNumber(own.clone(), if dy > 0.0 { -1.0 } else { 1.0 })) } else { .Send(Msg.Scroll(1u32, dy)) }
+            _ => .Pass
+        }
+    })
+}
+
+/// The field a number is typed into; Enter takes it, Esc gives it up, Tab goes on to the next.
+fn typing_field(s: App, mut v: ui.View<Msg>, key: str, width: f32, path: str) {
+    let style = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(5.0, 2.0) })
+    let to = path.clone()
+    v.field(key, "liczba", s.typed, ui.FieldSpec { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 22.0 }, style }, { move t => Msg.Typed(to.clone(), t.clone()) })
+    v.on_key(ui.KeyIn.Tab, ui.Mods {}, Msg.NextField(true))
+    v.on_key(ui.KeyIn.Tab, ui.Mods { shift: true }, Msg.NextField(false))
+    v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.CancelTyping)
+}
+
+/// A text in a dark field; clicking it types.
+pub fn text_field(mut v: ui.View<Msg>, key: str, width: f32, value: str, path: str) {
+    let style = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(6.0, 2.0) })
+    let to = path.clone()
+    v.field(key, "tekst", value, ui.FieldSpec { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 22.0 }, style }, { move t => Msg.Typed(to.clone(), t.clone()) })
+}
+
+/// A small square with its words to the right; the whole of it is pressed.
+pub fn check_box(mut v: ui.View<Msg>, key: str, label: str, on: bool, width: f32, move msg: Msg) {
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v =>
+        box_mark(mut v, 0.0, 5.0, 14.0, 14.0, rgb(if on { BLUE } else { FIELD }), 3.0)
+        words(mut v, label, 20.0, 5.0, width - 20.0, 12.0, rgb(INK), .Left, false)
+        if on {
+            v.canvas("tick", ui.Size.new(14.0, FIELD_ROW)) { mut c, t =>
+                let style = ui.canvas.StrokeStyle { width: 2.0, ink: rgb(0xFFFFFF) }
+                c.line(ui.canvas.Pt.new(3.0, 12.0), ui.canvas.Pt.new(6.0, 15.0), style)
+                c.line(ui.canvas.Pt.new(6.0, 15.0), ui.canvas.Pt.new(11.0, 9.0), style)
+            }
+        }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(msg.clone())
+            .Wheel { dx, dy, precise } => .Send(Msg.Scroll(1u32, dy))
+            _ => .Pass
+        }
+    })
+}
+
+/// One of a row of glued choices; `first` and `last` have the round corners.
+pub fn glued(mut v: ui.View<Msg>, key: str, label: str, width: f32, on: bool, first: bool, last: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v =>
+        let colour = rgb(if on { BLUE } else { FIELD })
+        box_mark(mut v, 0.0, 2.0, width, 20.0, colour, 4.0)
+        if !first { box_mark(mut v, 0.0, 2.0, 5.0, 20.0, colour, 0.0) }
+        if !last { box_mark(mut v, width - 5.0, 2.0, 5.0, 20.0, colour, 0.0); box_mark(mut v, width - 1.0, 2.0, 1.0, 20.0, rgb(PANEL), 0.0) }
+        words(mut v, label, 1.0, 5.0, width - 2.0, 11.5, rgb(if on { 0xFFFFFF } else { INK }), .Center, false)
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(msg.clone())
+            .Wheel { dx, dy, precise } => .Send(Msg.Scroll(1u32, dy))
+            _ => .Pass
+        }
+    })
+}
+
+/// A dark drop-down or reference field: a picture of the kind, the name and an arrow.
+pub fn drop_field(mut v: ui.View<Msg>, key: str, label: str, width: f32, icon: Option<Icon>, move msg: Msg) {
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v =>
+        box_mark(mut v, 0.0, 2.0, width, 20.0, rgb(DROPDOWN), 4.0)
+        let left: f32 = if icon is .Some(_) { 22.0 } else { 7.0 }
+        words(mut v, label, left, 5.0, width - left - 16.0, 12.0, rgb(INK), .Left, false)
+        words(mut v, "▾", width - 15.0, 5.0, 12.0, 11.0, rgb(DIM), .Center, false)
+        if icon is .Some(picture) {
+            v.canvas("icon", ui.Size.new(20.0, FIELD_ROW)) { mut c, t => draw_icon(mut c, picture, 11.0, 12.0, rgb(0xD0D0D0)) }
+        }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(msg.clone())
+            .Wheel { dx, dy, precise } => .Send(Msg.Scroll(1u32, dy))
+            _ => .Pass
+        }
+    })
+}

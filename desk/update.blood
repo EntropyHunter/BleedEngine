@@ -7,7 +7,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
     let said = s.message_number
     let quiet = leaves_picture(msg)
     if !quiet && !moves_only(msg) { s.others_serial += 1u64 }
-    if s.menu != Menu.Closed && closes_menu(msg) { s.menu = Menu.Closed }
+    if s.menu != Menu.Closed && closes_menu(msg) && !(s.menu == Menu.Colour && sets_colour(msg)) { s.menu = Menu.Closed }
     if !keeps_typing(msg) { s.editing = "" }
     // The timeline takes Undo, Delete and the like while it has the keys.
     let taken = s.line_takes(msg)
@@ -25,7 +25,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Escape => s.escape()
         .EndTyping => { if s.canvas.pin_node.len() > 0 { s.finish_pin() } else { s.editing = "" } }
         .Scene(file) => s.show_file(file)
-        .Tool(n) => { s.studio.handles.tool = match n { 0u32 => bleed.editor.Tool.Choose, 1u32 => bleed.editor.Tool.Move, 2u32 => bleed.editor.Tool.Turn, 4u32 => bleed.editor.Tool.Walls, _ => bleed.editor.Tool.Resize }; s.build.wall = ""; s.view_changed = true }
+        .Tool(n) => { s.studio.handles.tool = match n { 0u32 => bleed.editor.Tool.Choose, 1u32 => bleed.editor.Tool.Move, 2u32 => bleed.editor.Tool.Turn, 4u32 => bleed.editor.Tool.Walls, _ => bleed.editor.Tool.Resize }; s.build.wall = ""; s.view_changed = true; if n == 4u32 { s.prop_tab = PROP_TOOL } }
         .MoveStep(x) => s.studio.handles.step = x
         .TurnStep(x) => s.studio.handles.turn_step = x
         .Show(n) => s.toggle_shown(n)
@@ -41,6 +41,10 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Border(node, phase, x, y) => s.border(node, phase, x, y)
         .Corner(node, phase, x, y) => s.corner(node, phase, x, y)
         .Maximize => s.maximize()
+        .ToggleShelf => s.shelf_hidden = !s.shelf_hidden
+        .ToggleSide => s.toggle_side()
+        .Section(name) => s.toggle_section(name)
+        .PropTab(tab) => { s.prop_tab = tab; s.scroll[1] = 0.0 }
         .Space(n) => s.go_space(n)
         .SpaceOp(op) => s.space_op(op)
         .Search(words) => { s.search = words; s.scroll[0] = 0.0 }
@@ -84,8 +88,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Tidy => s.graph_tidy()
         .ToggleText => { s.canvas.show_text = !s.canvas.show_text; s.scroll[1] = 0.0 }
         .TextScroll(dy, lines) => { let most = lines.to_f32() * 17.0 - 100.0; s.scroll[1] = (s.scroll[1] + dy).min(most).max(0.0) }
-        .Copy => s.graph_copy()
-        .Paste => s.graph_paste()
+        .Copy => if s.over_field.len() > 0 { s.copy_value(s.over_field.clone()) } else { s.graph_copy() }
+        .Paste => if s.over_field.len() > 0 { s.paste_value(s.over_field.clone()) } else { s.graph_paste() }
         .PickPin(name) => s.picked_pin = name
         .AddOption(name) => s.add_option(name)
         .Dock(which) => s.toggle_dock(which)
@@ -112,7 +116,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Edge(edge) => s.build.edge = edge.clone()
         .LineUp(axis) => s.align_chosen(axis)
         .Spread(axis) => s.spread(axis)
-        .OpenScatter => s.open_scatter()
+        .OpenScatter => { s.open_scatter(); s.prop_tab = PROP_TOOL }
         .ScatterStep(which, by) => s.scatter_step(which, by)
         .ScatterNow => s.scatter_now()
         .Part(k) => { s.build.part = if s.build.part == k { -1i64 } else { k }; if s.build.part >= 0i64 { s.say("Kliknij teksturę po lewej, żeby zmienić ją w tej kopii.", false); s.show_list(Tab.Textures) } }
@@ -219,16 +223,19 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Land => s.land()
         .Edit(path) => s.start_typing(path)
         .Typed(path, what) => s.type_value(path, what)
-        .ScrubStart(path, x, id) => {
-            let start = if path.starts_with("@key/") { s.key_number(path) } else { s.studio.value_at(s.file, path).x }
-            s.scrub = Scrub { path, start, at: x, moved: false, id }
-            s.dragging = Dragging.Number
-        }
-        .ScrubMove(x) => s.scrub_to(x)
-        .ScrubEnd => {
-            if !s.scrub.moved { s.start_typing(s.scrub.path.clone()); cmds.focus(s.scrub.id) }
-            s.dragging = Dragging.Nothing
-        }
+        .ScrubStart(path, x, y, id) => s.scrub_start(path, x, y, id)
+        .ScrubMove(x, y, fine, round) => s.scrub_to(x, y, fine, round)
+        .ScrubEnd => s.scrub_end(mut cmds)
+        .StepNumber(path, times) => s.step_number(path, times)
+        .FieldOver(path) => s.over_field = path
+        .Negate => s.negate_field()
+        .NextField(forward) => s.next_field(forward)
+        .CancelTyping => { let _ = s.give_up_field() }
+        .SectionOnly(name) => s.only_section(name)
+        .Pin => s.pinned = if s.pinned.len() > 0 { "" } else { s.prop_path() }
+        .PropSearch(words) => { s.prop_search = words; s.scroll[1] = 0.0 }
+        .CopyValue(path) => s.copy_value(path)
+        .PasteValue(path) => s.paste_value(path)
         .Flip(path) => s.flip(path)
         .AddEntry(path) => s.add_entry(path)
         .DropEntry(path) => { let _ = s.studio.take(s.file, [path]) }
@@ -250,6 +257,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
 fn closes_menu(msg: Msg) -> bool {
     match msg {
         .Menu(_) => false
+        .FieldOver(_) => false
         // The release of the press that opened a list from the timeline comes after it.
         .Line(_) => false
         .Pick(_, _, _, _) => false
@@ -289,9 +297,18 @@ fn closes_menu(msg: Msg) -> bool {
     }
 }
 
+/// What the sliders of the colour popover send.
+fn sets_colour(msg: Msg) -> bool {
+    match msg {
+        .ScrubStart(_, _, _, _) | .ScrubMove(_, _, _, _) | .ScrubEnd | .StepNumber(_, _) => true
+        _ => false
+    }
+}
+
 fn keeps_typing(msg: Msg) -> bool {
     match msg {
         .Typed(_, _) => true
+        .FieldOver(_) | .NextField(_) | .CancelTyping | .Escape => true
         .Scroll(_, _) => true
         .ScrollTo(_, _) => true
         .Message(_) => true
@@ -321,6 +338,7 @@ pub fn App.take_news(mut s: App) {
 }
 
 fn App.escape(mut s: App) {
+    if s.give_up_field() { return }
     if s.menu != Menu.Closed { s.menu = Menu.Closed; return }
     if s.canvas.pin_node.len() > 0 { s.finish_pin(); return }
     if s.graph_shown() { s.canvas.chosen = []; return }
@@ -343,7 +361,7 @@ fn leaves_picture(msg: Msg) -> bool {
         .Noop | .Scroll(_, _) | .TextScroll(_, _) | .DockScroll(_) | .VersionScroll(_) | .DiffScroll(_) | .PartScroll(_) | .PlayScroll(_)
             | .DisputeScroll(_) | .PoseScroll(_) | .TrialScroll(_) | .Menu(_) | .CloseMenu
             | .NavDown(_, _, _) | .NavMove(_, _, _) | .NavUp | .NavLeave
-            | .Tip(_, _, _) | .TipOff | .AreaMenu(_, _, _, _) => true
+            | .Tip(_, _, _) | .TipOff | .AreaMenu(_, _, _, _) | .FieldOver(_) => true
         _ => false
     }
 }
@@ -353,6 +371,7 @@ fn leaves_picture(msg: Msg) -> bool {
 /// Shows a file: a scene in the view, data in the tree, a script as a tab.
 pub fn App.show_file(mut s: App, move file: str) needs { bleed.gl.Gl } {
     s.menu = Menu.Closed
+    if file != s.file { s.pinned = "" }
     let .Some(i) = s.file_number(file) else { return }
     if (file.ends_with(".bleed") || is_talk_file(file) && s.tab != Tab.Data) && s.return_to_board(file) { return }
     if file.ends_with(".bleed") { s.open_graph(file, 0); return }
@@ -671,42 +690,25 @@ fn App.start_typing(mut s: App, move path: str) {
     let v = if path.starts_with("@key/") { bleed.data.number(s.key_number(path)) } else { s.studio.value_at(s.file, path) }
     s.typed = if v.kind == bleed.data.Kind.Number { bleed.data.number_text(v.x) } else { v.s.clone() }
     s.editing = move path
-}
-
-/// The number written in the text, with a comma or a point.
-fn read_number(what: str) -> Option<f64> {
-    let bytes: Vec<u8> = []
-    for i in 0..what.len() { if what.byte(i) != ' ' { bytes.push(if what.byte(i) == ',' { '.' } else { what.byte(i) }) } }
-    match (try std.num.parse_f64_bytes(bytes.view_of())) {
-        .Ok(x) => .Some(x)
-        .Err(_) => .None
-    }
+    s.typing_joins = false
 }
 
 fn App.type_value(mut s: App, move path: str, move what: str) {
     s.typed = what.clone()
+    // Only the keys typed into one field make one step that is taken back at once.
+    if s.editing != path || !s.typing_joins { s.studio.end_step(s.file) }
+    s.typing_joins = true
     s.editing = path.clone()
     if path.starts_with("@key/") {
-        if read_number(what) is .Some(x) { s.set_key_number(path, x) }
+        if bleed.editor.sum_of(what) is .Some(x) { s.set_key_number(path, x) }
         return
     }
     let old = s.studio.value_at(s.file, path)
     if old.kind == bleed.data.Kind.Number {
-        if read_number(what) is .Some(x) { let _ = s.studio.put(s.file, path, bleed.data.number(x), "Zmiana wartości", true) }
+        if bleed.editor.sum_of(what) is .Some(x) { let _ = s.studio.put(s.file, path, bleed.data.number(x), "Zmiana wartości", true) }
     } else {
         let _ = s.studio.put(s.file, path, bleed.data.text(move what), "Zmiana wartości", true)
     }
-}
-
-fn App.scrub_to(mut s: App, x: f32) {
-    if s.dragging != Dragging.Number { return }
-    let by = x - s.scrub.at
-    if !s.scrub.moved && by.abs() < 4.0 { return }
-    s.scrub.moved = true
-    let speed = (s.scrub.start.abs() * 0.005).max(0.005)
-    let value = ((s.scrub.start + by.to_f64() * speed) * 1000.0).round() / 1000.0
-    if s.scrub.path.starts_with("@key/") { s.set_key_number(s.scrub.path.clone(), value); return }
-    let _ = s.studio.put(s.file, s.scrub.path, bleed.data.number(value), "Zmiana wartości", true)
 }
 
 fn App.flip(mut s: App, move path: str) {
