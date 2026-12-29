@@ -24,45 +24,52 @@ fn Vm.paint_shadows(mut vm: Vm, scene: u64, lamps: u64, game: u64, own: ShadowLa
     vm.see_shadow_lamps(scene, lamps)?
     vm.see_walls(scene)?
     let around = vm.light_around(scene, game, own, clear_sky)?
-    let chosen = vm.choose_shadows(around, only_alive, new_scene)?
+    vm.choose_shadows(around, only_alive, new_scene)?
     let walls: Vec<[f64; 6]> = if around.torch_power != 0.0 && !only_alive { vm.walls_by_torch(scene, around)? } else { [] }
-    if chosen.len() == 0 && walls.len() == 0 { return }
-    let ordered: Vec<u64> = []
-    let numbers: Vec<f64> = []
-    for p in chosen {
+    if vm.casting.work.chosen.len() == 0 && walls.len() == 0 { return }
+    let work = std.mem.replace(mut vm.casting.work, ShadowWork {})
+    let done = try vm.paint_chosen(around, mut work, move walls, game)
+    vm.casting.work = move work
+    done?
+}
+
+/// Paints the chosen pairs into their tiles and lays all of them on the picture.
+fn Vm.paint_chosen(mut vm: Vm, around: Shading, mut work: ShadowWork, move walls: Vec<[f64; 6]>, game: u64) needs { Page } fails { Thrown } {
+    work.ordered.clear()
+    work.numbers.clear()
+    work.drawn.clear()
+    for p in work.chosen {
         let number = vm.casting.pairs[p.to_u64()].lamp_number()
-        let at = numbers.len()
+        let at = work.numbers.len()
         // Shadows of one lamp do not add up, so they go one after another.
-        while at > 0 && numbers[at - 1] > number { at -= 1 }
-        put_number(mut numbers, at, number)
-        put_word(mut ordered, at, p.to_u64())
+        while at > 0 && work.numbers[at - 1] > number { at -= 1 }
+        put_number(mut work.numbers, at, number)
+        put_word(mut work.ordered, at, p.to_u64())
     }
-    let bright = vm.brightest_lamps(around, ordered)?
+    let bright = vm.brightest_lamps(around, work.ordered)?
     let frame = vm.bn(game, vm.cast.frame_number)?
     vm.draw.shadows.begin_tiles()
-    let drawn: Vec<u64> = []
-    let ready: Vec<bleed.draw.Shadow> = []
-    for p in ordered {
+    for p in work.ordered {
         let tile = vm.paint_tile(p, around, frame)
         if tile == 0 { continue }
-        drawn.push(p)
-        ready.push(vm.shadow_ready(p, tile, around, bright))
+        vm.draw.shadows.describe(work.drawn.len(), vm.shadow_ready(p, tile, around, bright), vm.casting.pairs[p].walls)
+        work.drawn.push(p)
     }
-    if ready.len() == 0 && walls.len() == 0 {
+    if work.drawn.len() == 0 && walls.len() == 0 {
         bleed.gl.Gl.scissor(0, 0, 0, 0)
         vm.draw.renderer.back_to_scene()
         return
     }
-    let fields = vm.fields_of(drawn, walls.len() > 0)
+    let fields = vm.describe_fields(mut work, walls.len() > 0)
     let fog = vm.draw.around.fog
     let light = bleed.draw.Light {
         lamps: bright, torch: around.torch_power, torch_at: bleed.space.Vec3.new(around.torch.at[0], around.torch.at[1], around.torch.at[2]), walls: move walls,
         background: around.base, fog: [fog[0], fog[1], vm.draw.around.fog_power], reach: if around.outside { 44.0 } else { 24.0 }
     }
-    vm.draw.shadows.darken_picture(vm.draw.renderer, ready, light, fields)
+    vm.draw.shadows.darken_picture(vm.draw.renderer, work.drawn.len(), light, fields)
 }
 
-/// Lamps that no scene has: the torch in Tomek's hand and the glow of the sky.
+/// Lamps that no scene has: the torch in the player's hand and the glow of the sky.
 @derive(Copy)
 struct ShadowLamps { torch: u64, sky: u64 }
 
@@ -98,7 +105,7 @@ fn Vm.base_light(mut vm: Vm, scene: u64, around: f64) -> f64 needs { Page } fail
     ((above[0] + above[1] + above[2] + below[0] + below[1] + below[2]) / 6.0) * strength * around
 }
 
-/// Where the torch is in Tomek's left hand: a bit to the side, down and forward from the eyes. By a wall he draws the
+/// Where the torch is in the player's left hand: a bit to the side, down and forward from the eyes. By a wall he draws the
 /// hand in, and when he peeks round a corner he holds the torch at his eyes, otherwise he would light only the wall.
 fn Vm.place_torch(mut vm: Vm, eye: [f64; 3], ahead: [f64; 3], dt: f64) -> [f64; 3] {
     let m = vm.draw.renderer.view.body.m
@@ -113,7 +120,7 @@ fn Vm.place_torch(mut vm: Vm, eye: [f64; 3], ahead: [f64; 3], dt: f64) -> [f64; 
         }
     }
     let farthest: f64 = 0.0
-    // With a margin, so that the hand does not go into the wall Tomek stands by.
+    // With a margin, so that the hand does not go into the wall the player stands by.
     for part in [1.0f64, 0.75, 0.5, 0.25, 0.0] {
         if !vm.tables.walls.hide(eye, along(eye, out, part + 0.25), false) {
             farthest = part
@@ -218,7 +225,6 @@ fn Vm.shadow_ready(vm: Vm, p: u64, tile: u32, around: Shading, bright: Vec<[f64;
         bottom: body.box[1], range: vm.casting.pairs[p].lamp.range, lamp_size: vm.casting.pairs[p].lamp_size,
         // A shot with two shadows tells their strengths itself, whatever else shines.
         light: if staged { [1000.0, 1000.0] } else { [body.light, light_of(bright, [body.at[0], body.box[1], body.at[2]])] },
-        walls: vm.casting.pairs[p].walls.clone(),
     }
 }
 
@@ -263,7 +269,7 @@ fn light_of(lamps: Vec<[f64; 5]>, point: [f64; 3]) -> f64 {
     total
 }
 
-/// Walls that may hide the light of the torch from what Tomek sees: the nearest, as behind them the shadow is the widest.
+/// Walls that may hide the light of the torch from what the player sees: the nearest, as behind them the shadow is the widest.
 fn Vm.walls_by_torch(mut vm: Vm, scene: u64, around: Shading) -> Vec<[f64; 6]> needs { Page } fails { Thrown } {
     let boxes = vm.tables.walls.boxes.clone()
     let frames = vm.bf(scene, vm.bind.door_frames)?
@@ -290,62 +296,57 @@ fn Vm.walls_by_torch(mut vm: Vm, scene: u64, around: Shading) -> Vec<[f64; 6]> n
     [boxes[i] for i in found]
 }
 
-/// For every field of the picture that needs it: its rectangle and the numbers of the shadows that may reach it.
-fn Vm.fields_of(vm: Vm, drawn: Vec<u64>, any_walls: bool) -> Vec<bleed.draw.Field> {
+/// For every field of the picture that needs it: its rectangle and the numbers of the shadows that may reach it. Gives
+/// back how many fields there are.
+fn Vm.describe_fields(mut vm: Vm, mut work: ShadowWork, any_walls: bool) -> u64 {
     let view = vm.draw.renderer.view.whole.m
     let width = vm.draw.renderer.width.to_u64()
     let height = vm.draw.renderer.height.to_u64()
-    let fields: Vec<Vec<u64>> = []
-    for i in 0..FIELDS_ACROSS * FIELDS_UP {
-        let empty: Vec<u64> = []
-        fields.push(move empty)
-    }
-    let weights: Vec<f64> = []
-    for number in 0..drawn.len() {
-        weights.push(vm.casting.pairs[drawn[number]].importance)
-        let r = bleed.shade.screen_rect(view, vm.casting.pairs[drawn[number]].box)
+    while work.in_fields.len() < FIELDS_ACROSS * FIELDS_UP { work.in_fields.push([]) }
+    for i in 0..work.in_fields.len() { work.in_fields[i].clear() }
+    for number in 0..work.drawn.len() {
+        let r = bleed.shade.screen_rect(view, vm.casting.pairs[work.drawn[number]].box)
         if r[0] > 1.0 || r[2] < -1.0 || r[1] > 1.0 || r[3] < -1.0 { continue }
         for y in bleed.shade.field_of(r[1], FIELDS_UP)..bleed.shade.field_of(r[3], FIELDS_UP) + 1 {
-            for x in bleed.shade.field_of(r[0], FIELDS_ACROSS)..bleed.shade.field_of(r[2], FIELDS_ACROSS) + 1 { fields[y * FIELDS_ACROSS + x].push(number) }
+            for x in bleed.shade.field_of(r[0], FIELDS_ACROSS)..bleed.shade.field_of(r[2], FIELDS_ACROSS) + 1 { work.in_fields[y * FIELDS_ACROSS + x].push(number) }
         }
     }
-    let out: Vec<bleed.draw.Field> = []
-    for which in 0..fields.len() {
-        if fields[which].len() == 0 && !any_walls { continue }
-        let numbers: Vec<f64> = [k.to_f64() for k in keep_weightiest(fields[which], weights, MOST_IN_FIELD)]
+    let count: u64 = 0
+    for which in 0..work.in_fields.len() {
+        if work.in_fields[which].len() == 0 && !any_walls { continue }
+        if work.in_fields[which].len() > MOST_IN_FIELD {
+            work.in_fields[which] = vm.keep_weightiest(work.in_fields[which], work.drawn, MOST_IN_FIELD)
+        }
         let x = which % FIELDS_ACROSS
         let y = which / FIELDS_ACROSS
         let left = (x * width) / FIELDS_ACROSS
         let bottom = (y * height) / FIELDS_UP
-        out.push(bleed.draw.Field {
+        vm.draw.shadows.describe_field(vm.draw.renderer, count, bleed.draw.Field {
             x: left.to_u32(), y: bottom.to_u32(), width: (((x + 1) * width) / FIELDS_ACROSS - left).to_u32(),
-            height: (((y + 1) * height) / FIELDS_UP - bottom).to_u32(), shadows: move numbers
-        })
+            height: (((y + 1) * height) / FIELDS_UP - bottom).to_u32()
+        }, work.in_fields[which])
+        count += 1
     }
-    out
+    count
 }
 
-/// At most `most` shadows of a field: the weightiest ones, in their own order, as those of one lamp do not add up.
-fn keep_weightiest(numbers: Vec<u64>, weights: Vec<f64>, most: u64) -> Vec<u64> {
+/// The `most` weightiest shadows of a field in their own order, as those of one lamp do not add up.
+fn Vm.keep_weightiest(vm: Vm, numbers: Vec<u64>, drawn: Vec<u64>, most: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for n in numbers {
+        let weight = vm.casting.pairs[drawn[n]].importance
         let at = out.len()
-        if numbers.len() > most {
-            while at > 0 && weights[out[at - 1]] < weights[n] { at -= 1 }
-        }
+        while at > 0 && vm.casting.pairs[drawn[out[at - 1]]].importance < weight { at -= 1 }
         put_word(mut out, at, n)
     }
     out.truncate(most)
-    if numbers.len() > most {
-        let ordered: Vec<u64> = []
-        for n in out {
-            let at = ordered.len()
-            while at > 0 && ordered[at - 1] > n { at -= 1 }
-            put_word(mut ordered, at, n)
-        }
-        return ordered
+    let ordered: Vec<u64> = []
+    for n in out {
+        let at = ordered.len()
+        while at > 0 && ordered[at - 1] > n { at -= 1 }
+        put_word(mut ordered, at, n)
     }
-    out
+    ordered
 }
 
 /// Puts a number into a list at a place; what was there and after it moves one place on.

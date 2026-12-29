@@ -1,0 +1,119 @@
+namespace bleed.vm
+
+// Loops of the engine read the same few fields of hundreds of things in every frame. Looking for each of them by its name
+// took a fifth of a frame, so a loop reads a whole group at once: things built alike keep their fields in the same
+// places, and the places are found once.
+
+/// The most fields of one group.
+const WIDEST: u64 = 16
+/// How many kinds of things are remembered for a group.
+const KINDS: u64 = 64
+/// The field is a `prop` or comes from a prototype: it is asked for in the usual way.
+const ELSEWHERE: u32 = 0xFFFF_FFFF
+
+/// Where things of one shape have the fields of a group: slot + 1, or 0 when they have no such field.
+@derive(Copy)
+struct FieldPlaces { shape: u32 = 0, proto: u32 = 0, age: u32 = 0, at: [u32; 16] = [0; 16] }
+
+struct FieldGroup { names: Vec<u32>, kinds: Vec<FieldPlaces> }
+
+// Numbers of the groups. The names of `make_groups` stand in the order in which a loop takes the values.
+const OF_LAMP: u64 = 0
+const OF_GLOW: u64 = 1
+const OF_MOTION: u64 = 2
+const OF_THING: u64 = 3
+const OF_PLACE: u64 = 4
+const OF_ITEM: u64 = 5
+const OF_BEING: u64 = 6
+const OF_FLOOR: u64 = 7
+const OF_SPOT: u64 = 8
+const OF_DRESSED: u64 = 9
+
+fn Vm.make_groups(mut vm: Vm) {
+    vm.add_group(["lampIndex", "color", "intensity", "mainsPowered", "isMoon", "x", "y", "z", "range", "isTorch"])
+    vm.add_group(["condition", "x", "y", "z", "sizing", "beam", "color", "alwaysOn", "w", "lampIndex", "smoke", "follows", "fadesNear"])
+    vm.add_group(["motion", "refresh"])
+    vm.add_group(["transparentOnes", "add", "x", "z", "large", "glowing", "geometry", "shadowMatrix"])
+    vm.add_group(["x", "y", "z", "runners", "spinning", "ry", "rx", "rz", "scaling", "sx", "sy"])
+    vm.add_group(["x", "y", "z", "range", "fromAfar", "condition", "character", "nearPlayer", "priority"])
+    vm.add_group(["ghost", "visible", "options", "x", "y", "z", "large", "rx", "pose", "id", "blot", "yaw"])
+    vm.add_group(["x0", "x1", "z0", "z1", "ax", "y", "y2"])
+    vm.add_group(["x", "y", "z"])
+    vm.add_group(["ghost", "options", "x", "y", "z", "large", "pose", "snowingOnMoment", "snowiness", "tiltIt"])
+}
+
+fn Vm.add_group(mut vm: Vm, words: Vec<str>) {
+    let names: Vec<u32> = []
+    for w in words { names.push(vm.st.word(w)) }
+    vm.groups.push(FieldGroup { names: move names, kinds: Vec.filled(KINDS, FieldPlaces {}) })
+}
+
+/// The values of all fields of a group; UNDEF where there is none.
+@overflow(wrap)
+fn Vm.many(mut vm: Vm, group: u64, v: u64) -> [u64; 16] needs { Page } fails { Thrown } {
+    let out: [u64; 16] = [UNDEF; 16]
+    let count = vm.groups[group].names.len()
+    if is_obj(v) && vm.objs[v & 0xFFFF_FFFF].kind == Kind.Plain && vm.objs[v & 0xFFFF_FFFF].shape != 0 {
+        let o = v & 0xFFFF_FFFF
+        let shape = vm.objs[o].shape
+        let kind = ((shape * 2_654_435_761) >> 26).to_u64()
+        let known = vm.groups[group].kinds[kind]
+        if known.shape != shape || known.age != vm.age || known.proto != vm.objs[o].proto { known = vm.learn_places(group, o.to_u32(), kind) }
+        let left = false
+        for k in 0..count {
+            let at = known.at[k]
+            if at == 0 { continue }
+            if at == ELSEWHERE { left = true } else { out[k] = vm.objs[o].slots[(at - 1).to_u64()] }
+        }
+        if left { for k in 0..count { if known.at[k] == ELSEWHERE { out[k] = vm.get(v, vm.groups[group].names[k])? } } }
+        return out
+    }
+    for k in 0..count { out[k] = vm.get(v, vm.groups[group].names[k])? }
+    out
+}
+
+/// Finds where objects like this one have the fields of a group.
+fn Vm.learn_places(mut vm: Vm, group: u64, o: u32, kind: u64) -> FieldPlaces {
+    let shape = vm.objs[o.to_u64()].shape
+    let found = FieldPlaces { shape, proto: vm.objs[o.to_u64()].proto, age: vm.age }
+    // The numbers of remembered shapes are not used again before `forget_sites`.
+    vm.shapes.list[shape.to_u64()].noted = true
+    vm.shapes.list[shape.to_u64()].noted_lack = true
+    for k in 0..vm.groups[group].names.len() {
+        let name = vm.groups[group].names[k]
+        let own = vm.own(o, name)
+        found.at[k] = if own != 0 {
+            if (own & SLOT_ACCESSOR) != 0 { ELSEWHERE } else { own & SLOT_MASK }
+        } else if vm.none_above(o, name) { 0 } else { ELSEWHERE }
+    }
+    vm.groups[group].kinds[kind] = found
+    found
+}
+
+/// Whether no prototype of the object has the field. Holds until `vm.age` changes.
+fn Vm.none_above(mut vm: Vm, o: u32, name: u32) -> bool {
+    let above = vm.objs[o.to_u64()].proto
+    while above != 0 {
+        let i = above.to_u64()
+        // Things of the browser and lists answer in their own way.
+        if vm.objs[i].kind != Kind.Plain && vm.objs[i].kind != Kind.Array { return false }
+        vm.objs[i].relied_on = true
+        if vm.own(above, name) != 0 { return false }
+        above = vm.objs[i].proto
+    }
+    true
+}
+
+/// The places of shapes that are gone must not be used for new ones with the same numbers.
+fn Vm.forget_places(mut vm: Vm) {
+    for g in 0..vm.groups.len() { for k in 0..KINDS { vm.groups[g].kinds[k] = FieldPlaces {} } }
+}
+
+/// A value as a number, or `fallback` when it doesn't count as true.
+fn Vm.or_number(mut vm: Vm, v: u64, fallback: f64) -> f64 needs { Page } fails { Thrown } {
+    if vm.truthy(v) { vm.number_of(v)? } else { fallback }
+}
+
+/// `v` as a number; most are ones already.
+@inline(always)
+fn Vm.plain_number(mut vm: Vm, v: u64) -> f64 needs { Page } fails { Thrown } { if is_num(v) { as_num(v) } else { vm.number_of(v)? } }

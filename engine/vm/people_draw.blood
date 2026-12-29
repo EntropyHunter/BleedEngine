@@ -6,7 +6,12 @@ namespace bleed.vm
 
 /// The game around a person.
 @derive(Copy)
-struct Around { game: u64, graphics: u64, mouths: u64, motion: u64, thing_matrix: u64 }
+struct Around {
+    game: u64, graphics: u64, mouths: u64, motion: u64, thing_matrix: u64,
+    /// The colours of the light, when parts go straight to the renderer; else a script has put its own function in
+    /// place of `Graphics.draw` and gets every part.
+    lights: Option<[[f64; 3]; 2]>
+}
 
 /// What a person looks like.
 @derive(Copy)
@@ -17,7 +22,8 @@ struct Looks { value: u64, frame: bleed.people.Frame, height: f64, old: bool }
 struct Now { dt: f64, time: f64, pose: bleed.people.Pose, sitting: bool, talking: bool, stride: f64, running: f64 }
 
 fn Vm.draw_person(mut vm: Vm, person: u64, tints: [u64; 2], parts: u64, around: [u64; 5]) -> u64 needs { Page } fails { Thrown } {
-    let game = Around { game: around[0], graphics: around[1], mouths: around[2], motion: around[3], thing_matrix: around[4] }
+    let lights: Option<[[f64; 3]; 2]> = if vm.draws_itself(around[1])? { .Some([vm.triple(tints[0])?, vm.triple(tints[1])?]) } else { .None }
+    let game = Around { game: around[0], graphics: around[1], mouths: around[2], motion: around[3], thing_matrix: around[4], lights }
     let looks = vm.looks_of(parts)?
     let pose = vm.pose_of(person)?
     let own = vm.own_pose(person, game.motion)?
@@ -60,6 +66,12 @@ fn Vm.draw_person(mut vm: Vm, person: u64, tints: [u64; 2], parts: u64, around: 
     vm.draw_body(person, state, tints, parts, looks, now, game, motion, mut body)?
     vm.remember(state, motion)?
     UNDEF
+}
+
+/// Whether `graphics.draw` is still the engine's own.
+fn Vm.draws_itself(mut vm: Vm, graphics: u64) -> bool needs { Page } fails { Thrown } {
+    let draw = vm.get(graphics, vm.bind.gra_draw)?
+    vm.kind_of(draw) == Kind.Native && vm.natives[vm.objs[id_of(draw).to_u64()].x.to_u64()] is .Draw { f } && f == .Draw
 }
 
 fn Vm.looks_of(mut vm: Vm, parts: u64) -> Looks needs { Page } fails { Thrown } {
@@ -458,7 +470,7 @@ fn Vm.seat_height(mut vm: Vm, person: u64, game: Around) -> f64 needs { Page } f
 /// The head looks around by itself when nobody is near, and does not swing with the shoulders.
 fn Vm.glance(mut vm: Vm, person: u64, sitting: bool, dt: f64, mut motion: bleed.people.Motion, mut body: bleed.people.Body) needs { Page } fails { Thrown } {
     let turned = vm.bn(person, vm.bind.head_turn)?.abs() > 0.06
-    let watching = vm.bn(person, vm.bind.looks_at_tomek)? > 0.0
+    let watching = vm.bn(person, vm.bind.looks_at_player)? > 0.0
     let free = !(turned || watching || !vm.bt(person, vm.bind.look)?)
     let dice = bleed.people.Rng { seed: vm.seed }
     motion.glance(free, dt, mut dice)
@@ -470,6 +482,7 @@ fn Vm.glance(mut vm: Vm, person: u64, sitting: bool, dt: f64, mut motion: bleed.
 /// `Grafika.draw(part.siatka, matrix, tintA, tintB)`
 fn Vm.draw_part(mut vm: Vm, part: u64, matrix: bleed.people.Mat, tints: [u64; 2], game: Around) needs { Page } fails { Thrown } {
     let mesh = vm.bf(part, vm.bind.mesh_obj)?
+    if game.lights is .Some(lights) { return vm.draw_mesh_at(mesh, matrix.m, lights)? }
     let value = vm.matrix_value(matrix)
     let _ = vm.bmethod(game.graphics, vm.bind.gra_draw, [mesh, value, tints[0], tints[1]])?
 }
@@ -497,8 +510,10 @@ fn Vm.draw_body(mut vm: Vm, person: u64, state: u64, tints: [u64; 2], parts: u64
         let head = vm.matrix_value(trunk.head)
         vm.set(person, vm.bind.head_matrix, head)?
     }
-    let head = vm.matrix_value(trunk.head)
-    let _ = vm.bmethod(game.mouths, vm.bind.paint, [person, looks.value, head, tints[0], tints[1]])?
+    if vm.is_mouth_seen(person, stance, now, game)? {
+        let head = vm.matrix_value(trunk.head)
+        let _ = vm.bmethod(game.mouths, vm.bind.paint, [person, looks.value, head, tints[0], tints[1]])?
+    }
     let turns = vm.hands(person, state, looks, now, game, trunk.chest, mut body)?
     let spread = vm.bor(person, vm.bind.stance, 0.0)?
     for i in 0..2 {
@@ -510,6 +525,16 @@ fn Vm.draw_body(mut vm: Vm, person: u64, state: u64, tints: [u64; 2], parts: u64
         if vm.truthy(stain) && i == 1 { vm.draw_part(stain, leg.shin, tints, game)? }
         vm.draw_named(parts, vm.bind.foot, leg.foot, tints, game)?
     }
+}
+
+/// Whether a person is near enough for their mouth to matter: `mouths.reach`, or `mouths.reachOfMute` until `person.mute`.
+fn Vm.is_mouth_seen(mut vm: Vm, person: u64, stance: bleed.people.Stance, now: Now, game: Around) -> bool needs { Page } fails { Thrown } {
+    if vm.bt(person, vm.bind.ghost)? { return false }
+    let eye = vm.draw.renderer.view.eye
+    let away = std.f64.hypot(stance.x - eye.x, stance.z - eye.z)
+    let is_mute = vm.bor(person, vm.bind.mute, 0.0)? > now.time
+    let reach = vm.bf(game.mouths, if is_mute { vm.bind.reach_of_mute } else { vm.bind.mouth_reach })?
+    !(away > vm.number_of(reach)?)
 }
 
 fn Vm.draw_arm(mut vm: Vm, person: u64, parts: u64, options: u64, arm: u64, phase: f64, stride: f64, chest: bleed.people.Mat, turn: bleed.people.Mat, looks: Looks, tints: [u64; 2], game: Around, body: bleed.people.Body) needs { Page } fails { Thrown } {

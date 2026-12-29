@@ -70,8 +70,9 @@ fn Vm.draw_things(mut vm: Vm, things: u64, how: u64, game: u64) needs { Page } f
     let dt = vm.bf(game, vm.cast.dt)?
     for i in 0..vm.list_length(things)? {
         let thing = vm.bat(things, i)?
-        vm.move_thing(thing, vm.number_of(time)?)?
-        let refresh = vm.bf(thing, n.refresh)?
+        let read = vm.many(OF_MOTION, thing)?
+        let (motion, refresh) = (read[0], read[1])
+        if motion != UNDEF { vm.move_thing(thing, vm.number_of(time)?)? }
         if vm.truthy(refresh) { let _ = vm.call(refresh, thing, [thing, time, dt])? }
     }
     let scene = vm.bf(how, n.scene)?
@@ -81,47 +82,53 @@ fn Vm.draw_things(mut vm: Vm, things: u64, how: u64, game: u64) needs { Page } f
     let outside = vm.bt(scene, vm.bind.is_outdoors)?
     for i in 0..vm.list_length(things)? {
         let thing = vm.bat(things, i)?
-        if vm.bt(thing, n.see_through)? || vm.bt(thing, n.adds)? { continue }
-        if outside && vm.is_behind(thing, reach)? { continue }
+        let read = vm.many(OF_THING, thing)?
+        let (see_through, adds, x, z, large, glowing, mesh, last) = (read[0], read[1], read[2], read[3], read[4], read[5], read[6], read[7])
+        if vm.truthy(see_through) || vm.truthy(adds) { continue }
+        if outside && !vm.truthy(large) && vm.is_away(vm.number_of(x)?, vm.number_of(z)?, reach) { continue }
         if vm.truthy(beside) { let _ = vm.call(beside, UNDEF, [thing])? }
-        let matrix = vm.place_of_thing(thing, scene, vm.number_of(time)?, vm.bf(thing, vm.cast.shadow_matrix)?)?
-        vm.set(thing, vm.cast.shadow_matrix, matrix)?
+        let matrix = vm.place_of_thing(thing, scene, vm.number_of(time)?, last)?
+        if matrix != last { vm.set(thing, vm.cast.shadow_matrix, matrix)? }
         let light = vm.light_of_thing(thing, 0.15, how)?
-        let glowing = vm.bf(thing, n.glowing)?
-        let lamps = if vm.truthy(glowing) { vm.call(glowing, thing, [])? } else { white }
-        vm.draw_mesh(vm.bf(thing, vm.bind.mesh_obj)?, matrix, light, lamps)?
+        let lamps = if vm.truthy(glowing) { vm.own_light(thing, glowing, time)? } else { white }
+        // A function that tells how it glows may have changed the mesh.
+        vm.draw_mesh(if vm.truthy(glowing) { vm.bf(thing, vm.bind.mesh_obj)? } else { mesh }, matrix, light, lamps)?
         vm.casting.seen.push((thing, matrix))
     }
 }
 
 /// Whether a thing or a person outdoors is too far to be seen or behind the back.
 fn Vm.is_behind(mut vm: Vm, thing: u64, reach: f64) -> bool needs { Page } fails { Thrown } {
-    let eye = vm.draw.renderer.view.eye
-    let dx = vm.bn(thing, vm.bind.x)? - eye.x
-    let dz = vm.bn(thing, vm.bind.z)? - eye.z
+    vm.is_away(vm.bn(thing, vm.bind.x)?, vm.bn(thing, vm.bind.z)?, reach) && !vm.bt(thing, vm.looped.large)?
+}
+
+/// Whether this place is too far to be seen or behind the back.
+fn Vm.is_away(vm: Vm, x: f64, z: f64, reach: f64) -> bool {
+    let dx = x - vm.draw.renderer.view.eye.x
+    let dz = z - vm.draw.renderer.view.eye.z
     let ahead = vm.draw.renderer.view.ahead
-    let hidden = std.f64.hypot(dx, dz) > reach || (dx * ahead.x + dz * ahead.z < -7.0 && ahead.y.abs() < 0.7)
-    hidden && !vm.bt(thing, vm.looped.large)?
+    std.f64.hypot(dx, dz) > reach || (dx * ahead.x + dz * ahead.z < -7.0 && ahead.y.abs() < 0.7)
 }
 
 /// The matrix of a thing: where it stands, how it is turned and stretched. Gives back `last` when nothing has changed.
 fn Vm.place_of_thing(mut vm: Vm, thing: u64, scene: u64, time: f64, last: u64) -> u64 needs { Page } fails { Thrown } {
-    let n = vm.looped
-    let x = vm.bn(thing, vm.bind.x)?
-    let y = vm.bn(thing, vm.bind.y)?
-    let z = vm.bn(thing, vm.bind.z)?
+    let read = vm.many(OF_PLACE, thing)?
+    let (along, up, across, runners, spins, turn, tilt, lean, stretch, wide, high) = (read[0], read[1], read[2], read[3], read[4], read[5], read[6], read[7], read[8], read[9], read[10])
+    let x = vm.number_of(along)?
+    let y = vm.number_of(up)?
+    let z = vm.number_of(across)?
     let lift: f64 = 0.0
-    if y < 1.0 && vm.bt(thing, n.runners)? { lift = vm.snow_depth(scene, x, z)? * 0.9 }
-    let spinning = vm.bor(thing, n.spinning, 0.0)?
-    let place = bleed.people.Mat.translation(x, y + lift, z).times(bleed.people.Mat.turn_y(vm.bn(thing, n.ry)? + (if spinning != 0.0 { time * spinning } else { 0.0 })))
-    let rx = vm.bor(thing, n.rx, 0.0)?
+    if y < 1.0 && vm.truthy(runners) { lift = vm.snow_depth(scene, x, z)? * 0.9 }
+    let spinning = vm.or_number(spins, 0.0)?
+    let place = bleed.people.Mat.translation(x, y + lift, z).times(bleed.people.Mat.turn_y(vm.number_of(turn)? + (if spinning != 0.0 { time * spinning } else { 0.0 })))
+    let rx = vm.or_number(tilt, 0.0)?
     if rx != 0.0 { place = place.times(bleed.people.Mat.turn_x(rx)) }
-    let rz = vm.bor(thing, n.rz, 0.0)?
+    let rz = vm.or_number(lean, 0.0)?
     if rz != 0.0 { place = place.times(bleed.people.Mat.turn_z(rz)) }
-    let size = vm.bor(thing, n.scaling, 0.0)?
+    let size = vm.or_number(stretch, 0.0)?
     if size != 0.0 { place = place.times(bleed.people.Mat.scaling(size, size, size)) }
-    let sx = vm.bor(thing, n.sx, 0.0)?
-    if sx != 0.0 { place = place.times(bleed.people.Mat.scaling(sx, vm.bor(thing, n.sy, 1.0)?, 1.0)) }
+    let sx = vm.or_number(wide, 0.0)?
+    if sx != 0.0 { place = place.times(bleed.people.Mat.scaling(sx, vm.or_number(high, 1.0)?, 1.0)) }
     if vm.truthy(last) && vm.matrix_of(last)?.m == place.m { return last }
     vm.matrix_value(place)
 }
@@ -192,14 +199,18 @@ fn Vm.draw_glows(mut vm: Vm, how: u64, surroundings: u64, game: u64) needs { Pag
     let fading = vm.four_of(fading_value, [0.0, 0.0, 1.0, 1.0])?
     let halos = vm.bf(scene, n.halos)?
     let eye = vm.draw.renderer.view.eye
+    vm.asking += 1
     for i in 0..vm.list_length(halos)? {
         let glow = vm.bat(halos, i)?
-        let condition = vm.bf(glow, n.condition)?
-        if vm.truthy(condition) && !vm.truthy(vm.call(condition, glow, [])?) { continue }
-        let at = vm.coords(glow)?
-        let size = vm.bn(glow, n.sizing)?
-        let beam = vm.bor(glow, n.beam, 0.0)?
-        let colour = vm.triple(vm.bf(glow, vm.bind.color)?)?
+        if !vm.allows_now(glow)? { continue }
+        let read = vm.many(OF_GLOW, glow)?
+        let (x, y, z, sizing, beaming, tint, steady, weight, index, smokes) = (read[1], read[2], read[3], read[4], read[5], read[6], read[7], read[8], read[9], read[10])
+        let at: [f64; 3] = [vm.number_of(x)?, vm.number_of(y)?, vm.number_of(z)?]
+        let size = vm.number_of(sizing)?
+        let follows = read[11]
+        let near = read[12]
+        let beam = vm.or_number(beaming, 0.0)?
+        let colour = vm.triple(tint)?
         if beam != 0.0 {
             let distance = std.f64.hypot(eye.x - at[0], eye.z - at[2])
             let brightness = bleed.people.clamp((distance - 0.5) / 1.6, 0.0, 1.0)
@@ -210,26 +221,36 @@ fn Vm.draw_glows(mut vm: Vm, how: u64, surroundings: u64, game: u64) needs { Pag
             vm.draw_placed(beam_mesh, place, look.white, colour)?
             continue
         }
-        // The moon and other lights in the sky don't go out with the power and keep away from Tomek.
-        let always_on = vm.bt(glow, n.always_on)?
+        // The moon and other lights in the sky don't go out with the power and keep away from the player.
+        let always_on = vm.truthy(steady)
         let far = at[1] > 60.0 && !always_on
         let brightness: f64 = 1.0
         if is_fading && !always_on && !far {
             brightness = bleed.people.clamp(0.5 - (at[0] * fading[0] + at[2] * fading[1] - fading[2]) / fading[3], 0.0, 1.0)
         }
-        if look.outside && !far && !vm.bt(glow, n.weight)? { brightness *= electricity }
-        let lamp = vm.bor(glow, vm.bind.lamp_index, 0.0)?
+        if look.outside && !far && !vm.truthy(weight) { brightness *= electricity }
+        let lamp = vm.or_number(index, 0.0)?
         if lamp != 0.0 {
             let blinking = vm.bat(vm.bf(scene, vm.bind.flickering_lamps)?, lamp.to_u64() - 1)?
             brightness *= vm.bn(blinking, vm.bind.brightness)?
         }
-        if brightness < 0.03 { continue }
+        let own: f64 = 1.0
+        if vm.truthy(follows) { own = vm.followed_brightness(glow, follows, vm.bf(game, vm.bind.time)?)? }
+        // Seen from afar only: goes out while the player walks up to it.
+        if vm.truthy(near) {
+            let player = vm.coords(vm.bf(game, vm.air_names.player)?)?
+            let away = std.f64.hypot(player[0] - at[0], player[2] - at[2])
+            let gone = vm.batn(near, 0)?
+            own *= bleed.people.clamp((away - gone) / (vm.batn(near, 1)? - gone), 0.0, 1.0)
+        }
+        if brightness < 0.03 || own <= 0.0 { continue }
+        brightness *= own
         for k in 0..3 { colour[k] *= brightness * (if far { 1.0 } else { 0.8 }) }
         if far {
             at[0] += eye.x * 0.85
             at[2] += (eye.z - 25.0) * 0.85
         }
-        let smoke = vm.bt(glow, n.smoke)?
+        let smoke = vm.truthy(smokes)
         // Some ways of looking at the scene leave the weather out, and smoke with it.
         if smoke && !vm.draw.renderer.look.has_weather() { continue }
         vm.draw_glow(look, at, size, colour, far || always_on, smoke)?

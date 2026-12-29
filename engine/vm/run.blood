@@ -122,10 +122,10 @@ fn Vm.push_frame(mut vm: Vm, base: u64, func: u32, nargs: u32, ret: u64, pc: u64
     let params = vm.codes[c].params.to_u64()
     let n = nargs.to_u64()
     if vm.codes[c].has_rest {
-        let rest: Vec<u64> = []
-        for i in params..(if n > params { n } else { params }) { rest.push(vm.regs[base + i]) }
+        let rest = vm.new_obj(Kind.Array, vm.protos.array).to_u64()
+        for i in params..n { vm.objs[rest].list.push(vm.regs[base + i]) }
         for i in n..params { vm.regs[base + i] = UNDEF }
-        vm.regs[base + params] = vm.array(move rest)
+        vm.regs[base + params] = obj_value(rest.to_u32())
     } else {
         for i in n..params { vm.regs[base + i] = UNDEF }
     }
@@ -839,7 +839,25 @@ fn Vm.rare(mut vm: Vm, i: u64, a: u64, base: u64, consts: u64, fields: u64) need
             vm.regs[a] = boolean(vm.delete(vm.regs[b], k)?)
         }
         I_OBJECT => vm.regs[a] = obj_value(vm.plain())
-        I_INIT => vm.put_own(id_of(vm.regs[a]), vm.fields[fields + ((i >> 24) & 0xFFFF)].atom, vm.regs[c])
+        I_INIT => {
+            // Objects written in the same place of a script grow through the same shapes.
+            let o = id_of(vm.regs[a]).to_u64()
+            let at = fields + ((i >> 24) & 0xFFFF)
+            let before = vm.objs[o].shape
+            if vm.fields[at].slot != 0 && vm.fields[at].shape == before {
+                vm.objs[o].shape = vm.fields[at].slot
+                vm.objs[o].slots.push(vm.regs[c])
+            } else {
+                let count = vm.objs[o].slots.len()
+                vm.put_own(o.to_u32(), vm.fields[at].atom, vm.regs[c])
+                let after = vm.objs[o].shape
+                if vm.objs[o].slots.len() > count && !vm.shapes.list[after.to_u64()].single && !vm.shapes.list[before.to_u64()].single {
+                    vm.shapes.list[before.to_u64()].noted = true
+                    vm.fields[at].shape = before
+                    vm.fields[at].slot = after
+                }
+            }
+        }
         I_INIT_AT => {
             let k = vm.key_atom(vm.regs[b])?
             vm.put_own(id_of(vm.regs[a]), k, vm.regs[c])
@@ -858,7 +876,7 @@ fn Vm.rare(mut vm: Vm, i: u64, a: u64, base: u64, consts: u64, fields: u64) need
             for k in vm.keys(from)? { if !skip.contains(vm.atom_value(k)) { vm.put_own(o, k, vm.get(from, k)?) } }
             vm.regs[a] = obj_value(o)
         }
-        I_LIST => vm.regs[a] = vm.array(Vec.with_capacity((i >> 24) & 0xFFFF))
+        I_LIST => vm.regs[a] = obj_value(vm.new_obj(Kind.Array, vm.protos.array))
         I_APPEND => {
             let l = id_of(vm.regs[a]).to_u64()
             vm.objs[l].list.push(vm.regs[b])

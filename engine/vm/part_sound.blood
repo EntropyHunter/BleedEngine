@@ -1,19 +1,68 @@
 namespace bleed.vm
 
-// The global object `Sound` of scripts: work on samples. Arguments are unpacked here; the work is done in `engine/sound/`.
+// The global object `Samples` of scripts: work on the samples of a sound. Arguments are unpacked here; the work is done in
+// `engine/sound/`.
 
 @derive(Copy, Eq, Part)
 pub enum SoundFun {
-    /// version(): The version of this part of the engine.
-    Version
+    /// hiss(samples, volume): Fills the samples with white noise.
+    Hiss
+    /// rumble(samples, volume): Fills the samples with brown noise, which has mostly low notes.
+    Rumble
+    /// roomResponse(samples, rate, room, side): Fills the samples with the answer of a room to one clap, for a convolver. The room: `fades`, `starts`, `rises`, `bright`, `dark`, `darkening`, `lowCut`, `volume` and `echoes` (`at` for each side, `volume`, `lasts`, `sharpness`).
+    RoomResponse
+    /// loudness(samples, from, window, step): How loud every window of so many samples is; only every `step`th counts.
+    Loudness
+    /// firstLouder(samples, level, from, to): The place of the first sample louder than this, or `to`.
+    FirstLouder
 }
 
 fn Vm.make_sound(mut vm: Vm) {
-    vm.engine_part("Sound", SoundFun.descriptions(), [Fun.Sound { f } for f in SoundFun.functions()])
+    vm.engine_part("Samples", SoundFun.descriptions(), [Fun.Sound { f } for f in SoundFun.functions()])
 }
 
 fn Vm.native_sound(mut vm: Vm, f: SoundFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    let x = vm.floats32_of(a)?
     match f {
-        .Version => { let _ = vm.arg(at, n, 0); num(1.0) }
+        .Hiss | .Rumble => {
+            let volume = vm.num_arg(at, n, 1)?
+            let seed = vm.new_seed()
+            if f == SoundFun.Hiss { bleed.sound.fill_with_hiss(mut x, seed, volume) } else { bleed.sound.fill_with_rumble(mut x, seed, volume) }
+            vm.put_floats32(a, x)?
+            a
+        }
+        .RoomResponse => {
+            let rate = vm.num_arg(at, n, 1)?
+            let room = vm.read_room(vm.arg(at, n, 2), vm.num_arg(at, n, 3)?.to_u64())?
+            let seed = vm.new_seed()
+            vm.put_floats32(a, bleed.sound.room_response(x.len(), rate, room, seed))?
+            a
+        }
+        .Loudness => vm.numbers_value(bleed.sound.volumes_of(x, vm.num_arg(at, n, 1)?.to_u64(), vm.num_arg(at, n, 2)?.to_u64(), vm.num_arg(at, n, 3)?.to_u64()))
+        .FirstLouder => int(bleed.sound.first_louder(x, vm.num_arg(at, n, 1)?, vm.num_arg(at, n, 2)?.to_u64(), vm.num_arg(at, n, 3)?.to_u64()))
     }
 }
+
+fn Vm.new_seed(mut vm: Vm) -> u64 { (vm.random() * 9_007_199_254_740_992.0).to_u64() }
+
+/// A room as a script or a data file describes it, heard with the left (0) or the right (1) ear.
+fn Vm.read_room(mut vm: Vm, v: u64, side: u64) -> bleed.sound.Room needs { Page } fails { Thrown } {
+    let echoes = vm.field(v, "echoes")?
+    let reflections: Vec<bleed.sound.Reflection> = []
+    for k in 0..vm.list_length(echoes)? {
+        let echo = vm.entry(echoes, k)?
+        let when = vm.field(echo, "at")?
+        reflections.push(bleed.sound.Reflection {
+            at: vm.number_at(when, side)?, volume: vm.number_of(vm.field(echo, "volume")?)?,
+            lasts: vm.number_of(vm.field(echo, "lasts")?)?, sharpness: vm.number_of(vm.field(echo, "sharpness")?)?,
+        })
+    }
+    bleed.sound.Room {
+        fades: vm.room_number(v, "fades")?, starts: vm.room_number(v, "starts")?, rises: vm.room_number(v, "rises")?,
+        bright: vm.room_number(v, "bright")?, dark: vm.room_number(v, "dark")?, darkening: vm.room_number(v, "darkening")?,
+        low_cut: vm.room_number(v, "lowCut")?, volume: vm.room_number(v, "volume")?, reflections,
+    }
+}
+
+fn Vm.room_number(mut vm: Vm, room: u64, name: str) -> f64 needs { Page } fails { Thrown } { vm.number_of(vm.field(room, name)?)? }

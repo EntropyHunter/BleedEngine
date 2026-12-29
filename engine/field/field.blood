@@ -1,0 +1,291 @@
+namespace bleed.field
+
+// Fields: one number for every square of a flat grid, kept by rows. They answer where a surface lies, what is overhead,
+// how far it is to something and how the wind is stopped. Numbers are kept in 32 bits, because the graphics card gets them.
+
+/// How the squares lie on the ground; the first one begins at x0, z0.
+@derive(Copy)
+pub struct Grid { x0: f64, z0: f64, side: f64, columns: u64, rows: u64 }
+
+/// First and last square whose middle lies between two places; the last is smaller when there is none.
+fn middles_between(from: f64, to: f64, start: f64, side: f64, count: u64) -> (i64, i64) {
+    let first = std.f64.ceil((from - start) / side - 0.5)
+    let last = std.f64.floor((to - start) / side - 0.5)
+    let end = count.to_i64() - 1
+    (if first > 0.0 { first.to_i64() } else { 0 }, if last < end.to_f64() { last.to_i64() } else { end })
+}
+
+/// The height of whatever lies above the ground by more than `gap`, from triangles (x y z of three corners each); 0 under
+/// the open sky. Walls, slivers, single squares and triangles whose middle is lower than `lowest` don't count.
+pub fn overhead(grid: Grid, triangles: [f32], ground: [f32], gap: f64, lowest: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(grid.columns * grid.rows, 0.0f32)
+    let at: u64 = 0
+    while at + 9 <= triangles.len() {
+        let a = corner(triangles, at)
+        let b = corner(triangles, at + 3)
+        let c = corner(triangles, at + 6)
+        at += 9
+        if a[1] + b[1] + c[1] < lowest * 3.0 { continue }
+        let (bx, by, bz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+        let (cx, cy, cz) = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+        let area = bx * cz - bz * cx
+        if area.abs() < 0.05 { continue }
+        if area.abs() < std.f64.hypot(by * cz - bz * cy, bx * cy - by * cx) * 0.7 { continue }
+        let (first_row, last_row) = middles_between(least(a[2], b[2], c[2]), most(a[2], b[2], c[2]), grid.z0, grid.side, grid.rows)
+        let (first, last) = middles_between(least(a[0], b[0], c[0]), most(a[0], b[0], c[0]), grid.x0, grid.side, grid.columns)
+        for j in first_row..last_row + 1 {
+            for i in first..last + 1 {
+                let x = grid.x0 + (i.to_f64() + 0.5) * grid.side - a[0]
+                let z = grid.z0 + (j.to_f64() + 0.5) * grid.side - a[2]
+                let share_b = (x * cz - z * cx) / area
+                let share_c = (bx * z - bz * x) / area
+                if share_b < -0.01 || share_c < -0.01 || share_b + share_c > 1.01 { continue }
+                let square = j.to_u64() * grid.columns + i.to_u64()
+                let y = a[1] + by * share_b + cy * share_c
+                if y > ground[square].to_f64() + gap && y > out[square].to_f64() { out[square] = y.to_f32() }
+            }
+        }
+    }
+    let n = grid.columns
+    if out.len() > n * 2 {
+        for k in n..out.len() - n {
+            if out[k] != 0.0f32 && out[k - 1] == 0.0f32 && out[k + 1] == 0.0f32 && out[k - n] == 0.0f32 && out[k + n] == 0.0f32 { out[k] = 0.0f32 }
+        }
+    }
+    out
+}
+
+fn corner(xs: [f32], at: u64) -> [f64; 3] { [xs[at].to_f64(), xs[at + 1].to_f64(), xs[at + 2].to_f64()] }
+
+fn least(a: f64, b: f64, c: f64) -> f64 { let m = if a < b { a } else { b }; if m < c { m } else { c } }
+
+fn most(a: f64, b: f64, c: f64) -> f64 { let m = if a > b { a } else { b }; if m > c { m } else { c } }
+
+/// A rectangle seen from above.
+@derive(Copy)
+pub struct Area { pub x0: f64, pub z0: f64, pub x1: f64, pub z1: f64 }
+
+/// Squares whose middle lies in a rectangle widened by `margin`: the first and last column, the first and last row.
+pub fn Grid.squares_in(grid: Grid, a: Area, margin: f64) -> (i64, i64, i64, i64) {
+    let (first, last) = middles_between(a.x0 - margin, a.x1 + margin, grid.x0, grid.side, grid.columns)
+    let (first_row, last_row) = middles_between(a.z0 - margin, a.z1 + margin, grid.z0, grid.side, grid.rows)
+    (first, last, first_row, last_row)
+}
+
+/// The middle of a square.
+pub fn Grid.middle(grid: Grid, i: i64, j: i64) -> (f64, f64) { (grid.x0 + (i.to_f64() + 0.5) * grid.side, grid.z0 + (j.to_f64() + 0.5) * grid.side) }
+
+/// How far a point lies from a rectangle; 0 inside.
+pub fn Area.distance(a: Area, x: f64, z: f64) -> f64 { std.f64.hypot(most(a.x0 - x, 0.0, x - a.x1), most(a.z0 - z, 0.0, z - a.z1)) }
+
+/// A floor that may slope along x or z, from `y` to `y2`.
+@derive(Copy)
+pub struct Slope { pub area: Area, pub y: f64, pub y2: f64, pub along_z: bool }
+
+/// The height at every square of floors laid one on another, never below 0, and the number of the one on top (from 1; 0 = none).
+/// Floors higher than `highest` are left out.
+pub fn floors(grid: Grid, slopes: [Slope], highest: f64) -> (Vec<f32>, Vec<u32>) {
+    let heights: Vec<f32> = Vec.filled(grid.columns * grid.rows, 0.0f32)
+    let on_top: Vec<u32> = Vec.filled(grid.columns * grid.rows, 0u32)
+    for k in 0..slopes.len() {
+        let s = slopes[k]
+        let (first, last, first_row, last_row) = grid.squares_in(s.area, 0.0)
+        for j in first_row..last_row + 1 {
+            for i in first..last + 1 {
+                let (x, z) = grid.middle(i, j)
+                let way = if s.along_z { (z - s.area.z0) / (s.area.z1 - s.area.z0) } else { (x - s.area.x0) / (s.area.x1 - s.area.x0) }
+                let y = mixed(s.y, s.y2, way)
+                if y > highest { continue }
+                let square = j.to_u64() * grid.columns + i.to_u64()
+                heights[square] = (if y > 0.0 { y } else { 0.0 }).to_f32()
+                on_top[square] = (k + 1).to_u32()
+            }
+        }
+    }
+    (heights, on_top)
+}
+
+/// Values of one grid at the middles of the squares of another, smooth between its own middles; 0 outside.
+pub fn resampled(values: [f32], from: Grid, to: Grid) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(to.columns * to.rows)
+    for j in 0..to.rows.to_i64() {
+        for i in 0..to.columns.to_i64() {
+            let (x, z) = to.middle(i, j)
+            let column = (x - from.x0) / from.side - 0.5
+            let row = (z - from.z0) / from.side - 0.5
+            let c = std.f64.floor(column)
+            let r = std.f64.floor(row)
+            if !(c >= 0.0 && r >= 0.0 && c < from.columns.to_f64() - 1.0 && r < from.rows.to_f64() - 1.0) { out.push(0.0f32); continue }
+            let k = r.to_u64() * from.columns + c.to_u64()
+            let near = mixed(values[k].to_f64(), values[k + 1].to_f64(), column - c)
+            let far = mixed(values[k + from.columns].to_f64(), values[k + from.columns + 1].to_f64(), column - c)
+            out.push(mixed(near, far, row - r).to_f32())
+        }
+    }
+    out
+}
+
+/// Sides of squares behind which the field falls by at least `drop`, for squares not lower than `lowest`. Six numbers each: the
+/// square, the middle of the side (x, z), the value, and which way it falls (x, z).
+pub fn edges(grid: Grid, field: [f32], lowest: f64, drop: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let sides: [(i64, i64); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+    if grid.columns < 3 || grid.rows < 3 { return out }
+    for j in 1..grid.rows.to_i64() - 1 {
+        for i in 1..grid.columns.to_i64() - 1 {
+            let square = j * grid.columns.to_i64() + i
+            let height = field[square.to_u64()].to_f64()
+            if height < lowest { continue }
+            for (across, along) in sides {
+                if field[(square + across + along * grid.columns.to_i64()).to_u64()].to_f64() > height - drop { continue }
+                let (x, z) = grid.middle(i, j)
+                for v in [square.to_f64(), x + across.to_f64() * 0.5 * grid.side, z + along.to_f64() * 0.5 * grid.side, height, across.to_f64(), along.to_f64()] { out.push(v) }
+            }
+        }
+    }
+    out
+}
+
+/// How open every square is to a wind from one side, 0–1: it looks into the wind, `reach` steps of `step` metres, for
+/// something so tall that its lee gets here.
+pub fn openness(grid: Grid, tops: [f32], ground: [f32], wind: [f64; 2], step: f64, reach: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(grid.columns * grid.rows)
+    // Rounded the way scripts round: a half goes up.
+    let way: Vec<(f64, f64, f64)> = [(k.to_f64() * step, wind[0] * (k.to_f64() * step) / grid.side, wind[1] * (k.to_f64() * step) / grid.side) for k in 1..reach + 1]
+    for j in 0..grid.rows {
+        for i in 0..grid.columns {
+            let here = ground[j * grid.columns + i].to_f64()
+            let lee: f64 = 0.0
+            for (metres, dx, dz) in way {
+                let column = std.f64.floor(i.to_f64() - dx + 0.5)
+                let row = std.f64.floor(j.to_f64() - dz + 0.5)
+                if column < 0.0 || row < 0.0 || column >= grid.columns.to_f64() || row >= grid.rows.to_f64() { break }
+                let above = tops[row.to_u64() * grid.columns + column.to_u64()].to_f64() - here - 1.0
+                if above > 0.0 {
+                    let shade = (above / metres * 1.6 - 0.35).clamp(0.0, 1.0)
+                    if shade > lee { lee = shade }
+                }
+            }
+            out.push((1.0 - lee).to_f32())
+        }
+    }
+    out
+}
+
+/// Every number mixed with its eight neighbours; the rim stays as it was.
+pub fn blurred(field: [f32], columns: u64) -> Vec<f32> {
+    let out = field.to_vec()
+    if columns < 3 || field.len() < columns * 3 { return out }
+    for j in 1..field.len() / columns - 1 {
+        for i in 1..columns - 1 {
+            let k = j * columns + i
+            let near = field[k].to_f64() * 2.0 + field[k - 1].to_f64() + field[k + 1].to_f64() + field[k - columns].to_f64() + field[k + columns].to_f64()
+            let corners = field[k - columns - 1].to_f64() + field[k - columns + 1].to_f64() + field[k + columns - 1].to_f64() + field[k + columns + 1].to_f64()
+            out[k] = ((near + corners * 0.5) / 8.0).to_f32()
+        }
+    }
+    out
+}
+
+/// Turns zeros and large numbers into distances from the nearest zero: down the grid and back up.
+pub fn distances(mut field: Vec<f32>, columns: u64, side: f64) {
+    if columns == 0 { return }
+    let rows = field.len() / columns
+    let slant = side * 1.414
+    for j in 0..rows {
+        for i in 0..columns {
+            let k = j * columns + i
+            let near = field[k].to_f64()
+            if i > 0 { near = smaller(near, field[k - 1], side) }
+            if j > 0 {
+                near = smaller(near, field[k - columns], side)
+                if i > 0 { near = smaller(near, field[k - columns - 1], slant) }
+                if i + 1 < columns { near = smaller(near, field[k - columns + 1], slant) }
+            }
+            field[k] = near.to_f32()
+        }
+    }
+    for from_end in 1..field.len() + 1 {
+        let k = field.len() - from_end
+        let i = k % columns
+        let is_last = k / columns + 1 == rows
+        let near = field[k].to_f64()
+        if i + 1 < columns { near = smaller(near, field[k + 1], side) }
+        if !is_last {
+            near = smaller(near, field[k + columns], side)
+            if i + 1 < columns { near = smaller(near, field[k + columns + 1], slant) }
+            if i > 0 { near = smaller(near, field[k + columns - 1], slant) }
+        }
+        field[k] = near.to_f32()
+    }
+}
+
+fn smaller(near: f64, other: f32, way: f64) -> f64 { let x = other.to_f64() + way; if x < near { x } else { near } }
+
+/// Smooth unevenness from 0 to 1, the same at the same place every time; `size` is how big its patches are.
+pub fn noise(x: f64, z: f64, size: f64) -> f64 {
+    let column = x / size
+    let row = z / size
+    let i = std.f64.floor(column)
+    let j = std.f64.floor(row)
+    let across = eased(column - i)
+    let along = eased(row - j)
+    let far = mixed(knot(i, j), knot(i + 1.0, j), across)
+    let near = mixed(knot(i, j + 1.0), knot(i + 1.0, j + 1.0), across)
+    mixed(far, near, along)
+}
+
+fn eased(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+
+fn mixed(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+fn knot(i: f64, j: f64) -> f64 {
+    let x = std.f64.sin(i * 127.1 + j * 311.7) * 43758.5453
+    x - std.f64.floor(x)
+}
+
+// ---------- tests ----------
+
+test "a roof is seen from below" {
+    let grid = Grid { x0: 0.0, z0: 0.0, side: 1.0, columns: 6, rows: 6 }
+    let ground: Vec<f32> = Vec.filled(36, 0.0f32)
+    let roof: Vec<f32> = [1.0f32, 3.0f32, 1.0f32, 5.0f32, 3.0f32, 1.0f32, 1.0f32, 3.0f32, 5.0f32]
+    let tops = overhead(grid, roof, ground, 0.9, 1.0)
+    assert tops[7] == 3.0f32
+    assert tops[28] == 0.0f32
+    let open = openness(grid, tops, ground, [1.0, 0.0], 1.0, 3)
+    assert open[9] < 1.0f32
+    assert open[6] == 1.0f32
+}
+
+test "floors lie one on another and end at their edges" {
+    let grid = Grid { x0: 0.0, z0: 0.0, side: 1.0, columns: 5, rows: 5 }
+    let whole = Slope { area: Area { x0: 0.0, z0: 0.0, x1: 5.0, z1: 5.0 }, y: 0.0, y2: 0.0, along_z: false }
+    let step = Slope { area: Area { x0: 1.0, z0: 1.0, x1: 4.0, z1: 4.0 }, y: 2.0, y2: 2.0, along_z: true }
+    let (heights, on_top) = floors(grid, [whole, step], 9.0)
+    assert heights[12] == 2.0f32 && heights[4] == 0.0f32
+    assert on_top[12] == 2 && on_top[4] == 1
+    // Nine squares with twelve outer sides.
+    let found = edges(grid, heights, 1.0, 0.7)
+    assert found.len() == 12 * 6
+    assert found[0] == 6.0 && found[1] == 1.0 && found[4] == -1.0
+    let fine = Grid { x0: 1.0, z0: 1.0, side: 0.5, columns: 4, rows: 4 }
+    assert resampled(heights, grid, fine)[15] == 2.0f32
+}
+
+test "distances grow away from zero" {
+    let field: Vec<f32> = Vec.filled(25, 99.0f32)
+    field[0] = 0.0f32
+    distances(mut field, 5, 2.0)
+    assert field[1] == 2.0f32
+    assert field[20] == 8.0f32
+    assert (field[6].to_f64() - 2.828).abs() < 0.001
+}
+
+test "noise stays between zero and one" {
+    for k in 0..200u64 {
+        let v = noise(k.to_f64() * 0.37 - 20.0, k.to_f64() * 1.9, 3.4)
+        assert v >= 0.0 && v <= 1.0
+    }
+    assert noise(4.0, 5.0, 9.0) == noise(4.0, 5.0, 9.0)
+}

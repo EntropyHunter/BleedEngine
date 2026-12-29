@@ -11,6 +11,24 @@ const assert = require('assert');
 const Bleed = require('../web/host.js');
 
 const TESTS = {
+    'a draw with a seed always gives the same numbers, and two draws do not disturb each other': {
+        code: `let a = Math.randomFrom(1978)
+            let b = Math.randomFrom(1978)
+            log(a())
+            log(b())
+            log(a())
+            log(b())`,
+        expect: [0.7649567753542215, 0.7649567753542215, 0.8244011998176575, 0.8244011998176575],
+    },
+    'the engine counts what scripts often need: ranges, ways between numbers, directions': {
+        code: `for x in [
+                Math.clamp(7, 0, 5), Math.clamp(-1, 0, 5), Math.clamp(3, 0, 5), Math.lerp(10, 20, 0.25),
+                ..Math.mix([0, 1, 2], [2, 1, 0], 0.5),
+                Math.smoothStep(0, 2, 1), Math.smoothStep(2, 0, 3), Math.smoothStep(0, 1, 9),
+                Math.dot([1, 2, 3], [4, 5, 6]), ..Math.cross([1, 0, 0], [0, 1, 0])
+            ] { log(x) }`,
+        expect: [5, 0, 3, 12.5, 1, 1, 1, 0.5, 0, 1, 32, 0, 0, 1],
+    },
     'a value sent with next() is what yield gives': {
         code: `generator echo() { while true { log(yield) } }
             let g = echo()
@@ -254,10 +272,10 @@ const TESTS = {
             let wall = { x0: 0, x1: 4, y0: 0, y1: 2, z0: 1, z1: 1.2 }
             let sill = { x0: 0, x1: 4, y0: 0, y1: 0.1, z0: 0.4, z1: 0.6 }
             let walks = (obstacles, people) => {
-                let tomek = { x: 2, y: 0, z: 0.3 }
+                let player = { x: 2, y: 0, z: 0.3 }
                 let scene = { builder: { obstacles, floors: [{ x0: -9, x1: 9, z0: -9, z1: 9, y: 0, y2: 0, surface: "wood" }] }, characters: people }
-                for i in 0..20 { World.walk(tomek, scene, 0, 0.1) }
-                return [round(tomek.x), round(tomek.z)]
+                for i in 0..20 { World.walk(player, scene, 0, 0.1) }
+                return [round(player.x), round(player.z)]
             }
             log(walks([sill], []))
             log(walks([sill, wall], []))
@@ -273,8 +291,8 @@ const TESTS = {
         code: `let seat = { x: 0, y: 2.2, z: 0, ry: 0, rx: 0, swinging: {
                 length: 1.77, halfSpan: 0.27, halfThickness: 0.12, damping: 0.24, phaseShift: 0, swing: 0, speed: 2 } }
             let events = []
-            let tomek = { x: 0, y: 0, z: 1.5 }
-            let around = { moment: 0, dt: 1 / 60, wind: 0, tomek, tomekPushes: false, people: [], happened: (thing, what, strength, push) => {
+            let player = { x: 0, y: 0, z: 1.5 }
+            let around = { moment: 0, dt: 1 / 60, wind: 0, player, playerPushes: false, people: [], happened: (thing, what, strength, push) => {
                 events.push(what)
                 if push { around.last = push }
             } }
@@ -282,11 +300,11 @@ const TESTS = {
             log([events.length > 0, events.every((one) => one == "creak"), seat.rx == seat.swinging.swing])
             seat.swinging.swing = seat.swinging.speed = 0
             events.length = 0
-            around.tomekPushes = true
-            for i in 0..60 { tomek.z -= 1.4 / 60; World.swing(seat, around) }
-            log([events.filter((one) => one == "touch").length, seat.swinging.speed > 0, around.last.impact > 0.35, tomek.z > 0.1])
+            around.playerPushes = true
+            for i in 0..60 { player.z -= 1.4 / 60; World.swing(seat, around) }
+            log([events.filter((one) => one == "touch").length, seat.swinging.speed > 0, around.last.impact > 0.35, player.z > 0.1])
             let round = { x: 0, z: 0, ry: 0, momentum: 1 }
-            World.spin(round, { dt: 0.1, radius: 1, slowsDown: true, tomekPushes: false })
+            World.spin(round, { dt: 0.1, radius: 1, slowsDown: true, playerPushes: false })
             log([round.ry == 0.1, round.momentum < 1])`,
         expect: [[true, true, true], [1, true, true, true], [true, true]],
     },

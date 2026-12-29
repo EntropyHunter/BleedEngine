@@ -1,6 +1,6 @@
 namespace bleed.vm
 
-// The winter on people: snow on shoulders, leaning against the wind, steaming breath, and what Tomek's clothes collect.
+// The winter on people: snow on shoulders, leaning against the wind, steaming breath, and what the player's clothes collect.
 
 @derive(Copy)
 struct WinterNames {
@@ -17,7 +17,7 @@ struct WinterNames {
     menu: u32 = 0
     id: u32 = 0
     own_lamp: u32 = 0
-    shot_tomek: u32 = 0
+    shot_player: u32 = 0
     snowiness: u32 = 0
     snowing_on: u32 = 0
     clothes_snow: u32 = 0
@@ -59,7 +59,7 @@ fn Vm.make_winter_names(mut vm: Vm) {
         snowfall: vm.st.word("snowfall"), freeze: vm.st.word("freeze"), wind_power: vm.st.word("windPower"),
         wind_direction: vm.st.word("windDirection"), maps: vm.st.word("maps"), scene: vm.st.word("scene"),
         camera: vm.st.word("camera"), menu: vm.st.word("menu"), id: vm.st.word("id"), own_lamp: vm.st.word("ownLamp"),
-        shot_tomek: vm.st.word("shotTomek"), snowiness: vm.st.word("snowiness"), snowing_on: vm.st.word("snowingOnMoment"),
+        shot_player: vm.st.word("shotPlayer"), snowiness: vm.st.word("snowiness"), snowing_on: vm.st.word("snowingOnMoment"),
         clothes_snow: vm.st.word("snowOnClothes"), frost: vm.st.word("frost"), drops: vm.st.word("drops"),
         melting: vm.st.word("alreadyMelting"), cover: vm.st.word("cover"), roof: vm.st.word("roof"), opening: vm.st.word("opening"),
         roofs: vm.st.word("roofs"), x0: vm.st.word("x0"), z0: vm.st.word("z0"), column_count: vm.st.word("columnCount"),
@@ -126,15 +126,17 @@ const HUDDLED: u64 = 4
 fn Vm.dress_person(mut vm: Vm, person: u64, weather: u64, game: u64, looks: u64) -> f64 needs { Page } fails { Thrown } {
     let n = vm.winter.names
     let b = vm.bind
-    if !vm.bt(weather, n.running)? || vm.bt(person, b.ghost)? || vm.bt(vm.bf(person, b.options)?, n.own_lamp)? {
+    let read = vm.many(OF_DRESSED, person)?
+    let (ghost, options, large, pose, before, tilt) = (read[0], read[1], read[5], read[6], read[7], read[9])
+    if !vm.bt(weather, n.running)? || vm.truthy(ghost) || vm.bt(options, n.own_lamp)? {
         vm.draw.renderer.blown_snow(vm.draw.around, false)
         return 0.0
     }
-    let x = vm.bn(person, b.x)?
-    let z = vm.bn(person, b.z)?
+    let x = vm.number_of(read[2])?
+    let z = vm.number_of(read[4])?
     let eye = vm.draw.renderer.view.eye
     // When it clears one can see far, but a person is five pixels from here.
-    if !vm.bt(game, n.camera)? && !vm.bt(person, vm.looped.large)? && std.f64.hypot(x - eye.x, z - eye.z) > 64.0 {
+    if !vm.truthy(large) && std.f64.hypot(x - eye.x, z - eye.z) > 64.0 && !vm.bt(game, n.camera)? {
         return -1.0
     }
     vm.draw.renderer.blown_snow(vm.draw.around, false)
@@ -142,25 +144,22 @@ fn Vm.dress_person(mut vm: Vm, person: u64, weather: u64, game: u64, looks: u64)
     let map = vm.scene_map(weather, scene)?
     let moment = vm.bn(weather, n.moment)?
     let situation = vm.bf(weather, n.situation)?
-    let pose = vm.bf(person, b.pose)?
     let walking = vm.same(pose, vm.word_value("isWalking"))
     let standing = bleed.weather.Standing {
-        under_sky: !(vm.roof_height(map, x, z)? > vm.bn(person, b.y)? + 1.5), walking, snowfall: vm.bn(situation, n.snowfall)?
+        under_sky: !(vm.roof_height(map, x, z)? > vm.number_of(read[3])? + 1.5), walking, snowfall: vm.bn(situation, n.snowfall)?
     }
-    let before = vm.bf(person, n.snowing_on)?
     let dt: f64 = if is_nullish(before) { 0.0 } else { bleed.people.clamp(moment - vm.number_of(before)?, 0.0, 2.0) }
-    if is_nullish(before) { vm.bset(person, n.snowiness, bleed.weather.first_snow(standing))? }
+    let had = if is_nullish(before) { bleed.weather.first_snow(standing) } else { vm.number_of(read[8])? }
     vm.bset(person, n.snowing_on, moment)?
-    let shot = vm.bf(scene, n.shot_tomek)?
-    // Somebody filmed as Tomek carries his snow.
+    let shot = vm.bf(scene, n.shot_player)?
+    // Somebody filmed as the player carries his snow.
     let is_shot = vm.truthy(shot) && vm.same(person, shot)
     let snow: f64 = 0.0
-    let changed: Option<f64> = if is_shot { .None } else { bleed.weather.snow_on(vm.bn(person, n.snowiness)?, standing, dt) }
+    let changed: Option<f64> = if is_shot { .None } else { bleed.weather.snow_on(had, standing, dt) }
     if changed is .Some(now) { snow = now } else { snow = vm.bn(weather, n.clothes_snow)? }
     vm.bset(person, n.snowiness, snow)?
     let flags: u64 = 0
     let lean = bleed.weather.wind_lean(standing.under_sky, vm.bn(weather, n.wind_power)?, vm.opening_at(map, x, z)?)
-    let tilt = vm.bf(person, b.tilt_it)?
     if lean > 0.02 && is_nullish(tilt) && vm.has_free_arms(person, pose)? {
         flags |= BENT
         vm.bset(person, b.tilt_it, bleed.weather.lean_angle(lean, walking))?
@@ -276,10 +275,10 @@ fn Vm.is_listed(mut vm: Vm, list: u64, v: u64) -> bool needs { Page } fails { Th
     false
 }
 
-// ---------- Tomek's clothes ----------
+// ---------- the player's clothes ----------
 
-/// Snow, frost and drops on Tomek, and the tracks a blizzard buries. `onPicture` gets the frost and drops the picture shows.
-fn Vm.clothe_tomek(mut vm: Vm, weather: u64, game: u64, scene: u64, walk_speed: f64, dt: f64, on_picture: u64) needs { Page } fails { Thrown } {
+/// Snow, frost and drops on the player, and the tracks a blizzard buries. `onPicture` gets the frost and drops the picture shows.
+fn Vm.clothe_player(mut vm: Vm, weather: u64, game: u64, scene: u64, walk_speed: f64, dt: f64, on_picture: u64) needs { Page } fails { Thrown } {
     let n = vm.winter.names
     let exposed = vm.bt(weather, n.running)? && !vm.bt(game, n.menu)?
     let situation = vm.bf(weather, n.situation)?

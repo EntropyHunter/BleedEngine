@@ -31,7 +31,7 @@ by}, `set wall` {path, side, name, value}: `tile` (metres), `shift` [u, v], `tin
 
 - `show`: `solids`, `covers`, `floors`, `points`, `lamps`, `grid`, `fog`, `light`, `sight` (what every person sees; the chosen
   one always shows it), `cut` (height in metres above which nothing is drawn; 0 = everything).
-- `moment`: `on`, `night` 0–1, `power` 0–1, `blackSky` 0–1, `snow` 0–1; `cover`: `none`, `dark` (red where Tomek is most
+- `moment`: `on`, `night` 0–1, `power` 0–1, `blackSky` 0–1, `snow` 0–1; `cover`: `none`, `dark` (red where the player is most
   afraid), `triangles` (red where triangles are smallest).
 - `faults` → `faults` [{kind: hanging/flicker/blocked/ground/lamp, path, message, at}] for the list of problems.
 

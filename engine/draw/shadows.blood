@@ -51,12 +51,11 @@ pub struct Shadow {
     pub lamp_size: f64
     /// Brightness at the thing: all of it, and from the lamps of `Light.lamps`.
     pub light: [f64; 2]
-    /// Walls in the way of the light, six numbers each.
-    pub walls: Vec<[f64; 6]>
 }
 
-/// A field of the picture and the numbers of the shadows that may reach it.
-pub struct Field { pub x: u32, pub y: u32, pub width: u32, pub height: u32, pub shadows: Vec<f64> }
+/// A field of the picture, in points.
+@derive(Copy)
+pub struct Field { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
 
 /// What lights the picture besides the shadows themselves: it makes them paler.
 pub struct Light {
@@ -225,57 +224,51 @@ fn Shadows.put_four(mut s: Shadows, row: u64, four: u64, x: [f64; 4]) {
     for i in 0..4 { s.data[at + i] = x[i].to_f32() }
 }
 
-/// Lays the numbers of all shadows out for the graphics card.
-fn Shadows.describe(mut s: Shadows, shadows: Vec<Shadow>) {
-    let size = shadows.len() * FOURS * 4
-    while s.data.len() < size { s.data.push(0.0) }
-    for row in 0..shadows.len() {
-        let h = shadows[row]
-        for i in 0..16 { s.data[row * FOURS * 4 + i] = h.matrix.m[i].to_f32() }
-        let t = s.tiles[h.tile.to_u64() - 1]
-        let side = SHEET.to_f64()
-        let walls = if h.walls.len() > (FOURS - 10) / 2 { (FOURS - 10) / 2 } else { h.walls.len() }
-        s.put_four(row, 4, [h.lamp.x, h.lamp.y, h.lamp.z, h.strength])
-        s.put_four(row, 5, [h.nearest, h.farthest, h.distance, h.length])
-        s.put_four(row, 6, [t.x.to_f64() / side, t.y.to_f64() / side, t.side.to_f64() / side, h.lamp_number])
-        s.put_four(row, 7, [walls.to_f64(), h.tall, h.blur[0], h.blur[1]])
-        s.put_four(row, 8, [h.bottom, h.wide, h.range, h.lamp_size])
-        s.put_four(row, 9, [h.light[0], h.light[1], 0.0, 0.0])
-        for i in 0..walls {
-            let w = h.walls[i]
-            s.put_four(row, 10 + 2 * i, [w[0], w[1], w[2], 0.0])
-            s.put_four(row, 11 + 2 * i, [w[3], w[4], w[5], 0.0])
-        }
+/// Lays the numbers of one shadow out for the graphics card. `in_the_way` are the walls in the way of the light, six
+/// numbers each.
+pub fn Shadows.describe(mut s: Shadows, row: u64, h: Shadow, in_the_way: Vec<[f64; 6]>) {
+    while s.data.len() < (row + 1) * FOURS * 4 { s.data.push(0.0) }
+    for i in 0..16 { s.data[row * FOURS * 4 + i] = h.matrix.m[i].to_f32() }
+    let t = s.tiles[h.tile.to_u64() - 1]
+    let side = SHEET.to_f64()
+    let walls = if in_the_way.len() > (FOURS - 10) / 2 { (FOURS - 10) / 2 } else { in_the_way.len() }
+    s.put_four(row, 4, [h.lamp.x, h.lamp.y, h.lamp.z, h.strength])
+    s.put_four(row, 5, [h.nearest, h.farthest, h.distance, h.length])
+    s.put_four(row, 6, [t.x.to_f64() / side, t.y.to_f64() / side, t.side.to_f64() / side, h.lamp_number])
+    s.put_four(row, 7, [walls.to_f64(), h.tall, h.blur[0], h.blur[1]])
+    s.put_four(row, 8, [h.bottom, h.wide, h.range, h.lamp_size])
+    s.put_four(row, 9, [h.light[0], h.light[1], 0.0, 0.0])
+    for i in 0..walls {
+        let w = in_the_way[i]
+        s.put_four(row, 10 + 2 * i, [w[0], w[1], w[2], 0.0])
+        s.put_four(row, 11 + 2 * i, [w[3], w[4], w[5], 0.0])
     }
 }
 
-/// Lays the fields out for the graphics card; gives back how many there are.
-fn Shadows.describe_fields(mut s: Shadows, r: Renderer, fields: Vec<Field>) -> u64 {
+/// Lays one field and the numbers of the shadows that may reach it out for the graphics card.
+pub fn Shadows.describe_field(mut s: Shadows, r: Renderer, which: u64, field: Field, shadows: Vec<u64>) {
+    if which >= MOST_FIELDS { return }
     let row = FIELD_FOURS * 4
-    let count = if fields.len() > MOST_FIELDS { MOST_FIELDS } else { fields.len() }
-    while s.field_data.len() < count * row { s.field_data.push(0.0) }
+    let at = which * row
+    while s.field_data.len() < at + row { s.field_data.push(0.0) }
     let across = 2.0 / r.width.to_f64()
     let up = 2.0 / r.height.to_f64()
-    for i in 0..count {
-        let at = i * row
-        s.field_data[at] = (fields[i].x.to_f64() * across - 1.0).to_f32()
-        s.field_data[at + 1] = (fields[i].y.to_f64() * up - 1.0).to_f32()
-        s.field_data[at + 2] = ((fields[i].x + fields[i].width).to_f64() * across - 1.0).to_f32()
-        s.field_data[at + 3] = ((fields[i].y + fields[i].height).to_f64() * up - 1.0).to_f32()
-        let inside = if fields[i].shadows.len() > MOST_IN_FIELD { MOST_IN_FIELD } else { fields[i].shadows.len() }
-        s.field_data[at + 4] = inside.to_f64().to_f32()
-        for k in 0..inside { s.field_data[at + 8 + k] = fields[i].shadows[k].to_f32() }
-    }
-    count
+    s.field_data[at] = (field.x.to_f64() * across - 1.0).to_f32()
+    s.field_data[at + 1] = (field.y.to_f64() * up - 1.0).to_f32()
+    s.field_data[at + 2] = ((field.x + field.width).to_f64() * across - 1.0).to_f32()
+    s.field_data[at + 3] = ((field.y + field.height).to_f64() * up - 1.0).to_f32()
+    let inside = if shadows.len() > MOST_IN_FIELD { MOST_IN_FIELD } else { shadows.len() }
+    s.field_data[at + 4] = inside.to_f64().to_f32()
+    for k in 0..inside { s.field_data[at + 8 + k] = shadows[k].to_f64().to_f32() }
 }
 
-/// Ends painting of tiles and darkens the picture of the renderer, all fields in one drawing.
-pub fn Shadows.darken_picture(mut s: Shadows, r: Renderer, shadows: Vec<Shadow>, light: Light, fields: Vec<Field>) needs { bleed.gl.Gl } {
+/// Ends painting of tiles and darkens the picture of the renderer with so many described shadows, all described fields in
+/// one drawing.
+pub fn Shadows.darken_picture(mut s: Shadows, r: Renderer, shadows: u64, light: Light, fields: u64) needs { bleed.gl.Gl } {
     bleed.gl.Gl.scissor(0, 0, 0, 0)
     if !r.look.has_shadows() { r.back_to_scene(); return }
-    s.describe(shadows)
-    if shadows.len() > 0 { bleed.gl.Gl.fill_map(s.pairs_map, shadows.len().to_u32(), s.data[0..shadows.len() * FOURS * 4]) }
-    let count = s.describe_fields(r, fields)
+    if shadows > 0 { bleed.gl.Gl.fill_map(s.pairs_map, shadows.to_u32(), s.data[0..shadows * FOURS * 4]) }
+    let count = if fields > MOST_FIELDS { MOST_FIELDS } else { fields }
     if count == 0 { r.back_to_scene(); return }
     bleed.gl.Gl.fill_map(s.fields_map, count.to_u32(), s.field_data[0..count * FIELD_FOURS * 4])
     let p = s.darken

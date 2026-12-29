@@ -1,0 +1,72 @@
+namespace bleed.geo
+
+// A sheet laid over a grid: ground, snow, water. Every node has its height, and squares can be left out.
+
+pub struct Sheet {
+    /// Where the first node lies, and how far it is from one node to the next.
+    pub x0: f64
+    pub z0: f64
+    pub side: f64
+    pub columns: u64
+    pub rows: u64
+    pub heights: Vec<f32>
+    /// Bits of every node; a square whose four corners share one is left out. Empty = all squares stay.
+    pub marks: Vec<u8>
+    /// Around the grid goes one more row, this wide, that comes down to `skirt_heights`; 0 = none.
+    pub skirt: f64
+    pub skirt_heights: Vec<f32>
+    /// Bits that the nodes of the skirt have besides those of the nearest node of the grid.
+    pub skirt_marks: u8
+    /// The texture lies over the whole world, once every so many metres.
+    pub metres: f64
+}
+
+struct Knot { at: [f64; 3], marks: u8 }
+
+/// A node; those outside the grid belong to the skirt.
+fn Sheet.knot(s: Sheet, i: i64, j: i64) -> Knot {
+    let column = held(i, s.columns)
+    let row = held(j, s.rows)
+    let k = row.to_u64() * s.columns + column.to_u64()
+    let inside = i == column && j == row
+    let marks: u8 = if k < s.marks.len() { s.marks[k] } else { 0 }
+    Knot {
+        at: [
+            s.x0 + column.to_f64() * s.side + (i - column).to_f64() * s.skirt,
+            if inside { s.heights[k].to_f64() } else { s.skirt_heights[k].to_f64() },
+            s.z0 + row.to_f64() * s.side + (j - row).to_f64() * s.skirt,
+        ],
+        marks: if inside { marks } else { marks | s.skirt_marks },
+    }
+}
+
+fn held(i: i64, count: u64) -> i64 { if i < 0 { 0 } else if i >= count.to_i64() { count.to_i64() - 1 } else { i } }
+
+/// Lays a sheet of quads into the mesh.
+pub fn Mesh.sheet(mut m: Mesh, s: Sheet, layer: f64, options: Options) {
+    let o = options
+    let rim: i64 = if s.skirt > 0.0 { 1 } else { 0 }
+    for j in -rim..s.rows.to_i64() - 1 + rim {
+        for i in -rim..s.columns.to_i64() - 1 + rim {
+            let corners = [s.knot(i, j + 1), s.knot(i + 1, j + 1), s.knot(i + 1, j), s.knot(i, j)]
+            if corners[0].marks & corners[1].marks & corners[2].marks & corners[3].marks != 0 { continue }
+            o.uv = .Some([corners[3].at[0] / s.metres, corners[3].at[2] / s.metres, corners[1].at[0] / s.metres, corners[1].at[2] / s.metres])
+            m.quad([corners[0].at, corners[1].at, corners[2].at, corners[3].at], layer, o)
+        }
+    }
+}
+
+test "a sheet leaves out marked squares" {
+    let s = Sheet {
+        x0: 0.0, z0: 0.0, side: 1.0, columns: 3, rows: 2, heights: Vec.filled(6, 0.5f32), marks: [1, 1, 0, 1, 1, 0],
+        skirt: 0.0, skirt_heights: [], skirt_marks: 0, metres: 5.0,
+    }
+    let m = Mesh.new()
+    m.sheet(s, 1.0, Options { piece: 9.0 })
+    let one = m.vertices.len()
+    assert one != 0
+    s.marks = []
+    let all = Mesh.new()
+    all.sheet(s, 1.0, Options { piece: 9.0 })
+    assert all.vertices.len() == one * 2
+}

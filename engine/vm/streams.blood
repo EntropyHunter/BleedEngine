@@ -1,0 +1,99 @@
+namespace bleed.vm
+
+// Simple moving pictures described by a few numbers: a square that faces the viewer, a stream of such squares (smoke, steam,
+// a fountain) and things that travel along straight lines again and again (cars, birds, clouds).
+
+/// Names of the fields read here.
+@derive(Copy)
+struct StreamNames {
+    count: u32 = 0
+    tempo: u32 = 0
+    drift: u32 = 0
+    size: u32 = 0
+    grows: u32 = 0
+    color: u32 = 0
+    from: u32 = 0
+    to: u32 = 0
+    speed: u32 = 0
+    delay: u32 = 0
+    pause: u32 = 0
+}
+
+fn Vm.name_streams(mut vm: Vm) {
+    vm.stream_names = StreamNames {
+        count: vm.st.word("count"),
+        tempo: vm.st.word("tempo"),
+        drift: vm.st.word("drift"),
+        size: vm.st.word("size"),
+        grows: vm.st.word("grows"),
+        color: vm.st.word("color"),
+        from: vm.st.word("from"),
+        to: vm.st.word("to"),
+        speed: vm.st.word("speed"),
+        delay: vm.st.word("delay"),
+        pause: vm.st.word("pause"),
+    }
+}
+
+/// A square that faces the viewer.
+fn Vm.draw_sprite(mut vm: Vm, mesh: u64, at: [f64; 3], size: f64, colour: [f64; 3]) needs { Page } fails { Thrown } {
+    let v = vm.draw.renderer.view
+    let ahead = (at[0] - v.eye.x) * v.ahead.x + (at[1] - v.eye.y) * v.ahead.y + (at[2] - v.eye.z) * v.ahead.z
+    if ahead < -2.0 * size { return }
+    let place: [f64; 16] = [
+        v.right.x * size, v.right.y * size, v.right.z * size, 0.0, v.up.x * size, v.up.y * size, v.up.z * size, 0.0,
+        -v.ahead.x, -v.ahead.y, -v.ahead.z, 0.0, at[0], at[1], at[2], 1.0,
+    ]
+    vm.draw_placed(mesh, place, [1.0; 3], colour)?
+}
+
+/// A stream of `count` squares that leave a point one after another, drift by `drift` metres, grow from `size` by `grows` and
+/// are the thickest half way. A second moves every square by `tempo` of its way.
+fn Vm.draw_stream(mut vm: Vm, stream: u64, mesh: u64, at: [f64; 3], moment: f64, density: f64) needs { Page } fails { Thrown } {
+    let n = vm.stream_names
+    let count = vm.bn(stream, n.count)?
+    let drift = vm.triple(vm.bf(stream, n.drift)?)?
+    let tint = vm.triple(vm.bf(stream, n.color)?)?
+    let size = vm.bn(stream, n.size)?
+    let grows = vm.bor(stream, n.grows, 0.0)?
+    let begun = moment * vm.bn(stream, n.tempo)?
+    let k: f64 = 0.0
+    while k < count {
+        let way = (begun + k / count) % 1.0
+        let thickness = density * std.f64.sin(way * std.f64.PI)
+        let place: [f64; 3] = [at[0] + way * drift[0], at[1] + way * drift[1], at[2] + way * drift[2]]
+        vm.draw_sprite(mesh, place, size + way * grows, [thickness * tint[0], thickness * tint[1], thickness * tint[2]])?
+        k += 1.0
+    }
+}
+
+/// Things that travel in a loop: each goes `from` one point `to` another with its `speed`, waits `pause` metres long and starts
+/// again; `delay` metres is how far ahead of the others it is. Whoever comes towards the viewer has the mesh `front`, others
+/// `back`. Not drawn: closer to the viewer than `near`, and inside the rectangle `hidden` `[x0, z0, x1, z1]`.
+fn Vm.draw_travellers(mut vm: Vm, travellers: u64, front: u64, back: u64, moment: f64, near: f64, hidden: u64) needs { Page } fails { Thrown } {
+    let n = vm.stream_names
+    let eye = vm.draw.renderer.view.eye
+    let area: Option<[f64; 4]> = if vm.truthy(hidden) {
+        .Some([vm.batn(hidden, 0)?, vm.batn(hidden, 1)?, vm.batn(hidden, 2)?, vm.batn(hidden, 3)?])
+    } else { .None }
+    for i in 0..vm.list_length(travellers)? {
+        let one = vm.bat(travellers, i)?
+        let from = vm.triple(vm.bf(one, n.from)?)?
+        let to = vm.triple(vm.bf(one, n.to)?)?
+        let way: [f64; 3] = [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
+        let length = std.f64.sqrt(way[0] * way[0] + way[1] * way[1] + way[2] * way[2])
+        let gone = (moment * vm.bn(one, n.speed)? + vm.bor(one, n.delay, 0.0)?) % (length + vm.bor(one, n.pause, 0.0)?)
+        if gone > length { continue }
+        let part = gone / length
+        let x = from[0] + way[0] * part
+        let z = from[2] + way[2] * part
+        if std.f64.hypot(x - eye.x, z - eye.z) < near { continue }
+        if area is .Some(a) {
+            if x > a[0] && x < a[2] && z > a[1] && z < a[3] { continue }
+        }
+        let comes = (eye.x - x) * way[0] + (eye.z - z) * way[2] > 0.0
+        let turn = bleed.people.Mat.turn_y(std.f64.atan2(way[0], way[2]))
+        let place = bleed.people.Mat.translation(x, from[1] + way[1] * part, z).times(turn)
+        vm.draw_placed(if comes { front } else { back }, place.m, [1.0; 3], [1.0; 3])?
+    }
+}

@@ -1,0 +1,139 @@
+namespace bleed.sound
+
+// Sounds made of noise: hiss, rumble and the answer of a room, which is noise that fades and gets darker.
+
+/// Numbers from -1 to 1 that never settle into a tune.
+struct Hiss { state: u64 }
+
+fn Hiss.new(seed: u64) -> Hiss { Hiss { state: seed | 1 } }
+
+@overflow(wrap)
+fn Hiss.next(mut h: Hiss) -> f64 {
+    let x = h.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    h.state = x
+    (x >> 11).to_f64() / 4_503_599_627_370_496.0 - 1.0
+}
+
+/// White noise between -volume and volume.
+pub fn fill_with_hiss(mut x: Vec<f32>, seed: u64, volume: f64) {
+    let hiss = Hiss.new(seed)
+    for i in 0..x.len() { x[i] = (hiss.next() * volume).to_f32() }
+}
+
+/// Brown noise: mostly low notes.
+pub fn fill_with_rumble(mut x: Vec<f32>, seed: u64, volume: f64) {
+    let hiss = Hiss.new(seed)
+    let level: f64 = 0.0
+    for i in 0..x.len() {
+        level = (level + 0.02 * hiss.next()) / 1.02
+        x[i] = (level * volume).to_f32()
+    }
+}
+
+/// One echo from a wall that can be told apart: when it comes, how loud it is, how long it lasts and how sharp it sounds.
+@derive(Copy)
+pub struct Reflection { pub at: f64, pub volume: f64, pub lasts: f64, pub sharpness: f64 }
+
+/// What a room does to a sound.
+pub struct Room {
+    /// Seconds until the tail is a thousand times quieter.
+    pub fades: f64
+    /// When the tail begins and how long it takes to grow.
+    pub starts: f64
+    pub rises: f64
+    /// How much of the high notes gets through at the start and at the end (0–1), and how fast one turns into the other.
+    pub bright: f64
+    pub dark: f64
+    pub darkening: f64
+    /// How much of the low notes is taken out.
+    pub low_cut: f64
+    pub volume: f64
+    pub reflections: Vec<Reflection>
+}
+
+/// The answer of a room to one clap, for a convolution.
+pub fn room_response(length: u64, rate: f64, room: Room, seed: u64) -> Vec<f32> {
+    let hiss = Hiss.new(seed)
+    let out: Vec<f32> = Vec.filled(length, 0.0f32)
+    let kept: f64 = 0.0
+    let low: f64 = 0.0
+    let first = std.f64.ceil(room.starts * rate).max(0.0).to_u64()
+    // Both fade by the same part with every sample, so the powers are counted once.
+    let light = room.bright * std.f64.exp(-room.darkening * first.to_f64() / rate)
+    let less_light = std.f64.exp(-room.darkening / rate)
+    let tail = room.volume * std.f64.exp(-6.9 * first.to_f64() / rate / room.fades)
+    let less_tail = std.f64.exp(-6.9 / rate / room.fades)
+    for i in first..length {
+        let through = room.dark + light
+        kept += (hiss.next() - kept) * through
+        low += (kept - low) * room.low_cut
+        let grown = ((i.to_f64() / rate - room.starts) / room.rises).min(1.0)
+        out[i] = ((kept - low) / std.f64.sqrt(through) * tail * grown).to_f32()
+        light *= less_light
+        tail *= less_tail
+    }
+    for r in room.reflections {
+        let from = std.f64.floor(r.at * rate).max(0.0).to_u64()
+        let count = std.f64.floor(r.lasts * rate).max(0.0).to_u64()
+        let sample: f64 = 0.0
+        for i in 0..count {
+            if from + i >= length { break }
+            sample += (hiss.next() - sample) * r.sharpness
+            out[from + i] = (out[from + i].to_f64() + sample * r.volume * (1.0 - i.to_f64() / count.to_f64())).to_f32()
+        }
+    }
+    out
+}
+
+/// How loud the sound is in windows of so many samples, from a place on; only every `step`th sample counts.
+pub fn volumes_of(x: [f32], from: u64, window: u64, step: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if window == 0 || step == 0 { return out }
+    let at = from
+    while at < x.len() {
+        let end = if at + window < x.len() { at + window } else { x.len() }
+        let sum: f64 = 0.0
+        let count: f64 = 0.0
+        let i = at
+        while i < end {
+            sum += x[i].to_f64() * x[i].to_f64()
+            count += 1.0
+            i += step
+        }
+        out.push(std.f64.sqrt(sum / count))
+        at += window
+    }
+    out
+}
+
+/// The first sample louder than `level` between two places, or `to` when all are quieter.
+pub fn first_louder(x: [f32], level: f64, from: u64, to: u64) -> u64 {
+    let end = if to < x.len() { to } else { x.len() }
+    for i in from..end { if x[i].to_f64().abs() >= level { return i } }
+    end
+}
+
+test "a room answers and falls silent" {
+    let room = Room { fades: 0.4, starts: 0.01, rises: 0.02, bright: 0.5, dark: 0.05, darkening: 4.0, low_cut: 0.02, volume: 0.5, reflections: [Reflection { at: 0.005, volume: 1.0, lasts: 0.002, sharpness: 0.6 }] }
+    let x = room_response(8000, 8000.0, room, 7)
+    assert x[10] == 0.0f32
+    assert first_louder(x, 0.0001, 0, 8000) >= 40
+    let levels = volumes_of(x, 0, 800, 1)
+    assert levels.len() == 10
+    assert levels[9] < levels[1] * 0.05
+}
+
+test "hiss is even and rumble is low" {
+    let x: Vec<f32> = Vec.filled(4000, 0.0f32)
+    fill_with_hiss(mut x, 3, 0.5)
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64(); assert v.to_f64().abs() <= 0.5 }
+    assert (sum / 4000.0).abs() < 0.03
+    fill_with_rumble(mut x, 3, 3.2)
+    let steps: f64 = 0.0
+    for i in 1..4000u64 { let d = (x[i] - x[i - 1]).to_f64().abs(); if d > steps { steps = d } }
+    assert steps < 0.07
+}

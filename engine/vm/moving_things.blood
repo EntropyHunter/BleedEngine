@@ -26,6 +26,9 @@ struct MovingNames {
     calm_speed: u32 = 0
     above: u32 = 0
     rhythm: u32 = 0
+    follows: u32 = 0
+    base: u32 = 0
+    tint: u32 = 0
     power: u32 = 0
     which: u32 = 0
     electric: u32 = 0
@@ -38,7 +41,7 @@ fn Vm.make_moving(mut vm: Vm) {
     let n = MovingNames {
         motion: vm.st.word("motion"), number: vm.st.word("motionNumber"), kind: vm.st.word("kind"), field: vm.st.word("field"),
         by: vm.st.word("by"), speed: vm.st.word("speed"), phase: vm.st.word("phase"), calm_speed: vm.st.word("calmSpeed"),
-        above: vm.st.word("above"), rhythm: vm.st.word("rhythm"), power: vm.st.word("power"),
+        above: vm.st.word("above"), rhythm: vm.st.word("rhythm"), follows: vm.st.word("follows"), base: vm.st.word("base"), tint: vm.st.word("tint"), power: vm.st.word("power"),
         which: vm.st.word("number"), electric: vm.st.word("mainsPowered"), around_tint: vm.st.word("surroundTint"), packed: vm.st.word("lampBrightnesses"),
     }
     let names = ["x", "y", "z", "rx", "ry", "rz", "scaling", "sx", "sy"]
@@ -121,10 +124,34 @@ fn Vm.motion_field(mut vm: Vm, v: u64) -> bleed.world.Field needs { Page } fails
 
 // ---------- lamps ----------
 
-/// Brightness of a lamp at this moment: by its `rhythm` and `number`, or by the `power` a script gave it:
-/// a number, or a function of the moment.
+/// Brightness of whatever has `follows`: that of the lamp named there, or of all of them when it is a list, times its own `power`.
+fn Vm.followed_brightness(mut vm: Vm, follower: u64, follows: u64, moment: u64) -> f64 needs { Page } fails { Thrown } {
+    let sum: f64 = 0.0
+    if vm.kind_of(follows) == Kind.Array {
+        for i in 0..vm.list_length(follows)? { sum += vm.lamp_brightness(vm.bat(follows, i)?, moment)? }
+    } else { sum = vm.lamp_brightness(follows, moment)? }
+    sum * vm.bor(follower, vm.moving_names.power, 1.0)?
+}
+
+/// The light a thing itself gives, from its field `glowing`: a colour, `{ base, tint, follows }` for a thing that shines
+/// together with a lamp, or a function.
+fn Vm.own_light(mut vm: Vm, thing: u64, glowing: u64, moment: u64) -> u64 needs { Page } fails { Thrown } {
+    if vm.callable(glowing) { return vm.call(glowing, thing, [])? }
+    let n = vm.moving_names
+    let follows = vm.bf(glowing, n.follows)?
+    if !vm.truthy(follows) { return glowing }
+    let brightness = vm.followed_brightness(glowing, follows, moment)?
+    let base = vm.bor(glowing, n.base, 0.0)?
+    let tint = vm.triple(vm.bf(glowing, n.tint)?)?
+    vm.blist([base + tint[0] * brightness, base + tint[1] * brightness, base + tint[2] * brightness])
+}
+
+/// Brightness of a lamp at this moment: by the lamps it `follows`, by its `rhythm` and `number`, or by the `power` a script
+/// gave it: a number, or a function of the moment.
 fn Vm.lamp_brightness(mut vm: Vm, lamp: u64, moment: u64) -> f64 needs { Page } fails { Thrown } {
     let n = vm.moving_names
+    let follows = vm.bf(lamp, n.follows)?
+    if vm.truthy(follows) { return vm.followed_brightness(lamp, follows, moment)? }
     let rhythm = vm.bf(lamp, n.rhythm)?
     if !vm.truthy(rhythm) {
         let power = vm.bf(lamp, n.power)?
@@ -140,7 +167,9 @@ fn Vm.lamp_brightness(mut vm: Vm, lamp: u64, moment: u64) -> f64 needs { Page } 
         "flame" => bleed.world.Rhythm.Flame(vm.bor(lamp, n.by, 0.2)?)
         "television" => bleed.world.Rhythm.Television
         "tube" => bleed.world.Rhythm.Tube
-        _ => fail vm.error("Unknown flicker “${name}”. Known: contact, dying, weak, flame, television, tube")
+        "stutter" => bleed.world.Rhythm.Stutter
+        "shimmer" => bleed.world.Rhythm.Shimmer
+        _ => fail vm.error("Unknown flicker “${name}”. Known: contact, dying, weak, flame, television, tube, stutter, shimmer")
     }
     kind.at(vm.number_of(moment)?, number)
 }

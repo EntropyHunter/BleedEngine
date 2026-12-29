@@ -1,6 +1,6 @@
 namespace bleed.vm
 
-// What is under somebody's feet and what Tomek looks at: loops through all floors and all things to do in a scene.
+// What is under somebody's feet and what the player looks at: loops through all floors and all things to do in a scene.
 
 /// The highest floor one can step onto from this height: `{ y, surface }`, or null.
 fn Vm.floor_under(mut vm: Vm, floors: u64, x: f64, z: f64, y: f64) -> u64 needs { Page } fails { Thrown } {
@@ -9,15 +9,17 @@ fn Vm.floor_under(mut vm: Vm, floors: u64, x: f64, z: f64, y: f64) -> u64 needs 
     let highest: f64 = 0.0
     for i in 0..vm.list_length(floors)? {
         let floor = vm.bat(floors, i)?
-        let x0 = vm.bn(floor, n.x0)?
-        let x1 = vm.bn(floor, n.x1)?
+        let read = vm.many(OF_FLOOR, floor)?
+        let (west, east, north, south, axis, lower, upper) = (read[0], read[1], read[2], read[3], read[4], read[5], read[6])
+        let x0 = vm.number_of(west)?
+        let x1 = vm.number_of(east)?
         if x < x0 || x > x1 { continue }
-        let z0 = vm.bn(floor, n.z0)?
-        let z1 = vm.bn(floor, n.z1)?
+        let z0 = vm.number_of(north)?
+        let z1 = vm.number_of(south)?
         if z < z0 || z > z1 { continue }
-        let progress = if vm.along_z(vm.bf(floor, n.axis)?) { (z - z0) / (z1 - z0) } else { (x - x0) / (x1 - x0) }
-        let low = vm.bn(floor, vm.bind.y)?
-        let height = low + (vm.bn(floor, n.y2)? - low) * progress
+        let progress = if vm.along_z(axis) { (z - z0) / (z1 - z0) } else { (x - x0) / (x1 - x0) }
+        let low = vm.number_of(lower)?
+        let height = low + (vm.number_of(upper)? - low) * progress
         if height <= y + STEP_UP && (best == NULL || height > highest) {
             best = floor
             highest = height
@@ -40,31 +42,31 @@ fn Vm.along_z(mut vm: Vm, axis: u64) -> bool {
 /// How high somebody steps up without jumping, in metres.
 const STEP_UP: f64 = 0.55
 
-/// The thing among `items` that Tomek looks at and reaches for: the one closer to the screen centre and to him wins.
+/// The thing among `items` that the player looks at and reaches for: the one closer to the screen centre and to him wins.
 /// `is_hidden(item, dx, dy, dz)` says whether a wall stands in the way; it is asked only about a thing that would win.
 fn Vm.looked_at(mut vm: Vm, items: u64, eyes: [f64; 3], gaze: [f64; 3], is_hidden: u64) -> u64 needs { Page } fails { Thrown } {
-    let n = vm.around
     let best: u64 = NULL
     let best_score: f64 = -9.0
     for i in 0..vm.list_length(items)? {
         let item = vm.bat(items, i)?
-        if !vm.allows(item)? { continue }
-        let character = vm.bf(item, n.character)?
-        if vm.truthy(character) && !vm.allows(character)? { continue }
-        let dx = vm.bn(item, vm.bind.x)? - eyes[0]
-        let dy = vm.bn(item, vm.bind.y)? - eyes[1]
-        let dz = vm.bn(item, vm.bind.z)? - eyes[2]
+        let read = vm.many(OF_ITEM, item)?
+        let (x, y, z, range, afar, condition, character, near, priority) = (read[0], read[1], read[2], read[3], read[4], read[5], read[6], read[7], read[8])
+        let dx = vm.number_of(x)? - eyes[0]
+        let dy = vm.number_of(y)? - eyes[1]
+        let dz = vm.number_of(z)? - eyes[2]
         let distance = bleed.geo.length3(dx, dy, dz)
-        let from_afar = vm.bor(item, n.from_afar, 0.0)?
-        if distance > vm.bn(item, vm.bind.range)? + 0.5 { continue }
+        let from_afar = vm.or_number(afar, 0.0)?
+        if distance > vm.number_of(range)? + 0.5 { continue }
         if if from_afar != 0.0 { std.f64.hypot(dx, dz) < from_afar } else { dy.abs() > 1.7 } { continue }
         let alignment = (dx * gaze[0] + dy * gaze[1] + dz * gaze[2]) / (if distance == 0.0 { 1.0 } else { distance })
-        let near_player = vm.bor(item, n.near_player, 0.0)?
+        // Asked last, because these are functions of scripts.
+        if vm.truthy(condition) && !vm.allows(item)? { continue }
+        if vm.truthy(character) && !vm.allows(character)? { continue }
+        let near_player = vm.or_number(near, 0.0)?
         if near_player != 0.0 {
             let flat = std.f64.hypot(dx, dz)
             if near_player < 2.0 && (dx * gaze[0] + dz * gaze[2]) / (if flat == 0.0 { 1.0 } else { flat }) < 0.25 { continue }
         } else if alignment < (if from_afar != 0.0 { 0.993 } else if distance < 0.9 { 0.55 } else { 0.8 }) { continue }
-        let priority = vm.bf(item, n.priority)?
         let extra = if vm.truthy(priority) {
             0.12 * vm.number_of(if vm.kind_of(priority) == Kind.Func { vm.call(priority, item, [])? } else { priority })?
         } else if vm.truthy(character) { 0.1 } else { 0.0 }
@@ -77,11 +79,46 @@ fn Vm.looked_at(mut vm: Vm, items: u64, eyes: [f64; 3], gaze: [f64; 3], is_hidde
     best
 }
 
-/// Whether the `condition` of a thing, if it has one, holds now.
+/// An answer to a `condition`, good until the machine is called again. `who` is the thing, or the function itself when it
+/// is an arrow function: that one can't tell things apart, so its answer is the same for all of them.
+@derive(Copy)
+struct Asked { who: u32 = 0, holds: bool = false, call: u64 = 0, round: u64 = 0 }
+
+/// How many answers are remembered at once.
+const ASKED: u64 = 1024
+
+fn Vm.who_is_asked(vm: Vm, thing: u64, condition: u64) -> u32 {
+    let f = id_of(condition)
+    let is_arrow = vm.objs[f.to_u64()].kind == Kind.Func && vm.codes[vm.objs[f.to_u64()].x.to_u64()].arrow
+    if is_arrow { f } else { id_of(thing) }
+}
+
+/// Whether the `condition` of a thing, if it has one, holds in this frame. Drawing, shadows, tracks, walking and weather all ask it
+/// in every frame, but the function of the script is called only for the first of them.
 fn Vm.allows(mut vm: Vm, thing: u64) -> bool needs { Page } fails { Thrown } {
     let condition = vm.bf(thing, vm.looped.condition)?
     if !vm.truthy(condition) { return true }
-    vm.truthy(vm.call(condition, thing, [])?)
+    let who = vm.who_is_asked(thing, condition)
+    let known = vm.asked[who.to_u64() % ASKED]
+    if known.who == who && known.call == vm.calls { return known.holds }
+    vm.ask_condition(thing, condition, who)?
+}
+
+/// Like `allows`, but believes only answers given since `vm.asking` was last raised: a loop that raises it asks every
+/// condition anew, yet the one that many things share only once.
+fn Vm.allows_now(mut vm: Vm, thing: u64) -> bool needs { Page } fails { Thrown } {
+    let condition = vm.bf(thing, vm.looped.condition)?
+    if !vm.truthy(condition) { return true }
+    let who = vm.who_is_asked(thing, condition)
+    let known = vm.asked[who.to_u64() % ASKED]
+    if known.who == who && known.call == vm.calls && known.round == vm.asking { return known.holds }
+    vm.ask_condition(thing, condition, who)?
+}
+
+fn Vm.ask_condition(mut vm: Vm, thing: u64, condition: u64, who: u32) -> bool needs { Page } fails { Thrown } {
+    let holds = vm.truthy(vm.call(condition, thing, [])?)
+    vm.asked[who.to_u64() % ASKED] = Asked { who, holds, call: vm.calls, round: vm.asking }
+    holds
 }
 
 /// Names of the fields read here.

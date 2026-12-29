@@ -9,15 +9,15 @@ namespace bleed.vm
 
 @derive(Copy, Eq, Part)
 pub enum BeingsFun {
-    /// update(characters, dt, tomek, kit): One frame of everybody in a scene: turning heads, habits of animals.
+    /// update(characters, dt, player, kit): One frame of everybody in a scene: turning heads, habits of animals.
     Update
-    /// step(person, dt, tomek, kit): One frame of one person who stands about.
+    /// step(person, dt, player, kit): One frame of one person who stands about.
     Step
-    /// live(animal, dt, tomek, kit): One frame of one animal.
+    /// live(animal, dt, player, kit): One frame of one animal.
     Live
     /// drawAll(characters, how, whiteness, kit): Draws everybody who is seen; gives back the apparitions, to be drawn later.
     DrawAll
-    /// draw(animal, tintA, tintB, kit): Draws one animal.
+    /// draw(being, tintA, tintB, kit): Draws one person or animal. `kit` may also have `weather` (snow and wind on people) and `anchors` (when it is `on`, the picture bends around the person).
     Draw
     /// stride(person, x, z, speed, dt, turnSpeed): One step of a person towards a point; true when they are there.
     Stride
@@ -56,7 +56,7 @@ struct BeingNames {
     home: u32 = 0
     house: u32 = 0
     look: u32 = 0
-    looks_at_tomek: u32 = 0
+    looks_at_player: u32 = 0
     talk: u32 = 0
     condition: u32 = 0
     to_reverse: u32 = 0
@@ -110,6 +110,15 @@ struct BeingNames {
     own_lamp: u32 = 0
     brightness: u32 = 0
     small: u32 = 0
+    mouths: u32 = 0
+    motion: u32 = 0
+    thing_matrix: u32 = 0
+    person_draw: u32 = 0
+    make_person: u32 = 0
+    made_people: u32 = 0
+    outdoors: u32 = 0
+    anchors: u32 = 0
+    on: u32 = 0
 }
 
 fn Vm.make_beings(mut vm: Vm) {
@@ -119,7 +128,7 @@ fn Vm.make_beings(mut vm: Vm) {
         kind: vm.st.word("kind"), settings: vm.st.word("settings"), happened: vm.st.word("happened"), owner: vm.st.word("owner"),
         posts: vm.st.word("posts"), visible: vm.st.word("visible"), wagging: vm.st.word("wagging"), blink_eye: vm.st.word("blinkEye"),
         head_turn: vm.st.word("headTurn"), head_tilt: vm.st.word("headTilt"), home: vm.st.word("home"), house: vm.st.word("house"),
-        look: vm.st.word("look"), looks_at_tomek: vm.st.word("looksAtTomek"), talk: vm.st.word("talk"), condition: vm.st.word("condition"),
+        look: vm.st.word("look"), looks_at_player: vm.st.word("looksAtPlayer"), talk: vm.st.word("talk"), condition: vm.st.word("condition"),
         to_reverse: vm.st.word("toReverse"), gaze_amount: vm.st.word("shadowGazeAmount"), person: vm.st.word("person"),
         animal: vm.st.word("animal"), game: vm.st.word("game"), graphics: vm.st.word("graphics"),
         person_update: vm.st.word("personUpdate"), animal_update: vm.st.word("animalUpdate"), shadow: vm.st.word("shadow"),
@@ -136,6 +145,15 @@ fn Vm.make_beings(mut vm: Vm) {
         lying_shin: vm.st.word("lyingShin"), tail_link: vm.st.word("tailLink"), leash: vm.st.word("leash"), holder: vm.st.word("holder"),
         hand: vm.st.word("hand"), hook: vm.st.word("hook"), own_lamp: vm.st.word("ownLamp"), brightness: vm.st.word("brightness"),
         small: vm.st.word("small"),
+        mouths: vm.st.word("mouths"),
+        motion: vm.st.word("motion"),
+        thing_matrix: vm.st.word("thingMatrix"),
+        person_draw: vm.st.word("personDraw"),
+        make_person: vm.st.word("makePerson"),
+        made_people: vm.st.word("madePeople"),
+        outdoors: vm.st.word("weather"),
+        anchors: vm.st.word("anchors"),
+        on: vm.st.word("on"),
     }
 }
 
@@ -149,7 +167,10 @@ fn Vm.native_beings(mut vm: Vm, f: BeingsFun, at: u64, n: u64) -> u64 needs { Pa
         .Step => vm.step_person(a, vm.number_of(b)?, c, d)?
         .Live => vm.live_animal(a, vm.number_of(b)?, c, d)?
         .DrawAll => return vm.draw_beings(a, b, c, d)?
-        .Draw => vm.draw_animal(a, [b, c], d)?
+        .Draw => {
+            let person_class = vm.bf(d, vm.being_names.person)?
+            if vm.is_kind(a, person_class)? { vm.draw_dressed(a, [b, c], d)? } else { vm.draw_animal(a, [b, c], d)? }
+        }
         .Carry => vm.carry_thing(a, b, c, vm.number_of(d)?, vm.arg(at, n, 4), vm.num_arg(at, n, 5)?)?
         .Stride => return boolean(vm.stride_person(a, [vm.number_of(b)?, vm.number_of(c)?], vm.number_of(d)?, vm.num_arg(at, n, 4)?, if vm.arg(at, n, 5) == UNDEF { 4.0 } else { vm.num_arg(at, n, 5)? })?)
         .Steer => {
@@ -203,7 +224,7 @@ fn Vm.animal_looks(mut vm: Vm, animal: u64, whom: u64, dt: f64, range: f64) -> f
 
 // ---------- a frame ----------
 
-fn Vm.update_beings(mut vm: Vm, characters: u64, dt: f64, tomek: u64, kit: u64) needs { Page } fails { Thrown } {
+fn Vm.update_beings(mut vm: Vm, characters: u64, dt: f64, player: u64, kit: u64) needs { Page } fails { Thrown } {
     let n = vm.being_names
     let person_update = vm.bf(kit, n.person_update)?
     let animal_update = vm.bf(kit, n.animal_update)?
@@ -215,11 +236,11 @@ fn Vm.update_beings(mut vm: Vm, characters: u64, dt: f64, tomek: u64, kit: u64) 
         if !vm.allows(one)? { continue }
         let own = vm.bf(one, n.update)?
         if own == person_update {
-            vm.step_person(one, dt, tomek, kit)?
+            vm.step_person(one, dt, player, kit)?
         } else if own == animal_update {
-            vm.live_animal(one, dt, tomek, kit)?
+            vm.live_animal(one, dt, player, kit)?
         } else {
-            let _ = vm.call(own, one, [num(dt), tomek])?
+            let _ = vm.call(own, one, [num(dt), player])?
         }
     }
 }
@@ -232,17 +253,17 @@ fn Vm.head_height(mut vm: Vm, person: u64, pose: bleed.people.Pose, about: u64) 
     (if pose == .Sit { 1.1 } else if pose == .Crouch { 0.95 } else { 1.5 }) * stature
 }
 
-fn Vm.step_person(mut vm: Vm, person: u64, dt: f64, tomek: u64, kit: u64) needs { Page } fails { Thrown } {
+fn Vm.step_person(mut vm: Vm, person: u64, dt: f64, player: u64, kit: u64) needs { Page } fails { Thrown } {
     let n = vm.being_names
     let pose = vm.pose_of(person)?
     let looks = vm.bt(person, n.look)?
     let attention = bleed.people.Attention {
-        time: vm.bn(person, vm.bind.time)?, talk: vm.bn(person, n.talk)?, looking: vm.bor(person, n.looks_at_tomek, 0.0)?,
+        time: vm.bn(person, vm.bind.time)?, talk: vm.bn(person, n.talk)?, looking: vm.bor(person, n.looks_at_player, 0.0)?,
         yaw: vm.bn(person, vm.bind.yaw)?, gaze: bleed.people.Gaze { turn: vm.bn(person, n.head_turn)?, tilt: vm.bn(person, n.head_tilt)? },
     }
     let yaw = attention.yaw
     let me = vm.coords(person)?
-    let him = vm.coords(tomek)?
+    let him = vm.coords(player)?
     let near = looks && std.f64.hypot(him[0] - me[0], him[2] - me[2]) < 5.0 && (him[1] - me[1]).abs() < 1.5
     let free_to_turn = pose == .Stand || pose == .Table
     let bearing = bleed.people.Bearing {
@@ -253,24 +274,24 @@ fn Vm.step_person(mut vm: Vm, person: u64, dt: f64, tomek: u64, kit: u64) needs 
     attention.step(bearing, me, him, dt)
     vm.bset(person, vm.bind.time, attention.time)?
     vm.bset(person, n.talk, attention.talk)?
-    vm.bset(person, n.looks_at_tomek, attention.looking)?
+    vm.bset(person, n.looks_at_player, attention.looking)?
     vm.change(person, vm.bind.yaw, yaw, attention.yaw)?
     vm.bset(person, n.head_turn, attention.gaze.turn)?
     vm.bset(person, n.head_tilt, attention.gaze.tilt)?
-    if looks && pose != .Walk { vm.glimpse_shadow(person, pose, dt, tomek, kit)? }
+    if looks && pose != .Walk { vm.glimpse_shadow(person, pose, dt, player, kit)? }
 }
 
-/// The shadow of Tomek passing in front of somebody who has their back to him.
-fn Vm.glimpse_shadow(mut vm: Vm, person: u64, pose: bleed.people.Pose, dt: f64, tomek: u64, kit: u64) needs { Page } fails { Thrown } {
+/// The shadow of the player passing in front of somebody who has their back to him.
+fn Vm.glimpse_shadow(mut vm: Vm, person: u64, pose: bleed.people.Pose, dt: f64, player: u64, kit: u64) needs { Page } fails { Thrown } {
     let n = vm.being_names
     if vm.bt(person, n.ghost)? { return }
     let game = vm.bf(kit, n.game)?
-    if vm.bt(game, n.lock)? || vm.bt(game, n.menu)? || tomek != vm.bf(game, n.player)? { return }
+    if vm.bt(game, n.lock)? || vm.bt(game, n.menu)? || player != vm.bf(game, n.player)? { return }
     let rest = vm.bor(person, n.to_reverse, 0.0)? - dt
     vm.bset(person, n.to_reverse, rest)?
     if rest > 0.0 { return }
     let me = vm.coords(person)?
-    let him = vm.coords(tomek)?
+    let him = vm.coords(player)?
     let away = std.f64.hypot(him[0] - me[0], him[2] - me[2])
     if away > 7.0 || away < 0.7 {
         vm.bset(person, n.gaze_amount, 0.0)?
@@ -295,7 +316,7 @@ fn Vm.glimpse_shadow(mut vm: Vm, person: u64, pose: bleed.people.Pose, dt: f64, 
         let dice = bleed.people.Rng { seed: vm.seed }
         vm.bset(person, n.to_reverse, 25.0 + dice.next() * 20.0)?
         vm.seed = dice.seed
-        if pose == .Stand { vm.bset(person, n.looks_at_tomek, bleed.people.larger(vm.bor(person, n.looks_at_tomek, 0.0)?, 2.6))? }
+        if pose == .Stand { vm.bset(person, n.looks_at_player, bleed.people.larger(vm.bor(person, n.looks_at_player, 0.0)?, 2.6))? }
     } else {
         vm.bset(person, n.head_turn, gaze.turn)?
         vm.bset(person, n.head_tilt, gaze.tilt)?
@@ -305,16 +326,16 @@ fn Vm.glimpse_shadow(mut vm: Vm, person: u64, pose: bleed.people.Pose, dt: f64, 
 
 // ---------- animals ----------
 
-fn Vm.live_animal(mut vm: Vm, animal: u64, dt: f64, tomek: u64, kit: u64) needs { Page } fails { Thrown } {
+fn Vm.live_animal(mut vm: Vm, animal: u64, dt: f64, player: u64, kit: u64) needs { Page } fails { Thrown } {
     let n = vm.being_names
     vm.bset(animal, vm.bind.time, vm.bn(animal, vm.bind.time)? + dt)?
     let habit = vm.bf(animal, n.habit)?
     if vm.truthy(habit) {
-        vm.follow_habit(animal, habit, dt, tomek, kit)?
+        vm.follow_habit(animal, habit, dt, player, kit)?
         return
     }
     let thought = vm.bf(animal, n.thought)?
-    if vm.truthy(thought) { let _ = vm.call(thought, animal, [num(dt), tomek, animal])? }
+    if vm.truthy(thought) { let _ = vm.call(thought, animal, [num(dt), player, animal])? }
 }
 
 fn Vm.posture_of(mut vm: Vm, animal: u64) -> bleed.people.Posture needs { Page } fails { Thrown } {
@@ -417,13 +438,13 @@ fn Vm.keep_number(mut vm: Vm, habit: u64, name: str, x: f64) needs { Page } fail
 }
 
 
-fn Vm.follow_habit(mut vm: Vm, animal: u64, habit: u64, dt: f64, tomek: u64, kit: u64) needs { Page } fails { Thrown } {
+fn Vm.follow_habit(mut vm: Vm, animal: u64, habit: u64, dt: f64, player: u64, kit: u64) needs { Page } fails { Thrown } {
     let n = vm.being_names
     let kind = vm.name_of(vm.bf(habit, n.kind)?)
     let settings = vm.bf(habit, n.settings)?
     let was = vm.read_beast(animal)?
     let beast = was
-    let him = vm.coords(tomek)?
+    let him = vm.coords(player)?
     let cries: Vec<bleed.people.Cry> = []
     let dice = bleed.people.Rng { seed: vm.seed }
     match kind {
@@ -451,7 +472,7 @@ fn Vm.follow_habit(mut vm: Vm, animal: u64, habit: u64, dt: f64, tomek: u64, kit
             vm.keep_number(habit, "untilVoice", dog.until_voice)?
             vm.keep_number(habit, "company", dog.company)?
         }
-        "walk" => vm.walk_habit(habit, settings, mut beast, tomek, dt, kit, mut dice, mut cries)?
+        "walk" => vm.walk_habit(habit, settings, mut beast, player, dt, kit, mut dice, mut cries)?
         _ => fail vm.error("Unknown habit “${kind}”. Known: runner, eater, cat, doze, perch, waiting, walk")
     }
     vm.seed = dice.seed
@@ -465,7 +486,7 @@ fn Vm.follow_habit(mut vm: Vm, animal: u64, habit: u64, dt: f64, tomek: u64, kit
     }
 }
 
-fn Vm.run_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.Beast, tomek: [f64; 3], dt: f64, mut dice: bleed.people.Rng, mut cries: Vec<bleed.people.Cry>) needs { Page } fails { Thrown } {
+fn Vm.run_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.Beast, player: [f64; 3], dt: f64, mut dice: bleed.people.Rng, mut cries: Vec<bleed.people.Cry>) needs { Page } fails { Thrown } {
     let taken = vm.habit_number(habit, "route")?
     let run = bleed.people.Running {
         wait: vm.habit_number(habit, "wait")?, route: if taken < 0.0 { bleed.people.NO_ROUTE } else { taken.to_u64() },
@@ -489,7 +510,7 @@ fn Vm.run_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.B
         pause: if vm.truthy(pause) { [vm.batn(pause, 0)?, vm.batn(pause, 1)?] } else { [22.0, 60.0] },
         cat: vm.bt(settings, vm.st.word("cat"))?,
     }
-    run.step(mut beast, ways, routes, allowed, tomek, dt, mut dice, mut cries)
+    run.step(mut beast, ways, routes, allowed, player, dt, mut dice, mut cries)
     vm.keep_number(habit, "wait", run.wait)?
     vm.keep_number(habit, "route", if run.route == bleed.people.NO_ROUTE { -1.0 } else { run.route.to_f64() })?
     vm.keep_number(habit, "point", run.point.to_f64())?
@@ -497,7 +518,7 @@ fn Vm.run_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.B
     vm.keep_number(habit, "stepSound", run.step_sound)?
 }
 
-fn Vm.eat_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.Beast, tomek: [f64; 3], dt: f64, mut dice: bleed.people.Rng, mut cries: Vec<bleed.people.Cry>) needs { Page } fails { Thrown } {
+fn Vm.eat_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.Beast, player: [f64; 3], dt: f64, mut dice: bleed.people.Rng, mut cries: Vec<bleed.people.Cry>) needs { Page } fails { Thrown } {
     let stage = vm.habit_number(habit, "stage")?
     let meal = bleed.people.Eating {
         stage: if stage == 1.0 { bleed.people.Meal.Fleeing } else if stage == 2.0 { bleed.people.Meal.Hiding } else if stage == 3.0 { bleed.people.Meal.Returning } else { bleed.people.Meal.Eating },
@@ -505,7 +526,7 @@ fn Vm.eat_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.B
     }
     let way = vm.triples_of(vm.field(settings, "way")?)?
     let spot = vm.triple_or_nan(vm.field(settings, "spot")?)?
-    meal.step(mut beast, spot, way, vm.bor(settings, vm.st.word("range"), 2.4)?, tomek, dt, mut dice, mut cries)
+    meal.step(mut beast, spot, way, vm.bor(settings, vm.st.word("range"), 2.4)?, player, dt, mut dice, mut cries)
     let stage_number = match meal.stage {
         .Eating => 0.0
         .Fleeing => 1.0
@@ -518,7 +539,7 @@ fn Vm.eat_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.B
     vm.keep_number(habit, "stepSound", meal.step_sound)?
 }
 
-fn Vm.walk_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.Beast, tomek: u64, dt: f64, kit: u64, mut dice: bleed.people.Rng, mut cries: Vec<bleed.people.Cry>) needs { Page } fails { Thrown } {
+fn Vm.walk_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.Beast, player: u64, dt: f64, kit: u64, mut dice: bleed.people.Rng, mut cries: Vec<bleed.people.Cry>) needs { Page } fails { Thrown } {
     let n = vm.being_names
     let owner = vm.bf(habit, n.owner)?
     let business_name = vm.name_of(vm.field(habit, "business")?)
@@ -531,13 +552,13 @@ fn Vm.walk_habit(mut vm: Vm, habit: u64, settings: u64, mut beast: bleed.people.
     }
     let lady = bleed.people.Walker {
         x: vm.bn(owner, vm.bind.x)?, z: vm.bn(owner, vm.bind.z)?, yaw: vm.bn(owner, vm.bind.yaw)?, home: vm.bn(owner, n.home)?,
-        walking: vm.pose_of(owner)? == .Walk, attending: vm.bor(owner, n.looks_at_tomek, 0.0)? > 0.0,
+        walking: vm.pose_of(owner)? == .Walk, attending: vm.bor(owner, n.looks_at_player, 0.0)? > 0.0,
     }
     let before = lady
     let route = vm.pairs_of(vm.field(settings, "route")?)?
     let posts = vm.pairs_of(vm.bf(habit, n.posts)?)?
     let game = vm.bf(kit, n.game)?
-    walk.step(mut beast, mut lady, route, posts, vm.coords(tomek)?, vm.bt(game, n.lock)?, dt, mut dice, mut cries)
+    walk.step(mut beast, mut lady, route, posts, vm.coords(player)?, vm.bt(game, n.lock)?, dt, mut dice, mut cries)
     vm.change(owner, vm.bind.x, before.x, lady.x)?
     vm.change(owner, vm.bind.z, before.z, lady.z)?
     vm.change(owner, vm.bind.yaw, before.yaw, lady.yaw)?
@@ -702,9 +723,35 @@ fn Vm.draw_being(mut vm: Vm, one: u64, how: u64, whiteness: u64, kit: u64, perso
     }
     if vm.is_kind(one, animal_class)? {
         vm.draw_animal(one, [light, whiteness], kit)?
+    } else if vm.get(one, vm.bind.gra_draw)? == vm.bf(kit, n.person_draw)? {
+        // Nobody has changed how this one is drawn, so no script is needed for it.
+        vm.draw_dressed(one, [light, whiteness], kit)?
     } else {
         let _ = vm.bmethod(one, vm.bind.gra_draw, [light, whiteness])?
     }
+}
+
+/// A person in this weather, with the picture bending around them when it is unsteady.
+fn Vm.draw_dressed(mut vm: Vm, person: u64, tints: [u64; 2], kit: u64) needs { Page } fails { Thrown } {
+    let n = vm.being_names
+    let anchors = vm.bf(kit, n.anchors)?
+    let is_anchored = vm.truthy(anchors) && vm.bt(anchors, n.on)?
+    if is_anchored {
+        let at = vm.coords(person)?
+        vm.draw.renderer.anchor([at[0], at[1] + 1.0, at[2], 1.0])
+    }
+    let game = vm.bf(kit, n.game)?
+    let weather = vm.bf(kit, n.outdoors)?
+    let dressed = if vm.truthy(weather) { vm.dress_person(person, weather, game, vm.bf(kit, n.people)?)? } else { 0.0 }
+    if dressed >= 0.0 {
+        let who = vm.bf(person, vm.bind.id)?
+        let parts = vm.get_index(vm.bf(kit, n.made_people)?, who)?
+        if !vm.truthy(parts) { parts = vm.bcall(vm.bf(kit, n.make_person)?, UNDEF, [who])? }
+        let around = [game, vm.bf(kit, n.graphics)?, vm.bf(kit, n.mouths)?, vm.bf(kit, n.motion)?, vm.bf(kit, n.thing_matrix)?]
+        let _ = vm.draw_person(person, tints, parts, around)?
+        if vm.truthy(weather) { vm.undress_person(person, dressed.to_u64())? }
+    }
+    if is_anchored { vm.draw.renderer.anchor([0.0; 4]) }
 }
 
 // ---------- work with a tool ----------
