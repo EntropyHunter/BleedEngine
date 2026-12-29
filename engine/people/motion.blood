@@ -4,20 +4,6 @@ namespace bleed.people
 // apart, poses turn into each other, and who stands still shifts the weight from leg to leg. Angles of one arm are
 // [shoulder, elbow, to the side]. The functions here add layers to a `Body` one after another.
 
-@derive(Copy, Eq)
-pub enum Pose {
-    Stand
-    Sit
-    Walk
-    Point
-    Crouch
-    /// Leaning on a shop counter.
-    Counter
-    /// Working at a table.
-    Table
-    Other
-}
-
 /// What a person remembers from frame to frame.
 @derive(Copy)
 pub struct Motion {
@@ -33,7 +19,6 @@ pub struct Motion {
     weight_goal: f64 = 1.0
     weight: f64 = 0.0
     until_shift: f64 = 0.0
-    until_gesture: f64 = 0.0
     scene_arms: f64 = 0.0
     head_turn: [f64; 2]
     head_goal: [f64; 2]
@@ -46,11 +31,10 @@ pub struct Motion {
 pub fn Motion.fresh(x: f64, z: f64, yaw: f64, clock: f64, now: f64, walking: bool, first: bool, mut rng: Rng) -> Motion {
     let goal = if rng.next() < 0.5 { 1.0 } else { -1.0 }
     let shift = 3.0 + rng.next() * 6.0
-    let gesture = 3.0 + rng.next() * 14.0
     let offset = rng.next() * 9.0
     Motion {
         time: now, x, z, phase: clock % FULL_TURN, speed: if first && walking { 1.0 } else { 0.0 },
-        stride: if walking { 0.8 } else { 0.0 }, yaw, weight_goal: goal, until_shift: shift, until_gesture: gesture,
+        stride: if walking { 0.8 } else { 0.0 }, yaw, weight_goal: goal, until_shift: shift,
         head_turn: [0.0; 2], head_goal: [0.0; 2], offset,
     }
 }
@@ -81,74 +65,29 @@ pub fn Motion.step(mut m: Motion, sitting: bool, old: bool, height: f64, dt: f64
 
 /// What a pose asks for.
 pub struct PoseWish {
-    pose: Pose
-    old: bool
-    talking: bool
-    /// The clock of the person.
-    clock: f64
+    /// The numbers of the pose, see `Shape.angles`.
+    usual: [f64; 12]
+    /// An old person leans more.
+    bent: bool = false
     /// Who sits at a table: both arms and how far to the side.
     at_table: bool = false
     table_first: [f64; 2]
     table_second: [f64; 2]
     table_side: Option<f64> = .None
+    /// Holds a leash and has the hand free for it.
     leash: bool = false
-    /// The numbers from the file of poses.
-    given: Option<[f64; 12]> = .None
 }
 
-/// How much more a standing old person leans.
+/// How much more an old person leans.
 pub const OLD_LEAN: f64 = 0.08
 
-/// The numbers of a pose when the file of poses doesn't give them: [hip height, lean, thighs ×2, shins ×2, first arm ×3,
-/// second arm ×3].
-pub fn Pose.usual(pose: Pose) -> [f64; 12] {
-    let a: [f64; 12] = [0.845, 0.02, 0.0, 0.0, 0.0, 0.0, 0.05, -0.14, 0.09, 0.05, -0.14, -0.09]
-    if pose == .Sit {
-        a[0] = 0.46
-        a[1] = 0.06
-        a[2] = -1.5
-        a[3] = -1.42
-        a[4] = 1.5
-        a[5] = 1.38
-        set_arms(mut a, [-0.55, -0.75], [-0.52, -0.8], .None)
-    }
-    if pose == .Crouch {
-        // Both feet flat on the ground.
-        a[0] = 0.36
-        a[1] = 0.32
-        a[2] = -1.49
-        a[3] = -1.68
-        a[4] = 2.21
-        a[5] = 2.05
-        set_arms(mut a, [-0.9, -0.5], [-1.1, -0.35], .None)
-    }
-    if pose == .Counter {
-        a[1] = 0.05
-        set_arms(mut a, [-0.5, -1.02], [-0.46, -1.08], .None)
-    }
-    if pose == .Point { set_arms(mut a, [0.05, -0.1], [-2.35, -0.1], .None) }
-    if pose == .Table {
-        a[1] = 0.14
-        set_arms(mut a, [-0.75, -0.85], [-0.7, -0.9], .None)
-    }
-    a
-}
-
-/// Whether old people lean more in this pose: the ones that don't say themselves how to lean.
-pub fn Pose.leans_with_age(pose: Pose) -> bool { pose == .Stand || pose == .Walk || pose == .Point || pose == .Other }
-
-/// The numbers of the pose with what its name brings: age, the table and the leash.
+/// The numbers of the pose with age, the table and the leash.
 pub fn PoseWish.angles(w: PoseWish) -> [f64; 12] {
-    let a: [f64; 12] = w.given ?? w.pose.usual()
-    if w.old && w.pose.leans_with_age() { a[1] += OLD_LEAN }
+    let a = w.usual
+    if w.bent { a[1] += OLD_LEAN }
     // At a table the hands lie on the top.
-    if w.pose == .Sit && w.at_table { set_arms(mut a, w.table_first, w.table_second, w.table_side) }
-    if w.pose == .Table {
-        let wave = std.f64.sin(w.clock * 5.0) * 0.16
-        a[7] += wave
-        a[10] -= wave
-    }
-    if w.leash && !w.talking {
+    if w.at_table { set_arms(mut a, w.table_first, w.table_second, w.table_side) }
+    if w.leash {
         a[9] = -0.5
         a[10] = -0.35
     }
@@ -283,37 +222,6 @@ pub fn Body.stand(mut b: Body, mut m: Motion, clock: f64, now: f64, dt: f64, str
     }
 }
 
-/// How strongly a gesture that lasts `length` shows after `seconds`: it comes in and out softly.
-pub fn gesture_strength(seconds: f64, length: f64) -> f64 {
-    let part = clamp(smaller(seconds / 0.45, (length - seconds) / 0.45), 0.0, 1.0)
-    part * part * (3.0 - 2.0 * part)
-}
-
-/// What a gesture does besides moving the arms.
-@derive(Copy)
-pub struct Extras {
-    head_down: f64 = 0.0
-    head_turn: f64 = 0.0
-    lean: f64 = 0.0
-    looks_around: bool = false
-    stamps: bool = false
-}
-
-pub fn Body.add_gesture(mut b: Body, e: Extras, strength: f64, seconds: f64, length: f64) {
-    b.head_down += e.head_down * strength
-    b.head_turn += e.head_turn * strength
-    b.lean += e.lean * strength
-    if e.looks_around { b.head_turn += std.f64.sin((seconds / length) * FULL_TURN) * 1.0 * strength }
-    if e.stamps {
-        for i in 0..2 {
-            let stamp = larger(0.0, std.f64.sin(seconds * 10.0 + i.to_f64() * HALF_TURN)) * strength
-            b.thighs[i] -= stamp * 0.5
-            b.shins[i] += stamp * 0.85
-            b.feet[i] -= stamp * 0.3
-        }
-    }
-}
-
 /// Talking: one hand, then the other, in the rhythm of the sentence.
 pub fn Body.talk(mut b: Body, mut m: Motion, talking: bool, clock: f64, at_table: bool, scene_arms: bool, dt: f64) {
     m.speech += ((if talking { 1.0 } else { 0.0 }) - m.speech) * catch_up(dt, 6.0)
@@ -388,8 +296,7 @@ pub fn Motion.glance(mut m: Motion, free: bool, dt: f64, mut rng: Rng) {
 }
 
 test "walking swings the legs against each other" {
-    let w = PoseWish { pose: .Walk, old: false, talking: false, clock: 0.0, table_first: [0.0; 2], table_second: [0.0; 2] }
-    let b = Body.of(w.angles())
+    let b = Body.of(Shape.standing().angles())
     b.walk(HALF_TURN / 2.0, 1.0, 0.0, false)
     assert b.thighs[0] < 0.0
     assert b.thighs[1] > 0.0
@@ -397,8 +304,9 @@ test "walking swings the legs against each other" {
 }
 
 test "a sitting body does not stand" {
-    let w = PoseWish { pose: .Sit, old: false, talking: false, clock: 0.0, table_first: [0.0; 2], table_second: [0.0; 2] }
-    let b = Body.of(w.angles())
+    let sitting = Shape.standing()
+    sitting.hips = 0.46
+    let b = Body.of(sitting.angles())
     assert b.standing == 0.0
     b.sit(0.46, 0.0, 0.07, 1.0)
     assert (b.hips - 0.53).abs() < 1e-12
@@ -411,10 +319,10 @@ test "legs reach the ground" {
 }
 
 test "age and the table come on top of the numbers of the file" {
-    let given = Pose.usual(.Stand)
-    given[1] = 0.3
-    let w = PoseWish { pose: .Stand, old: true, talking: false, clock: 0.0, table_first: [0.0; 2], table_second: [0.0; 2], given: .Some(given) }
-    assert (w.angles()[1] - 0.38).abs() < 1e-12
-    let old = PoseWish { pose: .Stand, old: true, talking: false, clock: 0.0, table_first: [0.0; 2], table_second: [0.0; 2] }
-    assert old.angles()[1] == 0.1
+    let usual = Shape.standing().angles()
+    usual[1] = 0.3
+    let w = PoseWish { usual, bent: true, at_table: true, table_first: [-0.6, -1.2], table_second: [-0.57, -1.25] }
+    let a = w.angles()
+    assert (a[1] - 0.38).abs() < 1e-12
+    assert a[6] == -0.6 && a[9] == -0.57 && a[8] == usual[8]
 }

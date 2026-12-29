@@ -1,19 +1,47 @@
 namespace bleed.people
 
-// Animals: how a cat, a dog or a rat holds itself in each pose, and the matrices of its parts. Meshes are made by scripts;
-// the numbers of a species are in `data/animals.json`.
+// Animals: how one holds itself in a pose, and the matrices of its parts. Meshes are made by scripts; the numbers of a
+// species and of its poses are data.
 
-/// What an animal is doing with its body.
+/// A part of the body that a sway moves.
 @derive(Copy, Eq)
-pub enum Posture {
-    Standing
-    Walking
-    Running
-    Sitting
-    Lying
-    Sniffing
-    Eating
-    Peeing
+pub enum Swayed { Height, Tilt, Nod, Turn, Tail }
+
+/// A gentle movement to and fro: `amount` times the sine of time times `rate`.
+@derive(Copy)
+pub struct Sway { what: Swayed, amount: f64, rate: f64 }
+
+/// How the legs go: how far they reach, how much quicker than the ordinary step of the species, and how the trunk rocks.
+@derive(Copy)
+pub struct Gait { reach: f64, pace: f64, rock: f64 }
+
+const MOST_SWAYS: u64 = 4
+
+/// A pose of a species, read from `postures` in the file of animals.
+@derive(Copy)
+pub struct BeastPose {
+    /// Height of the back above the ground.
+    height: f64
+    tilt: f64 = 0.0
+    /// Legs 0 and 1 are in front, odd ones on the +x side.
+    thighs: [f64; 4]
+    shins: [f64; 4]
+    nod: f64 = 0.0
+    /// Whether the head also turns to what the animal looks at.
+    looks: bool = true
+    /// Lift of the tail, bend of each link and turn to the side.
+    tail: [f64; 3]
+    /// The hind leg on the +x side lifted aside.
+    paw_lift: f64 = 0.0
+    /// How many legs are drawn; those of a lying animal are under it.
+    legs: u64 = 4
+    /// Shins lie on the ground.
+    folded: bool = false
+    /// How much higher the collar is than the back says.
+    collar: f64 = 0.0
+    breath: f64 = 2.4
+    gait: Option<Gait> = .None
+    sways: [Sway; 4]
 }
 
 /// The build of a species.
@@ -34,14 +62,13 @@ pub struct Build {
     tail_links: u64
     link: f64
     step_rate: f64
-    cat: bool
 }
 
 /// Height and lean of the trunk and the angles of paws, head and tail at one moment.
 @derive(Copy)
 pub struct Arrangement {
     height: f64
-    tilt: f64 = 0.0
+    tilt: f64
     thighs: [f64; 4]
     shins: [f64; 4]
     nod: f64
@@ -49,79 +76,102 @@ pub struct Arrangement {
     tail_lift: f64
     tail_curve: f64
     tail_swing: f64
-    paw_lift: f64 = 0.0
-    legs: u64 = 4
+    paw_lift: f64
+    legs: u64
+    breath: f64
+}
+
+/// A plain standing animal, for a pose its species does not have.
+pub fn BeastPose.plain(height: f64) -> BeastPose {
+    BeastPose {
+        height, thighs: [0.0, 0.0, -0.36, -0.36], shins: [0.0, 0.0, 0.7, 0.7], tail: [0.0, 0.0, 0.0],
+        sways: [Sway { what: .Height, amount: 0.0, rate: 0.0 }; 4],
+    }
+}
+
+/// Reads an entry of `postures`; `height` is the back of the species.
+pub fn BeastPose.from(v: bleed.data.Value, height: f64) -> BeastPose {
+    let s = BeastPose.plain(height)
+    s.height = v.number_or("height", height)
+    s.tilt = v.number_or("tilt", 0.0)
+    s.nod = v.number_or("nod", 0.0)
+    s.looks = v.truth_or("looks", true)
+    s.paw_lift = v.number_or("pawLift", 0.0)
+    s.legs = v.number_or("legs", 4.0).to_u64()
+    s.folded = v.truth_or("folded", false)
+    s.collar = v.number_or("collar", 0.0)
+    s.breath = v.number_or("breath", 2.4)
+    let thighs = v.find("thighs") ?? bleed.data.nothing()
+    let shins = v.find("shins") ?? bleed.data.nothing()
+    let tail = v.find("tail") ?? bleed.data.nothing()
+    for i in 0..4 {
+        s.thighs[i] = number_at(thighs, i, s.thighs[i])
+        s.shins[i] = number_at(shins, i, s.shins[i])
+        if i < 3 { s.tail[i] = number_at(tail, i, 0.0) }
+    }
+    if v.find("gait") is .Some(g) {
+        s.gait = .Some(Gait { reach: g.number_or("reach", 0.0), pace: g.number_or("pace", 1.0), rock: g.number_or("rock", 0.0) })
+    }
+    let sways = v.find("sways") ?? bleed.data.nothing()
+    for i in 0..sways.items.len() {
+        if i >= MOST_SWAYS { break }
+        let one = sways.items[i]
+        let what = match one.text_or("what", "") {
+            "tilt" => Swayed.Tilt
+            "nod" => Swayed.Nod
+            "turn" => Swayed.Turn
+            "tail" => Swayed.Tail
+            _ => Swayed.Height
+        }
+        s.sways[i] = Sway { what, amount: one.number_or("amount", 0.0), rate: one.number_or("rate", 0.0) }
+    }
+    s
 }
 
 /// `head_turn` and `head_tilt` are where the animal looks.
-pub fn Build.arrange(b: Build, pose: Posture, moment: f64, head_turn: f64, head_tilt: f64) -> Arrangement {
+pub fn Build.arrange(b: Build, s: BeastPose, moment: f64, head_turn: f64, head_tilt: f64) -> Arrangement {
     let a = Arrangement {
-        height: b.height, thighs: [0.0, 0.0, -0.36, -0.36], shins: [0.0, 0.0, 0.7, 0.7], nod: head_tilt, turn: head_turn,
-        tail_lift: if b.cat { 0.15 } else if b.has_head { 0.55 } else if pose == .Eating { 0.28 } else { -0.08 },
-        tail_curve: if b.cat { -0.12 } else if b.has_head { 0.1 } else { 0.03 },
-        tail_swing: std.f64.sin(moment * 1.3) * 0.12,
+        height: s.height, tilt: s.tilt, thighs: s.thighs, shins: s.shins,
+        nod: s.nod + (if s.looks { head_tilt } else { 0.0 }), turn: if s.looks { head_turn } else { 0.0 },
+        tail_lift: s.tail[0], tail_curve: s.tail[1], tail_swing: s.tail[2], paw_lift: s.paw_lift, legs: s.legs, breath: s.breath,
     }
-    if pose == .Walking || pose == .Running { b.stride(mut a, pose == .Running, moment) }
-    if pose == .Sitting { b.sit_down(mut a) }
-    if pose == .Lying { b.lie_down(mut a, moment) }
-    if pose == .Sniffing || pose == .Eating {
-        a.tilt = if b.has_head { 0.2 } else { 0.0 }
-        a.nod = 0.75 + std.f64.sin(moment * 9.0) * 0.06
-        a.turn = std.f64.sin(moment * 1.7) * 0.3
-        a.thighs[0] = -0.2
-        a.thighs[1] = -0.2
-    }
-    if pose == .Peeing { a.paw_lift = 0.95 }
-    if !b.has_head && pose == .Eating {
-        a.tilt = -0.35 + std.f64.sin(moment * 12.0) * 0.02
-        a.height += 0.012
+    if s.gait is .Some(gait) { b.stride(mut a, gait, moment) }
+    for sway in s.sways {
+        if sway.amount == 0.0 { continue }
+        let by = std.f64.sin(moment * sway.rate) * sway.amount
+        match sway.what {
+            .Height => { a.height += by }
+            .Tilt => { a.tilt += by }
+            .Nod => { a.nod += by }
+            .Turn => { a.turn += by }
+            .Tail => { a.tail_swing += by }
+        }
     }
     a
 }
 
-fn Build.stride(b: Build, mut a: Arrangement, running: bool, moment: f64) {
-    let phase = moment * b.step_rate * (if running { 1.7 } else { 1.0 })
-    let reach = if running { 0.85 } else { 0.48 }
+fn Build.stride(b: Build, mut a: Arrangement, gait: Gait, moment: f64) {
+    let phase = moment * b.step_rate * gait.pace
+    let reach = gait.reach
     let swing = std.f64.sin(phase)
     let hind = std.f64.sin(phase + 1.2)
     let forth = larger(0.0, std.f64.cos(phase)) * reach
     let back = larger(0.0, -std.f64.cos(phase)) * reach
-    a.thighs = [swing * reach, -swing * reach, -0.36 - hind * reach * 0.8, -0.36 + hind * reach * 0.8]
-    a.shins = [forth, back, 0.7 + back * 0.5, 0.7 + forth * 0.5]
+    a.thighs[0] += swing * reach
+    a.thighs[1] -= swing * reach
+    a.thighs[2] -= hind * reach * 0.8
+    a.thighs[3] += hind * reach * 0.8
+    a.shins[0] += forth
+    a.shins[1] += back
+    a.shins[2] += back * 0.5
+    a.shins[3] += forth * 0.5
     a.height += std.f64.cos(phase).abs() * 0.035 * b.height
-    if b.cat {
-        a.tail_lift = if running { 0.35 } else { 1.15 }
-        a.tail_curve = 0.08
-    }
-    if running { a.tilt = std.f64.sin(phase) * 0.07 }
-}
-
-fn Build.sit_down(b: Build, mut a: Arrangement) {
-    a.tilt = if b.cat { -0.72 } else { -0.68 }
-    a.height = if b.cat { 0.128 } else { 0.285 }
-    a.thighs = [-a.tilt, -a.tilt, -1.35 - a.tilt, -1.35 - a.tilt]
-    a.shins = [0.0, 0.0, 2.0, 2.0]
-    a.nod -= a.tilt
-    a.tail_lift = if b.cat { -0.75 } else { -0.55 }
-    a.tail_curve = if b.cat { 0.02 } else { 0.12 }
-    a.tail_swing += if b.cat { 0.38 } else { 0.0 }
-}
-
-fn Build.lie_down(b: Build, mut a: Arrangement, moment: f64) {
-    a.height = if b.cat { 0.062 } else { 0.11 }
-    a.legs = 2
-    a.thighs[0] = -1.42
-    a.thighs[1] = -1.42
-    a.shins[0] = 0.0
-    a.shins[1] = 0.0
-    a.tail_lift = if b.cat { -0.1 } else { -0.42 }
-    a.tail_curve = if b.cat { 0.0 } else { 0.04 }
-    a.tail_swing = 0.52 + std.f64.sin(moment * 0.9) * 0.05
+    a.tilt += swing * gait.rock
 }
 
 /// The matrix of the trunk of an animal that stands at `at`, turned by `yaw`, leaning by `pitch` and `scaling` times as big.
-pub fn Arrangement.trunk(a: Arrangement, at: [f64; 3], yaw: f64, pitch: f64, scaling: f64, pose: Posture, moment: f64) -> Mat {
-    let breath = std.f64.sin(moment * (if pose == .Lying { 1.6 } else { 2.4 })) * 0.0025
+pub fn Arrangement.trunk(a: Arrangement, at: [f64; 3], yaw: f64, pitch: f64, scaling: f64, moment: f64) -> Mat {
+    let breath = std.f64.sin(moment * a.breath) * 0.0025
     Mat.translation(at[0], at[1], at[2])
         .times(Mat.turn_y(yaw))
         .times(Mat.turn_x(pitch))
@@ -147,8 +197,8 @@ pub fn Build.paw(b: Build, a: Arrangement, trunk: Mat, i: u64) -> Paw {
 }
 
 /// Where the tail starts.
-pub fn Build.tail_root(b: Build, a: Arrangement, trunk: Mat, pose: Posture) -> Mat {
-    trunk.times(Mat.translation(b.tail[0], b.tail[1], b.tail[2])).times(Mat.turn_x(a.tail_lift - (if pose == .Sitting { a.tilt } else { 0.0 })))
+pub fn Build.tail_root(b: Build, a: Arrangement, trunk: Mat) -> Mat {
+    trunk.times(Mat.translation(b.tail[0], b.tail[1], b.tail[2])).times(Mat.turn_x(a.tail_lift))
 }
 
 /// Link `i` of the tail, from the matrix after the link before it. A dog wags it (`wagging` 0–1), a rat writhes it.
@@ -189,11 +239,11 @@ pub fn leash_pieces(hand: [f64; 3], collar: [f64; 3], length: f64, floor: f64) -
     out
 }
 
-/// Where the collar of a dog is, on which the leash ends.
-pub fn collar(build_height: f64, at: [f64; 3], yaw: f64, scaling: f64, sitting: bool) -> [f64; 3] {
+/// Where the collar of a dog is, on which the leash ends; `higher` is what the pose adds.
+pub fn collar(build_height: f64, at: [f64; 3], yaw: f64, scaling: f64, higher: f64) -> [f64; 3] {
     [
         at[0] + std.f64.sin(yaw) * 0.27 * scaling,
-        at[1] + (build_height + 0.12) * scaling + (if sitting { 0.05 } else { 0.0 }),
+        at[1] + (build_height + 0.12) * scaling + higher,
         at[2] + std.f64.cos(yaw) * 0.27 * scaling,
     ]
 }

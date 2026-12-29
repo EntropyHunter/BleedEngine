@@ -35,16 +35,10 @@ pub enum DrawFun {
     Shining
     /// blots(people, mesh, how, human, about): Soft shadows under people and animals.
     Blots
-    /// placeOf(thing, scene, time): The matrix of a thing: where it stands, how it is turned and stretched.
-    PlaceOf
     /// lightOf(thing, height, how): Light at a thing, counted anew every six frames.
     LightOf
-    /// isBehind(thing, range): Whether a thing outdoors is too far to be seen or behind the back.
-    IsBehind
     /// glows(how, surroundings, game): Glows of lamps and windows, smoke and light beams of a scene.
     Glows
-    /// glow(how, surroundings, x, y, z, size, tint, clear, isSmoke): One glow that always faces the viewer.
-    Glow
     /// sprite(mesh, x, y, z, size, color): A square that faces the viewer.
     Sprite
     /// stream(stream, mesh, x, y, z, moment, density): Squares that leave a point one after another: smoke, steam. `stream` has `count`, `tempo`, `drift`, `size`, `grows`, `color`.
@@ -63,15 +57,11 @@ pub enum DrawFun {
     BlownSnow
     /// roofs(map, area, skippedTexture): Where a roof keeps the snow away.
     Roofs
-    /// air(around): Fog, its colours, the torch and the fear for next meshes.
+    /// air(around): Fog, its colours, the torch and the stretched space for next meshes.
     Air
-    /// cover(amount): How much the next see-through meshes cover, 0 to 1.
-    Cover
-    /// torch(power): The strength of the torch for next meshes.
-    Torch
     /// snowOnTop(amount): Snow on hats and shoulders of next meshes.
     SnowOnTop
-    /// anchor(point): In a room that narrows in fear the next meshes move in one piece with this point; without a point it stops.
+    /// anchor(point): When `surroundings.squeeze` narrows the space, the next meshes move in one piece with this point; without a point it stops.
     Anchor
     /// background(on): Next meshes are a far background, behind everything.
     Background
@@ -218,7 +208,7 @@ fn Vm.make_draw(mut vm: Vm) {
     n.blown = vm.st.word("driftedSnow")
     n.trees = vm.st.word("branch")
     n.wave = vm.st.word("wave")
-    n.room = vm.st.word("room")
+    n.room = vm.st.word("squeeze")
     n.stretch = vm.st.word("stretch")
     n.fading = vm.st.word("fading")
     n.blinking = vm.st.word("lampBrightnesses")
@@ -262,15 +252,8 @@ fn Vm.native_draw(mut vm: Vm, f: DrawFun, at: u64, n: u64) -> u64 needs { Page }
         .SeeThrough => vm.draw_see_through(a, b, vm.number_of(c)?)?
         .Shining => vm.draw_shining(a, b, vm.number_of(c)?)?
         .Blots => vm.draw_blots(a, b, c, d, vm.arg(at, n, 4))?
-        .PlaceOf => return vm.place_of_thing(a, b, vm.number_of(c)?, UNDEF)?
         .LightOf => return vm.light_of_thing(a, vm.number_of(b)?, c)?
-        .IsBehind => return boolean(vm.is_behind(a, vm.number_of(b)?)?)
         .Glows => vm.draw_glows(a, b, c)?
-        .Glow => {
-            let look = vm.glow_look(a, b)?
-            let place: [f64; 3] = [vm.num_arg(at, n, 2)?, vm.num_arg(at, n, 3)?, vm.num_arg(at, n, 4)?]
-            vm.draw_glow(look, place, vm.num_arg(at, n, 5)?, vm.triple(vm.arg(at, n, 6))?, vm.truthy(vm.arg(at, n, 7)), vm.truthy(vm.arg(at, n, 8)))?
-        }
         .Sprite => {
             let place = [vm.number_of(b)?, vm.num_arg(at, n, 2)?, vm.num_arg(at, n, 3)?]
             let colour = vm.triple(vm.arg(at, n, 5))?
@@ -306,8 +289,6 @@ fn Vm.native_draw(mut vm: Vm, f: DrawFun, at: u64, n: u64) -> u64 needs { Page }
             vm.read_air(a, mut around)?
             vm.draw.renderer.air(around)
         }
-        .Cover => vm.draw.renderer.cover(vm.number_of(a)?)
-        .Torch => vm.draw.renderer.torch(vm.number_of(a)?)
         .SnowOnTop => vm.draw.renderer.snow_on_top(vm.number_of(a)?)
         .Anchor => vm.draw.renderer.anchor(if vm.truthy(a) { let p = vm.triple(a)?; [p[0], p[1], p[2], 1.0] } else { [0.0; 4] })
         .Background => vm.draw.renderer.background(vm.truthy(a))
@@ -534,7 +515,7 @@ fn Vm.begin_frame(mut vm: Vm, camera: u64, around: u64, time: f64, view: u64) ne
     vm.set(view, vm.draw.names.camera_matrix, body)?
 }
 
-/// Fog, its colours, the torch and the fear that stretches the space.
+/// Fog, its colours, the torch and the space that stretches.
 fn Vm.read_air(mut vm: Vm, s: u64, mut a: bleed.draw.Surroundings) needs { Page } fails { Thrown } {
     let n = vm.draw.names
     a.fog_tint = vm.field_point(s, n.fog_tint, [0.0; 3])?
@@ -562,11 +543,36 @@ fn Vm.read_sky(mut vm: Vm, s: u64, mut a: bleed.draw.Surroundings) needs { Page 
     a.fog_patches = vm.four_in(s, n.patches, [0.0; 4])?
     a.sway = vm.four_in(s, n.sway, [0.0; 4])?
     a.blown_snow = vm.four_in(s, n.blown, [0.0; 4])?
-    a.wave = vm.four_in(s, n.wave, [0.0; 4])?
+    a.wave = vm.waving(vm.of(s, n.wave)?)?
     a.squeeze = vm.four_in(s, n.room, [0.0; 4])?
     a.tree_layers = vm.four_in(s, n.trees, a.tree_layers)?
     let blinking = vm.of(s, n.blinking)?
     if vm.truthy(blinking) { for i in 0..48 { a.blinking[i] = vm.batn(blinking, i)? } }
+}
+
+/// `surroundings.wave`: `{ time, from, rise, most, near, far, grows, waves: [{ size, speed, x, y, z }, …] }`, at most two waves.
+fn Vm.waving(mut vm: Vm, v: u64) -> bleed.draw.Waving needs { Page } fails { Thrown } {
+    let w = bleed.draw.Waving {}
+    if !vm.truthy(v) { return w }
+    let time = vm.num_field(v, "time", 0.0)?
+    w.reach = [vm.num_field(v, "from", 0.0)?, vm.num_field(v, "rise", 1.0)?, vm.num_field(v, "near", 0.0)?, vm.num_field(v, "far", 1.0)?]
+    w.most = vm.num_field(v, "most", 1.0)?
+    w.size[2] = vm.num_field(v, "grows", 0.0)?
+    w.size[3] = 1.0
+    let waves = vm.field(v, "waves")?
+    for i in 0..vm.list_length(waves)? {
+        if i > 1 { break }
+        let one = vm.bat(waves, i)?
+        w.size[i] = vm.num_field(one, "size", 0.0)?
+        let runs: [f64; 4] = [time * vm.num_field(one, "speed", 1.0)?, vm.num_field(one, "x", 0.0)?, vm.num_field(one, "y", 0.0)?, vm.num_field(one, "z", 0.0)?]
+        if i == 0 { w.first = runs } else { w.second = runs }
+    }
+    w
+}
+
+fn Vm.num_field(mut vm: Vm, v: u64, name: str, otherwise: f64) -> f64 needs { Page } fails { Thrown } {
+    let atom = vm.st.word(name)
+    vm.bor(v, atom, otherwise)?
 }
 
 // ---------- programs of scripts ----------

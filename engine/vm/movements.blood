@@ -1,0 +1,172 @@
+namespace bleed.vm
+
+// Poses and movements of people. A script gives the file of poses once (`Beings.poses`); a person's `pose` is a name from
+// it. `person.animation` is the name of a sequence whose track of the kind "body" moves the person while it lasts; a tool
+// held in both hands (`person.grip`) goes where the movement says. See engine/people/movement.blood.
+
+/// What the engine keeps about how people hold themselves and move.
+struct Movements {
+    poses: Vec<Poise> = []
+    pose_names: Vec<u32> = []
+    movements: Vec<bleed.people.Movement> = []
+    movement_names: Vec<u32> = []
+    movers: Vec<bleed.people.Mover> = []
+    /// Who moves with each of the movers, and when they last did.
+    owners: Vec<(u32, f64)> = []
+    /// Time that has gone by for the people of all scenes.
+    clock: f64 = 0.0
+    /// Poses of animals: species, name and the pose.
+    stances: Vec<(u32, u32, bleed.people.BeastPose)> = []
+}
+
+/// A pose as the engine uses it every frame (see `bleed.people.Shape` for the fields).
+@derive(Copy)
+struct Poise {
+    angles: [f64; 12]
+    head: [f64; 2]
+    seat: bool
+    turns: bool
+    idle: bool
+    walks: bool
+    flat_feet: bool
+    own_lean: bool
+    eyes: f64
+    /// The movement that goes with the pose, or 0.
+    animation: u32
+}
+
+/// Whether the body is low: sitting or crouching.
+fn Poise.low(p: Poise) -> bool { p.angles[0] < 0.6 }
+
+fn poise_of(s: bleed.people.Shape, animation: u32) -> Poise {
+    Poise {
+        angles: s.angles(), head: s.head, seat: s.seat, turns: s.turns, idle: s.idle, walks: s.walks, flat_feet: s.flat_feet,
+        own_lean: s.own_lean, eyes: s.eyes, animation
+    }
+}
+
+/// `Beings.poses(data)`
+fn Vm.load_poses(mut vm: Vm, given: u64) needs { Page } fails { Thrown } {
+    let data = vm.data_of(given)?
+    vm.movements.poses.clear()
+    vm.movements.pose_names.clear()
+    for i in 0..data.names.len() {
+        let shape = bleed.people.Shape.from(data.items[i])
+        let animation = if shape.animation.len() > 0 { vm.st.word(shape.animation) } else { 0 }
+        vm.movements.poses.push(poise_of(shape, animation))
+        vm.movements.pose_names.push(vm.st.word(data.names[i]))
+    }
+}
+
+/// The pose of a person; one the file does not know is standing.
+fn Vm.poise(mut vm: Vm, person: u64) -> Poise needs { Page } fails { Thrown } {
+    let name = vm.batom(vm.bf(person, vm.bind.pose)?)
+    for i in 0..vm.movements.pose_names.len() { if vm.movements.pose_names[i] == name { return vm.movements.poses[i] } }
+    poise_of(bleed.people.Shape.standing(), 0)
+}
+
+/// The number of the movement of this name, laid out when it is needed for the first time; -1 while its file has not come yet.
+fn Vm.movement_called(mut vm: Vm, name: u32) -> i64 needs { Page } fails { Thrown } {
+    for i in 0..vm.movements.movement_names.len() { if vm.movements.movement_names[i] == name { return i.to_i64() } }
+    let entry = vm.get(vm.kept("files")?, name)?
+    if !vm.truthy(entry) { return -1 }
+    let (sequence, _) = vm.read_file(vm.atom_text(name))?
+    vm.movements.movements.push(bleed.people.Movement.of(sequence))
+    vm.movements.movement_names.push(name)
+    vm.movements.movements.len().to_i64() - 1
+}
+
+/// The number of the mover of a person, when they have one.
+fn Vm.mover_of(mut vm: Vm, person: u64) -> Option<u64> needs { Page } fails { Thrown } {
+    if vm.movements.movers.len() == 0 { return .None }
+    let slot = vm.bf(person, vm.bind.mover)?
+    if !is_num(slot) { return .None }
+    let i = as_num(slot).to_u64()
+    if i < vm.movements.owners.len() && vm.movements.owners[i].0 == id_of(person) { .Some(i) } else { .None }
+}
+
+/// A mover for a person: one nobody has used for a while, or a new one.
+fn Vm.new_mover(mut vm: Vm, person: u64) -> u64 needs { Page } fails { Thrown } {
+    let found = vm.movements.movers.len()
+    for i in 0..vm.movements.movers.len() { if vm.movements.clock - vm.movements.owners[i].1 > 5.0 { found = i; break } }
+    if found == vm.movements.movers.len() {
+        vm.movements.movers.push(bleed.people.Mover.still())
+        vm.movements.owners.push((0, 0.0))
+    } else {
+        vm.movements.movers[found] = bleed.people.Mover.still()
+    }
+    vm.movements.owners[found] = (id_of(person), vm.movements.clock)
+    vm.bset(person, vm.bind.mover, found.to_f64())?
+    found
+}
+
+/// One frame of the movement of a person: `person.animation`, or the one of their pose. One that ends leaves
+/// `animation` empty.
+fn Vm.animate(mut vm: Vm, person: u64, dt: f64, kit: u64) needs { Page } fails { Thrown } {
+    let own = vm.bf(person, vm.bind.animation)?
+    let wanted = if vm.truthy(own) { vm.batom(own) } else { vm.poise(person)?.animation }
+    let had = vm.mover_of(person)?
+    if wanted == 0 && had is .None { return }
+    let movement: i64 = if wanted == 0 { -1 } else { vm.movement_called(wanted)? }
+    let i: u64 = match had { .Some(k) => k, .None => vm.new_mover(person)? }
+    let playing = vm.movements.movers[i].playing
+    if playing != movement {
+        let fade = if movement >= 0 { vm.movements.movements[movement.to_u64()].fade } else if playing >= 0 { vm.movements.movements[playing.to_u64()].fade } else { 0.3 }
+        vm.movements.movers[i].start(movement, fade)
+        playing = movement
+    }
+    vm.movements.owners[i].1 = vm.movements.clock
+    if vm.movements.movers[i].rests() { return }
+    let which = larger_of(playing, 0).to_u64()
+    if which >= vm.movements.movements.len() { return }
+    let tempo = vm.bor(person, vm.bind.animation_tempo, 1.0)?
+    let passed = vm.movements.movers[i].step(vm.movements.movements[which], dt * tempo)
+    if playing < 0 { return }
+    vm.place_tool(person, i, kit)?
+    if passed.ended { vm.set(person, vm.bind.animation, NULL)? }
+    let length = vm.movements.movements[which].length
+    let due: Vec<(str, str)> = []
+    for c in vm.movements.movements[which].cues { if passed.holds(c.time, length) { due.push((c.call.clone(), c.arguments.write_short())) } }
+    for d in due {
+        let called = vm.text(d.0)
+        let given = if d.1 == "null" { UNDEF } else { vm.json_bytes(std.bytes.of_str(d.1))? }
+        let _ = vm.on_stage("does", [person, called, given])?
+    }
+}
+
+fn larger_of(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// Puts the tool a person holds in both hands (`person.grip`: `{ thing, hands: [upper place, lower place], y }`, places
+/// in the frame of the thing) where the movement wants it.
+fn Vm.place_tool(mut vm: Vm, person: u64, mover: u64, kit: u64) needs { Page } fails { Thrown } {
+    let foot = vm.movements.movers[mover].now[9]
+    let top = vm.movements.movers[mover].now[10]
+    if foot.weight == 0.0 || top.weight == 0.0 { return }
+    let grip = vm.bf(person, vm.bind.grip)?
+    if !vm.truthy(grip) { return }
+    let id = vm.bf(person, vm.bind.id)?
+    let looks = vm.get_index(vm.bf(kit, vm.being_names.people)?, id)?
+    let stature = vm.bor(looks, vm.bind.stature, 1.0)?
+    let build = vm.frame_of(looks)?
+    let points = vm.bf(grip, vm.bind.hands)?
+    let upper = vm.triple(vm.bat(points, 0)?)?
+    let lower = vm.triple(vm.bat(points, 1)?)?
+    if lower[1] > upper[1] { let u = upper; upper = lower; lower = u }
+    let end = build.fitted(top.value)
+    let held = bleed.people.held_tool(
+        vm.coords(person)?, vm.bn(person, vm.bind.yaw)?, [foot.value[0] * stature, foot.value[1] * stature, foot.value[2] * stature], [end[0] * stature, end[1] * stature, end[2] * stature],
+        std.f64.atan2(lower[2] - upper[2], upper[1] - lower[1]), upper[0]
+    )
+    let tool = vm.bf(grip, vm.bind.thing)?
+    vm.bset(tool, vm.bind.x, held.at[0])?
+    vm.bset(tool, vm.bind.y, held.at[1] + vm.bor(grip, vm.bind.y, 0.0)?)?
+    vm.bset(tool, vm.bind.z, held.at[2])?
+    vm.bset(tool, vm.looped.rx, held.rx)?
+    vm.bset(tool, vm.looped.ry, held.ry)?
+    vm.bset(tool, vm.st.word("rz"), 0.0)?
+}
+
+/// The build of a body from the description of a person.
+fn Vm.frame_of(mut vm: Vm, looks: u64) -> bleed.people.Frame needs { Page } fails { Thrown } {
+    bleed.people.Frame { female: vm.bt(looks, vm.bind.is_woman)?, girth: vm.bor(looks, vm.bind.girth, 1.0)?, skirt: vm.bor(looks, vm.bind.skirt, 0.0)? }
+}

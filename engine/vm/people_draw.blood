@@ -19,16 +19,13 @@ struct Looks { value: u64, frame: bleed.people.Frame, height: f64, old: bool }
 
 /// What decides how a person moves in this frame.
 @derive(Copy)
-struct Now { dt: f64, time: f64, pose: bleed.people.Pose, sitting: bool, talking: bool, stride: f64, running: f64 }
+struct Now { dt: f64, time: f64, poise: Poise, sitting: bool, talking: bool, stride: f64, running: f64 }
 
 fn Vm.draw_person(mut vm: Vm, person: u64, tints: [u64; 2], parts: u64, around: [u64; 5]) -> u64 needs { Page } fails { Thrown } {
     let lights: Option<[[f64; 3]; 2]> = if vm.draws_itself(around[1])? { .Some([vm.triple(tints[0])?, vm.triple(tints[1])?]) } else { .None }
     let game = Around { game: around[0], graphics: around[1], mouths: around[2], motion: around[3], thing_matrix: around[4], lights }
     let looks = vm.looks_of(parts)?
-    let pose = vm.pose_of(person)?
-    let own = vm.own_pose(person, game.motion)?
-    // A pose of the file that follows the seat behaves like sitting.
-    if own is .Some(shape) && shape.seat && pose == .Other { pose = .Sit }
+    let poise = vm.poise(person)?
     let talking = vm.bn(person, vm.bind.talk)? > 0.0
     let time = vm.bn(game.game, vm.bind.time)?
     let memory = vm.memory_of(person, time)?
@@ -38,27 +35,25 @@ fn Vm.draw_person(mut vm: Vm, person: u64, tints: [u64; 2], parts: u64, around: 
     motion.time = time
     let x = vm.bn(person, vm.bind.x)?
     let z = vm.bn(person, vm.bind.z)?
-    let sitting = pose == .Sit || pose == .Crouch
+    let sitting = poise.low()
     if dt > 0.0 {
         let yaw = vm.bn(person, vm.bind.yaw)?
-        motion.measure(x, z, yaw, pose == .Sit, dt)
+        motion.measure(x, z, yaw, poise.seat, dt)
     }
     let running = bleed.people.clamp((motion.speed - 2.0) / 1.3, 0.0, 1.0)
     let stride = motion.step(sitting, looks.old, looks.height, dt)
-    let now = Now { dt, time, pose, sitting, talking, stride, running }
-    let body = vm.pose_body(person, state, looks, now, own)?
-    if own is .Some(shape) {
-        body.head_turn += shape.head[0]
-        body.head_down += shape.head[1]
-    }
+    let now = Now { dt, time, poise, sitting, talking, stride, running }
+    let body = vm.pose_body(person, state, looks, now)?
+    body.head_turn += poise.head[0]
+    body.head_down += poise.head[1]
     if stride != 0.0 && stride == stride { body.walk(motion.phase, stride, running, looks.old) }
     let clock = vm.bn(person, vm.bind.time)?
     let dice = bleed.people.Rng { seed: vm.seed }
     body.stand(mut motion, clock, time, dt, stride, mut dice)
     vm.seed = dice.seed
-    vm.gesture(person, state, parts, looks, now, game, mut motion, mut body)?
-    let scene_arms = vm.bt(person, vm.bind.arm_pair)?
-    let at_table = pose == .Sit && vm.at_table(person)?
+    let animated = vm.move_body(person, parts, looks, now, mut body)?
+    let scene_arms = animated || vm.bt(person, vm.bind.arm_pair)?
+    let at_table = poise.seat && vm.at_table(person)?
     body.talk(mut motion, talking, clock, at_table, scene_arms, dt)
     vm.scene_wishes(person, state, now, mut motion, mut body)?
     vm.settle_body(person, looks, now, game, motion.phase, mut body)?
@@ -76,44 +71,7 @@ fn Vm.draws_itself(mut vm: Vm, graphics: u64) -> bool needs { Page } fails { Thr
 
 fn Vm.looks_of(mut vm: Vm, parts: u64) -> Looks needs { Page } fails { Thrown } {
     let value = vm.bf(parts, vm.bind.appearance)?
-    let height = vm.bor(value, vm.bind.stature, 1.0)?
-    let girth = vm.bor(value, vm.bind.girth, 1.0)?
-    let skirt = vm.bor(value, vm.bind.skirt, 0.0)?
-    let female = vm.bt(value, vm.bind.is_woman)?
-    let old = vm.bt(value, vm.bind.cane)? || vm.old_cap(value)?
-    Looks { value, frame: bleed.people.Frame { female, girth, skirt }, height, old }
-}
-
-/// Mohair berets and headscarves are worn by old people.
-fn Vm.old_cap(mut vm: Vm, looks: u64) -> bool needs { Page } fails { Thrown } {
-    let cap = vm.bf(looks, vm.bind.hat)?
-    if !is_str(cap) { return false }
-    let u = vm.st.units(id_of(cap))
-    has_word(u, "moher") || has_word(u, "chusta")
-}
-
-fn has_word(u: [u16], w: str) -> bool {
-    let b = std.bytes.of_str(w)
-    if u.len() < b.len() { return false }
-    for at in 0..u.len() - b.len() + 1 {
-        let same = true
-        for i in 0..b.len() { if u[at + i] != b[i].to_u16() { same = false } }
-        if same { return true }
-    }
-    false
-}
-
-fn Vm.pose_of(mut vm: Vm, person: u64) -> bleed.people.Pose needs { Page } fails { Thrown } {
-    let v = vm.bf(person, vm.bind.pose)?
-    let a = vm.batom(v)
-    if a == vm.bind.word_standing { .Stand }
-    else if a == vm.bind.word_sits { .Sit }
-    else if a == vm.bind.word_is_walking { .Walk }
-    else if a == vm.bind.word_points { .Point }
-    else if a == vm.bind.word_crouches { .Crouch }
-    else if a == vm.bind.word_shop_counter { .Counter }
-    else if a == vm.bind.word_table { .Table }
-    else { .Other }
+    Looks { value, frame: vm.frame_of(value)?, height: vm.bor(value, vm.bind.stature, 1.0)?, old: vm.bt(value, vm.bind.old)? }
 }
 
 /// `person.stanRuchu`, made anew for who appears, after a longer break or after a jump to another place.
@@ -132,7 +90,7 @@ fn Vm.memory_of(mut vm: Vm, person: u64, time: f64) -> (u64, bleed.people.Motion
     }
     let yaw = vm.bn(person, vm.bind.yaw)?
     let clock = vm.bn(person, vm.bind.time)?
-    let walking = vm.pose_of(person)? == .Walk
+    let walking = vm.poise(person)?.walks
     let dice = bleed.people.Rng { seed: vm.seed }
     let motion = bleed.people.Motion.fresh(x, z, yaw, clock, time, walking, !known, mut dice)
     vm.seed = dice.seed
@@ -157,7 +115,6 @@ fn Vm.new_memory(mut vm: Vm, m: bleed.people.Motion) -> u64 {
     vm.put_own(o, n.target_weight, num(m.weight_goal))
     vm.put_own(o, n.heaviness, num(0.0))
     vm.put_own(o, n.until_leg_swap, num(m.until_shift))
-    vm.put_own(o, n.to_gesture, num(m.until_gesture))
     vm.put_own(o, n.scene_arms_weight, num(0.0))
     let turn = vm.blist([0.0, 0.0])
     vm.put_own(o, n.head_heading, turn)
@@ -177,7 +134,7 @@ fn Vm.read_motion(mut vm: Vm, state: u64) -> bleed.people.Motion needs { Page } 
         phase: vm.bn(state, vm.bind.phase)?, speed: vm.bn(state, vm.bind.speed)?, stride: vm.bn(state, vm.bind.step_strength)?,
         yaw: vm.bn(state, vm.bind.yaw)?, turn_rate: vm.bn(state, vm.bind.dy)?, weight_goal: vm.bn(state, vm.bind.target_weight)?,
         weight: vm.bn(state, vm.bind.heaviness)?, until_shift: vm.bn(state, vm.bind.until_leg_swap)?,
-        until_gesture: vm.bn(state, vm.bind.to_gesture)?, scene_arms: vm.bn(state, vm.bind.scene_arms_weight)?,
+        scene_arms: vm.bn(state, vm.bind.scene_arms_weight)?,
         head_turn: [vm.batn(turn, 0)?, vm.batn(turn, 1)?], head_goal: [vm.batn(goal, 0)?, vm.batn(goal, 1)?],
         until_glance: vm.bn(state, vm.bind.until_look_around)?, speech: vm.bn(state, vm.bind.speech_weight)?,
         offset: vm.bn(state, vm.bind.time_offset)?,
@@ -214,41 +171,14 @@ fn Vm.at_table(mut vm: Vm, person: u64) -> bool needs { Page } fails { Thrown } 
     vm.bt(options, vm.bind.table)?
 }
 
-/// The pose of the person in the file of poses, `motion.POSES[person.pose]`; `.None` leaves the engine's numbers.
-fn Vm.own_pose(mut vm: Vm, person: u64, motion: u64) -> Option<bleed.people.Shape> needs { Page } fails { Thrown } {
-    let table = vm.bf(motion, vm.bind.poses)?
-    let name = vm.bf(person, vm.bind.pose)?
-    if !vm.truthy(table) || !is_str(name) { return .None }
-    let entry = vm.bf(table, vm.batom(name))?
-    if !vm.truthy(entry) { return .None }
-    let shape = bleed.people.Shape.standing()
-    shape.hips = vm.bor(entry, vm.bind.hips, shape.hips)?
-    shape.lean = vm.bor(entry, vm.bind.lean, 0.0)?
-    shape.seat = vm.bt(entry, vm.bind.seat)?
-    let thighs = vm.bf(entry, vm.bind.thighs)?
-    let shins = vm.bf(entry, vm.bind.shins)?
-    let arms = vm.bf(entry, vm.bind.arms)?
-    let head = vm.bf(entry, vm.bind.head)?
-    for i in 0..2 {
-        if vm.truthy(thighs) { shape.thighs[i] = vm.batn(thighs, i)? }
-        if vm.truthy(shins) { shape.shins[i] = vm.batn(shins, i)? }
-        if vm.truthy(head) { shape.head[i] = vm.batn(head, i)? }
-        if vm.truthy(arms) {
-            let arm = vm.bat(arms, i)?
-            for k in 0..3 { shape.arms[i][k] = vm.batn(arm, k)? }
-        }
-    }
-    .Some(shape)
-}
-
 /// The body of the pose alone, softly changing from the one before.
-fn Vm.pose_body(mut vm: Vm, person: u64, state: u64, looks: Looks, now: Now, own: Option<bleed.people.Shape>) -> bleed.people.Body needs { Page } fails { Thrown } {
+fn Vm.pose_body(mut vm: Vm, person: u64, state: u64, looks: Looks, now: Now) -> bleed.people.Body needs { Page } fails { Thrown } {
     let options = vm.bf(person, vm.bind.options)?
     let wish = bleed.people.PoseWish {
-        pose: now.pose, old: looks.old, talking: now.talking, clock: vm.bn(person, vm.bind.time)?,
-        table_first: [0.0; 2], table_second: [0.0; 2], leash: vm.bt(options, vm.bind.leash)?,
+        usual: now.poise.angles, bent: looks.old && !now.poise.own_lean, table_first: [0.0; 2], table_second: [0.0; 2],
+        leash: !now.talking && vm.bt(options, vm.bind.leash)?,
     }
-    if now.pose == .Sit {
+    if now.poise.seat {
         let table = vm.bf(options, vm.bind.table)?
         if vm.truthy(table) {
             wish.at_table = true
@@ -266,7 +196,6 @@ fn Vm.pose_body(mut vm: Vm, person: u64, state: u64, looks: Looks, now: Now, own
             }
         }
     }
-    if own is .Some(shape) { wish.given = .Some(shape.angles()) }
     let angles = wish.angles()
     let kept = vm.bf(state, vm.bind.pose_angles)?
     if !vm.truthy(kept) {
@@ -284,80 +213,25 @@ fn Vm.pose_body(mut vm: Vm, person: u64, state: u64, looks: Looks, now: Now, own
     bleed.people.Body.of(smooth)
 }
 
-/// A gesture now and then, while the person stands idle. The gestures themselves are the table `Ruch.GESTY`.
-fn Vm.gesture(mut vm: Vm, person: u64, state: u64, parts: u64, looks: Looks, now: Now, game: Around, mut motion: bleed.people.Motion, mut body: bleed.people.Body) needs { Page } fails { Thrown } {
-    let outside = {
-        let scene = vm.bf(game.game, vm.bind.scene)?
-        vm.truthy(scene) && vm.bt(scene, vm.bind.is_outdoors)?
-    }
-    let free = vm.may_gesture(person, parts, now)?
-    let playing = vm.bf(state, vm.bind.gesture)?
-    if !vm.truthy(playing) {
-        if !free { return }
-        motion.until_gesture -= now.dt
-        vm.bset(state, vm.bind.to_gesture, motion.until_gesture)?
-        if motion.until_gesture < 0.0 {
-            let pick = vm.bmethod(game.motion, vm.bind.pick_gesture, [boolean(outside)])?
-            let o = vm.plain()
-            vm.put_own(o, vm.bind.kind, pick)
-            vm.put_own(o, vm.bind.time, num(0.0))
-            vm.set(state, vm.bind.gesture, obj_value(o))?
-        }
-        return
-    }
-    let gestures = vm.bf(game.motion, vm.bind.gestures)?
-    let kind = vm.bf(playing, vm.bind.kind)?
-    let gesture = vm.get_index(gestures, kind)?
-    let length = vm.batn(gesture, 0)?
-    let seconds = vm.bn(playing, vm.bind.time)? + now.dt
-    if !free { seconds = bleed.people.larger(seconds, length - 0.3) }
-    vm.bset(playing, vm.bind.time, seconds)?
-    let strength = bleed.people.gesture_strength(seconds, length)
-    let options = vm.bat(gesture, 4)?
-    vm.gesture_arms(gesture, looks, seconds, length, strength, mut body)?
-    let extras = bleed.people.Extras {
-        head_down: vm.bor(options, vm.bind.head_tilt, 0.0)?, head_turn: vm.bor(options, vm.bind.head_turn, 0.0)?,
-        lean: vm.bor(options, vm.bind.lean, 0.0)?, looks_around: vm.bt(options, vm.bind.is_looking_around)?,
-        stamps: vm.bt(options, vm.bind.is_stomping)?,
-    }
-    body.add_gesture(extras, strength, seconds, length)
-    if seconds >= length {
-        vm.set(state, vm.bind.gesture, NULL)?
-        let dice = bleed.people.Rng { seed: vm.seed }
-        motion.until_gesture = 7.0 + dice.next() * 18.0
-        vm.seed = dice.seed
-        vm.bset(state, vm.bind.to_gesture, motion.until_gesture)?
-    }
+/// The movement of the person (`person.animation`, see movements.blood); gives back whether it has the arms.
+fn Vm.move_body(mut vm: Vm, person: u64, parts: u64, looks: Looks, now: Now, mut body: bleed.people.Body) -> bool needs { Page } fails { Thrown } {
+    let .Some(i) = vm.mover_of(person)? else { return false }
+    if vm.movements.movers[i].rests() { return false }
+    let playing = vm.movements.movers[i].playing
+    if playing >= 0 && vm.movements.movements[playing.to_u64()].gives_way && !vm.is_idle(person, parts, now)? { vm.set(person, vm.bind.animation, NULL)? }
+    body.move_with(vm.movements.movers[i], looks.frame)
+    vm.movements.movers[i].has_arms()
 }
 
-fn Vm.may_gesture(mut vm: Vm, person: u64, parts: u64, now: Now) -> bool needs { Page } fails { Thrown } {
-    if now.pose != .Stand || now.talking { return false }
+/// Whether the person has nothing to do and their hands are free.
+fn Vm.is_idle(mut vm: Vm, person: u64, parts: u64, now: Now) -> bool needs { Page } fails { Thrown } {
+    if !now.poise.idle || now.talking { return false }
     if vm.bt(person, vm.bind.arm_pair)? || vm.bt(person, vm.bind.grip)? { return false }
     if vm.grip(person, 0)? != UNDEF || vm.grip(person, 1)? != UNDEF { return false }
     if vm.bt(person, vm.bind.huddles)? || vm.bt(person, vm.bind.legs_pair)? { return false }
     let options = vm.bf(person, vm.bind.options)?
     if vm.bt(options, vm.bind.leash)? || vm.bt(parts, vm.bind.cane)? || vm.bt(parts, vm.bind.with_bag)? { return false }
     !vm.bt(person, vm.bind.ghost)? && now.stride < 0.1
-}
-
-/// Arm angles (`gesture[3]`) and places of hands (`gesture[5]`) of a gesture.
-fn Vm.gesture_arms(mut vm: Vm, gesture: u64, looks: Looks, seconds: f64, length: f64, strength: f64, mut body: bleed.people.Body) needs { Page } fails { Thrown } {
-    let turn = vm.bat(gesture, 3)?
-    if vm.truthy(turn) {
-        for i in 0..2 {
-            let side = if i == 1 { -1.0 } else { 1.0 }
-            let angles = vm.bcall(turn, gesture, [num(seconds / length), num(seconds), int(i), num(side)])?
-            if vm.truthy(angles) { for k in 0..3 { body.arms[i][k] = bleed.people.mix(body.arms[i][k], vm.batn(angles, k)?, strength) } }
-        }
-    }
-    let place = vm.bat(gesture, 5)?
-    if vm.truthy(place) {
-        for i in 0..2 {
-            let side = if i == 1 { -1.0 } else { 1.0 }
-            let at = vm.bcall(place, gesture, [num(seconds), int(i), num(side), looks.value])?
-            if vm.truthy(at) { body.goals[i] = .Toward { at: [vm.batn(at, 0)?, vm.batn(at, 1)?, vm.batn(at, 2)?], weight: strength } }
-        }
-    }
 }
 
 /// What the hand holds: `{ rzecz, punkt }` or nothing (as `Ruch.coTrzyma`).
@@ -410,7 +284,7 @@ fn Vm.scene_wishes(mut vm: Vm, person: u64, state: u64, now: Now, mut motion: bl
             for k in 0..3 { body.arms[i][k] = bleed.people.mix(body.arms[i][k], goal[k], motion.scene_arms) }
         }
     }
-    if now.pose == .Crouch { body.feet = [-(body.thighs[0] + body.shins[0]), -(body.thighs[1] + body.shins[1])] }
+    if now.poise.flat_feet { body.feet = [-(body.thighs[0] + body.shins[0]), -(body.thighs[1] + body.shins[1])] }
     let legs = vm.bf(person, vm.bind.legs_pair)?
     if vm.truthy(legs) {
         let thighs = vm.bat(legs, 0)?
@@ -437,7 +311,7 @@ fn Vm.scene_wishes(mut vm: Vm, person: u64, state: u64, now: Now, mut motion: bl
 fn Vm.settle_body(mut vm: Vm, person: u64, looks: Looks, now: Now, game: Around, phase: f64, mut body: bleed.people.Body) needs { Page } fails { Thrown } {
     let legs = vm.bt(person, vm.bind.legs_pair)?
     if body.standing > 0.5 && !legs { body.settle_hips(phase, now.stride, now.running) }
-    if !(now.pose == .Sit && !legs) { return }
+    if !(now.poise.seat && !legs) { return }
     let options = vm.bf(person, vm.bind.options)?
     let lift = vm.bor(options, vm.bind.dy, 0.0)?
     let thigh = if looks.frame.skirt != 0.0 { 0.1 } else { 0.074 * looks.frame.girth.sqrt() }
@@ -502,7 +376,7 @@ fn Vm.draw_body(mut vm: Vm, person: u64, state: u64, tints: [u64; 2], parts: u64
     }
     let whole = stance.matrix(body.hips)
     let trunk = body.trunk(whole, motion.speed, motion.turn_rate, vm.bn(person, vm.bind.head_turn)?, vm.bn(person, vm.bind.head_tilt)?)
-    let seated = now.pose == .Sit && body.thighs[0] < -1.2
+    let seated = now.poise.seat && body.thighs[0] < -1.2
     vm.draw_named(parts, if seated { vm.bind.seated_torso } else { vm.bind.torso }, trunk.drawn, tints, game)?
     vm.draw_named(parts, vm.bind.head, trunk.head, tints, game)?
     // Who holds something at the head sets this to null and then reads where it is.
