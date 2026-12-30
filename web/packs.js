@@ -1,5 +1,5 @@
 /*
- * The page's store of packs: the containers with textures, sounds and other files (see "Kontener .pak" in PLAN.md).
+ * The page's store of packs: the containers with textures, sounds and other files (see "The .pak container" in docs/ARCHITECTURE.md).
  * Everything about the format is done by the engine (bleed.wasm, engine/pack/); this file only moves bytes.
  *
  *   await Packs.open('packs/packs.json');            the list of what lies where
@@ -95,7 +95,7 @@ class PackDesk {
       const gap = (16 - (written % 16)) % 16;
       if (gap) parts.push(new Uint8Array(gap));
       const bytes = data(entry, i);
-      if (bytes.byteLength !== entry.size) throw new Error(`Plik „${entry.name}” ma inną długość niż w spisie`);
+      if (bytes.byteLength !== entry.size) throw new Error(`The file “${entry.name}” has another length than the list says`);
       parts.push(new Uint8Array(bytes.buffer ?? bytes, bytes.byteOffset ?? 0, bytes.byteLength));
       written += gap + entry.size;
     });
@@ -272,7 +272,7 @@ const Packs = (() => {
       if (!entry) continue;
       if (!originals.has(line.file)) {
         const answer = await fetch(base + line.file);
-        if (!answer.ok) throw new Error(`Nie ma kontenera ${line.file} (${answer.status})`);
+        if (!answer.ok) throw new Error(`There is no container ${line.file} (${answer.status})`);
         originals.set(line.file, await unpacked(await answer.arrayBuffer()));
       }
       return cut(originals.get(line.file), entry);
@@ -300,7 +300,7 @@ const Packs = (() => {
       changes = new Map();
       ledger = new Map();
       conflicts = new Map();
-      problem = `Nie udało się przenieść Twoich zmian na nową wersję gry (${error.message}). Są zachowane; otwórz grę ponownie z siecią.`;
+      problem = `Could not carry your changes over to the new version of the game (${error.message}). They are kept; open the game again with a network connection.`;
       console.warn(problem);
     }
   }
@@ -388,7 +388,7 @@ const Packs = (() => {
   async function engineModule(engine) {
     if (engine instanceof WebAssembly.Module) return engine;
     const answer = await fetch(engine);
-    if (!answer.ok) throw new Error(`Nie ma silnika ${engine} (${answer.status})`);
+    if (!answer.ok) throw new Error(`There is no engine ${engine} (${answer.status})`);
     return WebAssembly.compile(await answer.arrayBuffer());
   }
 
@@ -397,7 +397,7 @@ const Packs = (() => {
     url = new URL(address, document.baseURI).href;
     base = url.slice(0, url.lastIndexOf('/') + 1);
     const [module, answer] = await Promise.all([engineModule(engine), fetch(url)]);
-    if (!answer.ok) throw new Error(`Nie ma spisu kontenerów ${address} (${answer.status})`);
+    if (!answer.ok) throw new Error(`There is no list of containers ${address} (${answer.status})`);
     const text = await answer.text();
     desk = new PackDesk(module);
     signature = hash(text);
@@ -417,7 +417,7 @@ const Packs = (() => {
   async function fetchPack(file) {
     const saved = local.get(file);
     const answer = saved ? new Response(saved) : await fetch(base + file);
-    if (!answer.ok) throw new Error(`Nie ma kontenera ${file} (${answer.status})`);
+    if (!answer.ok) throw new Error(`There is no container ${file} (${answer.status})`);
     const buffer = await unpacked(await answer.arrayBuffer());
     const places = new Map();
     for (const entry of desk.index(new Uint8Array(buffer))) places.set(entry.name, [entry.start, entry.size]);
@@ -472,7 +472,7 @@ const Packs = (() => {
     const change = changes.get(name);
     if (change) return change.bytes.slice(0);
     const known = change === undefined && entries.get(name);
-    if (!known) throw new Error(`W kontenerach nie ma pliku „${name}”`);
+    if (!known) throw new Error(`The packs have no file “${name}”`);
     const { buffer, places } = await pack(known.file);
     const [start, size] = places.get(name);
     return buffer.slice(start, start + size);
@@ -504,13 +504,13 @@ const Packs = (() => {
   }
 
   function remove(name) {
-    if (!info(name)) throw new Error(`W kontenerach nie ma pliku „${name}”`);
+    if (!info(name)) throw new Error(`The packs have no file “${name}”`);
     if (entries.has(name)) changes.set(name, null);
     else changes.delete(name);
   }
 
   async function rename(old, name) {
-    if (info(name)) throw new Error(`Plik „${name}” już jest w kontenerach`);
+    if (info(name)) throw new Error(`The file “${name}” is already in the packs`);
     const extra = info(old);
     put(name, await bytes(old), extra);
     remove(old);
@@ -645,7 +645,7 @@ const Packs = (() => {
 
   /** The bytes of one side of a conflict: 'base', 'theirs' or 'mine'; null when that side has no file. */
   async function conflictBytes(name, side) {
-    if (!conflicts.has(name)) throw new Error(`„${name}” nie ma sporu o zmiany`);
+    if (!conflicts.has(name)) throw new Error(`“${name}” has no conflicting changes`);
     if (side === 'mine') return info(name) ? bytes(name) : null;
     return conflicts.get(name)[side]?.bytes.slice().buffer ?? null;
   }
@@ -653,7 +653,7 @@ const Packs = (() => {
   /** Settles a conflict with 'mine' or 'theirs', and saves. */
   async function resolve(name, side) {
     const conflict = conflicts.get(name);
-    if (!conflict) throw new Error(`„${name}” nie ma sporu o zmiany`);
+    if (!conflict) throw new Error(`“${name}” has no conflicting changes`);
     if (side === 'theirs') {
       if (conflict.theirs) put(name, conflict.theirs.bytes, conflict.theirs.entry);
       else if (info(name)) remove(name);
@@ -682,23 +682,23 @@ const Packs = (() => {
     try {
       inside = desk.index(bytes, 'bleed_pack_project_index');
     } catch (error) {
-      throw new Error(`Nie można odczytać pliku projektu. ${error.message}`);
+      throw new Error(`Cannot read the project file. ${error.message}`);
     }
     for (const entry of inside) files.set(entry.name, bytes.subarray(entry.start, entry.start + entry.size));
     let about;
     try {
       about = JSON.parse(new TextDecoder().decode(files.get('project.json')));
     } catch {
-      throw new Error('To nie jest plik projektu: brakuje w nim opisu project.json');
+      throw new Error('This is not a project file: it has no project.json');
     }
     if (about?.format !== format) {
-      const wanted = format === 'bleed-project' ? 'całego projektu' : 'zmian w projekcie';
-      throw new Error(`To nie jest plik ${wanted}`);
+      const wanted = format === 'bleed-project' ? 'a whole project' : 'changes of a project';
+      throw new Error(`This is not a file with ${wanted}`);
     }
-    if (about.version !== 2) throw new Error('Ten plik zrobiła inna wersja edytora i nie umiem go odczytać');
+    if (about.version !== 2) throw new Error('This file was made by another version of the editor and cannot be read');
     files.delete('project.json');
     for (const [name, sum] of Object.entries(about.sums)) {
-      if (!files.has(name) || sumOf(files.get(name)) !== sum) throw new Error(`Plik jest uszkodzony: „${name}”`);
+      if (!files.has(name) || sumOf(files.get(name)) !== sum) throw new Error(`The file is damaged: “${name}”`);
     }
     return { about, files };
   }
@@ -719,7 +719,7 @@ const Packs = (() => {
       Object.entries(described).map(([name, entry]) => {
         if (!entry) return [name, null];
         const data = files.get(`${folder}/${name}`);
-        if (!data || data.length !== entry.size) throw new Error(`W pliku brakuje „${name}”`);
+        if (!data || data.length !== entry.size) throw new Error(`The file lacks “${name}”`);
         return [name, { entry, bytes: data.slice() }];
       }),
     );
@@ -769,10 +769,10 @@ const Packs = (() => {
     const containers = new Map();
     for (const line of about.manifest.packs) {
       const bytes = files.get(`packs/${line.file}`);
-      if (!bytes) throw new Error(`W pliku projektu brakuje kontenera „${line.file}”`);
+      if (!bytes) throw new Error(`The project file lacks the container “${line.file}”`);
       const inside = new Map(desk.index(bytes).map((entry) => [entry.name, entry.size]));
       const agrees = line.entries.length === inside.size && line.entries.every((e) => inside.get(e.name) === e.size);
-      if (!agrees) throw new Error(`Kontener „${line.file}” nie zgadza się ze spisem projektu`);
+      if (!agrees) throw new Error(`The container “${line.file}” does not agree with the list of the project`);
       containers.set(line.file, new Blob([bytes]));
     }
     const bases = readVersions('base', about.changed, files);

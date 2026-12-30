@@ -1,0 +1,408 @@
+# The scene file
+
+A game's world is data. Scripts hold behaviour; geometry, lamps, obstacles, places and timing are kept in JSON files
+under the game's `data/` folder, where the editor can change them. This document describes those files. The script
+language is described in [LANGUAGE.md](LANGUAGE.md), the engine in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+| File | What it holds |
+|---|---|
+| `data/scenes/<name>.json` | one scene |
+| `data/models/<name>.json` | a model: a pattern that scenes use any number of times |
+| `data/lampRhythms.json` | how lamps flicker |
+| `data/sequences/<name>.json` | a sequence on the timeline |
+| `data/cues/<name>.json` | a sound cue |
+| `data/effects.json`, `data/weather.json` | particle effects, layers of air and weather |
+| `data/soundEdits.json` | [changed sounds](ARCHITECTURE.md#changed-sounds) |
+
+The examples below come from `examples/cellar/data/scenes/cellar.json`.
+
+## Who reads what
+
+A scene file is read in two places.
+
+- The **engine** builds `actors`, takes `lights`, and bakes light. It also has parts that act on motions, lamp
+  rhythms, lamp changes, triggers, conditions, particle sources and sounds once a script hands them over.
+- The **game's scripts** get the rest of the file from `Geo.load` and decide what it means: the atmosphere at run
+  time, halos, entrances, people, places and so on.
+
+Where a section below says that a field is a convention of the scripts, the engine does not require it; the editor
+knows the usual names and shows them.
+
+```bleed
+SceneFiles[name] = Geo.load("scenes/${name}", bytes)   // what is left without the solids and lamps
+let mesh = new Mesh()                                  // the script's own builder object
+let made = Geo.scene(mesh, name)                       // { lights, moving, problems }
+Geo.model(mesh, "glow")                                // one model, where the mesh is now
+```
+
+`Geo.load` takes `"scenes/…"` or `"models/…"`, as text or as the bytes of the file. `Geo.scene` builds the nodes
+into the mesh, with their obstacles, floors and light blockers. A node with a mistake is left out and reported in
+`problems` with its path, such as `actors/3/parts/0`.
+
+## Top level of a scene
+
+```json
+{
+  "atmosphere": {"fog": {"from": 5, "to": 26}, "fogColor": [0.018, 0.018, 0.024],
+                 "surroundingLight": {"fromTop": [0.2, 0.21, 0.27], "fromBottom": [0.12, 0.11, 0.12]},
+                 "tint": [1.1, 1.03, 0.95]},
+  "light": {"ambient": 0.5},
+  "entrances": {"stairs": {"x": 4.75, "y": 0, "z": 6.35, "rotation": -14}},
+  "lights": [ … ],
+  "halos": [ … ],
+  "actors": [ … ]
+}
+```
+
+Lengths are in metres, `y` points up, angles in files are in degrees, colours are `[r, g, b]` with 1 as full.
+
+`detail` (at the top or on a node) is the longest side of the pieces that faces are cut into, which sets how finely
+light is baked; `detailFactor` multiplies it.
+
+## Nodes (`actors`)
+
+`actors` is a tree. A node may have a `name`, a place (`at`), angles (`turn`, `pitch`, `roll`), a `scale`, children
+(`parts`), a model (`model`) and shapes.
+
+```json
+{"name": "stack", "parts": [
+  {"name": "lower", "model": "crate", "at": [8.3, 0, 5.9], "turn": 8},
+  {"name": "next",  "model": "crate", "at": [7.45, 0, 6.1], "turn": -14}]}
+```
+
+`turn` is around the upright axis, `pitch` around the axis to the side, `roll` around the axis to the front. Roll is
+applied first and turn last, so a thing that is tilted and then turned keeps its tilt. A missing angle is 0. Solids,
+their light and their shadows are tilted exactly. Obstacles and light blockers stay boxes aligned with the world
+axes: a tilted obstacle takes the whole box around it. A tilted floor becomes a slope; one steeper than about 60°
+cannot be stood on.
+
+### Shapes
+
+| Field | Contents |
+|---|---|
+| `box` | `from`, `to`, `texture` (a name, or `{"all": "planks", "py": "paper"}` by side: `px nx py ny pz nz`) |
+| `quad` | `corners` (four points), `texture` |
+| `lathe` | `rings` (`y`, `r` or `rx` and `rz`, `v`, `dx`, `dz`), `sides` (8), `texture` |
+| `tube` | `from`, `to`, `r` (0.05), `sides` (4), `texture` |
+| `cross` | `at`, `width`, `height`, `sides` (2), `turn`, `texture`: crossed flat faces, for bushes |
+| `solid` | `from`, `to`: an obstacle |
+| `limit` | `from`, `to`: the edge of the world |
+| `cover` | `from`, `to`: a light blocker |
+| `floor` | `x0`, `z0`, `x1`, `z1`, `y`, `y2`, `axis` (`"x"` or `"z"`), `ground` (what it is made of) |
+
+```json
+{"name": "wallNorth", "box": {"from": [-0.3, 0, -0.3], "to": [9.3, 2.7, 0], "texture": "brick",
+                              "solid": 1, "cover": 1, "tile": 2, "piece": 0.5}}
+{"name": "walkable", "floor": {"x0": 0, "z0": 0, "x1": 9, "z1": 7, "y": 0, "ground": "concrete"}}
+```
+
+### Settings of surfaces
+
+| Setting | Meaning |
+|---|---|
+| `tint` | colour the texture is multiplied by |
+| `glow` | the surface shines by itself |
+| `glass` | see-through |
+| `tile` | metres one repetition of the texture covers |
+| `repeat`, `uv` | how the texture is laid, `[u, v]` or `[u0, v0, u1, v1]` |
+| `piece` | longest side of a piece for this shape, instead of `detail` |
+| `flip` | turns the face the other way |
+
+A box also has `skip` (sides left out, such as `"ny"`), `whole` (the whole texture on each side, or on the sides
+named), `solid` (also an obstacle), `cover` (also a light blocker) and `faces`, which gives single sides their own
+settings and a `shift` of the texture: `"faces": {"px": {"shift": [0.25, 0]}}`. A lathe also has `cap` (`true` or a
+texture name), `bulge`, `repeatU`, `repeatV` and `turn`. A lathe whose texture name begins with `snow` is treated as
+snow.
+
+### Other settings of a node
+
+| Setting | Meaning |
+|---|---|
+| `moving` | the node gets a mesh of its own, see [moving things](#moving-things); it needs an `id` |
+| `after` | the node belongs to a layer built later: `Geo.scene(mesh, name, "scripts")` builds the nodes with `"after": "scripts"`, for example things that lie on what a script has put up |
+| `item` | `{"list", "form", "value"}`: puts the node on a list of the mesh that scripts ask about. `"form": "place"` gives `[x, y, z, turn]`, `"ground"` gives `[x, z]`, otherwise `value` is given |
+| `loose` | the node only places its parts; they stay separate things for the shadows of lamps |
+
+## Models
+
+A model file is an object with `parts` (or `actors`), a single node, or a list of nodes. Models may use other models.
+
+```json
+{"parts": [
+  {"name": "body", "box": {"from": [-0.4, 0.02, -0.3], "to": [0.4, 0.6, 0.3], "texture": "planks",
+                           "tile": 0.8, "cover": 1, "solid": 1}}]}
+```
+
+A scene places an instance with `model` and `at`. An instance that differs in a few values keeps only the
+differences, by path; a part is named by its `name`, or by its number, and `null` takes it away:
+
+```json
+{"model": "door", "at": [1, 0, 2], "changes": {"parts/handle/turn": 40, "parts/3/box/tint": [1, 0, 0]}}
+```
+
+## Moving things
+
+A node with `"moving": true` and an `id` is not baked into the scene. `Geo.scene` returns it in `moving`, around its
+own middle, with its place, and the script keeps it as an object that scripts, sequences or `motion` can move. Its
+obstacles, floors and light blockers stay in the scene where the file puts them. The settings handed on with it are
+`motion`, `when`, `highlight`, `large` and `glowing`.
+
+### `motion`
+
+`motion` is a list of movements that the engine computes for any thing that has it. All of them are added to where
+the thing stands.
+
+```json
+{"name": "swingingLamp", "id": "swingingLamp", "moving": true, "at": [3.1, 2.7, 3.15], "parts": [ … ],
+ "motion": [{"kind": "sway", "field": "turnZ", "by": 0.07, "speed": 1.1}]}
+```
+
+| `kind` | Movement |
+|---|---|
+| `sway` | there and back |
+| `nod` | like `sway`, but only to one side of the middle |
+| `twitch` | a quick shiver from time to time (`calmSpeed`, `above`) |
+| `spin` | round and round |
+| `repeat` | from the start to the end, then at once from the start again |
+| `burst` | a shiver that lasts `lasts` seconds (0.7) of every `every` seconds (6) |
+
+`field` is one of `x`, `y`, `z`, `turnX`, `turnY`, `turnZ`, `size`, `width`, `height`, `transparency`. `by` is how
+far (metres, radians or parts of the size), `speed` is in radians a second (for `repeat`, times a second), `phase`
+tells apart things that move the same way. `strength` names a field of the thing (a number or a function) that says
+how strong the movement is now; a spin switched off this way stays where it stopped.
+
+A thing may also shine: `glowing` is a colour, a function, or `{"base", "tint", "power"}` with `follows` (shines
+with a lamp) or `rhythm` (flickers like one).
+
+## Lamps (`lights`)
+
+```json
+{"id": 2, "name": "candle", "at": [3.55, 1.12, 3.0], "tint": [1, 0.6, 0.25], "range": 2.6, "power": 0.7,
+ "rhythm": "flame", "number": 1, "by": 0.3}
+```
+
+| Field | Meaning |
+|---|---|
+| `at`, `tint`, `range`, `power` | place, colour, reach, strength (white, 5 and 1 when missing) |
+| `shadows`, `bounce` | on unless set to 0: light blockers shade it; the floor throws some of it back |
+| `soft` | softer baked light |
+| `electric` | its light goes with the scene's power |
+| `name` | what scripts, halos and other lamps call it |
+| `rhythm` | how it flickers, a name from [`lampRhythms.json`](#lamp-rhythms) or `"script"` |
+| `number` | tells apart lamps with one rhythm, so that they do not flicker together |
+| `by` | how strongly the rhythm makes it waver |
+| `blinksWith` | the name of a lamp it flickers together with |
+| `crackles` | there is a crackle when it dims: `true`, or the place it comes from |
+| `bare` | only light; the bulb glass and halos nearby are left alone |
+
+A lamp with `"rhythm": "script"` needs a name. A script then sets its brightness, as a number or as a function of
+the moment that returns 0 to 1:
+
+```bleed
+let shy = stage.lamp("shy")        // a method of the game's own scene class
+shy.power = () => Math.smoothStep(1.6, 3.4, distanceTo(shy))
+```
+
+`Lamps.ownRhythms(scene)` sets up the lamps that have `rhythm` or `blinksWith`. `Lamps.settle(scene, mesh, changes)`,
+after the scene is built, makes their bulb glass and the halos near them flicker with them and applies the lamp
+changes. `World.blinkLamps` computes the brightness every frame.
+
+### Lamp changes (`lampChanges`)
+
+A change alters the lamps that stand at given places, including those that a model or a script has put up.
+
+```json
+{"at": [3.1, 1.88, 3.15], "radius": 0.7, "rhythm": "dying", "crackles": true}
+```
+
+`at` is a point, or a list of points that flicker together. `radius` is 0.7 when missing. What can change: `tint`,
+`range`, `power`, `rhythm` (with `number`, `by`, `crackles`, `name`), or `"out": 1`, a burnt-out bulb: its light and
+halo are removed and its glass is dark (radius 0.5).
+
+## Halos and shafts
+
+Halos are the glows around bulbs and flames. The engine draws them (`Draw.glows`); reading them from the file is up
+to the scripts. The cellar uses:
+
+```json
+{"at": [3.55, 1.06, 3.0], "size": 0.5, "tint": [0.6, 0.32, 0.1], "follows": "candle"}
+```
+
+`follows` makes the halo as bright as that lamp. `Draw.glows` also honours `fadesNear: [goneAt, fullAt]` (the halo
+disappears as the player walks up to it) and a condition.
+
+Shafts of light from windows (`shafts`) are likewise a convention of the scripts. The usual fields are `at`, `width`,
+`height`, `direction`, `tint`, `floor` and `strength`; the editor lists them with the lamps.
+
+## Atmosphere and light
+
+`atmosphere` holds the look of the picture: `tint`, `fog` (`from`, `to`), `fogColor` and `surroundingLight`
+(`fromTop`, `fromBottom`), the light that comes from no lamp.
+
+`light` holds the settings of the bake: `ambient` (strength of the surrounding light), `core` (two numbers: how
+strong a lamp is far off and how much stronger near it), `reach` (how far corners are looked for), `cube` (side of
+the cubes that give shadows), `above`, `below`, `sun` (`direction`, `color`), and for scenes under the sky
+`outdoors` and `limits` (six numbers bounding the cubes). `above` and `below` override `surroundingLight`.
+
+The editor's view bakes from these settings. A game's script calls `Geo.fillVoxels` and `Geo.bake` with options of
+its own, which it may or may not take from the file.
+
+## Conditions (`when`)
+
+A condition is data such as `{"stage": ">=2", "has": ["key"]}`. The game tells the engine once what each field asks
+about, with `Conditions.describe`:
+
+| Description | The field holds when |
+|---|---|
+| `{compare: "name"}` | the fact `name` fits the value |
+| `{ask: function}` | what the function gives fits the value |
+| `{every: "name"}` | every name in the value is in the fact `name` |
+| `{none: "name"}` | none of them is |
+| `{each: "name"}` | for each key of the value, that entry of the fact fits |
+
+`any`, `all`, `not`, `check` and `checkNot` are built in. A value fits a pattern when it is the same, or as the
+pattern `">=3"`, `"<1"` or `"!=2"` says. `Conditions.holds(condition, facts, values)` answers; no condition always
+holds.
+
+A scene file writes `when`. The engine's loops over lamps, halos, things and particle sources ask a function named
+`condition` on the object, so the scripts turn one into the other, for example
+`condition: () => Conditions.holds(when, facts, checks)`.
+
+## Triggers
+
+`triggers` is a record by name of places that notice the player. A script passes the list to
+`Zones.watch(triggers, around)` once a frame; `around` supplies `player`, `dt`, `locked`, `flags`, `find`, `ready`
+and `fire`.
+
+| Field | Meaning |
+|---|---|
+| `x`, `z` | middle |
+| `radius` | a circle; without it `width`, `depth` and `rotation` give a turned box |
+| `y`, `height` | heights of the feet it notices (height 2.2); without `y`, any height |
+| `near` | the name of a thing the area moves with; `x`, `y`, `z` are then relative to it |
+| `on` | `"enter"` (default), `"leave"` or `"inside"` |
+| `every` | for `inside`: seconds between firings |
+| `once` | a flag name; when that flag is set the trigger is finished |
+| `evenLocked` | fires while the player is locked too |
+
+What a trigger does (the editor knows `run`, `say`, `think`) is for the game's scripts.
+
+## Entrances, people and places
+
+These are conventions of the scripts that the editor understands. Each is a record by name.
+
+- `entrances`: `x`, `y`, `z`, `rotation`, the direction the player looks in on arriving. A door elsewhere in the
+  data that names a `scene` and an `entrance` is checked by the editor.
+- `persons`: a place, `rotation` and `character`.
+- `places` and `things`: spots where something can be done, and things that can be picked up.
+
+People and entrances always stand upright: they have only `rotation`.
+
+## Sounds
+
+`sounds` lists the sources of sound of a scene. A source has a `position` and a `range`; the editor shows both.
+`Hearing.renew` and `Hearing.conduct` work on the list a script gives them: they set volume, muffling behind walls
+and side for every source. A source may instead stand at the nearest of several points (`near`), differ by where
+the listener is (`areas`), move along with the listener (`follow`), or have a condition.
+
+## Particle sources
+
+Things that smoke or drip without end are sources of the scene, kept going by `Particles.run(sources)`:
+
+```json
+"sources": [{"effect": "steam", "x": 2.0, "y": 1.1, "z": 3.0}]
+```
+
+A source may have a condition and may give other numbers than its effect's description.
+
+## Effects, air and weather
+
+### Effects (`data/effects.json`)
+
+A record of effects by name, read by `Particles.describe(effects, textures)` and released with
+`Particles.release(name, x, y, z, changes)`. A range is a number or `[least, most]`.
+
+| Field | Meaning |
+|---|---|
+| `picture` | texture of a piece |
+| `block` | sides of a solid piece; without it, a glowing square that faces the viewer |
+| `count`, `every` | pieces at once; seconds between, for a source |
+| `lasts` | seconds a piece lives |
+| `spread` | size of the box pieces are born in |
+| `size`, `grows` | size at birth and its change over the life |
+| `motion`, `flies`, `rises` | common speed, sideways speed, upward speed |
+| `gravity`, `wind`, `spins`, `rests` | fall, share of the wind, turning, seconds lying where it fell |
+| `color`, `brightness`, `appears`, `fades` | look, and the parts of life in which it appears and fades |
+| `far` | stands far away, moves with the viewer, no fog |
+| `wings` | `span`, `width`, `beats`, `by`, `glides`: a flying thing |
+| `circles` | `radius`, `stretch`, `speed`, `bob`, `sinks`: it circles where it was born |
+| `like` | another effect to start from |
+
+### Layers of air (`data/weather.json`)
+
+Flakes, drifting snow or haze around the eye come in sets of layers, read with `Air.describe(name, layers)`. A layer
+has `kind` (`flakes`, `grains`, `whirl`, `slump`, `carpet`, `plumes`, `curtains`, `haze`), `amount` (the name of
+the number that says how much there is), `count`, `power`, `from`, `box`, `size`, `near` and `streaks`. A script
+calls `Air.paint` once a frame with the amounts and the wind. The same file can hold the goals and waves that
+`Winter.blow` moves the weather by; which names they have is between the file and the game's scripts.
+
+## Lamp rhythms
+
+`data/lampRhythms.json` is a record of rhythms by name, read by `World.learnRhythms`.
+`library/data/lampRhythms.json` is a ready set (`flame`, `contact`, `dying`, `television`, `tube` and others).
+
+```json
+"blink": {"label": "Steady blinking", "cycle": {"turns": 1.3}, "parts": [{"to": 0.5, "level": 1}, {"level": 0}]}
+```
+
+- `cycle`: `turns` a second (places run from 0 to 1) or `seconds` a round; `turnsByNumber`, `secondsByNumber`,
+  `every` and `shiftByNumber` make lamps with different numbers differ.
+- `parts`: the first whose end `to` has not been reached, and whose `when` holds, gives the brightness: `level`,
+  plus `slope` from the start of the part, `bump` (an arc over the part), `random` (a new level each round) and
+  `waves` (`{"by", "of": [[speed, perNumber, phase], …], "abs"}`, products of sines).
+- `when` and `sputter` are `{"waves", "above"}`; a `sputter` replaces the brightness with its `level`, or adds
+  `add`, while the product is above the threshold.
+- `strength` is how much the rhythm counts when the lamp has no `by`: brightness is `1 − s + s · value`.
+  `shiftSecondsByNumber` shifts the waves.
+
+A field nobody reads is refused, so that a typing mistake does not go unnoticed. `library/` also has lights on a
+time switch (`data/timedLights.json`, `scripts/timedLight.bleed`): a rhythm for starting and one for ending.
+
+## Sequences and cues
+
+A sequence (`data/sequences/<name>.json`) is a timeline: camera moves, things and people moving, lamps, fades,
+sounds, lines and calls of script functions. A cue (`data/cues/<name>.json`) is made of sounds only, with room for
+chance. Scripts load them (`Sequence.load`, `Sequence.loadCue`), play them (`Sequence.play`, `Sequence.cue`,
+`Sequence.pose`) and call `Sequence.update()` every frame. What a track does to the game is up to the "stage", an
+object the scripts give once with `Sequence.stage`.
+
+```json
+{"length": 3, "tracks": [
+  {"kind": "actor", "target": "door", "channels": {"ry": [
+    {"time": 0, "value": 0, "ease": "inOut"}, {"time": 2, "value": 90}]}},
+  {"kind": "sound", "clips": [{"start": 0, "sound": "creak", "volume": 0.6}]},
+  {"kind": "events", "events": [{"time": 2, "call": "doorOpened"}]}]}
+```
+
+The names of targets, channels, sounds and functions in this example are the game's.
+
+| Level | Fields |
+|---|---|
+| sequence | `scene`, `length` (else to the last thing in it), `once`, `loop` (`[from, to]`), `markers` (`time`, `name`), `fade`, `givesWay`, `tracks` |
+| track | `kind`, `name`, `target`, `mute`, `solo`, `lock`, `pick` (`"one"`: one clip or group plays; `"other"`: never the same twice running), `channels`, `clips`, `events` |
+| key of a channel | `time`, `value` (number, list, word, `null`, or a place only the game knows), `ease` (`hold`, `line`, `smooth`, `in`, `out`, `inOut`, `curve`, `turn`), `handles`, `cut` |
+| clip | `start`, `length` (the whole recording if missing), `sound` (a name or a list to pick from), `from`, `volume`, `speed`, `fadeIn`, `fadeOut`, `side`, `loop`, `volumeKeys`, `who`, `text`, `talk` |
+| event | `time`, `call`, `arguments`, `wait` (time waits until the function is done), `seconds` |
+
+Kinds of track: `camera`, `actor`, `person`, `body`, `held`, `lamp`, `fade`, `property`, `sound`, `voice`, `music`,
+`subtitle`, `events`.
+
+A clip of a cue can also leave things to chance. `start`, `volume`, `speed`, `side`, `from` and `variant` may be
+`[low, high]`; `after` and `then` count the start from the start or the end of the clip before; `repeat`, `every`,
+`rest`, `over`, `chance`, `weight` and `group` control repetition and picking.
+
+## Talks
+
+Talks are lists of steps (lines, questions, conditions, sounds, camera) kept in data files, which the editor shows
+as nodes. The steps the editor knows are listed in `engine/graph/story.blood`; playing them is the job of the game's
+scripts.

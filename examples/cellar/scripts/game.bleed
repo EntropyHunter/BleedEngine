@@ -1,0 +1,118 @@
+// The rules of this small game, walking, and one frame of the picture.
+
+const EYES = 1.55
+const canvas = document.getElementById("screenView")
+const keys = new Set()
+const Game = {
+    time: 0, dt: 0, electricity: 1, frame: 0, speedX: 0, speedZ: 0, paused: false,
+    player: { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 }, torch: false, stage: null, view: {},
+}
+let glowMesh = null
+
+task launch() {
+    if not openDrawing(canvas) {
+        document.getElementById("hint").textContent = "This browser has no WebGL2."
+        return
+    }
+    Draw.start()
+    Draw.textures(wait for loadTextures(TEXTURES), TEXTURE_SIDE)
+    glowMesh = movingMesh((mesh) => { Geo.model(mesh, "glow") })
+    enter("cellar", "stairs")
+    attachControls()
+    requestAnimationFrame(frame)
+}
+
+/// Goes to a scene, to one of the entrances of its file.
+function enter(name, entrance) {
+    Game.stage = new Stage(name)
+    let door = Game.stage.file.entrances[entrance]
+    Object.assign(Game.player, { x: door.x, y: door.y, z: door.z, yaw: door.rotation * Math.PI / 180, pitch: 0 })
+    rules(Game.stage)
+}
+
+/// What is special about the lamps of this cellar.
+function rules(stage) {
+    // the lamp over the far table does not like company: it goes out when someone comes near
+    let shy = stage.lamp("shy")
+    shy.power = () => Math.smoothStep(1.6, 3.4, distanceTo(shy))
+}
+
+const distanceTo = (thing) => Math.hypot(Game.player.x - thing.x, Game.player.z - thing.z)
+
+// ---------- walking ----------
+
+function attachControls() {
+    canvas.addEventListener("click", () => canvas.requestPointerLock())
+    document.addEventListener("mousemove", (move) => {
+        if document.pointerLockElement != canvas { return }
+        Game.player.yaw += move.movementX * 0.0024
+        Game.player.pitch = Math.clamp(Game.player.pitch - move.movementY * 0.0024, -1.4, 1.4)
+    })
+    document.addEventListener("keydown", (key) => {
+        keys.add(key.code)
+        if key.code == "KeyF" and not key.repeat { Game.torch = not Game.torch }
+    })
+    document.addEventListener("keyup", (key) => keys.delete(key.code))
+    window.addEventListener("blur", () => keys.clear())
+}
+
+function walk(dt) {
+    let ahead = (keys.has("KeyW") ? 1 : 0) - (keys.has("KeyS") ? 1 : 0)
+    let sideways = (keys.has("KeyD") ? 1 : 0) - (keys.has("KeyA") ? 1 : 0)
+    let top = keys.has("ShiftLeft") ? 3.4 : 1.9
+    if World.stride(Game, ahead, sideways, Game.player.yaw, top, 1, dt) {
+        World.walk(Game.player, Game.stage, Game.speedX * dt, Game.speedZ * dt, null)
+    }
+}
+
+// ---------- a frame ----------
+
+let before = none
+
+function frame(now) {
+    requestAnimationFrame(frame)
+    Game.dt = Math.min(0.05, (now - (before or now)) / 1000)
+    before = now
+    if not Game.paused {
+        Game.time += Game.dt
+        walk(Game.dt)
+    }
+    paint()
+}
+
+/// A low picture, stretched by the page: that is the look of the first consoles.
+function fitPicture() {
+    let height = 270
+    let width = Math.round(height * innerWidth / innerHeight)
+    if canvas.width == width and canvas.height == height { return }
+    canvas.width = width
+    canvas.height = height
+    Draw.resize(width, height)
+}
+
+/// Where the picture is seen from; the editor's free camera puts its own in place.
+const camera = () => ({
+    position: [Game.player.x, Game.player.y + EYES, Game.player.z], yaw: Game.player.yaw, pitch: Game.player.pitch, fov: 1.15,
+})
+
+const WHITE = [1, 1, 1]
+
+function paint() {
+    let stage = Game.stage
+    fitPicture()
+    let air = {
+        fog: stage.fog, fogTint: stage.fogTint, zenithTint: stage.fogTint, glow: [0, 0, 0],
+        surroundTint: WHITE, lampsTint: WHITE, torchPower: Game.torch ? 1.3 : 0, fogYellow: 0.3,
+        lampBrightnesses: stage.lampBrightnesses,
+    }
+    World.blinkLamps(stage, air, Game.time)
+    Draw.begin(camera(), air, Game.time, Game.view)
+    Draw.draw(stage.mesh, null, WHITE, WHITE)
+    Game.frame += 1
+    let look = { scene: stage, frame: Game.frame, range: 100, daylight: WHITE, lampLight: WHITE, whiteness: WHITE }
+    Draw.things(stage.props, look, Game)
+    Draw.blend(2)
+    Draw.glows({ scene: stage, range: 100, whiteness: WHITE, square: glowMesh, streak: glowMesh, beamMesh: glowMesh }, air, Game)
+    Draw.blend(0)
+    Draw.end(1, stage.tint)
+}

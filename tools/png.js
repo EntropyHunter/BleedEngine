@@ -20,7 +20,7 @@ function decodePng(png) {
       width = chunk.readUInt32BE(0);
       height = chunk.readUInt32BE(4);
       channels = { 2: 3, 6: 4 }[chunk[9]];
-      if (chunk[8] !== 8 || !channels || chunk[12]) throw new Error('Nieobsługiwany rodzaj PNG');
+      if (chunk[8] !== 8 || !channels || chunk[12]) throw new Error('Unsupported kind of PNG');
     }
     if (kind === 'IDAT') data.push(chunk);
     at += length + 12;

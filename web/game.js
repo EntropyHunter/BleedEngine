@@ -43,7 +43,7 @@ const Game = {
 
   async read(name) {
     const answer = await Game.fetch(`${Game.scripts}${name}.bleed`);
-    if (!answer.ok) throw new Error(`Nie ma skryptu ${name}.bleed (${answer.status})`);
+    if (!answer.ok) throw new Error(`There is no script ${name}.bleed (${answer.status})`);
     return answer.text();
   },
 
@@ -102,7 +102,7 @@ const Game = {
     }
     const chosen = names.map((name) => {
       const entry = byName.get(name)?.shift();
-      if (!entry) console.warn(`W kontenerach nie ma tekstury „${name}”`);
+      if (!entry) console.warn(`The packs have no texture “${name}”`);
       return entry;
     });
     const canvases = [];
@@ -119,7 +119,7 @@ const Game = {
       const tag = document.createElement('script');
       tag.src = file;
       tag.onload = done;
-      tag.onerror = () => fail(new Error(`Nie ma pliku ${file}`));
+      tag.onerror = () => fail(new Error(`There is no file ${file}`));
       document.head.append(tag);
     });
   },

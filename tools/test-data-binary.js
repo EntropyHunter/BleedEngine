@@ -1,6 +1,6 @@
 /*
  * Checks the compact form of the data files (engine/data/binary.blood) against the JSON of the browser: every file of
- * the game, made compact by the engine as make-packs does it, has to hold what JSON.parse finds in its text, to the
+ * a game, made compact by the engine as make-packs does it, has to hold what JSON.parse finds in its text, to the
  * last bit of every number and in the same order of fields; so does the text made back from it.
  *
  *   node test-data-binary.js [<game folder>]
@@ -88,7 +88,7 @@ async function main(game) {
   console.log(`ok: ${files.length} files, ${text} bytes of text, ${compact} bytes compact`);
 }
 
-main(path.resolve(process.argv[2] ?? path.join(__dirname, '../game'))).catch((error) => {
+main(path.resolve(process.argv[2] ?? path.join(__dirname, '../examples/cellar'))).catch((error) => {
   console.error(error.message);
   process.exit(1);
 });

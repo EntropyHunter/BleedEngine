@@ -30,9 +30,6 @@ const USES = [
 /** A name alone, or the names a condition chooses between: `busy ? "a" : "b"`. */
 const GIVEN = /^\s*(?:"([\w-]+)"|[^"\n,;{}()]*(?:\n\s*)?\?\s*(?:"([\w-]+)"|[\w.]+)\s*:\s*(?:"([\w-]+)")?)/;
 
-/** The helpers of the game that are given a movement as an argument. */
-const HELPERS = /\bRuch\.work(?:UntilTalking)?\(/g;
-
 /** The names given alone as arguments of the call whose "(" ends right before `from`. */
 function argumentsNamed(text, from) {
     const names = [];
@@ -49,7 +46,7 @@ function argumentsNamed(text, from) {
 }
 
 /** Names used in scripts that no list reads, and files that are on no list, as lines of text. */
-function nameProblems(game, files) {
+function nameProblems(game, files, helpers) {
     const source = (file) => fs.readFileSync(path.join(game, 'scripts', file), 'utf8');
     const known = {};
     const problems = [];
@@ -59,11 +56,11 @@ function nameProblems(game, files) {
             : [];
         const read = new Set(files.includes(`${list}.bleed`) ? [...source(`${list}.bleed`).matchAll(/"([\w-]+)"/g)].map((found) => found[1]) : []);
         known[kind] = new Set(there.filter((name) => read.has(name)));
-        for (const name of there) if (!read.has(name)) problems.push(`Plik ${folder}/${name}.json nie jest na żadnej liście (${list}.bleed)`);
+        for (const name of there) if (!read.has(name)) problems.push(`The file ${folder}/${name}.json is on no list (${list}.bleed)`);
     }
     for (const name of known.sequences) {
         const { tracks = [] } = JSON.parse(fs.readFileSync(path.join(game, NAMED.sequences.folder, `${name}.json`), 'utf8'));
-        for (const { kind } of tracks) if (!TRACKS.includes(kind)) problems.push(`sequences/${name}.json: nieznany rodzaj ścieżki "${kind}"`);
+        for (const { kind } of tracks) if (!TRACKS.includes(kind)) problems.push(`sequences/${name}.json: unknown kind of track "${kind}"`);
     }
     for (const file of files) {
         const text = source(file).replace(/^\s*\/\/.*$/gm, '');
@@ -74,13 +71,13 @@ function nameProblems(game, files) {
                 for (const name of given ? given.slice(1).filter(Boolean) : []) named.push({ at: use.index, name, kinds });
             }
         }
-        for (const use of text.matchAll(HELPERS)) {
+        for (const use of helpers ? text.matchAll(helpers) : []) {
             for (const name of argumentsNamed(text, use.index + use[0].length)) named.push({ at: use.index, name, kinds: ['sequences'] });
         }
         for (const { at, name, kinds } of named) {
             if (kinds.some((kind) => known[kind].has(name))) continue;
             const line = text.slice(0, at).split('\n').length;
-            problems.push(`${file}:${line}: nieznana nazwa "${name}" (${kinds.map((kind) => NAMED[kind].folder).join(', ')})`);
+            problems.push(`${file}:${line}: unknown name "${name}" (${kinds.map((kind) => NAMED[kind].folder).join(', ')})`);
         }
     }
     return problems;
@@ -92,8 +89,10 @@ async function problemsOf(game) {
     const machine = new Bleed.Machine(module);
     const folder = path.join(game, 'scripts');
     const files = fs.readdirSync(folder, { recursive: true }).filter((file) => file.endsWith('.bleed')).sort();
-    const listed = JSON.parse(fs.readFileSync(path.join(game, 'scripts.json'), 'utf8')).codeList;
-    const missing = listed.filter((name) => !files.includes(`${name}.bleed`)).map((name) => `Nie ma skryptu ${name} z listy`);
+    const { codeList: listed, sequenceHelpers = [] } = JSON.parse(fs.readFileSync(path.join(game, 'scripts.json'), 'utf8'));
+    // functions of the game that take the name of a sequence as an argument
+    const helpers = sequenceHelpers.length && new RegExp(`\\b(?:${sequenceHelpers.map((name) => name.replaceAll('.', '\\.')).join('|')})\\(`, 'g');
+    const missing = listed.filter((name) => !files.includes(`${name}.bleed`)).map((name) => `The script ${name} is on the list, but there is no such file`);
     const refused = files.flatMap((file) => {
         try {
             machine.compile(file, fs.readFileSync(path.join(folder, file), 'utf8'));
@@ -102,12 +101,12 @@ async function problemsOf(game) {
             return [error.message];
         }
     });
-    console.log(`Skompilowane skrypty: ${files.length - refused.length} z ${files.length}, na liście ${listed.length}.`);
-    return [...missing, ...refused, ...nameProblems(game, files)];
+    console.log(`Scripts compiled: ${files.length - refused.length} of ${files.length}, ${listed.length} on the list.`);
+    return [...missing, ...refused, ...nameProblems(game, files, helpers)];
 }
 
 async function main(game) {
-    if (!game) throw new Error('Użycie: node check-scripts.js <katalog gry>');
+    if (!game) throw new Error('Usage: node check-scripts.js <game folder>');
     const problems = await problemsOf(game);
     for (const line of problems) console.error(line);
     if (problems.length) process.exit(1);

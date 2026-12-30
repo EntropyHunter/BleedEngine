@@ -1,8 +1,8 @@
 /*
  * The game's side of the editor's play mode, loaded by game.js only when the page is opened with ?play.
  * The editor shows the page in an iframe and talks to it with postMessage (same origin only); the messages are
- * listed in PLAY.md. This file owns the machine: it builds it again for every start, gives the scripts their own
- * clock (so the game can stand, step and change speed), and passes orders to the script editorPlay.bleed.
+ * listed in docs/PLAY.md. This file owns the machine: it builds it again for every start, gives the scripts their own
+ * clock (so the game can stand, step and change speed), and passes orders to the scripts named in scripts.json under "play".
  */
 'use strict';
 
@@ -44,10 +44,15 @@ const Play = (() => {
   let sounds = [];
   let module = null;
   let machine = null;
-  /** What editorPlay.bleed gives: functions under `api`, and the calls it makes back. */
+  /** What the play scripts of the game give: functions under `api`, and the calls it makes back. */
   let script = null;
   let firstPage = null;
   let order = null;
+  /**
+   * What scripts.json says for play mode: `"play": { "scripts": […], "keep": […] }` – scripts that run after all the
+   * others and answer the editor, and names in the browser's storage (settings) that they may read.
+   */
+  let extras = {};
   let starts = 0;
 
   // ---- messages ----
@@ -328,7 +333,7 @@ const Play = (() => {
 
   // ---- starting ----
 
-  /** Takes the old game off the page: nothing of it runs or sounds any more. */
+  /** Takes the running game off the page: nothing of it runs or sounds any more. */
   function dispose() {
     if (!machine) return;
     machine.enter = () => undefined;
@@ -355,8 +360,10 @@ const Play = (() => {
   /** A copy of the browser's storage that is forgotten: play never touches the player's saves. */
   function forgetfulStorage() {
     const kept = new Map();
-    const settings = localStorage.getItem('niespodziewany-gosc-ust');
-    if (settings) kept.set('niespodziewany-gosc-ust', settings);
+    for (const key of extras.keep ?? []) {
+      const value = localStorage.getItem(key);
+      if (value !== null) kept.set(key, value);
+    }
     return {
       getItem: (key) => kept.get(String(key)) ?? null,
       setItem: (key, value) => void kept.set(String(key), String(value)),
@@ -389,7 +396,7 @@ const Play = (() => {
     machine.globals.editorPlay = script;
     machine.globals.runScripts = async (names) => {
       try {
-        await Game.runScripts([...names, 'engine/freeCamera', 'engine/lampRings', 'engine/editorPlay']);
+        await Game.runScripts([...names, ...(extras.scripts ?? [])]);
       } catch (error) {
         report(error);
         script.failed = true;
@@ -559,6 +566,8 @@ const Play = (() => {
   async function open(engine) {
     module = await Bleed.load(engine);
     await Packs.open(Game.packs, { engine: module });
+    const list = await Game.fetch('scripts.json');
+    extras = (list.ok && (await list.json()).play) || {};
     firstPage = {
       body: document.body.innerHTML,
       bodyClass: document.body.className,

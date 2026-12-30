@@ -46,7 +46,7 @@ let server = new Map();
 let offline = false;
 globalThis.fetch = async (address) => {
   const name = new URL(address, document.baseURI).pathname.slice(1);
-  if (offline && name !== 'packs.json') throw new Error('brak sieci');
+  if (offline && name !== 'packs.json') throw new Error('no network');
   return server.has(name) ? new Response(server.get(name)) : new Response('', { status: 404 });
 };
 
@@ -195,9 +195,9 @@ const tests = {
     publish(SECOND);
     offline = true;
     await open();
-    assert.ok(Packs.problem.includes('Nie udało się'));
+    assert.ok(Packs.problem.includes('Could not carry'));
     write('a/ours', 'typed while stuck');
-    await assert.rejects(Packs.save(), /Nie udało się/);
+    await assert.rejects(Packs.save(), /Could not carry/);
     assert.strictEqual(JSON.stringify([...disk.keys()]), kept);
     offline = false;
     await open();
@@ -318,9 +318,9 @@ const tests = {
       console.log(`ok    ${name}`);
     } catch (error) {
       failed++;
-      console.log(`BŁĄD  ${name}\n${error.stack}`);
+      console.log(`FAILED  ${name}\n${error.stack}`);
     }
   }
-  console.log(`${Object.keys(tests).length - failed} z ${Object.keys(tests).length}`);
+  console.log(`${Object.keys(tests).length - failed} of ${Object.keys(tests).length}`);
   process.exit(failed ? 1 : 0);
 })();

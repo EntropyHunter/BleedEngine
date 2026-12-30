@@ -1,0 +1,297 @@
+# The editor
+
+The editor changes a game's scenes, scripts, talks, sequences, textures and sounds in the browser, and runs the game
+beside them. This guide covers its window, its tools and how to bring your changes back into the game's sources.
+
+## Start the editor
+
+Pack the game, serve the result over http and open `editor.html`:
+
+```sh
+sh tools/pack-game.sh <game folder>
+python3 -m http.server -d <game folder>/dist
+```
+
+Then open `http://localhost:8000/editor.html`. Add `?scene=name` to the address to open a particular scene, or
+`?sequence=name` to open a sequence with its timeline.
+
+## Saving
+
+**Ctrl+S** (**File → Save**) saves into the browser, not onto your disk. A dot and a number beside the **File** menu
+count the files that are not saved yet. The game opened from the same address reads the saved changes too. To change the
+game's sources, see [Bring changes back to the sources](#bring-changes-back-to-the-sources).
+
+The **History** area keeps versions: one on every save, and one every minute while something changes. **Restore this
+version** brings one back.
+
+## The window
+
+The window is a tree of areas. The first button in an area's header chooses what it shows:
+
+- **3D viewport**, **Outliner**, **Properties**, **Story map**, **Problems**, **History**, **Section and time**
+- **Timeline**, **Talk rehearsal**
+- **Node graph**, **Graphs**, **Usages**
+- **Data**, **Models**, **Textures**, **Sounds**
+
+You can open several 3D viewports and node graphs, each with its own point of view. The other kinds exist once in a
+workspace: choosing one that stands elsewhere swaps the two areas. Keys act on the area you clicked last.
+
+- **Resize**: drag the gap between areas (**Ctrl** snaps).
+- **Split**: drag a corner of a header into the same area, sideways or downwards.
+- **Join, move or swap**: drag a corner onto another area. The middle of the neighbouring area joins the two, a side
+  docks there, and **Ctrl** swaps them. The status bar says what letting go would do, and **Esc** cancels.
+- **Area menu**: right-click a header or a gap to split, join, swap, maximize or close.
+- **Maximize**: **Ctrl+Space** fills the window with one area and back.
+- **Menus**: the 3D viewport has **View**, **Select**, **Add** and **Object**; the node graph has **View**, **Select**,
+  **Add** and **Node**. In a narrow area they fold into one button.
+
+The top bar has the **File**, **Edit**, **View** and **Help** menus, the scene list and **▶ Play**. **Help** lists the
+keys.
+
+### Workspaces
+
+The workspaces are **Layout**, **Scripts**, **Talks**, **Animation**, **Sound**, **Textures** and **Play**. Each
+remembers its areas. **+** duplicates the current one; **▾** duplicates, renames, deletes or resets. **Ctrl+PageUp** and
+**Ctrl+PageDown** step through them. The browser remembers the layouts, and **Export the whole project** writes them
+into the file too.
+
+### Outliner
+
+The header chooses the list (**Scene**, **Graphs**, **Data**, **Models**, **Textures**, **Sounds**) and searches it; the
+scene list also has a filter (**Only selected**) and a button that groups the selection. In the scene tree each row has
+an eye (hide in the viewport) and a pointer (ignore clicks in the viewport); drag down a column to set many at once.
+Double-click a name to rename it, **Shift**+click a triangle to open everything below, and walk with the arrow keys.
+
+## Search, usages and problems
+
+- **Ctrl+P** or **F3** searches everywhere: names, files and lines.
+- **Usages** lists where a name is created, set and read. **Rename everywhere…** changes all of them, and **Undo
+  rename** takes it back. **Show on map** draws who sets and who reads a flag, item or stage.
+- **Problems** lists things floating or sunk, surfaces that z-fight, people or entrances inside colliders, lamps
+  enclosed in light blockers, names that nothing creates (with a suggested replacement), and dialogue lines without a
+  recording. Click an entry to go there.
+- **Story map** shows the stages in `data/story.json` (a list `stages`): what advances them, and the side quests.
+
+## The 3D viewport
+
+### Moving around
+
+- The axis gizmo in the corner orbits when dragged and looks along an axis when clicked. The buttons under it zoom, pan,
+  look through the selected person's eyes and switch perspective off.
+- The middle button orbits (with **Shift**, pans), the wheel zooms. Hold the right button to look around and fly with
+  **W A S D Q E**.
+- Number pad: **1**, **3**, **7** front, right, top (with **Ctrl** the opposite side), **5** perspective, **0** eyes,
+  **.** frame the selection. **F** frames the selection and **Home** everything.
+
+### Header
+
+The header chooses what can be selected, the gizmos, the overlays (grid, people and places, lamps, sight range,
+triggers, sound ranges, colliders, floors, light blockers, darkness map, triangle density, game light, fog, ceilings cut
+off), **X-ray**, and four ways of shading: **Wireframe**, **Solid**, **Textured** and **As in the game**. In a wider
+area it also sets the axes (**Global** or **Local**), the pivot and the snapping.
+
+**Viewport shading** (the arrow after the four discs) offers, depending on the shading, **Studio** or **Flat** lighting,
+**Material**, **Texture**, **Single** or **Random** colour, **Backface culling**, **Wireframe** and **X-ray**. **Z** opens
+the choice of shading at the mouse.
+
+**Section and time** cuts the scene at a height, shows it at a chosen night, power, black sky and snow, and switches
+**Sight range**, **Darkness map** and **Triangles**.
+
+### Editing objects
+
+| Key | What it does |
+| --- | --- |
+| **G**, **R**, **S** | move, rotate, scale |
+| **Shift+D** | duplicate and move |
+| **Shift+A** | add at the mouse |
+| **X**, **Delete** | delete |
+| **H**, **Shift+H**, **Alt+H** | hide the selection, hide the rest, show all |
+| **F2** | rename |
+| **A**, **Alt+A** | select all, none |
+| **B** | box select |
+| **L** | select the rest of the group |
+| **Tab**, **Shift+Tab** | into a group, out of it |
+| **Alt**+arrow | drag a copy |
+| **End** | put on the floor |
+| **Shift+S** | snap menu: floor, grid, active |
+| **Ctrl+G**, **Ctrl+Shift+G** | group, ungroup |
+| **Ctrl+D** | duplicate |
+| **Ctrl+Z**, **Ctrl+Y** | undo, redo |
+| **T**, **N** | tool shelf, sidebar |
+| **F9** | fold the panel of the last operation |
+
+**G**, **R** and **S** start at once under the mouse. **X**, **Y** or **Z** holds an axis (again: the object's own axis,
+a third time: free), with **Shift** all axes but that one. Type a number for an exact value; **Shift** is finer, **Ctrl**
+snaps, and the middle button takes the axis the mouse moved along. The left button or **Enter** accepts, the right button
+or **Esc** cancels. Afterwards you can correct the numbers in the panel at the bottom left.
+
+**R** alone rotates around the upright axis; a second **R** rotates around the view. People and lamps turn only around
+the upright axis.
+
+Click again to select the thing behind.
+
+### Building
+
+- **Add** makes boxes, planes, lathes, tubes, crosses, groups, lamps and light effects, light blockers, colliders,
+  floors, people, action spots, entrances, triggers, sounds and models.
+- The tool shelf has **Select**, **Move**, **Rotate**, **Scale**, **Walls** and **Measure**. With **Walls**, click a face
+  of a solid and drag it; the properties set its texture, tile and offset.
+- With several things selected the properties offer **Line up** and **Equal gaps**. **Scatter on selection…** places
+  copies of models at random over the selected area.
+- **Make model…** turns the selection into a model used in many places. Changing the model changes every instance. An
+  instance's own changes are listed; **Revert to model** drops them and **Apply to model** moves them into the model.
+
+### Triggers and sound sources
+
+The scene tree has the groups **Triggers** and **Sounds** (`triggers` and `sounds` in the scene file). Add them with
+**Add**, move them with the gizmo and change the rest in the properties. The **Triggers** overlay draws triggers on the
+ground. A sound's range is drawn when it is selected, or for all with **Sound ranges**. **Problems** reports a trigger
+whose `run` names no trigger function, whose `say` or `think` names no text, or whose `near` names nothing in the scene.
+
+### Poses
+
+**View → Poses…** opens a mannequin with handles. Drag the balls to pose it; the panel has **New**, **Duplicate**,
+**Rename…**, **Mirror**, **Feet on the ground**, **Sit on…**, **On the selected person** and **Apply pose to person**.
+Poses are kept in `data/poses.json`; the characters' builds come from `data/looks.json`.
+
+## Node graphs
+
+Scripts, talks and cut scenes are shown as graphs of nodes. Choose one in **Graphs**; **New graph** makes one. **View →
+The script as text** shows a script as written.
+
+| Key or gesture | What it does |
+| --- | --- |
+| **Space**, or drag a wire onto empty ground | add a node |
+| drop a node onto a wire | put it into the wire |
+| **X**, **Delete** | delete |
+| **Ctrl+C**, **Ctrl+V**, **Shift+D** | copy, paste, duplicate |
+| **F** | join two selected nodes, else show the selection |
+| **Home** | fit all |
+| **Ctrl+J** | frame the selection |
+| **M**, **H** | mute, fold |
+| **Ctrl**+right drag | cut wires |
+| **Ctrl+1**–**9**, then **1**–**9** | store a view and go back to it |
+| **N** | show or hide the side panel |
+
+### Talk rehearsal
+
+**▶ Rehearse** above a talk plays it without the game: choose answers, step with **Next**, start again with **Repeat** or
+**Restart**, and set the facts the talk asks about. **Edit recording** opens the sound of the current line.
+
+## Timeline
+
+The header has the sequence, the menus **Playback**, **Keying**, **View** and **Marker**, the transport buttons and the
+fields **Time** and **End**. **+** makes a new sequence or sound cue, converts a cut scene or adds a track. Tracks can
+move the camera, people, objects and lamps, fade the picture and hold sounds, talks, music, subtitles and events.
+
+Click in the timeline to give it the keys:
+
+| Key | What it does |
+| --- | --- |
+| **Space** | play, pause |
+| **←**, **→** (with **Shift**) | one step (to the start or end) |
+| **↑**, **↓** | next, previous key |
+| **I** or **K** | insert a key |
+| **G**, **S** | move, scale about the playhead |
+| **Shift+D**, **X** | duplicate, delete |
+| **Ctrl+C**, **Ctrl+V** | copy, paste |
+| **T** | interpolation |
+| **M** | add a marker |
+| **Shift+K** | split a clip |
+| **Tab** | curves |
+| **Home** | show the whole sequence |
+
+**Keying** also has **Auto key**, **Snapping** and the channels **Rotation X** and **Rotation Z**. **Playback → Play in
+game** shows the sequence in the running game. To animate a solid, first turn on **Animatable in sequences** for it in
+the properties.
+
+## Textures
+
+**+** in the **Textures** list imports a picture; it is resized to the size of the game's textures. **paint** beside a
+texture opens it with **Pencil**, **Eraser**, **Fill**, **Eyedropper**, **Line**, **Rectangle**, **Ellipse**, **Select**
+and **Move**. **Save texture** writes it.
+
+## Sounds
+
+A recording is never overwritten: the editor stores the steps to apply to it (`data/soundEdits.json`) and applies them
+every time it plays.
+
+1. Open the sound window: **edit** or a double click in **Sounds**; **Edit sound…** in the menu of a clip on the
+   timeline; **Edit recording** in the rehearsal; or the **Edit sound** buttons under a selected node.
+2. Add steps with **+ Add** (type to search, **Enter** adds) or **Presets** (telephone, radio, television, through a
+   wall, stairwell, church, old tape, distant whisper, monster, dreamlike). A preset is made of ordinary steps: each can
+   be changed, switched off (**✓**), moved (**≡** or the arrows) or removed (**×**).
+3. Listen with **Space**; **O** switches between the original and the edited sound. Drag over the waveform to hear only
+   that part (**Loop** repeats it), or to use **Trim to selection** or **Loop from selection**. The wheel zooms.
+4. In a **Volume envelope** step, double-click the waveform to add a point and drag to move it.
+5. Red parts and the word **Clipping** mean it is too loud: lower it or add **Normalize**.
+6. **Save** (**Ctrl+S**). **Ctrl+Z** undoes. **Restore original** removes all steps.
+
+**Save as new sound** makes a variant with a new name and leaves the original as it was; choose the variant wherever a
+sound is chosen. **Delete variant** removes it. **Load your own file…** adds an mp3, ogg or wav file as a new mono
+recording, and **Export WAV** saves the result to disk. A dialogue line is found by its speaker and text, so to change
+how a line sounds, edit its own recording rather than making a variant.
+
+## Play
+
+**▶ Play** offers **Play from the entrance**, **Play from camera** and the ready situations in `data/situations.json`, if
+the game has that file. **F5** starts from the entrance, and stops a running game. Your changes, saved or not, are used.
+Playing never writes the player's saves or settings.
+
+Click the picture to control the game; **Esc** releases the mouse.
+
+The **Play** workspace puts the game in the middle and its panel on the right. What the panel can show depends on what
+the game's play scripts answer; see [PLAY.md](PLAY.md).
+
+- **Pause** / **Resume**, **Step** (one frame), **−** and **+** (speed).
+- **Free camera** / **Back to player**, **Magnifier** (the game's own lens, if it has one), **Keys to the game**.
+- Script errors, with a button to go to the line.
+- **State**: stage, chapter, money, weather (**next** goes through the names the game lists), flags and items. Changes
+  apply to the running game. **Search flags or items** finds others.
+- **People**, **Sounds**, **Lamps** (light and shadows at the selection or the player), **Fear** (the game's director of
+  frightening events), **Changes** and **Profiler**.
+- **Changes** lists what has moved since the start; **Keep changes in the scene** writes the positions into the scene.
+
+Over the picture you can draw outlines (**Colliders**, **Light blockers**, **Floors**, **Action spots**, **People**,
+**Triggers**), **Triangle edges** and **Light range**, and look at it as **Game**, **Wireframe**, **Unlit**, **Lighting
+only**, **Shadows only**, **Normals** or **Depth**.
+
+### Watching a script
+
+While the game runs, open a script's graph: the wires the game goes along light up. Click the dot at the corner of a
+node to set a stop. When it is reached the game holds; **◀ Step back** and **Step forward ▶** walk through what happened,
+with the values of the variables, and **Run** goes on.
+
+## Bring changes back to the sources
+
+In a Chromium-based browser:
+
+1. **File → Save files to a folder…** and choose the game folder. The changed files are written into its `data/`,
+   `scripts/`, `textures/`, `sounds/` and `graphs/` folders.
+2. Review them, then pack the game again.
+
+In a browser without folder access:
+
+1. **File → Download changed packs**. You get the changed containers and `packs.json`.
+2. Put them into a folder named `packs` inside an empty folder.
+3. Take the files out and copy the ones you changed into the game folder:
+
+   ```sh
+   sh tools/pack-game.sh <that folder> --unpack <output folder> --all
+   ```
+
+Without `--all`, `--unpack` takes out only textures, sounds and graphs.
+
+The other entries of the **File** menu move work between browsers or people:
+
+- **Export changes** / **Import changes…**: only what differs from the published game.
+- **Export the whole project** / **Open project…**: everything, in one file.
+- **Revert to the released game…**: forgets all changes kept in this browser.
+
+When a new version of the game is published, your changes are laid over it. A file changed on both sides appears in the
+**Conflicts** tab, where you choose which version to keep.
+
+## Known limits
+
+- **Save files to a folder…** does not delete files you removed; delete those by hand.
+- There is no heightmap terrain, material node editor or particle editor, and no editing by several people at once.

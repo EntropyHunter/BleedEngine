@@ -1,14 +1,15 @@
 /*
- * Packs the game whose sources lie in its own folder, and writes the list for work without network. The old game
- * (js/, dane/, nagrania/) is not read.
+ * Packs a game: makes the containers with its files and the list for work without network. pack-game.sh calls it after
+ * it has put the page and the engine into the out folder.
  *
- *   node pack-game.js [<game folder>]               packs/ and offline.json
- *   node pack-game.js [<game folder>] --unpack <to>  takes the sounds and textures out of the packs, to edit them
+ *   node pack-game.js <game folder> [<out folder>]          <out>/packs/ and <out>/offline.json
+ *   node pack-game.js <game folder> --unpack <to> [--all]   takes the textures and sounds out of <game>/packs, to edit
+ *                                                           them; with --all also the scripts and the data
  *
- * Scripts and data are the files of <game>/scripts and <game>/data. Sounds and textures live in the committed packs,
- * so the repository holds them once: a file put in <game>/sounds or <game>/textures (with `x.info.json` beside it for
- * its extra data) replaces the one of the same name, or is added. A new file goes to the pack group of its
- * neighbours, or to "other".
+ * Scripts and data are the files of <game>/scripts and <game>/data. Textures and sounds are files too (<game>/textures,
+ * <game>/sounds, with `x.info.json` beside one for its extra data), or lie already packed in <game>/packs: big media can
+ * be kept in the repository as containers. A file wins over the packed one of the same name. A file that is new goes to
+ * the pack group of its neighbours, or to a group named after its folder.
  */
 'use strict';
 const fs = require('fs');
@@ -21,7 +22,7 @@ const { sumOf } = require('../web/packs.js');
 /** Folders that are the whole truth about their group: what is not there leaves the packs. */
 const OWN_FOLDERS = ['scripts', 'data'];
 /** Folders whose files lie over what the packs hold. */
-const OVER_PACKS = ['sounds', 'textures'];
+const OVER_PACKS = ['sounds', 'textures', 'graphs'];
 const INFO = '.info.json';
 
 const order = new Intl.Collator('en', { numeric: true }).compare;
@@ -44,9 +45,10 @@ async function packed(game) {
   const list = path.join(folder, 'packs.json');
   const sums = new Map(fs.existsSync(list) ? JSON.parse(fs.readFileSync(list, 'utf8')).packs.map((line) => [line.file, line.sum]) : []);
   const groups = new Map();
+  if (!fs.existsSync(folder)) return groups;
   for (const name of fs.readdirSync(folder).filter((file) => file.endsWith('.pak')).sort(order)) {
     const file = fs.readFileSync(path.join(folder, name));
-    if (sums.has(name) && sumOf(file) !== sums.get(name)) throw new Error(`Kontener ${name} jest uszkodzony`);
+    if (sums.has(name) && sumOf(file) !== sums.get(name)) throw new Error(`The container ${name} is damaged`);
     const zipped = file[0] === 0x1f && file[1] === 0x8b;
     const pack = zipped ? zlib.gunzipSync(file) : file;
     const group = groupOf(name);
@@ -72,7 +74,7 @@ function fromFolder(game, name, before) {
 function withSources(game, groups) {
   for (const folder of OWN_FOLDERS) {
     const names = filesIn(game, folder);
-    if (!names.length) throw new Error(`Brak plików w ${path.join(game, folder)}`);
+    if (!names.length) throw new Error(`No files in ${path.join(game, folder)}`);
     const before = groups.get(folder);
     const files = new Map(names.map((name) => [name, fromFolder(game, name, before?.get(name))]));
     files.packed = before?.packed ?? true;
@@ -82,46 +84,51 @@ function withSources(game, groups) {
     const all = [...groups.values()];
     const group = all.find((files) => files.has(name))
       ?? all.find((files) => [...files.keys()].some((other) => folderOf(other) === folderOf(name)));
-    const target = group ?? groups.get('other') ?? groups.set('other', new Map()).get('other');
+    const target = group ?? groups.get(name.split('/')[0]) ?? groups.set(name.split('/')[0], new Map()).get(name.split('/')[0]);
     target.set(name, fromFolder(game, name, target.get(name)));
   }
   return groups;
 }
 
-function unpack(groups, to) {
+async function unpack(groups, to, everything) {
+  const desk = await engine();
   let count = 0;
   for (const files of groups.values()) {
     for (const { entry, bytes } of files.values()) {
       const { name, size, ...extra } = entry;
-      if (!OVER_PACKS.includes(name.split('/')[0])) continue;
-      if (name.split('/').includes('..')) throw new Error(`Zła nazwa w kontenerze: ${name}`);
+      if (!everything && !OVER_PACKS.includes(name.split('/')[0])) continue;
+      if (name.split('/').includes('..')) throw new Error(`Bad name in a container: ${name}`);
       const file = path.join(to, name);
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, bytes);
-      fs.writeFileSync(file + INFO, JSON.stringify(extra));
+      fs.writeFileSync(file, name.startsWith('data/') && name.endsWith('.json') ? desk.expand(bytes) : bytes);
+      if (Object.keys(extra).length) fs.writeFileSync(file + INFO, JSON.stringify(extra));
       count += 1;
     }
   }
-  console.log(`Wyjęte pliki: ${count} → ${to}`);
+  console.log(`Files taken out: ${count} → ${to}`);
 }
 
 async function main(args) {
   const unpackAt = args.indexOf('--unpack');
   const to = unpackAt >= 0 ? args.splice(unpackAt, 2)[1] : null;
-  const game = path.resolve(args[0] ?? path.join(__dirname, '../game'));
+  const everything = args.includes('--all');
+  const [from, given] = args.filter((arg) => arg !== '--all');
+  if (!from) throw new Error('Usage: node pack-game.js <game folder> [<out folder>]');
+  const game = path.resolve(from);
+  const page = path.resolve(given ?? path.join(game, 'dist'));
   const groups = await packed(game);
-  if (to) return unpack(groups, to);
+  if (to) return unpack(groups, to, everything);
   const out = [...withSources(game, groups)].map(([name, files]) => (
     { name, entries: [...files.values()].map((one) => one.entry), data: (entry) => files.get(entry.name).bytes, packed: files.packed }));
   // Written beside the old packs and moved over them only when every one is made.
-  const fresh = path.join(game, 'packs.new');
+  const fresh = path.join(page, 'packs.new');
   fs.rmSync(fresh, { recursive: true, force: true });
   const manifest = await writePacks(out, fresh);
-  fs.rmSync(path.join(game, 'packs'), { recursive: true });
-  fs.renameSync(fresh, path.join(game, 'packs'));
+  fs.rmSync(path.join(page, 'packs'), { recursive: true, force: true });
+  fs.renameSync(fresh, path.join(page, 'packs'));
   const count = manifest.packs.reduce((sum, line) => sum + line.entries.length, 0);
-  console.log(`Kontenery: ${manifest.packs.length}, plików ${count}`);
-  execFileSync(process.execPath, [path.join(__dirname, 'make-offline.js'), game], { stdio: 'inherit' });
+  console.log(`Containers: ${manifest.packs.length}, files: ${count}`);
+  execFileSync(process.execPath, [path.join(__dirname, 'make-offline.js'), page], { stdio: 'inherit' });
 }
 
 main(process.argv.slice(2)).catch((error) => {

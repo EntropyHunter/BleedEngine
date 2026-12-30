@@ -19,12 +19,10 @@ const access = byId('access');
 const view3d = byId('view3d');
 const labels = byId('labels');
 
-/** Ready situations to start the game from; they lie in the packs, a game being worked on may have them beside. */
+/** Ready situations to start the game from, when its packs have them. */
 async function situations() {
   const name = 'data/situations.json';
-  if (Packs.info(name)) return JSON.parse(new TextDecoder().decode(await Packs.bytes(name)));
-  const answer = await fetch(`../game/${name}`).catch(() => null);
-  return answer?.ok ? answer.json() : [];
+  return Packs.info(name) ? JSON.parse(new TextDecoder().decode(await Packs.bytes(name))) : [];
 }
 
 const decoder = new TextDecoder();
@@ -137,7 +135,7 @@ async function start() {
     }
   }
 
-  // ---- the running game (see web/PLAY.md) ----
+  // ---- the running game (see docs/PLAY.md) ----
 
   const tuner = new Tuner(files, editor, (what) => hear(what), () => step());
 
@@ -334,7 +332,9 @@ async function start() {
     if (unsaved) e.preventDefault();
   });
   resize();
-  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered(), layout: localStorage.getItem('bleed-editor-layout') ?? '' });
+  const list = await fetch('scripts.json').then((answer) => answer.json()).catch(() => ({}));
+  const extras = list.play ?? {};
+  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? extras.scene ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered(), layout: localStorage.getItem('bleed-editor-layout') ?? '' });
   byId('start').hidden = true;
   await disputes();
   surface.focus();

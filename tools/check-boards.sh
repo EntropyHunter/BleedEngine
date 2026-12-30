@@ -3,7 +3,7 @@
 #
 #   check-boards.sh <folder with .bleed scripts>
 set -e
-[ $# -eq 1 ] || { echo "Użycie: check-boards.sh <katalog skryptów>" >&2; exit 2; }
+[ $# -eq 1 ] || { echo "Usage: check-boards.sh <folder with scripts>" >&2; exit 2; }
 engine=$(cd "$(dirname "$0")/../engine" && pwd)
 tools=$(cd "$(dirname "$0")" && pwd)
 scripts=$(cd "$1" && pwd)
@@ -19,4 +19,4 @@ cp "$tools/check-boards.blood" "$work/package/main.blood"
 echo 'Package { name: "bleed", entry: "bleed.main" }' > "$work/package/package.blood"
 (cd "$work/package" && blood build . -o "$work/round" > "$work/build.log" 2>&1) || { cat "$work/build.log"; exit 1; }
 (cd "$scripts" && find . -name '*.bleed' | sort > "$work/list" && "$work/round" < "$work/list" | tee "$work/result")
-tail -1 "$work/result" | grep -q 'różnych: 0$'
+tail -1 "$work/result" | grep -q 'changed: 0$'

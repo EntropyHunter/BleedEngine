@@ -81,9 +81,17 @@ export class Files {
     await Packs.save();
   }
 
-  /** Writes the changed files into a folder that the person points at; says how many. */
+  /**
+   * Writes the changed files into a folder that the person points at; says how many. What the packs know about a file
+   * beside its bytes, such as the layer of a texture, goes into `x.info.json` beside it, where packing looks for it.
+   */
   async toFolder() {
     const root = await window.showDirectoryPicker({ mode: 'readwrite' });
+    const put = async (folder, name, content) => {
+      const out = await (await folder.getFileHandle(name, { create: true })).createWritable();
+      await out.write(content);
+      await out.close();
+    };
     let count = 0;
     for (const name of await Packs.changed()) {
       if (!Packs.info(name)) continue;
@@ -91,9 +99,9 @@ export class Files {
       const file = steps.pop();
       let folder = root;
       for (const step of steps) folder = await folder.getDirectoryHandle(step, { create: true });
-      const out = await (await folder.getFileHandle(file, { create: true })).createWritable();
-      await out.write(await Packs.bytes(name));
-      await out.close();
+      await put(folder, file, await Packs.bytes(name));
+      const { name: _, size, ...extra } = Packs.info(name);
+      if (Object.keys(extra).length) await put(folder, `${file}.info.json`, JSON.stringify(extra));
       count += 1;
     }
     return count;

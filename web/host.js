@@ -38,7 +38,7 @@ const Bleed = (() => {
     const env = {};
     for (const { name } of WebAssembly.Module.imports(module))
       env[name] = given[name] ?? (() => {
-        throw new Error(`Ta strona nie daje silnikowi funkcji ${name}`);
+        throw new Error(`This page does not give the engine the function ${name}`);
       });
     return env;
   }
@@ -573,7 +573,7 @@ const Bleed = (() => {
       const code = this.wasm.bleed_compile(this.vm, a.length, b.length);
       if (code < 0) {
         const e = this.answer;
-        const error = new Error(`${e.file}, wiersz ${e.line}: ${e.message}`);
+        const error = new Error(`${e.file}, line ${e.line}: ${e.message}`);
         throw Object.assign(error, { file: e.file, line: e.line, column: e.column, text: e.message });
       }
       return code;

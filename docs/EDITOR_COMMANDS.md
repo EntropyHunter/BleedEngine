@@ -1,7 +1,8 @@
 # Requests to the editor (`Studio.command`)
 
-The page (or the window in `desk/`) sends JSON with the deed in `do`; the answer has `ok`, and `error` in English when it
-failed. `x` and `y` are parts of the view from its top left corner (0 to 1). Every change is one step to undo.
+`Studio.command` (`engine/editor/studio_command.blood`) takes a JSON record with the deed in `do`; the answer has `ok`,
+and `error` when it failed. These are the requests for building and posing; the file lists the others. `x` and `y` are
+parts of the view from its top left corner (0 to 1). Every change is one step to undo.
 
 ## Placing and order
 
@@ -31,15 +32,16 @@ by}, `set wall` {path, side, name, value}: `tile` (metres), `shift` [u, v], `tin
 
 - `show`: `solids`, `covers`, `floors`, `points`, `lamps`, `grid`, `fog`, `light`, `sight` (what every person sees; the chosen
   one always shows it), `cut` (height in metres above which nothing is drawn; 0 = everything).
-- `moment`: `on`, `night` 0–1, `power` 0–1, `blackSky` 0–1, `snow` 0–1; `cover`: `none`, `dark` (red where the player is most
+- `moment`: `on`, `night` 0–1, `power` 0–1.5, `blackSky` 0–1, `snow` 0–1; `cover`: `none`, `dark` (red where the player is most
   afraid), `triangles` (red where triangles are smallest).
 - `faults` → `faults` [{kind: hanging/flicker/blocked/ground/lamp, path, message, at}] for the list of problems.
 
 ## Poses
 
-The page first opens `data/poses.json` and `data/looks.json` (the builds of the characters) with `open`. While a pose is open the 3D view shows a mannequin at the place of
-the chosen person, built like them (or on an empty floor, ordinary), `undo`, `redo`, `text` and `saved` without `file` are about the file of poses,
-and the left button drags the handles. The news has `pose`: what `pose` answers.
+The page first opens `data/poses.json` and `data/looks.json` (the builds of the characters) with `open`. While a pose is
+open, the 3D view shows a mannequin at the place of the chosen person, built like them (on an empty floor, an ordinary
+one), and the left button drags its handles. `undo`, `redo`, `text` and `saved` without `file` are then about the file of
+poses. The editor's news has `pose`: what `pose` answers.
 
 | `do` | fields | what it does |
 | --- | --- | --- |

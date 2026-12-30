@@ -65,12 +65,25 @@ function compacted(desk, entries, data) {
     try {
       bytes = desk.compact(data(entry));
     } catch (error) {
-      throw new Error(`Plik ${entry.name}: ${error.message}`);
+      throw new Error(`File ${entry.name}: ${error.message}`);
     }
     made.set(entry.name, bytes);
     return { ...entry, size: bytes.length };
   });
   return { entries: sized, data: (entry) => made.get(entry.name) ?? data(entry) };
+}
+
+/** Gives every texture without a number of its layer the lowest free one: scripts and the editor know textures by it. */
+function numberTextures(groups) {
+  const textures = groups.flatMap((group) => group.entries).filter(({ name }) => /^textures\/.*\.png$/.test(name));
+  const taken = new Set(textures.map((entry) => entry.layer));
+  let next = 0;
+  for (const entry of textures) {
+    if (entry.layer !== undefined) continue;
+    while (taken.has(next)) next += 1;
+    entry.layer = next;
+    taken.add(next);
+  }
 }
 
 /**
@@ -82,6 +95,7 @@ async function writePacks(groups, out) {
   fs.mkdirSync(out, { recursive: true });
   for (const file of fs.readdirSync(out)) if (file.endsWith('.pak')) fs.rmSync(path.join(out, file));
   const manifest = { packs: [] };
+  numberTextures(groups);
   for (const { name, packed, ...given } of groups) {
     const { entries, data } = compacted(desk, given.entries, given.data);
     desk.split(entries).forEach((numbers, i) => {
@@ -111,9 +125,9 @@ async function main(args) {
   const groupsAt = args.indexOf('--groups');
   const groups = groupsAt >= 0 ? JSON.parse(fs.readFileSync(args.splice(groupsAt, 2)[1], 'utf8')) : undefined;
   const [folder, out] = args;
-  if (!out) throw new Error('Użycie: node make-packs.js <katalog> <katalog wynikowy> [--groups plik]');
+  if (!out) throw new Error('Usage: node make-packs.js <folder> <out folder> [--groups <file>]');
   const manifest = await makePacks(folder, out, groups);
-  for (const pack of manifest.packs) console.log(`${pack.file}\t${pack.entries.length} plików\t${pack.size} B`);
+  for (const pack of manifest.packs) console.log(`${pack.file}\t${pack.entries.length} files\t${pack.size} B`);
 }
 
 if (require.main === module) {

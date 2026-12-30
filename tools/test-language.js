@@ -10,12 +10,12 @@ const path = require('path');
 const assert = require('assert');
 const Bleed = require('../web/host.js');
 
-/** The lights on time switches of the game. */
-const TIMED_LIGHTS = `const TimedLights = ${fs.readFileSync(path.join(__dirname, '../game/data/timedLights.json'), 'utf8')}
-` + fs.readFileSync(path.join(__dirname, '../game/scripts/engine/timedLight.bleed'), 'utf8');
+/** Lights on time switches, from the script library. */
+const TIMED_LIGHTS = `const TimedLights = ${fs.readFileSync(path.join(__dirname, '../library/data/timedLights.json'), 'utf8')}
+` + fs.readFileSync(path.join(__dirname, '../library/scripts/timedLight.bleed'), 'utf8');
 
-/** The walks of the game and a plain step for them. */
-const WALKS = fs.readFileSync(path.join(__dirname, '../game/scripts/engine/walks.bleed'), 'utf8') + `
+/** The walks of the script library and a plain step for them. */
+const WALKS = fs.readFileSync(path.join(__dirname, '../library/scripts/walks.bleed'), 'utf8') + `
 function stride(person, x, z, speed, dt, turnSpeed) {
     let away = Math.hypot(x - person.x, z - person.z)
     if away < 0.1 { return true }
@@ -26,8 +26,8 @@ function stride(person, x, z, speed, dt, turnSpeed) {
 }
 `;
 
-/** The rhythms of lamps of the game, as code. */
-const RHYTHMS = JSON.stringify(JSON.parse(fs.readFileSync(path.join(__dirname, '../game/data/lampRhythms.json'), 'utf8')));
+/** The rhythms of lamps of the script library, as code. */
+const RHYTHMS = JSON.stringify(JSON.parse(fs.readFileSync(path.join(__dirname, '../library/data/lampRhythms.json'), 'utf8')));
 
 const TESTS = {
     'conditions written as data hold, or not, by what the game told their fields mean': {
@@ -334,8 +334,8 @@ const TESTS = {
                 return result + 1 }
             wrap Door.open(who) { log("second")
                 return next(who + "!") }
-            log(Door.open("Tomek"))`,
-        expect: ['second', 'first before', 'door opens for Tomek!', 'first after', 2],
+            log(Door.open("Ann"))`,
+        expect: ['second', 'first before', 'door opens for Ann!', 'first after', 2],
     },
     'a wrap may skip the old method, and may wrap a task or take any number of arguments': {
         code: `const Bag = { function count(..things) { return things.length }, task take() { return "old" } }
@@ -598,10 +598,10 @@ async function main() {
             assert.deepStrictEqual(run(module, test.code), test.expect);
         } catch (error) {
             failed += 1;
-            console.log(`ŹLE: ${name}\n${error.message}`);
+            console.log(`FAILED: ${name}\n${error.message}`);
         }
     }
-    console.log(`Testy języka: ${Object.keys(TESTS).length - failed} z ${Object.keys(TESTS).length}.`);
+    console.log(`Language tests: ${Object.keys(TESTS).length - failed} of ${Object.keys(TESTS).length}.`);
     process.exit(failed ? 1 : 0);
 }
 

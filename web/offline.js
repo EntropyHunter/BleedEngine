@@ -17,6 +17,8 @@ const Offline = (() => {
   /** The background starts after the page has asked for nothing this long (ms), or at the latest after the other. */
   const QUIET = 1500;
   const LONGEST_WAIT = 30000;
+  /** The note in the corner; the page can give its own words in `data-saving` and `data-no-network` of this script. */
+  const { saving = 'Saving for offline use: {size} MB left', noNetwork = 'No network, {size} MB not saved yet' } = document.currentScript?.dataset ?? {};
 
   const network = window.fetch.bind(window);
   /** The store of the page around this one (the editor), when it holds the same files. */
@@ -68,7 +70,7 @@ const Offline = (() => {
     const earlier = await fromCache(address, sum);
     if (earlier) return earlier;
     const answer = await network(address);
-    if (!answer.ok) throw new Error(`Nie ma pliku ${address} (${answer.status})`);
+    if (!answer.ok) throw new Error(`There is no file ${address} (${answer.status})`);
     const blob = await answer.blob();
     await intoCache(address, blob, sum);
     return blob;
@@ -144,9 +146,7 @@ const Offline = (() => {
       document.body.append(note);
     }
     const size = (left() / 1e6).toFixed(left() < 1e7 ? 1 : 0);
-    note.textContent = navigator.onLine
-      ? `Zapisuję na komputerze: jeszcze ${size} MB`
-      : `Brak sieci, nie zapisano jeszcze ${size} MB`;
+    note.textContent = (navigator.onLine ? saving : noNetwork).replace('{size}', size);
   }
 
   /** Waits until the page has what it asked for itself, so the background does not slow down its start. */
@@ -174,9 +174,9 @@ const Offline = (() => {
     show();
   }
 
-  /** Fonts are fetched only when a letter needs them: ask for all of them now, with the Polish letters. */
+  /** Fonts are fetched only when a letter needs them: ask for all of them now, with accented letters. */
   function loadFonts() {
-    const sample = 'Zażółć gęślą jaźń ŻŹĆĄŚĘŁÓŃ 0123';
+    const sample = 'The quick brown fox àéîõü ąćęłńóśźż 0123';
     document.fonts?.forEach((face) => face.load().catch(() => {}));
     document.fonts?.ready.then(() => {
       for (const face of document.fonts) document.fonts.load(`16px ${face.family}`, sample).catch(() => {});

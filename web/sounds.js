@@ -1,5 +1,5 @@
 /*
- * Changed sounds (see "Zmienione dźwięki" in PLAN.md). A recording is never overwritten: data/soundEdits.json keeps,
+ * Changed sounds (see "Changed sounds" in docs/ARCHITECTURE.md). A recording is never overwritten: data/soundEdits.json keeps,
  * for a name in the packs, the steps done to it, and for a variant also the name of the recording it is made from. The
  * work on samples is done by the engine (bleed.wasm, engine/sound/); this file only moves bytes, so that the game and
  * the preview of the editor get the very same samples.
@@ -235,7 +235,7 @@ const SoundEdits = (() => {
     try {
       return await wave(name);
     } catch (error) {
-      console.warn(`Nie udało się zmienić dźwięku ${name}: ${error.message}`);
+      console.warn(`Could not change the sound ${name}: ${error.message}`);
       if (Packs.info(name)) return Packs.bytes(name);
       return waveFile([new Int16Array(RATE / 10)], RATE);
     }

@@ -1,22 +1,24 @@
 #!/bin/sh
-# Makes bleed/game ready to play from its own files, without the old game: brings in the engine and the editor from
-# bleed/web, checks the scripts, makes the editor's situations from the story, packs scripts, data, sounds and textures
-# and writes the list for work without network. See pack-game.js.
+# Makes a folder that can be served: the page of the game, the engine, the editor, and the packs with everything else.
 #
-#   pack-game.sh [<game folder>]
-#   pack-game.sh [<game folder>] --unpack <folder>    takes the sounds and textures out of the packs, to edit them
+#   pack-game.sh <game folder> [<out folder>]               out: <game folder>/dist
+#   pack-game.sh <game folder> --unpack <folder> [--all]    takes the files out of the game's packs, to edit them
+#
+# The game folder holds page/ (index.html and what it needs), scripts.json, scripts/, data/, and its textures and
+# sounds as files (textures/, sounds/) or already packed (packs/). See docs/PROJECT.md. Needs only node.
 set -e
 tools=$(cd "$(dirname "$0")" && pwd)
+[ $# -gt 0 ] || { echo "Usage: pack-game.sh <game folder> [<out folder>]" >&2; exit 2; }
 case " $* " in
     *" --unpack "*) exec node "$tools/pack-game.js" "$@" ;;
 esac
-game=${1:-$tools/../game}
+game=$1
+out=${2:-$game/dist}
 web="$tools/../web"
-for f in index.html style.css overlays.css sounds.js host.js packs.js game.js play.js offline.js offline-worker.js bleed.wasm editor.html editor.wasm gl.js; do
-    cp "$web/$f" "$game/$f"
-done
-rm -rf "$game/fonts" "$game/desk" "$game/ui"
-cp -r "$web/fonts" "$web/desk" "$web/ui" "$game/"
 node "$tools/check-scripts.js" "$game"
-node "$tools/make-situations.js" "$game/data/story.json" "$game/data/situations.json"
-node "$tools/pack-game.js" "$game"
+mkdir -p "$out"
+cp "$web"/*.js "$web"/*.wasm "$web/editor.html" "$out/"
+cp -r "$web/desk" "$web/ui" "$out/"
+cp -r "$game/page/." "$out/"
+cp "$game/scripts.json" "$out/"
+node "$tools/pack-game.js" "$game" "$out"

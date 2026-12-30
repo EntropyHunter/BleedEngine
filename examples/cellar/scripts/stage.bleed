@@ -1,0 +1,76 @@
+// A scene: made from its file and lit once. Everything in it can be changed in the editor.
+
+class Stage {
+    function new(name) {
+        self.id = name
+        self.file = SceneFiles[name]
+        self.props = []
+        self.characters = []
+        self.lights = []
+        self.halos = []
+        self.lampBrightnesses = new Float32Array(48)
+        let { atmosphere, light } = self.file
+        self.fog = [atmosphere.fog.from, atmosphere.fog.to]
+        self.fogTint = [..atmosphere.fogColor]
+        self.tint = [..atmosphere.tint]
+        self.ambientLight = {
+            lightFromAbove: [..atmosphere.surroundingLight.fromTop],
+            lightFromBelow: [..atmosphere.surroundingLight.fromBottom],
+        }
+        self.ambientStrength = light.ambient
+        self.build()
+    }
+
+    function build() {
+        let mesh = (self.builder = new Mesh())
+        let made = Geo.scene(mesh, self.id)
+        for problem in made.problems { console.warn("${self.id}: ${problem}") }
+        for lamp in made.lights { self.lights.push(lampOf(lamp)) }
+        Lamps.ownRhythms(self)
+        for glow in self.file.halos or [] { self.addGlow(glow) }
+        for thing in made.moving {
+            let { when, ..own } = thing.settings
+            self.props.push({
+                ..own, id: thing.id, x: thing.x, y: thing.y, z: thing.z, rx: thing.rx, ry: thing.ry, rz: thing.rz,
+                geometry: movingMesh((mesh) => { mesh.vertices = thing.vertices }),
+            })
+        }
+        Lamps.settle(self, mesh, [])
+        self.bake(mesh)
+    }
+
+    /// Counts the light of every vertex, with shadows. It happens once, so it may be as good as it likes.
+    function bake(mesh) {
+        let cells = (self.lightCells = {})
+        Geo.fillVoxels(cells, mesh.vertices, 0.09, false, coverage)
+        self.mesh = Draw.mesh(Geo.bake(mesh.vertices, self.lights, self.ambientLight, mesh.occluders, {
+            ambientStrength: self.ambientStrength,
+            range: 0.95,
+            lightCells: cells,
+            flr: (x, z, y) => self.floorAt(x, y, z),
+        }))
+        mesh.vertices = (mesh.transparentOnes = null)
+    }
+
+    function floorAt(x, y, z) { return Geo.floorUnder(self.builder.floors, x, z, y - 0.56)?.y or 0 }
+
+    /// A lamp by its name in the file. One with the rhythm "script" shines as its `power` says.
+    function lamp(name) {
+        return (self.flickeringLamps or []).find((lamp) => lamp.name == name) or
+            self.lights.find((lamp) => lamp.name == name)
+    }
+
+    function addGlow({ at, size, tint, follows }) {
+        let glow = { x: at[0], y: at[1], z: at[2], sizing: size, color: [..tint], alwaysOn: 1 }
+        if follows { glow.follows = [self.lamp(follows)] }
+        self.halos.push(glow)
+    }
+}
+
+/// A lamp as the scene file writes it, in the names the engine uses.
+function lampOf(lamp) {
+    let { at, tint, range, power = 1, ..rest } = lamp
+    return {
+        x: at[0], y: at[1], z: at[2], color: tint, range, intensity: power, mainsPowered: 1, withShadows: lamp.shadows, ..rest,
+    }
+}
