@@ -18,6 +18,7 @@ fn Studio.ray(s: Studio, x: f64, y: f64) -> bleed_engine.space.Vec3 {
 /// A button went down; `x` and `y` are parts of the view from its top left corner. Button 0 left, 1 middle, 2 right.
 pub fn Studio.press(mut s: Studio, button: u32, x: f64, y: f64, keys: Keys) {
     s.mouse = [x, y]
+    s.press_at = [x, y]
     s.moved = 0.0
     s.box_from = [x, y]
     if s.boxing {
@@ -41,7 +42,16 @@ pub fn Studio.press(mut s: Studio, button: u32, x: f64, y: f64, keys: Keys) {
     }
     else if keys.alt { s.hold = Hold.Circle }
     else if s.handles.tool == Tool.Walls && s.find_wall(x, y) { s.hold = Hold.Wall }
+    else if !keys.control && s.on_chosen(x, y) { s.hold = Hold.Grab }
     else { s.hold = Hold.Click }
+}
+
+/// Whether the mouse is on something that is chosen.
+fn Studio.on_chosen(s: Studio, x: f64, y: f64) -> bool {
+    if s.chosen.len() == 0 || !s.handles.shown { return false }
+    let .Some(hit) = s.under(s.ray(x, y)) else { return false }
+    for c in s.chosen { if hit.0 == c || hit.0.starts_with("$c/") || s.thing_around(hit.0) == c { return true } }
+    false
 }
 
 /// What the mouse makes light up in the picture.
@@ -75,6 +85,16 @@ pub fn Studio.move_mouse(mut s: Studio, x: f64, y: f64, keys: Keys) -> bool {
             if s.moved > 0.02 { s.hold = if s.handles.tool == Tool.Choose { Hold.Box } else { Hold.Look } }
             return false
         }
+        // A few points of travel and the chosen thing comes along.
+        .Grab => {
+            if s.moved <= 0.008 { return false }
+            let free = s.press_at
+            s.mouse = free
+            s.hold = if s.begin_carry(true) { Hold.Carry } else { Hold.Look }
+            s.mouse = [x, y]
+            if s.hold == Hold.Carry { s.move_modal(x, y, keys.shift, false) }
+        }
+        .Carry => s.move_modal(x, y, keys.shift, false)
         // The box is drawn by the window.
         .Box => return false
     }
@@ -91,6 +111,9 @@ fn Studio.light_up(mut s: Studio, x: f64, y: f64) -> bool {
     let mark = s.mark_under(ray)
     let marked = mark != s.hover_mark
     if marked { s.hover_mark = mark }
+    let over = if x >= 0.0 && s.under(ray) is .Some(hit) { s.meant_by(hit.0, false) } else { "" }
+    // Its outline is drawn over the picture, so the scene is not drawn again for it.
+    if over != s.hover_thing { s.hover_thing = over }
     s.handles.hover = s.handles.find(view, ray)
     s.path.eye.hover = s.path.eye.find(view, ray)
     s.path.look.hover = s.path.look.find(view, ray)
@@ -101,13 +124,18 @@ fn Studio.light_up(mut s: Studio, x: f64, y: f64) -> bool {
 
 /// Whether the mouse only looks around or is free: nothing of the scene changes with it.
 pub fn Studio.only_looks(s: Studio) -> bool {
-    s.hold == Hold.Nothing || s.hold == Hold.Look || s.hold == Hold.Circle || s.hold == Hold.Slide || s.hold == Hold.Click || s.hold == Hold.Box
+    s.hold == Hold.Nothing || s.hold == Hold.Look || s.hold == Hold.Circle || s.hold == Hold.Slide || s.hold == Hold.Click || s.hold == Hold.Box || s.hold == Hold.Grab
 }
 
 /// The button went up. `double`: it was the second click in a row.
 pub fn Studio.let_go(mut s: Studio, x: f64, y: f64, keys: Keys, double: bool) {
     let hold = s.hold
     s.hold = Hold.Nothing
+    if hold == Hold.Carry {
+        s.end_modal(true)
+        return
+    }
+    if hold == Hold.Grab { s.click(x, y, keys, double); return }
     if hold == Hold.Pose {
         s.release_pose()
         return
@@ -144,6 +172,33 @@ pub fn Studio.let_go(mut s: Studio, x: f64, y: f64, keys: Keys, double: bool) {
 pub fn Studio.wheel(mut s: Studio, steps: f64) {
     if s.hold == Hold.Look { s.viewer.speed = (s.viewer.speed * std.f64.pow(1.2, steps)).max(0.2).min(80.0) } else { s.viewer.approach(steps) }
 }
+
+/// A scroll or a pinch with the pointer at `x`, `y` of the view. `high` is the height of the view in points,
+/// `passed` the seconds since the scroll before.
+pub fn Studio.scroll(mut s: Studio, dx: f64, dy: f64, x: f64, y: f64, pinch: bool, high: f64, passed: f64) {
+    s.fingers = match s.pointing { .Mouse => false, .Trackpad => true, .Auto => pinch || from_fingers(dx, dy, s.fingers, passed) }
+    if s.hold == Hold.Look { s.wheel(zoom_steps(dy, pinch)); return }
+    if s.fingers && !pinch {
+        s.viewer.slide(-dx / high.max(100.0), -dy / high.max(100.0))
+    } else {
+        let way = s.ray(x, y)
+        let there: Option<f64> = if s.surface(x, y) is .Some(hit) { Option.Some(hit.at.minus(s.viewer.lens().at).length()) } else { Option.None }
+        // Without perspective the eye stands far behind: only the distance to the middle counts.
+        if s.viewer.flat { s.viewer.approach(zoom_steps(dy, pinch)) } else { s.viewer.approach_along(way, there, zoom_steps(dy, pinch)) }
+    }
+    if s.effects.name.len() == 0 { s.viewer.stay_near(s.solid.bounds) }
+}
+
+/// Whether nothing of the scene is in the picture.
+pub fn Studio.scene_lost(s: Studio) -> bool {
+    if s.effects.name.len() > 0 || s.solid.bounds.is_nothing() || s.built.pieces.len() == 0 { return false }
+    if s.seen_at(s.solid.bounds.middle()) is .Some(at) && at[0] > 0.0 && at[0] < 1.0 && at[1] > 0.0 && at[1] < 1.0 { return false }
+    for x in [0.15f64, 0.5, 0.85] {
+        for y in [0.15f64, 0.5, 0.85] { if s.surface(x, y) is .Some(_) { return false } }
+    }
+    true
+}
+
 
 /// Keys of flying: right, up and ahead from -1 to 1.
 pub fn Studio.set_flight(mut s: Studio, right: f64, up: f64, ahead: f64) { s.flight = [right, up, ahead] }
@@ -256,7 +311,7 @@ fn Studio.click(mut s: Studio, x: f64, y: f64, keys: Keys, double: bool) {
         if !keys.shift { s.choose([]) }
         return
     }
-    let path = s.whole_thing(hit.0, double)
+    let path = s.meant_by(hit.0, double)
     if !keys.shift { s.choose([path]); return }
     let next = [p.clone() for p in s.chosen if p != path]
     if next.len() == s.chosen.len() { next.push(path) }
@@ -303,7 +358,7 @@ fn Studio.whole_bounds(s: Studio) -> (Vec<str>, Vec<bleed_engine.space.Bounds>) 
     for i in 0..s.built.pieces.len() {
         let piece = s.built.pieces[i]
         if !s.shown.pick_things || piece.bounds.is_nothing() || s.inside_of(s.hidden, piece.path) || s.inside_of(s.locked, piece.path) { continue }
-        let path = s.whole_thing(piece.path, false)
+        let path = s.thing_around(piece.path)
         if (try places.get(path)).ok() is .Some(k) { bounds[k].join(piece.bounds); continue }
         let _ = places.insert(path.clone(), paths.len())
         paths.push(path)

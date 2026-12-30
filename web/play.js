@@ -311,10 +311,10 @@ const Play = (() => {
     const answer = machine.trace({ hits: true });
     waitingHits.push(...answer.hits);
     if (!answer.caught) return false;
-    const { steps, cut } = machine.trace({ steps: true });
+    const { steps, around, cut } = machine.trace({ steps: true });
     flushHits();
     hold(true);
-    send({ type: 'caught', steps, cut });
+    send({ type: 'caught', steps, around, cut });
     return true;
   }
 

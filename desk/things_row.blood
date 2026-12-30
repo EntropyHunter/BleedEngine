@@ -1,0 +1,246 @@
+namespace desk
+
+// How the list by things looks: the filters with their counts above it, and one row.
+
+const ICON_THING: u32 = 0xE89A5B
+
+struct Chip { x: f32, y: f32, w: f32, filter: u32 }
+
+fn chip_label(s: App, filter: u32) -> str {
+    let n = if filter.to_u64() < s.list.counts.len() { s.list.counts[filter.to_u64()] } else { 0 }
+    "${bleed_engine.things.filter_name(filter)} $n"
+}
+
+/// Where the filters stand in this width; the widths are guessed from the longest counts, so that the height of the
+/// list is known without the counts.
+fn chips(width: f32) -> Vec<Chip> {
+    let out: Vec<Chip> = []
+    let x: f32 = 8.0
+    let y: f32 = 5.0
+    for f in 0..bleed_engine.things.FILTERS {
+        let filter = f.to_u32()
+        let w = wide("${bleed_engine.things.filter_name(filter)} 000") * 0.92 + 12.0
+        if x + w > width - 6.0 && x > 8.0 { x = 8.0; y += 24.0 }
+        out.push(Chip { x, y, w, filter })
+        x += w + 3.0
+    }
+    out
+}
+
+pub fn chips_high(width: f32) -> f32 {
+    let all = chips(width)
+    all[all.len() - 1].y + 24.0
+}
+
+pub fn filter_chips(s: App, mut v: ui.View<Msg>, width: f32) {
+    let high = chips_high(width)
+    v.stack("chips", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        for c in chips(width) {
+            let on = s.list.filter == c.filter
+            box_mark(mut v, c.x, c.y, c.w, 20.0, rgb(if on { BLUE } else { 0x424242 }), 10.0)
+            words(mut v, chip_label(s, c.filter), c.x, c.y + 3.0, c.w, 12.0, rgb(if on { 0xFFFFFF } else { 0xD0D0D0 }), .Center, false)
+        }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                for c in chips(width) {
+                    if ev.x >= c.x && ev.x < c.x + c.w && ev.y >= c.y && ev.y < c.y + 20.0 { return .Send(Msg.ListFilter(c.filter)) }
+                }
+                .Pass
+            }
+            _ => .Pass
+        }
+    })
+}
+
+/// Whether the record of this row, or all the records it stands for, are chosen.
+fn row_chosen(s: App, i: u64) -> bool {
+    let picks = s.list.rows[i].picks.clone()
+    if picks.len() == 0 { return false }
+    for p in picks { if !has_text(s.studio.chosen, p) { return false } }
+    true
+}
+
+/// Something chosen is inside this row.
+fn row_holds(s: App, i: u64) -> bool {
+    let picks = s.list.rows[i].picks.clone()
+    for p in picks { for c in s.studio.chosen { if c.starts_with("$p/") || c == p { return true } } }
+    false
+}
+
+pub fn thing_line(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
+    if i >= s.rows.len() || i >= s.list.rows.len() { return }
+    let row = s.list.rows[i].clone()
+    let path = row.key.clone()
+    let record = !path.starts_with("@")
+    let chosen = row_chosen(s, i)
+    let target = s.drop_at is .Some(at) && at == i
+    let indent = 8.0 + row.depth.to_f32() * 16.0
+    let hidden = record && s.studio.is_hidden(path)
+    let locked = record && s.studio.is_locked(path)
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(if target { 0x4A3E1E } else if chosen { BLUE } else if i % 2 == 1 { STRIPE } else { PANEL })),
+        hover_bg: .Some(rgb(if chosen { BLUE } else { HOVER })), clip_children: true
+    })
+    // What stands at the right: the switches and before them how many there are.
+    let count_at = width - if record { if locked || chosen { 52.0 } else { 28.0 } } else { 12.0 }
+    let room = count_at - indent - 34.0 - if row.count > 0 { 24.0 } else { 0.0 }
+    v.stack_ix(i, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: ROW } }) { mut v =>
+        if row.folds { words(mut v, if row.open { "▾" } else { "▸" }, indent, 4.0, 14.0, 10.0, rgb(0xBBBBBB), .Left, false) }
+        if !chosen && row_holds(s, i) { box_mark(mut v, indent + 13.0, 2.0, 18.0, 18.0, ui.Color.from_rgb(0xFFFFFF, 0.14), 4.0) }
+        if s.renaming == path {
+            v.row("renaming", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: ROW }, align: ui.Align.Center }) { mut v =>
+                v.spacer("indent", ui.Sizing.Fixed { pt: indent + 32.0 }, ui.Sizing.Fixed { pt: 1.0 })
+                named_field(mut v, "rename", "row name", room.max(60.0), s.typed, "$path/name")
+            }
+        } else { row_words(mut v, row, indent + 34.0, room, chosen, hidden) }
+        if row.count > 0 { words(mut v, if record { "+${row.count}" } else { "${row.count}" }, count_at - 30.0, 4.0, 30.0, 12.0, rgb(if chosen { 0xFFFFFF } else { 0x9A9A9A }), .Right, false) }
+        // The pictures come last: what is painted after a canvas would be hidden by it.
+        v.canvas("kind", ui.Size.new(width, ROW)) { mut c, t =>
+            row_picture(mut c, row.icon, indent + 22.0, ROW / 2.0)
+            if record { row_marks(mut c, width, hidden, locked, chosen) }
+        }
+    }
+    row_input(s, mut v, i, row, indent, width)
+}
+
+/// The name of a row and, faint beside it, what is said about it; the name keeps its room first.
+fn row_words(mut v: ui.View<Msg>, row: bleed_engine.things.ListRow, x: f32, room: f32, chosen: bool, hidden: bool) {
+    if room <= 8.0 { return }
+    let title = fitted(mut v, row.title, room)
+    let colour: u32 = if chosen { 0xFFFFFF } else if hidden { 0x808080 } else { 0xD6D6D6 }
+    words(mut v, title, x, 3.0, room, 13.0, rgb(colour), .Left, false)
+    if row.dim.len() == 0 { return }
+    let taken = v.measure_text(title, face(13.0, false)) + 5.0
+    if room - taken < 16.0 { return }
+    let said = fitted(mut v, row.dim, room - taken)
+    words(mut v, said, x + taken, 4.0, room - taken, 12.0, rgb(if chosen { 0xE4ECF7 } else { 0x9A9A9A }), .Left, false)
+}
+
+/// The eye, and the lock of what a click in the view passes by.
+fn row_marks(mut c: ui.canvas.Ctx, width: f32, hidden: bool, locked: bool, chosen: bool) {
+    let eye = rgb(if hidden { 0x6E6E6E } else if chosen { 0xFFFFFF } else { 0x8F8F8F })
+    draw_icon(mut c, if hidden { Icon.EyeOff } else { Icon.Eye }, width - 16.0, ROW / 2.0, eye)
+    if locked || chosen { draw_icon(mut c, if locked { Icon.Lock } else { Icon.Pointer }, width - 40.0, ROW / 2.0, rgb(if chosen { 0xFFFFFF } else { 0x8A8A8A })) }
+}
+
+fn row_input(s: App, mut v: ui.View<Msg>, i: u64, row: bleed_engine.things.ListRow, indent: f32, width: f32) {
+    let path = row.key.clone()
+    let record = !path.starts_with("@")
+    let fold_key = if record { "@in/$path" } else { path.clone() }
+    let folds = row.folds
+    let picks = row.picks.len() > 0
+    let dragging = s.dragging == Dragging.Rows
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                let cmd = ev.mods.cmd || ev.mods.ctrl
+                if record && button == .Left && ev.x >= width - 28.0 { return .Send(Msg.SwitchDown(path.clone(), 0u32)) }
+                if record && button == .Left && ev.x >= width - 52.0 { return .Send(Msg.SwitchDown(path.clone(), 1u32)) }
+                if path == "@more" { return .Send(Msg.ListMore) }
+                let on_arrow = button == .Left && ev.x >= indent - 4.0 && ev.x < indent + 13.0
+                if folds && (on_arrow || !picks && !record) { return .Send(Msg.Fold(fold_key.clone())) }
+                if !record { return .Send(Msg.ListPick(i, cmd || ev.mods.shift)) }
+                let b: u32 = match button { .Left => 0u32, .Right => 1u32, .Middle => 2u32 }
+                if b == 0u32 && clicks >= 2u32 && ev.x >= indent + 34.0 && path.starts_with("actors/") { .Send(Msg.RenameRow(path.clone())) }
+                else { .Send(Msg.RowDown(path.clone(), b, ev.mods.shift, cmd, clicks, ev.rect.x + ev.x, ev.rect.y + ev.y)) }
+            }
+            // With the button held on a switch the same one is set in every row the mouse passes.
+            .Move => if dragging { .Send(Msg.RowMove(ev.rect.y + ev.y)) } else if record && ev.x >= width - 52.0 { .Send(Msg.SwitchOver(path.clone(), ev.rect.y + ev.y)) } else { .Pass }
+            .Up { button } => if record && ev.x >= width - 52.0 && !dragging { .Send(Msg.SwitchUp) } else { .Send(Msg.RowUp(ev.rect.y + ev.y)) }
+            .Cancel => .Send(Msg.SwitchUp)
+            .Wheel { dx, dy, precise } => .Send(Msg.Scroll(0u32, dy))
+            _ => .Pass
+        }
+    })
+}
+
+// ---- the pictures of the rows ----
+
+fn picture_colour(icon: bleed_engine.things.RowIcon) -> u32 {
+    match icon {
+        .Thing | .Part => ICON_THING, .Person => 0xF0A04Bu32, .Lamp => 0xFFD84D, .Glow => 0xFFD84D, .Spot => 0xF06292, .Text => 0xC39AE6,
+        .Sound => 0xF2B63C, .Trigger => 0x4DD0C8, .Entrance => 0x5BB98B, .Effect => 0xC77DFF, .Door => 0x5BB98B, .Window => 0x9AD0F0,
+        .Building => 0x9AA7B8, .Room => 0x8FB7EA, .Scene => 0x8FB7EA, .Folder => 0x9AA7B8, .More => 0x9AA7B8
+    }
+}
+
+/// A line through points given on a square of 16, with its middle at `x`, `y`.
+fn row_stroke(mut c: ui.canvas.Ctx, x: f32, y: f32, points: [[f32; 2]], style: ui.canvas.StrokeStyle) {
+    for k in 1..points.len() {
+        let a = points[k - 1]
+        let b = points[k]
+        c.line(ui.canvas.Pt.new(x - 7.0 + a[0] * 0.875, y - 7.0 + a[1] * 0.875), ui.canvas.Pt.new(x - 7.0 + b[0] * 0.875, y - 7.0 + b[1] * 0.875), style)
+    }
+}
+
+fn row_ring(mut c: ui.canvas.Ctx, x: f32, y: f32, at: [f32; 2], radius: f32, style: ui.canvas.StrokeStyle) {
+    c.arc(ui.canvas.Pt.new(x - 7.0 + at[0] * 0.875, y - 7.0 + at[1] * 0.875), radius * 0.875, 0.0, 6.28318, style)
+}
+
+pub fn row_picture(mut c: ui.canvas.Ctx, icon: bleed_engine.things.RowIcon, x: f32, y: f32) {
+    let s = ui.canvas.StrokeStyle { width: 1.3, ink: rgb(picture_colour(icon)) }
+    match icon {
+        .Thing | .Part => {
+            row_stroke(mut c, x, y, [[8.0, 2.0], [13.5, 5.0], [13.5, 11.0], [8.0, 14.0], [2.5, 11.0], [2.5, 5.0], [8.0, 2.0]], s)
+            row_stroke(mut c, x, y, [[2.5, 5.0], [8.0, 8.0], [13.5, 5.0]], s)
+            row_stroke(mut c, x, y, [[8.0, 8.0], [8.0, 14.0]], s)
+        }
+        .Person => {
+            row_ring(mut c, x, y, [8.0, 5.0], 2.6, s)
+            row_stroke(mut c, x, y, [[3.0, 14.0], [3.8, 11.0], [5.6, 9.4], [8.0, 9.0], [10.4, 9.4], [12.2, 11.0], [13.0, 14.0]], s)
+        }
+        .Lamp => {
+            row_ring(mut c, x, y, [8.0, 6.2], 4.2, s)
+            row_stroke(mut c, x, y, [[5.5, 10.0], [5.5, 12.0], [10.5, 12.0], [10.5, 10.0]], s)
+            row_stroke(mut c, x, y, [[6.5, 14.0], [9.5, 14.0]], s)
+        }
+        .Glow => {
+            row_ring(mut c, x, y, [8.0, 8.0], 3.0, s)
+            let rays: Vec<[[f32; 2]; 2]> = [[[8.0, 1.0], [8.0, 3.0]], [[8.0, 13.0], [8.0, 15.0]], [[1.0, 8.0], [3.0, 8.0]], [[13.0, 8.0], [15.0, 8.0]], [[3.0, 3.0], [4.4, 4.4]], [[11.6, 11.6], [13.0, 13.0]], [[13.0, 3.0], [11.6, 4.4]], [[4.4, 11.6], [3.0, 13.0]]]
+            for ray in rays {
+                row_stroke(mut c, x, y, ray, s)
+            }
+        }
+        .Spot => {
+            row_ring(mut c, x, y, [8.0, 5.5], 3.6, s)
+            row_stroke(mut c, x, y, [[8.0, 9.5], [8.0, 14.5]], s)
+        }
+        .Text => row_stroke(mut c, x, y, [[2.0, 3.0], [14.0, 3.0], [14.0, 11.0], [7.0, 11.0], [4.0, 14.0], [4.0, 11.0], [2.0, 11.0], [2.0, 3.0]], s)
+        .Sound => {
+            row_stroke(mut c, x, y, [[6.0, 12.0], [6.0, 3.0], [13.0, 2.0], [13.0, 11.0]], s)
+            row_ring(mut c, x, y, [4.2, 12.0], 1.8, s)
+            row_ring(mut c, x, y, [11.2, 11.0], 1.8, s)
+        }
+        .Trigger => row_stroke(mut c, x, y, [[3.0, 3.0], [13.0, 3.0], [13.0, 13.0], [3.0, 13.0], [3.0, 3.0]], s)
+        .Entrance | .Door => {
+            row_stroke(mut c, x, y, [[4.0, 14.0], [4.0, 2.0], [12.0, 2.0], [12.0, 14.0]], s)
+            row_ring(mut c, x, y, [10.0, 8.5], 0.6, s)
+        }
+        .Effect => {
+            row_ring(mut c, x, y, [5.0, 11.0], 2.0, s)
+            row_ring(mut c, x, y, [11.0, 8.0], 1.5, s)
+            row_ring(mut c, x, y, [7.0, 4.0], 1.0, s)
+        }
+        .Window => {
+            row_stroke(mut c, x, y, [[3.0, 3.0], [13.0, 3.0], [13.0, 13.0], [3.0, 13.0], [3.0, 3.0]], s)
+            row_stroke(mut c, x, y, [[8.0, 3.0], [8.0, 13.0]], s)
+            row_stroke(mut c, x, y, [[3.0, 8.0], [13.0, 8.0]], s)
+        }
+        .Building => {
+            row_stroke(mut c, x, y, [[2.0, 3.0], [14.0, 3.0], [14.0, 13.0], [2.0, 13.0], [2.0, 3.0]], s)
+            row_stroke(mut c, x, y, [[2.0, 8.0], [14.0, 8.0]], s)
+            row_stroke(mut c, x, y, [[6.0, 3.0], [6.0, 8.0]], s)
+            row_stroke(mut c, x, y, [[10.0, 8.0], [10.0, 13.0]], s)
+        }
+        .Room => row_stroke(mut c, x, y, [[2.0, 6.0], [8.0, 2.0], [14.0, 6.0], [14.0, 14.0], [2.0, 14.0], [2.0, 6.0]], s)
+        .Scene => {
+            row_ring(mut c, x, y, [8.0, 8.0], 6.0, s)
+            row_stroke(mut c, x, y, [[2.0, 8.0], [14.0, 8.0]], s)
+            row_stroke(mut c, x, y, [[8.0, 2.0], [5.5, 5.0], [5.0, 8.0], [5.5, 11.0], [8.0, 14.0], [10.5, 11.0], [11.0, 8.0], [10.5, 5.0], [8.0, 2.0]], s)
+        }
+        .Folder => row_stroke(mut c, x, y, [[2.0, 13.0], [2.0, 3.0], [6.0, 3.0], [8.0, 5.0], [14.0, 5.0], [14.0, 13.0], [2.0, 13.0]], s)
+        .More => row_stroke(mut c, x, y, [[4.0, 8.0], [12.0, 8.0]], s)
+    }
+}

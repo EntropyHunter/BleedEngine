@@ -1,0 +1,137 @@
+namespace bleed_engine.pie
+
+const TURN: Dial = Dial { from: 0.0, step: 15.0, least: -180.0, most: 180.0, unit: .Degrees, round: true }
+const REACH: Dial = Dial { from: 5.0, step: 0.5, least: 0.5, most: 15.0, unit: .Metres }
+
+fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-6 }
+
+fn turning() -> Wheel {
+    Wheel.new([.Some(Slot {}), .Some(Slot {}), .Some(Slot { pieces: 4 }), .Some(Slot {}), .Some(Slot {}), .Some(Slot { dial: .Some(TURN) })])
+}
+
+/// A point `far` from the middle, `angle` degrees clockwise from the top.
+fn at(angle: f64, far: f64) -> (f64, f64) {
+    let a = angle / 57.29577951308232
+    (std.f64.sin(a) * far, -std.f64.cos(a) * far)
+}
+
+test "a slow turn leans to the marks, a quick one goes free" {
+    assert near(lean(TURN, 31.0, 1.0), 30.0)
+    assert near(lean(TURN, 31.0, 0.0), 31.0)
+    assert near(lean(TURN, 37.0, 1.0), 37.0)
+    // A quarter holds harder than the marks beside it.
+    assert near(lean(TURN, 93.0, 1.0), 90.0) && !near(lean(TURN, 33.0, 1.0), 30.0)
+    assert pull_at(0.0) == 1.0 && pull_at(400.0) == 0.0
+}
+
+test "a turn counts whole rounds, other dials end" {
+    assert TURN.said(405.0) == "405° · 1 turn"
+    assert TURN.said(-720.0) == "-720° · 2 turns"
+    assert REACH.said(5.5) == "5.5 m"
+    assert REACH.said(5.25) == "5.25 m"
+    assert REACH.kept(20.0) == 15.0 && TURN.kept(2000.0) == 2000.0
+    assert direction(270.0) == -90.0 && direction(-180.0) == 180.0 && direction(720.0) == 0.0
+}
+
+test "the six places go clockwise from the top" {
+    let w = turning()
+    let (x, y) = at(0.0, 90.0)
+    assert w.point(x, y, 0.0, false) && w.on == 0
+    let (a, b) = at(62.0, 90.0)
+    assert w.point(a, b, 1.0, false) && w.on == 1
+    assert !w.point(0.0, 10.0, 2.0, false) && w.on == -1
+    assert w.choose() == Chosen.Nothing
+}
+
+test "the second ring opens behind its place and survives the way to its end" {
+    let w = turning()
+    let (x, y) = at(120.0, 90.0)
+    assert w.point(x, y, 0.0, false) && w.on == 2
+    assert w.choose() == Chosen.Stays
+    let (a, b) = at(120.0 + 1.5 * SUB_WIDE, 165.0)
+    assert w.point(a, b, 1.0, false) && w.on == 2 && w.sub == 3
+    assert w.choose() == Chosen.Place(2, 3)
+}
+
+test "a dial taken does not jump and follows the way of the mouse" {
+    let w = turning()
+    assert w.press(5) == Chosen.Stays && w.held && w.value == 0.0
+    // The first move only says where the hand is.
+    let (x, y) = at(40.0, 150.0)
+    let _ = w.point(x, y, 100.0, false)
+    assert w.value == 0.0
+    let (a, b) = at(61.0, 150.0)
+    let _ = w.point(a, b, 1100.0, false)
+    for i in 0..40 { let _ = w.settle(1300.0 + i.to_f64()) }
+    assert near(w.value, 22.0) || near(w.value, 21.0)
+    assert w.choose() is .Set(k, v) && k == 5
+}
+
+test "a number typed into a dial is taken as it is" {
+    let w = turning()
+    let _ = w.press(5)
+    w.type_key("-")
+    assert w.value == 0.0
+    w.type_key("4")
+    w.type_key("5")
+    assert w.value == -45.0 && w.choose() == Chosen.Set(5, -45.0)
+    w.type_key("<")
+    assert w.value == -4.0
+}
+
+test "letting go of the key without a move leaves the wheel open" {
+    let w = turning()
+    w.flick = true
+    assert w.let_go() == Chosen.Stays && !w.flick
+    let v = turning()
+    v.flick = true
+    let (x, y) = at(0.0, 90.0)
+    let _ = v.point(x, y, 0.0, false)
+    assert v.let_go() == Chosen.Place(0, -1)
+}
+
+test "every kind has More below and Move at the upper right" {
+    for kind in [PieKind.Thing, PieKind.Wall, PieKind.Person, PieKind.Lamp, PieKind.Spot, PieKind.Door, PieKind.Many] {
+        let p = places(kind)
+        assert p[3] is .Some(more) && more.does == Does.More
+        assert p[1] is .Some(move_it) && move_it.does == Does.Move
+    }
+    assert places(.Floor)[3] is .Some(more) && more.does == Does.More
+}
+
+test "pinned commands stand on top, in the order chosen" {
+    let out = shown(.Thing, groups(.Thing), "", ["Delete", "To floor"])
+    assert out[0].head == "Pinned" && out[0].rows.len() == 2 && out[0].rows[0].name == "Delete"
+    for i in 1..out.len() { for r in out[i].rows { assert r.name != "Delete" && r.name != "To floor" } }
+}
+
+test "searching looks through the wheel too" {
+    let out = shown(.Thing, groups(.Thing), "dupl", [])
+    assert out.len() == 1 && out[0].head == "In the wheel" && out[0].rows[0].name == "Duplicate"
+    assert shown(.Thing, groups(.Thing), "no such thing", []).len() == 0
+}
+
+test "pins can be put and dragged" {
+    let pins = toggle_pin(toggle_pin(toggle_pin([], "a"), "b"), "c")
+    assert move_pin(pins, "c", "a")[0] == "c"
+    assert move_pin(pins, "a", "c")[2] == "a"
+    assert toggle_pin(pins, "b").len() == 2
+}
+
+test "a path of a picture becomes lines" {
+    let s = strokes("M4 2h8v12H4zM6 5h4")
+    assert s.len() == 2 && s[0].closed && s[0].points.len() == 4
+    assert near(s[0].points[2][0], 12.0) && near(s[0].points[2][1], 14.0)
+    assert near(s[1].points[1][0], 10.0)
+}
+
+test "arcs end where they are told and every picture is inside its square" {
+    let half = strokes("M2 8a6 6 0 0 1 12 0")
+    let last = half[0].points[half[0].points.len() - 1]
+    assert near(last[0], 14.0) && near(last[1], 8.0)
+    for name in ["turn", "look", "reach", "person", "eye", "link", "power", "talk", "hide"] {
+        let all = strokes(picture(name))
+        assert all.len() > 0
+        for s in all { for p in s.points { assert p[0] > -0.5 && p[0] < 16.5 && p[1] > -0.5 && p[1] < 16.5 } }
+    }
+}

@@ -1,0 +1,229 @@
+namespace bleed_engine.pie
+
+// The wheel under the hand: six places of 60°, clockwise from the top, a second ring behind some of them, and dials.
+// Places are measured in points of the wheel from its middle, `y` downwards; time is in milliseconds.
+
+/// Sizes of the wheel.
+pub const HOLE: f64 = 44.0
+pub const RING: f64 = 130.0
+pub const OUTER_IN: f64 = 136.0
+pub const OUTER: f64 = 196.0
+/// The dial's scale ends here.
+pub const DIAL_OUT: f64 = 170.0
+/// Degrees of one piece of the second ring, and of one place.
+pub const SUB_WIDE: f64 = 25.0
+pub const STEP: f64 = 60.0
+/// How long the way to the second ring may cross a neighbour before the neighbour opens.
+const CROSSING: f64 = 350.0
+/// A dial rests when the mouse has not moved for this long.
+const RESTING: f64 = 90.0
+
+/// What stands in one place of the wheel, as far as the hand needs to know it.
+@derive(Copy)
+pub struct Slot {
+    /// How many pieces the second ring behind it has.
+    pub pieces: u64 = 0,
+    pub dial: Option<Dial> = .None
+}
+
+pub struct Wheel {
+    /// Six places, an empty one is `None`.
+    pub slots: Vec<Option<Slot>>,
+    /// The lit place and the lit piece of the second ring, -1 when none.
+    pub on: i64 = -1,
+    pub sub: i64 = -1,
+    /// A dial has been taken.
+    pub held: bool = false,
+    pub value: f64 = 0.0,
+    /// What the mouse asks for, before leaning to a mark.
+    pub raw: f64 = 0.0,
+    /// The angle of the dial where its value `from` lies.
+    pub start: f64 = 0.0,
+    last: f64 = -1.0,
+    speed: f64 = 0.0,
+    then: f64 = 0.0,
+    pub free: bool = false,
+    /// A number typed instead of turning.
+    pub typed: str = "",
+    /// Opened by a held key: letting go of it chooses.
+    pub flick: bool = false,
+    crossed: f64 = -1.0
+}
+
+/// What choosing does.
+@derive(Copy, Eq)
+pub enum Chosen {
+    /// Nothing is lit: the wheel goes away.
+    Nothing,
+    /// The wheel stays: a dial was taken or a second ring waits for a piece.
+    Stays,
+    /// The place (and piece of its second ring, -1 none) was chosen.
+    Place(u64, i64),
+    /// A dial was left at this value.
+    Set(u64, f64)
+}
+
+pub fn Wheel.new(move slots: Vec<Option<Slot>>) -> Wheel { Wheel { slots } }
+
+/// The direction of a point, clockwise from the top, 0 to 360.
+pub fn angle_of(x: f64, y: f64) -> f64 {
+    let a = std.f64.atan2(x, -y) * 57.29577951308232
+    if a < 0.0 { a + 360.0 } else { a }
+}
+
+/// From `b` to `a`, the short way.
+pub fn turn_to(a: f64, b: f64) -> f64 { direction(a - b) }
+
+/// Where the pieces of the second ring behind place `k` stand.
+pub fn sub_angle(k: u64, i: u64, count: u64) -> f64 { k.to_f64() * STEP + (i.to_f64() - (count.to_f64() - 1.0) / 2.0) * SUB_WIDE }
+
+fn Wheel.slot(w: Wheel, k: i64) -> Option<Slot> { if k < 0i64 || k.to_u64() >= w.slots.len() { .None } else { w.slots[k.to_u64()] } }
+
+pub fn Wheel.lit_dial(w: Wheel) -> Option<Dial> { if w.slot(w.on) is .Some(s) { s.dial } else { .None } }
+
+fn Wheel.lit_pieces(w: Wheel) -> u64 { if w.slot(w.on) is .Some(s) { s.pieces } else { 0 } }
+
+/// The piece of the second ring nearest to the direction, and how many degrees from it.
+fn Wheel.nearest_piece(w: Wheel, angle: f64) -> (i64, f64) {
+    let count = w.lit_pieces()
+    let best: i64 = -1
+    let away: f64 = 1000.0
+    for i in 0..count {
+        let d = turn_to(angle, sub_angle(w.on.to_u64(), i, count)).abs()
+        if d < away { away = d; best = i.to_i64() }
+    }
+    (best, away)
+}
+
+/// Takes the dial of the lit place; its value lies where the hand took it.
+fn Wheel.take(mut w: Wheel, at: f64, now: f64) {
+    let .Some(d) = w.lit_dial() else { return }
+    w.held = true
+    w.value = d.from
+    w.raw = d.from
+    w.start = at
+    w.last = -1.0
+    w.speed = 0.0
+    w.then = now
+}
+
+/// The mouse is at `x`, `y` from the middle. True while it is on something.
+pub fn Wheel.point(mut w: Wheel, x: f64, y: f64, now: f64, free: bool) -> bool {
+    let far = std.f64.sqrt(x * x + y * y)
+    let angle = angle_of(x, y)
+    if w.held { w.turn_dial(angle, now, free); return true }
+    if far < HOLE { w.on = -1; w.sub = -1; w.crossed = -1.0; return false }
+    if far > RING + 3.0 && w.lit_pieces() > 0 {
+        let (k, away) = w.nearest_piece(angle)
+        if away <= SUB_WIDE / 2.0 + 3.0 { w.crossed = -1.0; w.sub = k; return true }
+    }
+    let next = ((angle / STEP).round().to_u64() % 6u64).to_i64()
+    // The way to the end of the second ring crosses a neighbour: the ring stays open unless the mouse rests there.
+    if next != w.on && far > 80.0 && w.lit_pieces() > 0 && w.nearest_piece(angle).1 <= SUB_WIDE / 2.0 {
+        if w.crossed < 0.0 { w.crossed = now }
+        if now - w.crossed < CROSSING { return true }
+    }
+    w.crossed = -1.0
+    w.sub = -1
+    w.on = if w.slot(next) is .Some(_) { next } else { -1 }
+    if w.on < 0i64 { return false }
+    if w.flick && far > RING + 6.0 && w.lit_dial() is .Some(_) {
+        w.take(angle, now)
+        w.last = angle
+    }
+    true
+}
+
+/// A dial follows the way of the mouse round the wheel, from wherever it began, so nothing jumps.
+fn Wheel.turn_dial(mut w: Wheel, angle: f64, now: f64, free: bool) {
+    let .Some(d) = w.lit_dial() else { return }
+    if w.last < 0.0 {
+        // The first move only says where the hand is; a turn is counted from there.
+        if d.round { w.start = angle }
+        w.last = angle
+        w.then = now
+        return
+    }
+    let by = turn_to(angle, w.last)
+    if by == 0.0 { return }
+    w.speed = 0.6 * w.speed + 0.4 * by.abs() / (now - w.then).max(4.0) * 1000.0
+    w.then = now
+    w.last = angle
+    w.typed = ""
+    w.free = free
+    w.raw = d.kept(w.raw + by / d.per_unit())
+    let _ = w.settle(now)
+}
+
+/// Moves the dial towards where it wants to be; true while it still goes. Called for every frame and every move.
+pub fn Wheel.settle(mut w: Wheel, now: f64) -> bool {
+    if !w.held || w.typed.len() > 0 { return false }
+    let .Some(d) = w.lit_dial() else { return false }
+    let still = now - w.then > RESTING
+    let pull = if w.free { 0.0 } else { pull_at(if still { 0.0 } else { w.speed }) }
+    let to = lean(d, w.raw, pull)
+    let left = to - w.value
+    w.value = if left.abs() * d.per_unit() < 0.15 { to } else { w.value + left * 0.4 }
+    if still && (to - w.value).abs() < d.fine() / 2.0 {
+        w.value = (to / d.fine()).round() * d.fine()
+        return false
+    }
+    true
+}
+
+/// A click, the key of the place, or the held key let go.
+pub fn Wheel.choose(mut w: Wheel) -> Chosen {
+    let .Some(slot) = w.slot(w.on) else { return .Nothing }
+    if w.held {
+        let .Some(d) = slot.dial else { return .Nothing }
+        if w.typed.len() == 0 { w.value = d.kept((lean(d, w.raw, if w.free { 0.0 } else { 1.0 }) / d.fine()).round() * d.fine()) }
+        return .Set(w.on.to_u64(), w.value)
+    }
+    if slot.dial is .Some(d) {
+        w.take(if d.round { w.on.to_f64() * STEP } else { -150.0 + (d.from - d.least) * d.per_unit() }, 0.0)
+        return .Stays
+    }
+    if slot.pieces > 0 && w.sub < 0i64 { w.flick = false; return .Stays }
+    .Place(w.on.to_u64(), w.sub)
+}
+
+/// The keys 1 to 6: the places from the top, clockwise.
+pub fn Wheel.press(mut w: Wheel, k: u64) -> Chosen {
+    if w.held || w.slot(k.to_i64()) is .None { return .Stays }
+    w.on = k.to_i64()
+    w.sub = -1
+    w.flick = false
+    w.choose()
+}
+
+/// The held key is let go: what is lit is chosen; without a move the wheel stays.
+pub fn Wheel.let_go(mut w: Wheel) -> Chosen {
+    if !w.flick { return .Stays }
+    let unturned = if w.lit_dial() is .Some(d) { w.held && w.value == d.from } else { false }
+    if w.on < 0i64 || unturned { w.flick = false; return .Stays }
+    w.choose()
+}
+
+/// A key of a number typed while a dial is held; "<" takes the last one away.
+pub fn Wheel.type_key(mut w: Wheel, key: str) {
+    if !w.held { return }
+    let .Some(d) = w.lit_dial() else { return }
+    w.typed = if key == "<" { if w.typed.len() > 0 { w.typed[0..w.typed.len() - 1].clone() } else { "" } } else { "${w.typed}$key" }
+    w.value = d.kept(typed_number(w.typed) ?? d.from)
+    w.raw = w.value
+}
+
+/// The number typed so far; nothing while it is only a sign.
+fn typed_number(text: str) -> Option<f64> {
+    if text.len() == 0 { return .None }
+    let minus = text.byte(0) == '-'
+    let digits = if minus { text[1..text.len()].clone() } else { text.clone() }
+    if digits.len() == 0 { return .None }
+    match (try std.num.parse_f64_bytes(std.bytes.of_str(digits))) {
+        .Ok(x) => .Some(if minus { -x } else { x })
+        .Err(_) => .None
+    }
+}
+
+/// The angle of the ring at which the dial's value stands now.
+pub fn Wheel.angle(w: Wheel, x: f64) -> f64 { if w.lit_dial() is .Some(d) { w.start + (x - d.from) * d.per_unit() } else { w.start } }

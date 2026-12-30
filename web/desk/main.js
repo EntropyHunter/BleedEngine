@@ -41,7 +41,7 @@ async function start() {
   const gl = view3d.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
   if (!gl) throw new Error('This browser has no WebGL2.');
   const module = await Editor.load('editor.wasm');
-  const editor = new Editor(module, gl, files.pictures);
+  const editor = await Editor.start(module, gl, files.pictures);
   await files.open(PACKS, module);
   await SoundEdits.open(module);
   await SoundEdits.load();
@@ -302,6 +302,10 @@ async function start() {
       location.reload();
     } else if (name === 'marks') {
       localStorage.setItem(placeOf('bleed-engine-editor-marks'), JSON.stringify(order.list));
+    } else if (name === 'pins') {
+      localStorage.setItem('bleed-engine-editor-pins', JSON.stringify(order.list));
+    } else if (name === 'scrolling') {
+      localStorage.setItem('bleed-engine-editor-scrolling', order.text);
     } else if (name === 'layout') {
       localStorage.setItem('bleed-engine-editor-layout', order.text);
     } else if (name === 'sound') {
@@ -401,7 +405,7 @@ async function start() {
   resize();
   const list = await fetch('scripts.json').then((answer) => answer.json()).catch(() => ({}));
   const extras = list.play ?? {};
-  hear({ do: 'start', basics: await importer.loadBasics(), files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? extras.scene ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered(), layout: localStorage.getItem('bleed-engine-editor-layout') ?? '' });
+  hear({ do: 'start', basics: await importer.loadBasics(), files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? extras.scene ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered(), pins: JSON.parse(localStorage.getItem('bleed-engine-editor-pins') || '[]'), layout: localStorage.getItem('bleed-engine-editor-layout') ?? '', scrolling: localStorage.getItem('bleed-engine-editor-scrolling') ?? '' });
   byId('start').hidden = true;
   await disputes();
   surface.focus();

@@ -1,0 +1,112 @@
+namespace bleed_engine.things
+
+// What the editor writes into a scene: which records go together, and the names of rooms. It only says what to
+// change; whoever holds the file changes it, so that it can be taken back.
+
+/// One field to set, or to take away when `value` is nothing.
+pub struct Edit { pub path: str, pub value: Option<bleed_engine.data.Value> }
+
+/// Makes one thing of the records: they all get the key of the first one that has a key, or a new one.
+pub fn join_edits(scene: bleed_engine.data.Value, paths: Vec<str>) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    if paths.len() < 2 { return out }
+    let key = ""
+    for p in paths {
+        let k = key_of(scene, p)
+        if k.len() > 0 { key = k; break }
+    }
+    if key.len() == 0 { key = unused_key(scene) }
+    for p in paths {
+        if key_of(scene, p) != key { out.push(Edit { path: "$p/together", value: .Some(bleed_engine.data.text(key.clone())) }) }
+    }
+    out
+}
+
+/// Takes records out of their thing. A record left alone with its key loses it too.
+pub fn part_edits(scene: bleed_engine.data.Value, paths: Vec<str>) -> Vec<Edit> {
+    let out: Vec<Edit> = []
+    let keys: Vec<str> = []
+    for p in paths {
+        let key = key_of(scene, p)
+        if key.len() == 0 { continue }
+        out.push(Edit { path: "$p/together", value: .None })
+        if !holds(keys, key) { keys.push(key) }
+    }
+    if keys.len() == 0 { return out }
+    let found: Vec<(str, str)> = []
+    keyed(scene, "", mut found)
+    for key in keys {
+        let left: Vec<str> = []
+        for n in 0..found.len() { if found[n].1 == key && !holds(paths, found[n].0) { left.push(found[n].0.clone()) } }
+        if left.len() == 1 { out.push(Edit { path: "${left[0]}/together", value: .None }) }
+    }
+    out
+}
+
+fn holds(all: Vec<str>, one: str) -> bool {
+    for x in all { if x == one { return true } }
+    false
+}
+
+/// The `together` key of the record under a path, "" when it has none.
+fn key_of(scene: bleed_engine.data.Value, path: str) -> str {
+    key_along(scene, bleed_engine.data.steps(path), 0)
+}
+
+fn key_along(node: bleed_engine.data.Value, way: Vec<str>, at: u64) -> str {
+    if at == way.len() { return node.text_or("together", "") }
+    let .Some(k) = node.where_is(way[at]) else { return "" }
+    key_along(node.items[k], way, at + 1)
+}
+
+/// Every record of the scene that has a key.
+fn keyed(node: bleed_engine.data.Value, path: str, mut out: Vec<(str, str)>) {
+    let key = node.text_or("together", "")
+    if key.len() > 0 { out.push((path.clone(), key)) }
+    for i in 0..node.items.len() {
+        let child = node.items[i].kind
+        if child != bleed_engine.data.Kind.Record && child != bleed_engine.data.Kind.List { continue }
+        let step = if i < node.names.len() { node.names[i].clone() } else { "$i" }
+        keyed(node.items[i], bleed_engine.data.join(path, step), mut out)
+    }
+}
+
+fn unused_key(scene: bleed_engine.data.Value) -> str {
+    let found: Vec<(str, str)> = []
+    keyed(scene, "", mut found)
+    let n: u64 = 1
+    loop {
+        let key = "t$n"
+        let taken = false
+        for k in 0..found.len() { if found[k].1 == key { taken = true; break } }
+        if !taken { return key }
+        n += 1
+    }
+}
+
+/// The `editor` record of a scene with a room named. The room is told by its bounds: one written by hand that lies
+/// there gets the new name, a guessed one is written down.
+pub fn room_edit(scene: bleed_engine.data.Value, bounds: bleed_engine.space.Bounds, name: str) -> Edit {
+    let editor = bleed_engine.data.record()
+    if scene.where_is("editor") is .Some(k) { editor = scene.items[k].clone() }
+    let rooms = editor.find("rooms").unwrap_or(bleed_engine.data.list([]))
+    let middle = bounds.middle()
+    let found = false
+    for i in 0..rooms.items.len() {
+        let from = rooms.items[i].find("from").unwrap_or(bleed_engine.data.list([]))
+        let to = rooms.items[i].find("to").unwrap_or(bleed_engine.data.list([]))
+        if from.items.len() == 2 && to.items.len() == 2 && middle.x >= from.items[0].x && middle.x <= to.items[0].x && middle.z >= from.items[1].x && middle.z <= to.items[1].x {
+            let _ = rooms.items[i].put("name", bleed_engine.data.text(name.clone()))
+            found = true
+            break
+        }
+    }
+    if !found {
+        rooms.items.push(bleed_engine.data.record().with("name", bleed_engine.data.text(name.clone()))
+            .with("from", corner(bounds.low.x, bounds.low.z)).with("to", corner(bounds.high.x, bounds.high.z)))
+    }
+    let _ = editor.put("rooms", rooms)
+    Edit { path: "editor", value: .Some(editor) }
+}
+
+fn corner(x: f64, z: f64) -> bleed_engine.data.Value { bleed_engine.data.list([bleed_engine.data.number(x), bleed_engine.data.number(z)]) }

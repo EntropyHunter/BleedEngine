@@ -6,8 +6,8 @@ pub const HEADER: f32 = 28.0
 /// The surfaces of the views that are not live, numbered from here by their areas.
 pub const VIEW_SLOT: u32 = 9000000
 
-/// What the header of the view takes, from the icon of choosing to the last disc of shading.
-pub const VIEW_ICONS_WIDE: f32 = 258.0
+/// What the header of the view takes at its right end.
+pub const VIEW_ICONS_WIDE: f32 = 320.0
 
 /// A button that is only a picture; its name and key are shown while the mouse is over it.
 pub fn icon_button(mut v: ui.View<Msg>, key: str, icon: Icon, on: bool, width: f32, tip: str, move msg: Msg) {
@@ -63,60 +63,209 @@ pub fn play_view_icons(s: App, mut v: ui.View<Msg>) {
     }
 }
 
-pub const STEPS_WIDE: f32 = 170.0
+// The header of the editing view: capsules of segments, in three groups.
 
-/// The middle of the header of a view: whose axes are used, what things turn around and what they snap to.
-pub fn snap_steps(s: App, mut v: ui.View<Msg>) {
-    v.row("steps", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: HEADER }, align: ui.Align.Center, gap: 2.0 }) { mut v =>
-        step_button(mut v, "axes", Icon.Axes, if s.studio.local_axes { "Local" } else { "Global" }, Menu.Orient, "Axes of the handles", s.menu == Menu.Orient)
-        let pivot = match s.studio.pivot { .Own => "Own", .Middle => "Common", .Active => "Active" }
-        step_button(mut v, "pivot", Icon.Pin, pivot, Menu.Pivot, "What things turn and scale around", s.menu == Menu.Pivot)
-        step_button(mut v, "move", Icon.Magnet, step_name(s.studio.handles.step, " m"), Menu.Magnet, "Snapping", s.menu == Menu.Magnet)
-    }
+const SEG_HIGH: f32 = 20.0
+const CAP_HIGH: f32 = 24.0
+/// Under this width the names beside the pictures and the switches of the magnet are left out.
+const ROOMY: f32 = 900.0
+
+/// What a segment of a capsule shows and does. With a `menu` it opens that list, else it sends `msg`.
+struct Seg { pub picture: str, pub label: str, pub width: f32, pub lit: bool, pub ink: u32, pub dot: bool, pub tip: str, pub menu: Menu }
+
+fn seg_of(picture: str, label: str, width: f32, tip: str) -> Seg {
+    Seg { picture: picture.clone(), label: label.clone(), width, lit: false, ink: 0xDCDCDC, dot: false, tip: tip.clone(), menu: Menu.Closed }
 }
 
-fn step_button(mut v: ui.View<Msg>, key: str, icon: Icon, value: str, menu: Menu, tip: str, open: bool) {
-    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: 80.0 }, h: ui.Sizing.Fixed { pt: 22.0 } }) { mut v =>
-        box_mark(mut v, 0.0, 0.0, 80.0, 22.0, if open { rgb(0x606060) } else { rgb(0x454545) }, 4.0)
-        words(mut v, "$value ▾", 22.0, 5.0, 56.0, 12.0, rgb(INK), .Center, false)
-        v.canvas("icon", ui.Size.new(80.0, 22.0)) { mut c, t => draw_icon(mut c, icon, 13.0, 11.0, rgb(0xD0D0D0)) }
+fn segment(mut v: ui.View<Msg>, key: str, seg: Seg, move msg: Msg) {
+    let w = seg.width
+    let picture = seg.picture.clone()
+    let label = seg.label.clone()
+    let ink = if seg.lit { 0xFFFFFFu32 } else { seg.ink }
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: SEG_HIGH } }) { mut v =>
+        if seg.lit { box_mark(mut v, 0.0, 0.0, w, SEG_HIGH, rgb(0x4772B3), 6.0) }
+        if seg.dot { box_mark(mut v, w / 2.0 - 2.0, SEG_HIGH - 2.5, 4.0, 4.0, rgb(0x6EA3FF), 2.0) }
+        if label.len() > 0 {
+            let left: f32 = if picture.len() > 0 { 22.0 } else { 0.0 }
+            words(mut v, label, left, 3.0, w - left, 12.0, rgb(ink), if left > 0.0 { .Left } else { .Center }, false)
+        }
+        if picture.len() > 0 {
+            let at = if label.len() > 0 { 12.0 } else { w / 2.0 }
+            v.canvas("icon", ui.Size.new(w, SEG_HIGH)) { mut c, t =>
+                if picture == "axes" {
+                    pie_icon(mut c, "axis-up", at, SEG_HIGH / 2.0, 14.0, rgb(0x8BDC00))
+                    pie_icon(mut c, "axis-right", at, SEG_HIGH / 2.0, 14.0, rgb(0xFF4D62))
+                    pie_icon(mut c, "axis-near", at, SEG_HIGH / 2.0, 14.0, rgb(0x4AA0FF))
+                } else {
+                    pie_icon(mut c, picture, at, SEG_HIGH / 2.0, 14.0, rgb(ink))
+                }
+            }
+        }
     }
-    let said = tip.clone()
+    let tip = seg.tip.clone()
+    let menu = seg.menu
     v.on_input({ move ev =>
         match ev.kind {
-            .Down { button, clicks } => .Send(Msg.Pick("", ev.rect.x, ev.rect.y + ev.rect.h + 4.0, menu))
-            .Move => .Send(Msg.Tip(said.clone(), ev.rect.x, ev.rect.y + ev.rect.h + 4.0))
+            .Down { button, clicks } => .Send(if menu == Menu.Closed { msg.clone() } else { Msg.Pick("", ev.rect.x - 40.0, ev.rect.y + ev.rect.h + 6.0, menu) })
+            .Move => .Send(Msg.Tip(tip.clone(), ev.rect.x - 20.0, ev.rect.y + ev.rect.h + 6.0))
             .Leave => .Send(Msg.TipOff)
             _ => .Pass
         }
     })
 }
 
-/// Choosing, gizmos, helpers, seeing through and the four ways of shading.
-pub fn view_icons(s: App, mut v: ui.View<Msg>) {
+fn chevron(mut v: ui.View<Msg>, key: str, menu: Menu, tip: str) {
+    let seg = seg_of("", "▾", 14.0, tip)
+    seg.ink = 0xA8A8A8
+    seg.menu = menu
+    segment(mut v, key, seg, Msg.Noop)
+}
+
+/// The dark rounded box that holds the segments of one group.
+fn capsule(mut v: ui.View<Msg>, key: str, fill: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(rgb(0x222222)), border_w: 1.0, border: .Some(rgb(0x444444)), radius: 8.0 })
+    v.row(key, ui.Box { style, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: CAP_HIGH }, gap: 2.0, align: ui.Align.Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v => fill(mut v) }
+}
+
+fn divider(mut v: ui.View<Msg>) {
+    v.stack("divider", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 14.0 } }) { mut v => box_mark(mut v, 0.0, 0.0, 1.0, 14.0, rgb(0x4A4A4A), 0.0) }
+}
+
+/// The middle of the header: whose axes are used and what things turn around, then what they snap to.
+pub fn snap_steps(s: App, mut v: ui.View<Msg>, width: f32) {
+    v.row("steps", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: HEADER }, align: ui.Align.Center, gap: 6.0 }) { mut v =>
+        capsule(mut v, "about") { mut v =>
+            let axes = seg_of("axes", if s.studio.local_axes { "Local ▾" } else { "Global ▾" }, 76.0, "Axes of the handles")
+            axes.menu = Menu.Orient
+            segment(mut v, "axes", axes, Msg.Noop)
+            divider(mut v)
+            let pivot = seg_of("pivot", match s.studio.pivot { .Own => "Own ▾", .Middle => "Common ▾", .Active => "Active ▾" }, 84.0, "What things turn and scale around")
+            pivot.menu = Menu.Pivot
+            segment(mut v, "pivot", pivot, Msg.Noop)
+        }
+        capsule(mut v, "magnet") { mut v =>
+            let step = s.studio.handles.step
+            let magnet = seg_of("magnet", step_name(step, " m"), 70.0, "Grid steps: click for the list")
+            magnet.lit = step > 0.0
+            magnet.menu = Menu.Magnet
+            segment(mut v, "step", magnet, Msg.Noop)
+            if width >= ROOMY {
+                switch_seg(mut v, "floor", "floor-snap", s.studio.snap_floor, "Rest on the floor when moved", Msg.SnapFloor)
+                switch_seg(mut v, "walls", "wall-snap", s.studio.snap_walls, "Stand against walls when carried", Msg.Show(22u32))
+                switch_seg(mut v, "near", "near-snap", s.studio.snap_near, "Line up with neighbours when carried", Msg.Show(23u32))
+            }
+            chevron(mut v, "snap-list", Menu.Magnet, "Snap to")
+        }
+    }
+}
+
+fn switch_seg(mut v: ui.View<Msg>, key: str, picture: str, on: bool, tip: str, move msg: Msg) {
+    let seg = seg_of(picture, "", 22.0, tip)
+    seg.ink = if on { 0x9FC1F0u32 } else { 0x8A8A8Au32 }
+    segment(mut v, key, seg, move msg)
+}
+
+fn toggle_seg(mut v: ui.View<Msg>, key: str, picture: str, on: bool, tip: str, move msg: Msg) {
+    let seg = seg_of(picture, "", 26.0, tip)
+    seg.ink = if on { 0x9FC1F0u32 } else { 0x9A9A9Au32 }
+    seg.dot = on
+    segment(mut v, key, seg, move msg)
+}
+
+/// What is chosen and seen over the picture, then the four ways of shading.
+pub fn view_icons(s: App, mut v: ui.View<Msg>, width: f32) {
     let shown = s.studio.shown
-    v.row("view-icons", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: HEADER }, align: ui.Align.Center, gap: 1.0 }) { mut v =>
-        list_button(s, mut v, "pick", Icon.Pointer, 30.0, Menu.Selecting, "What can be selected")
-        v.spacer("a", ui.Sizing.Fixed { pt: 7.0 }, ui.Sizing.Fixed { pt: 1.0 })
-        icon_button(mut v, "gizmo", Icon.Axes, shown.gizmos, 24.0, "Gizmos", Msg.Show(11u32))
-        list_button(s, mut v, "gizmo-list", Icon.Down, 13.0, Menu.Gizmos, "Gizmo options")
-        v.spacer("b", ui.Sizing.Fixed { pt: 7.0 }, ui.Sizing.Fixed { pt: 1.0 })
-        icon_button(mut v, "over", Icon.Overlays, shown.overlays, 24.0, "Overlays", Msg.Show(10u32))
-        list_button(s, mut v, "over-list", Icon.Down, 13.0, Menu.Overlays, "Overlay options")
-        v.spacer("c", ui.Sizing.Fixed { pt: 7.0 }, ui.Sizing.Fixed { pt: 1.0 })
-        icon_button(mut v, "through", Icon.SeeThrough, shown.see_through, 24.0, "X-ray", Msg.Show(12u32))
-        v.spacer("d", ui.Sizing.Fixed { pt: 7.0 }, ui.Sizing.Fixed { pt: 1.0 })
-        icon_button(mut v, "wire", Icon.Wire, shown.shade == 3u32, 24.0, "Wireframe", Msg.Shade(3u32))
-        icon_button(mut v, "solid", Icon.Solid, shown.shade == 1u32, 24.0, "Solid", Msg.Shade(1u32))
-        icon_button(mut v, "material", Icon.Material, shown.shade == 2u32, 24.0, "Textured", Msg.Shade(2u32))
-        icon_button(mut v, "lit", Icon.Lit, shown.shade == 0u32, 24.0, "As in the game", Msg.Shade(0u32))
-        list_button(s, mut v, "shade-list", Icon.Down, 13.0, Menu.Shading, "Viewport shading")
+    v.row("view-icons", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: HEADER }, align: ui.Align.Center, gap: 6.0 }) { mut v =>
+        capsule(mut v, "seen") { mut v =>
+            let pick = seg_of("cursor", "", 26.0, "What can be selected")
+            pick.menu = Menu.Selecting
+            segment(mut v, "pick", pick, Msg.Noop)
+            toggle_seg(mut v, "gizmo", "axes", shown.gizmos, "Gizmos", Msg.Show(11u32))
+            toggle_seg(mut v, "over", "rings", shown.overlays, "Overlays", Msg.Show(10u32))
+            toggle_seg(mut v, "through", "xray", shown.see_through, "X-ray", Msg.Show(12u32))
+            chevron(mut v, "over-list", Menu.Overlays, "Show in the view")
+        }
+        shade_balls(s, mut v, width >= ROOMY)
+    }
+}
+
+pub fn shade_name(shade: u32) -> str { match shade { 3u32 => "Wireframe", 1u32 => "Solid", 2u32 => "Textured", _ => "As in game" } }
+
+/// A ball for each way of drawing; the one that is on says its name.
+fn shade_balls(s: App, mut v: ui.View<Msg>, named: bool) {
+    let on = s.studio.shown.shade
+    capsule(mut v, "shades") { mut v =>
+        for i in 0..4u64 {
+            let order: [u32; 4] = [3, 1, 2, 0]
+            let shade = order[i]
+            v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => ball_seg(mut v, shade, on == shade, named) }
+        }
+        chevron(mut v, "shade-list", Menu.Shading, "Shading (Z)")
+    }
+}
+
+fn ball_seg(mut v: ui.View<Msg>, shade: u32, on: bool, named: bool) {
+    let name = shade_name(shade)
+    let w: f32 = if on && named { wide(name) + 34.0 } else { 24.0 }
+    v.stack("ball", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: SEG_HIGH } }) { mut v =>
+        if on { box_mark(mut v, 0.0, 0.0, w, SEG_HIGH, rgb(0x4772B3), SEG_HIGH / 2.0) }
+        if on && named { words(mut v, name, 24.0, 3.0, w - 28.0, 12.0, rgb(0xFFFFFF), .Left, false) }
+        v.canvas("round", ui.Size.new(w, SEG_HIGH)) { mut c, t => ball(mut c, shade, 12.0, SEG_HIGH / 2.0, 8.5) }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.Shade(shade))
+            .Move => .Send(Msg.Tip(shade_name(shade), ev.rect.x - 20.0, ev.rect.y + ev.rect.h + 6.0))
+            .Leave => .Send(Msg.TipOff)
+            _ => .Pass
+        }
+    })
+}
+
+fn ball_disc(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, colour: u32) {
+    c.arc(ui.canvas.Pt.new(x, y), r / 2.0, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: r, ink: rgb(colour) })
+}
+
+/// Discs one in another, each nearer the lit side: a ball in its light.
+fn lit_ball(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, colours: [u32; 5]) {
+    let sizes: [f32; 5] = [1.0, 0.82, 0.62, 0.4, 0.17]
+    for i in 0..5u64 {
+        let lean = (1.0 - sizes[i]) * r * 0.55
+        ball_disc(mut c, x - lean, y - lean, r * sizes[i], colours[i])
+    }
+}
+
+/// A little ball drawn the way the view would draw it: wires, plain, textured, in the light of the game.
+pub fn ball(mut c: ui.canvas.Ctx, shade: u32, x: f32, y: f32, r: f32) {
+    match shade {
+        3u32 => {
+            let line = ui.canvas.StrokeStyle { width: (r / 9.0).max(1.0), ink: rgb(0xD5DAE2) }
+            c.arc(ui.canvas.Pt.new(x, y), r, 0.0, 6.2831853, line)
+            c.line(ui.canvas.Pt.new(x, y - r), ui.canvas.Pt.new(x, y + r), line)
+            c.line(ui.canvas.Pt.new(x - r, y), ui.canvas.Pt.new(x + r, y), line)
+            for up in [-0.5f32, 0.5] { c.line(ui.canvas.Pt.new(x - r * 0.85, y + r * up), ui.canvas.Pt.new(x + r * 0.85, y + r * up), line) }
+            for i in 0..16u64 {
+                let a = i.to_f32() / 16.0 * 6.2831853
+                let b = (i + 1).to_f32() / 16.0 * 6.2831853
+                c.line(ui.canvas.Pt.new(x + std.f32.cos(a) * r * 0.45, y + std.f32.sin(a) * r), ui.canvas.Pt.new(x + std.f32.cos(b) * r * 0.45, y + std.f32.sin(b) * r), line)
+            }
+        }
+        1u32 => lit_ball(mut c, x, y, r, [0x6A707A, 0x8D929B, 0xB9BDC4, 0xE2E4E8, 0xFFFFFF])
+        2u32 => {
+            lit_ball(mut c, x, y, r, [0x6E5432, 0x8E6D42, 0xA8844F, 0xBC9A62, 0xCBAC75])
+            let dots: [[f32; 2]; 7] = [[0.0, 0.0], [0.55, 0.0], [-0.55, 0.0], [0.28, 0.5], [-0.28, 0.5], [0.28, -0.5], [-0.28, -0.5]]
+            for d in dots { ball_disc(mut c, x + d[0] * r, y + d[1] * r, r * 0.13, 0x5A3D1E) }
+        }
+        _ => {
+            lit_ball(mut c, x, y, r, [0x2A120A, 0x7A3514, 0xC0672A, 0xF0A04B, 0xFFD58A])
+            ball_disc(mut c, x - r * 0.35, y - r * 0.4, r * 0.14, 0xFFFFFF)
+        }
     }
 }
 
 /// The buttons of a view: the one that shows the running game has its ways of looking.
 pub fn area_view_icons(s: App, mut v: ui.View<Msg>, node: u64, width: f32) {
-    if s.playing && node == s.main_area { play_view_icons(s, mut v) } else if width < 430.0 { shade_discs(s, mut v) } else { view_icons(s, mut v) }
+    if s.playing && node == s.main_area { play_view_icons(s, mut v) } else if width < 430.0 { shade_balls(s, mut v, false) } else { view_icons(s, mut v, width) }
 }
 
 /// The words over the icon under the mouse.
@@ -135,17 +284,5 @@ pub fn tip_layer(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
             let style = v.style(ui.Style { color: .Some(rgb(INK)), font: face(12.0, false), text_align: .Some(.Center), pad: ui.Insets.xy(0.0, 2.0) })
             v.text_box("words", s.tip, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: 20.0 }, style)
         }
-    }
-}
-
-/// The four ways of shading alone, for a narrow header.
-fn shade_discs(s: App, mut v: ui.View<Msg>) {
-    let shade = s.studio.shown.shade
-    v.row("discs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: HEADER }, align: ui.Align.Center, gap: 1.0 }) { mut v =>
-        icon_button(mut v, "wire", Icon.Wire, shade == 3u32, 24.0, "Wireframe", Msg.Shade(3u32))
-        icon_button(mut v, "solid", Icon.Solid, shade == 1u32, 24.0, "Solid", Msg.Shade(1u32))
-        icon_button(mut v, "material", Icon.Material, shade == 2u32, 24.0, "Textured", Msg.Shade(2u32))
-        icon_button(mut v, "lit", Icon.Lit, shade == 0u32, 24.0, "As in the game", Msg.Shade(0u32))
-        list_button(s, mut v, "shade-list", Icon.Down, 13.0, Menu.Shading, "Viewport shading")
     }
 }

@@ -24,6 +24,10 @@ pub struct Trace {
     hits: Vec<u32>,
     writing: bool,
     steps: Vec<Step>,
+    /// The last mark each call passed, by its depth; so it is known where a stop was called from.
+    lately: Vec<u32>,
+    /// The calls around the one that stopped, the nearest first, with the marks they were at.
+    around: Vec<Step>,
     /// More happened after the last step than was written down.
     cut: bool
 }
@@ -33,14 +37,17 @@ const MOST_STEPS: u64 = 4000
 /// The longest text of a value.
 const VALUE_LONG: u64 = 80
 
-pub fn Trace.new() -> Trace { Trace { on: false, marks: [], flags: [], hits: [], writing: false, steps: [], cut: false } }
+pub fn Trace.new() -> Trace { Trace { on: false, marks: [], flags: [], hits: [], writing: false, steps: [], lately: [], around: [], cut: false } }
 
 /// The machine passes a mark.
 fn Vm.passed(mut vm: Vm, mark: u64, base: u64) {
     let f = vm.trace.flags[mark]
+    let deep = vm.frames.len()
+    while vm.trace.lately.len() < deep { vm.trace.lately.push(0) }
+    vm.trace.lately[deep - 1] = mark.to_u32()
     if f == 0 && !vm.trace.writing { return }
     if f & 1 != 0 && vm.trace.hits.len() < MOST_HITS { vm.trace.hits.push(mark.to_u32()) }
-    if f & 2 != 0 && vm.trace.steps.len() == 0 { vm.trace.writing = true }
+    if f & 2 != 0 && vm.trace.steps.len() == 0 { vm.trace.writing = true; vm.find_around() }
     if !vm.trace.writing { return }
     if vm.trace.steps.len() >= MOST_STEPS { vm.trace.cut = true; return }
     let values: Vec<(u32, str)> = []
@@ -53,12 +60,29 @@ fn Vm.passed(mut vm: Vm, mark: u64, base: u64) {
     vm.trace.steps.push(Step { mark: mark.to_u32(), code: vm.frames[vm.frames.len() - 1].code, depth: vm.frames.len().to_u32(), values })
 }
 
+fn Vm.find_around(mut vm: Vm) {
+    vm.trace.around.clear()
+    let k = vm.frames.len() - 1
+    while k > 0 {
+        k -= 1
+        let code = vm.frames[k].code
+        let mark = vm.trace.lately[k]
+        let m = vm.trace.marks[mark.to_u64()].at
+        // What was left here by another call says nothing about this one.
+        if vm.trace.marks[mark.to_u64()].file != vm.codes[code.to_u64()].file || m < vm.codes[code.to_u64()].from || m >= vm.codes[code.to_u64()].to { continue }
+        vm.trace.around.push(Step { mark, code, depth: (k + 1).to_u32(), values: [] })
+    }
+}
+
 /// The call from the page is over, so there is nothing more to write down.
 fn Vm.trace_ends(mut vm: Vm) { if vm.native_depth == 0 { vm.trace.writing = false } }
 
+/// Four places after the point are enough for a person; very small and very large numbers stay whole.
+fn plain(n: f64) -> f64 { if n.abs() < 0.001 || n.abs() > 1000000000.0 { n } else { (n * 10000.0).round() / 10000.0 } }
+
 /// A value in a few words: `12`, `"text"`, `[3: 1, 2, 3]`, `{x: 1, y: 2}`.
 fn Vm.brief(vm: Vm, v: u64, depth: u32) -> str {
-    if is_num(v) { return bleed_engine.data.number_text(as_num(v)) }
+    if is_num(v) { return bleed_engine.data.number_text(plain(as_num(v))) }
     if is_str(v) {
         let s = vm.string_text(v)
         return if s.len() > VALUE_LONG { "\"${front(s, VALUE_LONG)}…\"" } else { "\"$s\"" }
@@ -108,7 +132,8 @@ fn front(s: str, most: u64) -> str {
 /// `{"on": true}` — scripts compiled from now on have marks;
 /// `{"watch": {"file": "…", "from": 10, "to": 90}, "stops": [{"file": "…", "at": 12}]}`;
 /// `{"hits": true}` → `{"hits": [12, 40], "caught": true}`;
-/// `{"steps": true}` → `{"steps": [{"file", "at", "line", "function", "depth", "values": {…}}], "cut": false}`;
+/// `{"steps": true}` → `{"steps": [{"file", "at", "line", "function", "depth", "values": {…}}], "around": […], "cut": false}`, where
+/// `around` are the calls around the first step;
 /// `{"go": true}` — the stop has been looked at;
 /// `{"profile": true, "most": 100}` — measures the time of functions from now on and answers with what was measured till
 /// now: `{"profile": {"all": 12.5, "functions": [{"function", "file", "line", "own", "whole", "calls", "made"}]}}`.
@@ -129,24 +154,26 @@ pub fn Vm.trace_order(mut vm: Vm, order: bleed_engine.data.Value) -> bleed_engin
     }
     if order.truth_or("steps", false) {
         let steps: Vec<bleed_engine.data.Value> = []
-        for i in 0..vm.trace.steps.len() { steps.push(vm.step_value(i)) }
-        answer = (move answer).with("steps", bleed_engine.data.list(move steps)).with("cut", bleed_engine.data.truth(vm.trace.cut))
+        for i in 0..vm.trace.steps.len() { steps.push(vm.step_value(vm.trace.steps[i])) }
+        let around: Vec<bleed_engine.data.Value> = []
+        for i in 0..vm.trace.around.len() { around.push(vm.step_value(vm.trace.around[i])) }
+        answer = (move answer).with("steps", bleed_engine.data.list(move steps)).with("around", bleed_engine.data.list(move around)).with("cut", bleed_engine.data.truth(vm.trace.cut))
     }
     answer
 }
 
-fn Vm.step_value(vm: Vm, i: u64) -> bleed_engine.data.Value {
-    let mark = vm.trace.steps[i].mark.to_u64()
+fn Vm.step_value(vm: Vm, step: Step) -> bleed_engine.data.Value {
+    let mark = step.mark.to_u64()
     let values = bleed_engine.data.record()
-    for v in vm.trace.steps[i].values { if v.1 == "none" && vm.atom_text(v.0) == "self" { continue }; values = (move values).with(vm.atom_text(v.0), bleed_engine.data.text(v.1.clone())) }
+    for v in step.values { if v.1 == "none" && vm.atom_text(v.0) == "self" { continue }; values = (move values).with(vm.atom_text(v.0), bleed_engine.data.text(v.1.clone())) }
     let at = vm.trace.marks[mark].at
     let source = vm.scripts[vm.trace.marks[mark].file.to_u64()].source.view_of()
     let line: u64 = 1
     for k in 0..at.to_u64() { if source[k] == '\n' { line += 1 } }
     bleed_engine.data.record().with("file", bleed_engine.data.text(vm.scripts[vm.trace.marks[mark].file.to_u64()].name.clone()))
         .with("at", bleed_engine.data.number(at.to_f64())).with("line", bleed_engine.data.number(line.to_f64()))
-        .with("function", bleed_engine.data.text(vm.atom_text(vm.codes[vm.trace.steps[i].code.to_u64()].name)))
-        .with("depth", bleed_engine.data.number(vm.trace.steps[i].depth.to_f64())).with("values", move values)
+        .with("function", bleed_engine.data.text(vm.atom_text(vm.codes[step.code.to_u64()].name)))
+        .with("depth", bleed_engine.data.number(step.depth.to_f64())).with("values", move values)
 }
 
 fn Vm.set_watch(mut vm: Vm, order: bleed_engine.data.Value) {

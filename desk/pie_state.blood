@@ -1,0 +1,286 @@
+namespace desk
+
+// The wheel of a thing in the view: what it was opened over, what stands in its places, and how the mouse and the keys
+// move in it. The geometry and the words of the wheel are in `engine/pie`, what the choices do in `pie_do.blood`.
+
+/// What a piece of the second ring does.
+pub enum PiePick {
+    /// Chooses another thing that lies under the mouse.
+    Thing(str),
+    Texture(str),
+    AllTextures,
+    /// A model put where the wheel was opened.
+    Model(str),
+    AllModels,
+    /// Something of the menu "Add", by its title.
+    Add(str),
+    Walls,
+    Colour(f64, f64, f64),
+    Posture(str),
+    EditPose,
+    InRow,
+    EvenGaps
+}
+
+pub struct PieSub { pub name: str, pub icon: str, pub texture: str = "", pub colour: u32 = 0u32, pub pick: PiePick }
+
+pub struct PieMenu {
+    pub kind: bleed_engine.pie.PieKind,
+    pub wheel: bleed_engine.pie.Wheel,
+    pub items: Vec<Option<bleed_engine.pie.Item>>,
+    /// The pieces behind every place.
+    pub subs: Vec<Vec<PieSub>>,
+    /// The middle in the window, and how large it is drawn.
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    /// The view in the window: left, top, width, height.
+    pub view: [f32; 4],
+    /// Where in the view it was opened, as parts of it.
+    pub at_x: f64,
+    pub at_y: f64,
+    pub title: str,
+    pub word: str,
+    pub icon: str,
+    /// The thing it was opened over, "" over floor or wall without one.
+    pub path: str,
+    /// The palette under "More".
+    pub palette: bool = false,
+    pub find: str = "",
+    pub lit: u64 = 0,
+    /// A pinned row that is being dragged, "" none.
+    pub dragged: str = "",
+    /// What the field held before the dial changed it, for giving up.
+    pub changed: bool = false
+}
+
+/// What the editor keeps of the wheels: the one open, the pins of every kind, and the right button on its way.
+pub struct Pies {
+    pub open: Option<PieMenu> = .None,
+    pub pins: Vec<(str, str)> = [],
+    pub press: [f32; 2] = [0.0, 0.0],
+    pub moved: bool = false,
+    /// Milliseconds that have passed, for the dials.
+    pub clock: f64 = 0.0
+}
+
+pub fn Pies.new() -> Pies { Pies {} }
+
+/// The pins of one kind, in their order. They are kept as one list of (kind, name).
+pub fn Pies.pins_of(p: Pies, kind: str) -> Vec<str> { [e.1.clone() for e in p.pins if e.0 == kind] }
+
+pub fn Pies.set_pins(mut p: Pies, kind: str, names: Vec<str>) {
+    let out: Vec<(str, str)> = []
+    for e in p.pins { if e.0 != kind { out.push((e.0.clone(), e.1.clone())) } }
+    for n in names { out.push((kind.clone(), n.clone())) }
+    p.pins = move out
+}
+
+/// The live view in the window: left, top, width, height.
+pub fn App.view_box(s: App) -> [f32; 4] { [s.view_place.x, s.view_place.y, s.view_place.w, s.view_place.h] }
+
+/// Opens the wheel where the mouse is. With `flick` a held key opened it: letting go chooses.
+pub fn App.open_pie(mut s: App, flick: bool) needs { bleed_engine.gl.Gl } {
+    let view = s.view_box()
+    if s.studio.scene.len() == 0 || s.playing || view[2] <= 0.0 { return }
+    let px = s.pointer_x
+    let py = s.pointer_y
+    if px < view[0] || py < view[1] || px > view[0] + view[2] || py > view[1] + view[3] { return }
+    if !s.in_scene() { s.show_file(s.studio.scene.clone()) }
+    let at_x = ((px - view[0]) / view[2]).to_f64()
+    let at_y = ((py - view[1]) / view[3]).to_f64()
+    let found = s.studio.pointed(at_x, at_y)
+    let target = s.pie_target(found)
+    let z = (view[2] / 1400.0).max(0.82).min(1.15)
+    let reach = 200.0 * z
+    let mut_x = px.max(view[0] + reach).min(view[0] + view[2] - reach)
+    let mut_y = py.max(view[1] + reach.min(view[3] / 2.0)).min(view[1] + view[3] - reach.min(view[3] / 2.0))
+    s.menu = Menu.Closed
+    // A thing under the wheel is chosen: what the wheel does is done to it.
+    if target.path.len() > 0 && !s.studio.chosen.contains(target.path) { s.studio.choose([target.path.clone()]) }
+    let items = bleed_engine.pie.places(target.kind)
+    let subs: Vec<Vec<PieSub>> = []
+    let slots: Vec<Option<bleed_engine.pie.Slot>> = []
+    for k in 0..items.len() {
+        let .Some(item) = items[k] else { subs.push([]); slots.push(.None); continue }
+        let pieces = s.pie_subs(item.does, target.path, at_x, at_y)
+        let dial = s.pie_dial(item.does, target.path)
+        subs.push(move pieces)
+        // A place that would open onto nothing is left empty.
+        let needs = item.does == bleed_engine.pie.Does.Under || item.does == bleed_engine.pie.Does.Look || item.does == bleed_engine.pie.Does.DoorWindow || item.does == bleed_engine.pie.Does.Height || item.does == bleed_engine.pie.Does.Width || item.does == bleed_engine.pie.Does.Open
+        if needs && subs[k].len() == 0 && dial is .None { slots.push(.None); continue }
+        slots.push(.Some(bleed_engine.pie.Slot { pieces: subs[k].len(), dial }))
+    }
+    let shown: Vec<Option<bleed_engine.pie.Item>> = []
+    for k in 0..items.len() {
+        if slots[k] is .None { shown.push(.None); continue }
+        if items[k] is .Some(item) { shown.push(.Some(bleed_engine.pie.Item { does: item.does, name: item.name.clone(), icon: item.icon.clone() })) } else { shown.push(.None) }
+    }
+    let wheel = bleed_engine.pie.Wheel.new(move slots)
+    wheel.flick = flick
+    s.pie.open = .Some(PieMenu {
+        kind: target.kind, wheel, items: shown, subs, x: mut_x, y: mut_y, z, view, at_x, at_y,
+        title: target.title.clone(), word: target.word.clone(), icon: target.icon.clone(), path: target.path.clone()
+    })
+}
+
+struct PieTarget { pub kind: bleed_engine.pie.PieKind, pub path: str, pub title: str, pub word: str, pub icon: str }
+
+/// What the wheel is about, from what lies under the mouse.
+fn App.pie_target(s: App, found: bleed_engine.editor.Pointed) -> PieTarget {
+    let floor = PieTarget { kind: bleed_engine.pie.PieKind.Floor, path: "", title: "Add here", word: "empty floor", icon: "plus" }
+    let .Some(i) = s.studio.things.of(found.path) else { return floor }
+    let thing = s.studio.things.all[i]
+    let room = if thing.room is .Some(r) && r < s.studio.things.rooms.len() { s.studio.things.rooms[r].name.lower() } else { "" }
+    let name = thing.name.clone()
+    let path = thing.path.clone()
+    if s.studio.chosen.len() > 1 && s.studio.chosen.contains(path) {
+        return PieTarget { kind: bleed_engine.pie.PieKind.Many, path, title: "${s.studio.chosen.len()} things", word: "together", icon: "group" }
+    }
+    let flat = found.normal.y > 0.7
+    let kind = thing.kind
+    if thing.piece == bleed_engine.things.Piece.Door { return PieTarget { kind: bleed_engine.pie.PieKind.Door, path, title: name, word: if room.len() > 0 { room } else { "door" }, icon: "door" } }
+    // A floor is where things are put.
+    if flat && (thing.piece == bleed_engine.things.Piece.Floor || thing.piece == bleed_engine.things.Piece.Ceiling) { return floor }
+    if kind == bleed_engine.things.ThingKind.Person { return PieTarget { kind: bleed_engine.pie.PieKind.Person, path, title: name, word: "person", icon: "person" } }
+    if kind == bleed_engine.things.ThingKind.Lamp { return PieTarget { kind: bleed_engine.pie.PieKind.Lamp, path, title: name, word: "lamp", icon: "bulb" } }
+    if kind == bleed_engine.things.ThingKind.Spot || kind == bleed_engine.things.ThingKind.Text || kind == bleed_engine.things.ThingKind.Trigger || kind == bleed_engine.things.ThingKind.Sound || kind == bleed_engine.things.ThingKind.Entrance || kind == bleed_engine.things.ThingKind.Effect {
+        let word = if kind == bleed_engine.things.ThingKind.Spot { "action spot" } else if kind == bleed_engine.things.ThingKind.Text { "look-at text" } else if kind == bleed_engine.things.ThingKind.Trigger { "zone" } else if kind == bleed_engine.things.ThingKind.Sound { "sound" } else if kind == bleed_engine.things.ThingKind.Entrance { "entrance" } else { "effect" }
+        return PieTarget { kind: bleed_engine.pie.PieKind.Spot, path, title: name, word, icon: "pin" }
+    }
+    if kind == bleed_engine.things.ThingKind.Building || thing.piece == bleed_engine.things.Piece.Wall {
+        // Only what stands upright is a wall.
+        if flat { return floor }
+        return PieTarget { kind: bleed_engine.pie.PieKind.Wall, path, title: "Wall", word: if room.len() > 0 { room } else { "wall" }, icon: "wall" }
+    }
+    let icon = if kind == bleed_engine.things.ThingKind.Glow { "glow" } else { "cube" }
+    PieTarget { kind: bleed_engine.pie.PieKind.Thing, path, title: name, word: if room.len() > 0 { room } else { "thing" }, icon }
+}
+
+/// The turn, size or length a dial begins with and its ends.
+fn App.pie_dial(s: App, does: bleed_engine.pie.Does, path: str) -> Option<bleed_engine.pie.Dial> {
+    let node = s.studio.value_at(s.studio.scene, path)
+    match does {
+        .Turn => .Some(bleed_engine.pie.Dial { from: bleed_engine.editor.angles_of(node)[0], step: 15.0, least: -180.0, most: 180.0, unit: .Degrees, round: true })
+        .Size => .Some(bleed_engine.pie.Dial { from: 1.0, step: 0.1, least: 0.2, most: 3.0, unit: .Times })
+        .Reach => {
+            if node.has("range") { .Some(spanned(node.number_or("range", 5.0), 0.5, 0.5, 15.0, .Metres)) } else { .Some(spanned(node.number_or("radius", 1.5), 0.1, 0.5, 5.0, .Metres)) }
+        }
+        .Power => .Some(spanned(node.number_or("power", 1.0), 0.1, 0.0, 3.0, .Times))
+        .Height => {
+            let size = s.studio.thing_bounds(path)
+            if size.is_nothing() { .None } else { .Some(spanned(size.high.y - size.low.y, 0.1, 1.0, 4.0, .Metres)) }
+        }
+        .Width => {
+            let size = s.studio.thing_bounds(path)
+            if size.is_nothing() { .None } else { .Some(spanned((size.high.x - size.low.x).max(size.high.z - size.low.z), 0.1, 0.6, 2.4, .Metres)) }
+        }
+        _ => .None
+    }
+}
+
+/// A dial whose ends take in what the thing has now.
+fn spanned(from: f64, step: f64, least: f64, most: f64, unit: bleed_engine.pie.Unit) -> bleed_engine.pie.Dial {
+    let fine = (from * 100.0).round() / 100.0
+    bleed_engine.pie.Dial { from: fine, step, least: least.min(fine), most: most.max(fine), unit }
+}
+
+fn sub(name: str, icon: str, move pick: PiePick) -> PieSub { PieSub { name: name.clone(), icon: icon.clone(), pick } }
+
+fn App.has_model(s: App, name: str) -> bool {
+    let file = "models/$name.json"
+    for f in s.files { if f.name == file { return true } }
+    false
+}
+
+fn App.pie_subs(s: App, does: bleed_engine.pie.Does, path: str, x: f64, y: f64) -> Vec<PieSub> {
+    let out: Vec<PieSub> = []
+    match does {
+        .Under => {
+            for other in s.studio.things_under(x, y, 5) {
+                if other == path || out.len() >= 4 { continue }
+                let name = if s.studio.things.of(other) is .Some(i) { s.studio.things.all[i].name.clone() } else { other.clone() }
+                out.push(sub(name, "cube", .Thing(other.clone())))
+            }
+        }
+        .Look => {
+            for name in s.textures_near(path, 4) { out.push(PieSub { name: name.clone(), icon: "", texture: name.clone(), pick: .Texture(name.clone()) }) }
+            if out.len() > 0 { out.push(sub("All textures…", "more", .AllTextures)) }
+        }
+        .Things => {
+            for name in ["chair", "stool", "armchair", "bench"] { if s.has_model(name) { out.push(sub(capitalized(name), "cube", .Model(name.clone()))) } }
+            out.push(sub("All models…", "more", .AllModels))
+        }
+        .AddRoom => ()
+        .DoorWindow => {
+            if s.has_model("door") { out.push(sub("Door", "door", .Model("door"))) }
+            if s.has_model("window") { out.push(sub("Window", "window", .Model("window"))) }
+            out.push(sub("Pull walls", "only", .Walls))
+        }
+        .Colour => {
+            out.push(PieSub { name: "Warm", icon: "", colour: 0xFFCF7Au32, pick: .Colour(1.0, 0.81, 0.48) })
+            out.push(PieSub { name: "Orange", icon: "", colour: 0xFF9A4Au32, pick: .Colour(1.0, 0.6, 0.29) })
+            out.push(PieSub { name: "Red", icon: "", colour: 0xD8583Cu32, pick: .Colour(0.85, 0.35, 0.24) })
+            out.push(PieSub { name: "Cold", icon: "", colour: 0xA8D0FFu32, pick: .Colour(0.66, 0.82, 1.0) })
+        }
+        .Pose => {
+            out.push(sub("Stands", "pose", .Posture("standing")))
+            out.push(sub("Sits", "down", .Posture("sits")))
+            out.push(sub("Edit pose", "move", .EditPose))
+        }
+        .LineUp => {
+            out.push(sub("In a row", "rows", .InRow))
+            out.push(sub("Even gaps", "more", .EvenGaps))
+        }
+        _ => ()
+    }
+    out
+}
+
+/// The textures of a thing, then those of the walls and floor of the scene, at most `most`.
+pub fn App.textures_near(s: App, path: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.len() == 0 { return out }
+    collect_textures(s.studio.value_at(s.studio.scene, path), mut out, most)
+    let actors = s.studio.value_at(s.studio.scene, "actors")
+    for i in 0..actors.items.len() {
+        if out.len() >= most { break }
+        collect_textures(actors.items[i], mut out, most)
+    }
+    out
+}
+
+fn collect_textures(node: bleed_engine.data.Value, mut out: Vec<str>, most: u64) {
+    if out.len() >= most { return }
+    let own = node.text_or("texture", "")
+    if own.len() > 0 && !out.contains(own) { out.push(move own) }
+    for i in 0..node.items.len() { collect_textures(node.items[i], mut out, most) }
+}
+
+// ---- the palette ----
+
+/// The groups of the palette as they are shown now.
+pub fn App.palette_groups(s: App, m: PieMenu) -> Vec<bleed_engine.pie.Group> {
+    let groups = bleed_engine.pie.groups(m.kind)
+    if m.kind == bleed_engine.pie.PieKind.Thing || m.kind == bleed_engine.pie.PieKind.Wall || m.kind == bleed_engine.pie.PieKind.Door {
+        let rows: Vec<bleed_engine.pie.Row> = []
+        for name in s.textures_near(m.path, 3) { rows.push(bleed_engine.pie.row(name, "look", "", .Texture)) }
+        if rows.len() > 0 {
+            rows.push(bleed_engine.pie.row("All textures…", "more", "", .AllTextures))
+            let out: Vec<bleed_engine.pie.Group> = []
+            for i in 0..groups.len() {
+                out.push(bleed_engine.pie.Group { head: groups[i].head.clone(), rows: [bleed_engine.pie.row(r.name, r.icon, r.key, r.command) for r in groups[i].rows] })
+                if i == 0 { out.push(bleed_engine.pie.Group { head: "Look", rows: [bleed_engine.pie.row(r.name, r.icon, r.key, r.command) for r in rows] }) }
+            }
+            groups = out
+        }
+    }
+    bleed_engine.pie.shown(m.kind, move groups, m.find, s.pie.pins_of(bleed_engine.pie.kind_key(m.kind)))
+}
+
+/// The rows of the palette one after another, as the arrows go through them.
+pub fn App.palette_rows(s: App, m: PieMenu) -> Vec<bleed_engine.pie.Row> {
+    let out: Vec<bleed_engine.pie.Row> = []
+    for g in s.palette_groups(m) { for r in g.rows { out.push(bleed_engine.pie.row(r.name, r.icon, r.key, r.command)) } }
+    out
+}

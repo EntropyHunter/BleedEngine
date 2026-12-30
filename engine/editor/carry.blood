@@ -1,0 +1,144 @@
+namespace bleed_engine.editor
+
+// Chosen things taken along by the mouse: they rest on whatever is below it, stand against a wall it points at, and
+// go back where they were if the change is given up. Also the small changes the wheel makes while it is turned.
+
+/// Where the things were when they were taken: the point they rest on, how far that point stays from the mouse, and
+/// half their size, to keep them out of walls.
+@derive(Copy)
+pub struct Carry {
+    rest: bleed_engine.space.Vec3,
+    middle: bleed_engine.space.Vec3,
+    half: bleed_engine.space.Vec3,
+    offset: bleed_engine.space.Vec3,
+    /// Where the history stood before a copy was made to be carried: putting it down makes one step of both.
+    joins: Option<u64>
+}
+
+/// Takes the chosen things along with the mouse. With `grabbed` the point under the mouse keeps its place on them,
+/// without it they come to stand right under the mouse. `false`: nothing is chosen that could be moved.
+pub fn Studio.begin_carry(mut s: Studio, grabbed: bool) -> bool {
+    let box = s.roots_bounds()
+    let rest = if box.is_nothing() { s.handles.at } else { bleed_engine.space.Vec3.new(box.middle().x, box.low.y, box.middle().z) }
+    let middle = if box.is_nothing() { rest } else { box.middle() }
+    let half = if box.is_nothing() { bleed_engine.space.Vec3.new(0.0, 0.0, 0.0) } else { box.high.minus(box.low).times(0.5) }
+    if !s.begin_modal(Shaping.Move) { return false }
+    let offset = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+    if grabbed && s.surface_without(s.viewer.lens().at, s.ray(s.mouse[0], s.mouse[1]), s.chosen_roots()) is .Some(below) {
+        // What was taken may hang above the floor: only its place along the floor is kept.
+        offset = bleed_engine.space.Vec3.new(rest.x - below.at.x, 0.0, rest.z - below.at.z)
+        if below.normal.y < 0.7 { offset = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0) }
+    }
+    if s.modal is .Some(m) { s.modal = .Some(Modal { change: m.change, lock: m.lock, typed: "", raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: true, carry: .Some(Carry { rest, middle, half, offset, joins: Option.None }) }) }
+    true
+}
+
+/// Copies the chosen things and takes the copies along: one step back undoes both.
+pub fn Studio.carry_copies(mut s: Studio) -> bool needs { bleed_engine.gl.Gl } {
+    let from = s.steps_done()
+    s.duplicate()
+    s.rebuild()
+    if !s.begin_carry(false) { return false }
+    if s.modal is .Some(m) && m.carry is .Some(c) {
+        s.modal = .Some(Modal { change: m.change, lock: m.lock, typed: "", raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: true, carry: .Some(Carry { rest: c.rest, middle: c.middle, half: c.half, offset: c.offset, joins: Option.Some(from) }) })
+    }
+    true
+}
+
+/// Whether things are being taken along right now.
+pub fn Studio.is_carrying(s: Studio) -> bool { if s.modal is .Some(m) { m.carry is .Some(_) } else { false } }
+
+/// How far the carried things are from where they started.
+fn Studio.carried(s: Studio, c: Carry, snap: bool) -> bleed_engine.space.Vec3 {
+    let step = if snap { s.handles.step } else { 0.0 }
+    let way = s.ray(s.mouse[0], s.mouse[1])
+    let eye = s.viewer.lens().at
+    let .Some(surface) = s.surface_without(eye, way, s.chosen_roots()) else {
+        // Over nothing they stay at their own height.
+        let to = ray_to_plane(eye, way, c.rest, bleed_engine.space.Vec3.new(0.0, 1.0, 0.0)).unwrap_or(c.rest)
+        return rounded_place(to, step).minus(c.rest)
+    }
+    if surface.normal.y > 0.7 {
+        let at = rounded_place(surface.at.plus(c.offset), step)
+        return if snap { at.plus(s.drawn_to(at, c)).minus(c.rest) } else { at.minus(c.rest) }
+    }
+    // A wall or a ceiling: the near side of the things touches it.
+    let n = surface.normal
+    let depth = n.x.abs() * c.half.x + n.y.abs() * c.half.y + n.z.abs() * c.half.z
+    let to = surface.at.plus(n.times(depth))
+    let snap = step > 0.0
+    let round = bleed_engine.space.Vec3.new(if snap && n.x.abs() < 0.7 { (to.x / step).round() * step } else { to.x }, if snap && n.y.abs() < 0.7 { (to.y / step).round() * step } else { to.y }, if snap && n.z.abs() < 0.7 { (to.z / step).round() * step } else { to.z })
+    round.minus(c.middle)
+}
+
+fn rounded_place(at: bleed_engine.space.Vec3, step: f64) -> bleed_engine.space.Vec3 {
+    if step <= 0.0 { return at }
+    bleed_engine.space.Vec3.new((at.x / step).round() * step, at.y, (at.z / step).round() * step)
+}
+
+/// How much further the things resting at `at` are pulled: flat against a wall that is nearly touched, and in line
+/// with the side of what stands beside them.
+fn Studio.drawn_to(s: Studio, at: bleed_engine.space.Vec3, c: Carry) -> bleed_engine.space.Vec3 {
+    let out = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+    if !s.snap_walls && !s.snap_near { return out }
+    let middle = at.plus(c.middle.minus(c.rest))
+    let done: [bool; 2] = [false, false]
+    let ways: [[f64; 2]; 4] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]]
+    for w in ways {
+        let axis: u64 = if w[0] != 0.0 { 0 } else { 1 }
+        if done[axis] { continue }
+        let way = bleed_engine.space.Vec3.new(w[0], 0.0, w[1])
+        let .Some(hit) = s.surface_without(middle, way, s.chosen_roots()) else { continue }
+        if hit.normal.y.abs() > 0.3 { continue }
+        let gap = hit.at.minus(middle).length() - (way.x.abs() * c.half.x + way.z.abs() * c.half.z)
+        if gap.abs() > 0.12 { continue }
+        let wall = s.things.itself(s.thing_around(hit.path)) is .Some(k) && s.things.all[k].piece == bleed_engine.things.Piece.Wall
+        if wall && !s.snap_walls || !wall && !s.snap_near { continue }
+        done[axis] = true
+        out = out.plus(way.times(gap))
+    }
+    out
+}
+
+/// The box around everything that moves along.
+fn Studio.roots_bounds(s: Studio) -> bleed_engine.space.Bounds {
+    let box = bleed_engine.space.Bounds.nothing()
+    for p in s.chosen_roots() {
+        let own = s.bounds_at(p)
+        if !own.is_nothing() { box.join(own) }
+    }
+    box
+}
+
+// ---- changes that are seen while they are made ----
+
+/// Shows the chosen things changed, without writing anything: `live_end` makes one step of it.
+pub fn Studio.live_pull(mut s: Studio, pull: Pull) {
+    if s.drag is .None { s.start_drag(false) }
+    if s.drag is .Some(d) { s.drag = .Some(Drag { nodes: d.nodes.clone(), last: pull, copied: false }) }
+}
+
+pub fn Studio.live_end(mut s: Studio, accept: bool) {
+    if accept { s.end_drag() } else { s.drag = .None }
+}
+
+/// Puts the chosen things against the nearest wall around them. `false`: there is no wall.
+pub fn Studio.to_wall(mut s: Studio) -> bool {
+    let box = s.roots_bounds()
+    if box.is_nothing() { return false }
+    let middle = box.middle()
+    let half = box.high.minus(box.low).times(0.5)
+    let best: Option<(f64, bleed_engine.space.Vec3)> = .None
+    let ways: [[f64; 2]; 4] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]]
+    for w in ways {
+        let way = bleed_engine.space.Vec3.new(w[0], 0.0, w[1])
+        let .Some(hit) = s.surface_without(middle, way, s.chosen_roots()) else { continue }
+        if hit.normal.y.abs() > 0.3 { continue }
+        let gap = hit.at.minus(middle).length() - (way.x.abs() * half.x + way.z.abs() * half.z)
+        if best is .Some(old) && old.0.abs() <= gap.abs() { continue }
+        best = .Some((gap, way.times(gap)))
+    }
+    let .Some(found) = best else { return false }
+    s.apply(Pull.By { way: found.1 })
+    true
+}

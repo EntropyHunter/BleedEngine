@@ -1,0 +1,189 @@
+namespace desk
+
+// The list of a scene by things: what it shows and what its filters, search and rows do. The list of the file's
+// records stays in the tree and is chosen from the menu "Scene ▾".
+
+pub struct ThingsList {
+    /// The records of the file are listed instead.
+    pub records: bool = false,
+    pub filter: u32 = 0,
+    /// How many rows a search shows; "Show more" adds to it.
+    pub most: u64 = MOST_ROWS,
+    /// One for each row of `App.rows`.
+    pub rows: Vec<bleed_engine.things.ListRow> = [],
+    pub counts: Vec<u64> = [],
+    /// What scripts call on the scene, and of which scripts that was read.
+    pub calls: Vec<bleed_engine.things.Call> = [],
+    pub read_of: str = "",
+    /// The record whose texts are open for editing, and where "Try it here" starts the game.
+    pub editing: str = "",
+    pub try_at: Option<(bleed_engine.space.Vec3, f64)> = .None,
+    /// The slot of the picture of the chosen thing, what it was made for, and the slot last drawn.
+    pub picture: u64 = 0,
+    pub pictured: str = "",
+    pub drawn: u64 = 0,
+    /// The game that is starting is to be watched with the free camera.
+    pub walk: bool = false
+}
+
+const MOST_ROWS: u64 = 100
+
+pub fn App.things_listed(s: App) -> bool { !s.list.records && s.in_scene() }
+
+/// Reads the scripts again when their texts have changed.
+fn App.read_calls(mut s: App) {
+    let size: u64 = 0
+    let count: u64 = 0
+    for f in s.whole.index.files { if f.is_script() { size += f.text.len(); count += 1 } }
+    let now = "$count/$size"
+    if now == s.list.read_of { return }
+    let calls: Vec<bleed_engine.things.Call> = []
+    for k in 0..s.whole.index.files.len() {
+        if s.whole.index.files[k].is_script() { bleed_engine.things.scene_calls(s.whole.index.files[k].path, s.whole.index.files[k].text, mut calls) }
+    }
+    s.list.calls = move calls
+    s.list.read_of = now
+}
+
+/// What is said beside the records of spots, people and lamps: what answers, how one stands, what a lamp is above.
+fn App.beside_words(s: App, scene: bleed_engine.data.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let answers: Map<str, str> = Map.new()
+    for c in s.list.calls {
+        if c.method != "spot" || !s.of_this_scene(c) { continue }
+        if c.talk.len() > 0 { let _ = answers.insert(c.name.clone(), "→ talk ${c.talk}") }
+        else if !answers.contains(c.name) { let _ = answers.insert(c.name.clone(), "→ script") }
+    }
+    let poses = s.studio.poses_file()
+    for i in 0..s.studio.things.all.len() {
+        let path = s.studio.things.all[i].path.clone()
+        let kind = s.studio.things.all[i].kind
+        let said = ""
+        if kind == bleed_engine.things.ThingKind.Spot && path.starts_with("places/") {
+            said = (try answers.get(path[7..])).ok() ?? ""
+            if said.len() == 0 && scene.find("$path/run") is .Some(_) { said = "→ script" }
+        } else if kind == bleed_engine.things.ThingKind.Person && poses is .Some(file) {
+            let posture = scene.find("$path/posture") ?? bleed_engine.data.nothing()
+            if posture.s.len() > 0 { said = s.studio.value_at(file, "${posture.s}/label").s }
+            if said.len() == 0 { said = posture.s.clone() }
+        } else if kind == bleed_engine.things.ThingKind.Lamp && s.studio.things.all[i].under is .None {
+            said = bleed_engine.things.over(s.studio.things, i)
+        }
+        if said.len() > 0 { let _ = out.insert(path, said) }
+    }
+    out
+}
+
+/// Makes the rows of the list by things, when the file, the words or what is open have changed.
+pub fn App.refresh_things(mut s: App) {
+    s.read_calls()
+    let search = s.search_of(Tab.Scene)
+    let key = "things|${s.file}|${s.studio.version_of(s.file)}|${s.studio.scene_version}|${s.studio.things.all.len()}|$search|${s.list.filter}|${s.list.most}|${s.list.read_of}|${s.only_chosen}|${if s.only_chosen { s.studio.chosen.len() } else { 0 }}"
+    for branch in s.open { if branch.starts_with("@") { key = "$key|$branch" } }
+    if key == s.found_for { return }
+    let scene = s.studio.value_at(s.file, "")
+    let ask = bleed_engine.things.ListAsk { filter: s.list.filter, words: search, toggled: s.open.clone(), beside: s.beside_words(scene), most: s.list.most }
+    let rows = bleed_engine.things.list_rows(scene, s.studio.things, ask)
+    if s.only_chosen {
+        let kept = [r.clone() for r in rows if picks_chosen(s.studio.chosen, r.picks)]
+        rows = move kept
+    }
+    s.rows = [tree_row(r) for r in rows]
+    s.list.rows = move rows
+    s.list.counts = bleed_engine.things.filter_counts(s.studio.things)
+    s.found_for = key
+}
+
+/// What the handlers of the tree know about a row.
+fn tree_row(r: bleed_engine.things.ListRow) -> bleed_engine.editor.TreeRow {
+    bleed_engine.editor.TreeRow { path: r.key.clone(), title: r.title.clone(), kind: if r.group { "group" } else { "thing" }, size: if r.folds { 1 } else { 0 }, depth: r.depth, open: r.open }
+}
+
+fn picks_chosen(chosen: [str], picks: [str]) -> bool {
+    for i in 0..picks.len() {
+        for k in 0..chosen.len() { if chosen[k] == picks[i] || chosen[k].starts_with("${picks[i]}/") { return true } }
+    }
+    false
+}
+
+/// Opens what hides the chosen record and scrolls the list to it.
+pub fn App.reveal_thing(mut s: App) {
+    let last = s.studio.chosen[s.studio.chosen.len() - 1].clone()
+    // The chosen thing shows what belongs to it.
+    let unfolds = s.studio.chosen.len() == 1 && !has_text(s.open, "@in/$last")
+    if unfolds { s.open.push("@in/$last"); s.found_for = ""; s.refresh_things() }
+    // What is already in sight stays as it is.
+    if s.thing_row_of(last) is .None {
+        for p in s.studio.chosen.clone() {
+            for need in bleed_engine.things.keys_to_open(s.studio.things, p, s.list.filter) {
+                let (key, open_first) = (need.0.clone(), need.1)
+                if has_text(s.open, key) == open_first { s.fold(key) }
+            }
+        }
+        s.found_for = ""
+        s.refresh_things()
+    }
+    let .Some(i) = s.thing_row_of(last) else { return }
+    let top = i.to_f32() * ROW
+    if top < s.scroll[0] { s.scroll[0] = top }
+    if top + ROW > s.scroll[0] + s.left_room() { s.scroll[0] = top + ROW - s.left_room() }
+}
+
+/// The row of the record, or of the thing it was joined to.
+fn App.thing_row_of(s: App, path: str) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i].path == path { return .Some(i) } }
+    let .Some(k) = s.studio.things.of(path) else { return .None }
+    if s.studio.things.all[k].path == path { return .None }
+    let own = s.studio.things.all[k].path.clone()
+    for i in 0..s.rows.len() { if s.rows[i].path == own { return .Some(i) } }
+    .None
+}
+
+/// A click on a heading that stands for several records chooses them all.
+fn App.pick_row(mut s: App, i: u64, add: bool) {
+    if i >= s.list.rows.len() { return }
+    let picks = s.list.rows[i].picks.clone()
+    if add {
+        for p in s.studio.chosen { if !has_text(picks, p) { picks.push(p.clone()) } }
+    }
+    s.menu = Menu.Closed
+    s.pick_paths(picks)
+}
+
+fn App.choose_filter(mut s: App, filter: u32) {
+    s.list.filter = filter
+    s.scroll[0] = 0.0
+}
+
+fn App.list_records(mut s: App) {
+    s.list.records = !s.list.records
+    s.menu = Menu.Closed
+    s.found_for = ""
+    s.scroll[0] = 0.0
+}
+
+/// A call written for another scene is about another thing of the same name.
+fn App.of_this_scene(s: App, c: bleed_engine.things.Call) -> bool { c.scene.len() == 0 || c.scene == short_name(s.studio.scene) }
+
+/// Pictures of chosen things take slots after those of the models.
+const THING_SLOT: u64 = PORTRAIT_SLOT + 1000000
+
+/// Takes a new slot when another thing is chosen or the chosen one has changed.
+pub fn App.want_picture(mut s: App) {
+    let .Some(card) = s.card_of() else { return }
+    let now = "${s.file}|${card.0}|${s.studio.version_of(s.file)}"
+    if now == s.list.pictured { return }
+    s.list.pictured = now
+    s.list.picture = if s.list.picture == 0 { THING_SLOT } else { s.list.picture + 1 }
+}
+
+/// Draws the picture that is waited for; its slot, or 0.
+pub fn App.thing_portrait(mut s: App) -> u64 needs { bleed_engine.gl.Gl } {
+    if s.playing || !s.ready || s.list.drawn == s.list.picture { return 0 }
+    let .Some(card) = s.card_of() else { return 0 }
+    if !card.0.starts_with("actors/") { return 0 }
+    s.list.drawn = s.list.picture
+    s.studio.portrait(s.studio.value_at(s.file, card.0))
+    s.view_changed = true
+    s.list.picture
+}

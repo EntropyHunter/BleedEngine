@@ -1,0 +1,243 @@
+namespace bleed_engine.things
+
+// Reading the things out of a scene.
+
+/// What is seen of one record: its path and its box in the world.
+pub struct Seen { pub path: str, pub bounds: bleed_engine.space.Bounds }
+
+/// A named group wider than this holds a room or a part of the building; it isn't a thing one would pick up.
+const HOLDER_WIDE: f64 = 3.5
+/// How near a lamp, a text or a spot must lie to a thing to count as perhaps its own.
+const NEAR: f64 = 0.25
+
+/// The walk through the records. What was built follows the same order, so its boxes are found by going forward.
+struct Reader { seen: Vec<Seen>, next: u64, keys: Vec<(u64, str)> }
+
+/// All things of a scene. `seen` are the boxes of what was built from it.
+pub fn read_things(scene: bleed_engine.data.Value, move seen: Vec<Seen>) -> Things {
+    let r = Reader { seen: move seen, next: 0, keys: [] }
+    let out = Things.none()
+    out.outdoors = scene.has("outdoors")
+    if scene.where_is("actors") is .Some(a) {
+        for i in 0..scene.items[a].items.len() { r.record(mut out, scene.items[a].items[i], "actors/$i", "") }
+    }
+    let lists: [(str, ThingKind); 11] = [("persons", ThingKind.Person), ("lights", ThingKind.Lamp), ("halos", ThingKind.Glow), ("shafts", ThingKind.Glow), ("places", ThingKind.Spot),
+        ("triggers", ThingKind.Trigger), ("things", ThingKind.Text), ("sounds", ThingKind.Sound), ("sources", ThingKind.Effect), ("entrances", ThingKind.Entrance), ("passages", ThingKind.Trigger)]
+    for (list, kind) in lists { r.marks(mut out, scene, list, kind) }
+    find_rooms(mut out, scene)
+    join_by_key(mut out, r.keys)
+    suggest(mut out)
+    out
+}
+
+fn Reader.box_of(mut r: Reader, path: str) -> bleed_engine.space.Bounds {
+    let k = r.next
+    while k < r.seen.len() && r.seen[k].path != path { k += 1 }
+    if k == r.seen.len() { return bleed_engine.space.Bounds.nothing() }
+    r.next = k + 1
+    r.seen[k].bounds
+}
+
+fn Things.add(mut t: Things, move thing: Thing) {
+    let _ = t.by_path.insert(thing.path.clone(), t.all.len())
+    t.all.push(move thing)
+}
+
+fn width_of(b: bleed_engine.space.Bounds) -> f64 {
+    if b.is_nothing() { 0.0 } else { (b.high.x - b.low.x).max(b.high.z - b.low.z) }
+}
+
+/// A shape, a model or a group. A group that only holds others is opened: what stands in it are the things.
+fn Reader.record(mut r: Reader, mut out: Things, node: bleed_engine.data.Value, path: str, home: str) {
+    // Floors for footsteps and lists of the game written among the shapes.
+    if node.has("floor") || node.has("item") { r.note_key(out, node); plain(mut out, node, path, home, mark_box(node)); return }
+    let bounds = r.box_of(path)
+    let name = own_name(node)
+    if node.where_is("parts") is .Some(p) && is_holder(node.items[p], name, bounds) {
+        let inside = if name.len() > 0 { name.clone() } else { home.clone() }
+        for i in 0..node.items[p].items.len() { r.record(mut out, node.items[p].items[i], "$path/parts/$i", inside) }
+        return
+    }
+    r.note_key(out, node)
+    if name.len() == 0 { plain(mut out, node, path, home, bounds); return }
+    let said = readable(name)
+    let piece = if has_word(said, "door") { Piece.Door } else if has_word(said, "window") { Piece.Window } else { Piece.None }
+    out.add(Thing { path: path.clone(), kind: ThingKind.Thing, name: said, label: node.text_or("label", ""), parts: count_shapes(node), bounds, piece, home: home.clone() })
+}
+
+/// Remembers the `together` key of the record that is added next.
+fn Reader.note_key(mut r: Reader, out: Things, node: bleed_engine.data.Value) {
+    if node.where_is("together") is .Some(k) { r.keys.push((out.all.len(), node.items[k].s.clone())) }
+}
+
+/// A part without a name belongs to the building.
+fn plain(mut out: Things, node: bleed_engine.data.Value, path: str, home: str, bounds: bleed_engine.space.Bounds) {
+    out.add(Thing { path: path.clone(), kind: ThingKind.Building, name: describe(node, bounds), label: "", parts: count_shapes(node), bounds, piece: piece_of(shape_of(node), bounds), home: home.clone() })
+}
+
+/// The box of a floor or of a pane of glass, written as numbers.
+fn mark_box(node: bleed_engine.data.Value) -> bleed_engine.space.Bounds {
+    let b = bleed_engine.space.Bounds.nothing()
+    if node.where_is("floor") is .Some(k) {
+        let f = node.items[k]
+        let y = f.number_or("y", 0.0)
+        b.add(bleed_engine.space.Vec3.new(f.number_or("x0", 0.0), y, f.number_or("z0", 0.0)))
+        b.add(bleed_engine.space.Vec3.new(f.number_or("x1", 0.0), y, f.number_or("z1", 0.0)))
+    } else if node.where_is("item") is .Some(k) && node.items[k].where_is("value") is .Some(v) {
+        let value = node.items[k].items[v]
+        if value.items.len() == 6 {
+            b.add(bleed_engine.space.Vec3.new(value.items[0].x, value.items[1].x, value.items[2].x))
+            b.add(bleed_engine.space.Vec3.new(value.items[3].x, value.items[4].x, value.items[5].x))
+        }
+    }
+    b
+}
+
+/// Whether a group is only a box for other things: a wide one with named parts, one mostly made of named parts, or
+/// the walls and floors of a place.
+fn is_holder(parts: bleed_engine.data.Value, name: str, bounds: bleed_engine.space.Bounds) -> bool {
+    let n = parts.items.len()
+    if n < 2 { return false }
+    let named: u64 = 0
+    for i in 0..n { if own_name(parts.items[i]).len() > 0 { named += 1 } }
+    let wide = width_of(bounds)
+    if name.len() == 0 { return named > 0 || wide > HOLDER_WIDE }
+    if named >= 1 && wide > HOLDER_WIDE { return true }
+    if named >= 2 && (wide > 1.8 || named * 2 >= n) { return true }
+    wide > HOLDER_WIDE && (wide > 6.0 || of_the_building(readable(name)))
+}
+
+/// Groups are often named after the part of a building they make.
+fn of_the_building(name: str) -> bool {
+    let low = lower(name)
+    for word in ["wall", "floor", "ground", "ceiling", "roof", "window", "stairs", "path", "street", "building"] { if low.contains(word) { return true } }
+    false
+}
+
+fn count_shapes(node: bleed_engine.data.Value) -> u64 {
+    let .Some(p) = node.where_is("parts") else { return 1 }
+    let n: u64 = 0
+    for i in 0..node.items[p].items.len() { n += count_shapes(node.items[p].items[i]) }
+    n
+}
+
+/// Where a record says it is: `at`, `position` or `x`, `y`, `z`.
+fn place_in(node: bleed_engine.data.Value) -> bleed_engine.space.Bounds {
+    let b = bleed_engine.space.Bounds.nothing()
+    for field in ["at", "position"] {
+        if node.where_is(field) is .Some(k) && node.items[k].items.len() == 3 {
+            let p = node.items[k]
+            b.add(bleed_engine.space.Vec3.new(p.items[0].x, p.items[1].x, p.items[2].x))
+            return b
+        }
+    }
+    if node.has("x") && node.has("z") { b.add(bleed_engine.space.Vec3.new(node.number_or("x", 0.0), node.number_or("y", 0.0), node.number_or("z", 0.0))) }
+    b
+}
+
+/// Lamps, people, spots… stand in lists or records of their own.
+fn Reader.marks(mut r: Reader, mut out: Things, scene: bleed_engine.data.Value, list: str, kind: ThingKind) {
+    let .Some(k) = scene.where_is(list) else { return }
+    for i in 0..scene.items[k].items.len() {
+        let key = if i < scene.items[k].names.len() { scene.items[k].names[i].clone() } else { "$i" }
+        let name = mark_name(scene.items[k].items[i], key, kind)
+        let label = scene.items[k].items[i].text_or("label", "")
+        r.note_key(out, scene.items[k].items[i])
+        out.add(Thing { path: "$list/$key", kind, name, label, bounds: place_in(scene.items[k].items[i]) })
+    }
+}
+
+fn mark_name(node: bleed_engine.data.Value, key: str, kind: ThingKind) -> str {
+    let label = node.text_or("label", "")
+    let name = own_name(node)
+    match kind {
+        .Lamp => if name.len() > 0 { name } else { "lamp $key" }
+        .Glow => if node.has("direction") { "Light shaft" } else { "Glow" }
+        .Spot => if label.len() > 0 { label } else { readable(key) }
+        .Text => if label.len() > 0 { label } else { "Look-at text" }
+        .Person => if name.len() > 0 { name } else { readable(key) }
+        .Trigger => if index_of(key) is .Some(_) { "Trigger ${(index_of(key) ?? 0) + 1}" } else { readable(key) }
+        _ => if name.len() > 0 { readable(name) } else { readable(key) }
+    }
+}
+
+fn index_of(key: str) -> Option<u64> { bleed_engine.data.index_of(key) }
+
+/// Records with the same key are one thing: the first one that is seen leads them.
+fn join_by_key(mut out: Things, noted: Vec<(u64, str)>) {
+    let keys: Vec<str> = []
+    let members: Vec<Vec<u64>> = []
+    for n in 0..noted.len() {
+        let (i, key) = (noted[n].0, noted[n].1.clone())
+        let found = false
+        for k in 0..keys.len() { if keys[k] == key { members[k].push(i); found = true; break } }
+        if !found { keys.push(key); members.push([i]) }
+    }
+    for k in 0..members.len() { lead(mut out, members[k]) }
+}
+
+fn lead(mut out: Things, members: Vec<u64>) {
+    let first = members[0]
+    for i in members { if out.all[i].kind == ThingKind.Thing { first = i; break } }
+    for i in members {
+        if i == first { continue }
+        let path = out.all[i].path.clone()
+        out.all[first].with.push(path)
+        out.all[i].under = .Some(first)
+        out.all[i].joined = true
+    }
+}
+
+/// Things by the squares of the ground they reach, so that a yard is not searched through for every lamp.
+const SQUARE: f64 = 4.0
+
+fn square(x: f64, z: f64) -> u64 { ((x / SQUARE).floor() + 100000.0).to_u64() * 1000000 + ((z / SQUARE).floor() + 100000.0).to_u64() }
+
+fn by_square(t: Things, hosts: Vec<u64>) -> Map<u64, Vec<u64>> {
+    let out: Map<u64, Vec<u64>> = Map.new()
+    for h in hosts {
+        let b = t.all[h].bounds
+        let x = b.low.x - NEAR
+        while x < b.high.x + NEAR + SQUARE {
+            let z = b.low.z - NEAR
+            while z < b.high.z + NEAR + SQUARE {
+                let key = square(x.min(b.high.x + NEAR), z.min(b.high.z + NEAR))
+                let here = out.get_cloned(key) ?? []
+                if here.len() == 0 || here[here.len() - 1] != h { here.push(h); let _ = out.insert(key, move here) }
+                z += SQUARE
+            }
+            x += SQUARE
+        }
+    }
+    out
+}
+
+/// What lies on a thing or right beside it may belong to it: it is listed under the nearest one.
+fn suggest(mut out: Things) {
+    let hosts: Vec<u64> = []
+    for i in 0..out.all.len() {
+        if out.all[i].kind == ThingKind.Thing && !out.all[i].joined && !out.all[i].bounds.is_nothing() && width_of(out.all[i].bounds) <= HOLDER_WIDE { hosts.push(i) }
+    }
+    let near = by_square(out, hosts)
+    for i in 0..out.all.len() {
+        let kind = out.all[i].kind
+        if !(kind == ThingKind.Text || kind == ThingKind.Lamp || kind == ThingKind.Glow || kind == ThingKind.Spot) || out.all[i].joined || out.all[i].bounds.is_nothing() { continue }
+        let at = out.all[i].bounds.low
+        let best: Option<u64> = .None
+        let score = 1.0e9
+        let .Some(here) = near.get_cloned(square(at.x, at.z)) else { continue }
+        for h in here {
+            let b = out.all[h].bounds
+            let far = b.distance(at)
+            if far > NEAR { continue }
+            // Among boxes that hold the point the smallest is meant.
+            let size = far * 100.0 + (b.high.x - b.low.x) * (b.high.y - b.low.y + 0.1) * (b.high.z - b.low.z)
+            if size < score { score = size; best = .Some(h) }
+        }
+        let .Some(h) = best else { continue }
+        let path = out.all[i].path.clone()
+        out.all[h].perhaps.push(path)
+        out.all[i].under = .Some(h)
+        if kind == ThingKind.Text && out.all[h].label.len() == 0 { out.all[h].label = out.all[i].label.clone() }
+    }
+}

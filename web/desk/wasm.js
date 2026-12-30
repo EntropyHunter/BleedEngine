@@ -4,14 +4,27 @@ const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
 export class Editor {
-  /** `pictures` are the images of the textures, by their number. */
   static async load(address) {
     const answer = await fetch(address);
     if (!answer.ok) throw new Error(`Editor not found: ${address} (${answer.status})`);
     return WebAssembly.compile(await answer.arrayBuffer());
   }
 
-  constructor(module, gl, pictures) {
+  /** Starts the module. A module above 8 MB may not be started without waiting for it. */
+  static async start(module, gl, pictures) {
+    const editor = new Editor();
+    const env = editor.given(module, gl, pictures);
+    editor.wasm = (await WebAssembly.instantiate(module, { env })).exports;
+    editor.wasm.stack.value = ((editor.wasm.blood_alloc(STACK, 16) + STACK) & ~15) >>> 0;
+    return editor;
+  }
+
+  constructor() {
+    this.handle = 0n;
+  }
+
+  /** What the module asks the page for; `pictures` are the images of the textures, by their number. */
+  given(module, gl, pictures) {
     const given = {
       ...glForEngine(gl, this, pictures, true),
       js_address: (at) => at,
@@ -23,9 +36,7 @@ export class Editor {
     const env = {};
     // The window asks for nothing of the rest: scripts are not run here and text is measured inside.
     for (const { name } of WebAssembly.Module.imports(module)) env[name] = given[name] ?? (() => 0);
-    this.wasm = new WebAssembly.Instance(module, { env }).exports;
-    this.wasm.stack.value = ((this.wasm.blood_alloc(STACK, 16) + STACK) & ~15) >>> 0;
-    this.handle = 0n;
+    return env;
   }
 
   /** The exports in the shape that the host of `ui` asks for. */

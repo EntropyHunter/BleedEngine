@@ -1,0 +1,561 @@
+namespace desk
+
+// The page about one chosen thing: its name, what happens there, its settings, what goes with it, where it stands,
+// how it looks, and the rest folded away. It is made of the same rows as the properties, so fields are dragged and
+// typed into as everywhere else.
+
+/// The record the page is about and its number among the things; `None` when the old properties are shown.
+pub fn App.card_of(s: App) -> Option<(str, u64)> {
+    if !s.things_listed() || s.playing || s.paint.open || s.graph_shown() { return .None }
+    let path = s.prop_path()
+    if path.len() == 0 { return .None }
+    let .Some(i) = s.studio.things.itself(path) else { return .None }
+    .Some((path, i))
+}
+
+pub fn App.card_shown(s: App) -> bool { s.card_of() is .Some(_) || s.scene_card_shown() }
+
+pub fn App.card_rows(s: App, path: str, i: u64, mut out: Vec<PropRow>) {
+    let node = s.studio.value_at(s.file, path)
+    let whole = s.studio.things.all[i].path == path
+    s.card_head(node, path, i, mut out)
+    if s.pinned.len() == 0 && s.chosen().len() > 1 { s.card_many(mut out); return }
+    if whole { s.card_happens(node, path, i, mut out); s.card_settings(node, path, i, mut out); s.card_company(path, i, mut out) }
+    s.card_place(node, path, mut out)
+    s.card_looks(node, path, mut out)
+    s.card_technical(node, path, i, mut out)
+}
+
+fn card_row(kind: PropKind, path: str, label: str, text: str) -> PropRow {
+    let out = row(kind, path, label)
+    out.text = text.clone()
+    out
+}
+
+/// A row of up to three buttons: what each says and what it does.
+fn buttons(said: [(str, str)], mut out: Vec<PropRow>) {
+    let text = ""
+    for one in said {
+        let both = "${one.0}\t${one.1}"
+        text = if text.len() == 0 { both } else { "$text\n$both" }
+    }
+    out.push(card_row(PropKind.Buttons, "", "", text))
+}
+
+fn note(what: str, mut out: Vec<PropRow>) { out.push(card_row(PropKind.Note, "", "", what)) }
+
+pub const CARD_FIRST: u32 = 1
+pub const CARD_BODY: u32 = 2
+pub const CARD_LAST: u32 = 3
+pub const CARD_ONE: u32 = 4
+
+/// Puts the rows from `from` on into one card.
+fn end_card(mut out: Vec<PropRow>, from: u64) {
+    for i in from..out.len() {
+        out[i].inner = if out.len() == from + 1 { CARD_ONE } else if i == from { CARD_FIRST } else if i + 1 == out.len() { CARD_LAST } else { CARD_BODY }
+    }
+}
+
+fn title(icon: f64, what: str, said: str, mut out: Vec<PropRow>) {
+    let r = card_row(PropKind.Title, "", what, said)
+    r.n[0] = icon
+    out.push(move r)
+}
+
+/// What the head of a folded or a fixed panel says at its right.
+fn panel_note(said: str, from: u64, mut out: Vec<PropRow>) {
+    let head = from - 1
+    out[head].text = said.clone()
+}
+
+// ---- the head ----
+
+fn App.card_head(s: App, node: bleed_engine.data.Value, path: str, i: u64, mut out: Vec<PropRow>) {
+    let thing = s.studio.things.all[i].clone()
+    let many = s.pinned.len() == 0 && s.chosen().len() > 1
+    let (field, name) = if thing.path != path { ("", bleed_engine.things.describe(node, bleed_engine.space.Bounds.nothing())) }
+        else if path.starts_with("persons/") { ("firstName", node.text_or("firstName", "")) }
+        else if path.starts_with("places/") || path.starts_with("things/") { ("label", node.text_or("label", "")) }
+        else if path.starts_with("actors/") || path.starts_with("lights/") { ("name", node.text_or("name", "")) }
+        else { ("", thing.name.clone()) }
+    // A name of the file is shown as people read it until it is being changed.
+    let head = card_row(PropKind.Head, if field.len() > 0 && !many { "$path/$field" } else { "" }, if field == "name" && name.len() > 0 { bleed_engine.things.readable(name) } else { "" }, if many { "${s.chosen().len()} things" } else if name.len() > 0 { name } else { thing.name.clone() })
+    head.n[0] = icon_number(bleed_engine.things.icon_of(thing))
+    head.n[1] = if thing.kind == bleed_engine.things.ThingKind.Thing && path.starts_with("actors/") && !many { s.list.picture.to_f64() } else { 0.0 }
+    out.push(move head)
+    out.push(card_row(PropKind.Sub, "", "", if many { "chosen together" } else { s.where_words(path, i) }))
+}
+
+/// "Living room · group of 31 parts", "Hallway · action spot “phone”".
+fn App.where_words(s: App, path: str, i: u64) -> str {
+    let thing = s.studio.things.all[i].clone()
+    let room = if thing.room is .Some(r) { s.studio.things.rooms[r].name.clone() } else { "Outside the rooms" }
+    let key = bleed_engine.data.last_step(path)
+    if thing.path != path { return "$room · part of ${thing.name}" }
+    let what = match thing.kind {
+        .Person => "person “$key”"
+        .Lamp => "lamp"
+        .Glow => "glow"
+        .Spot => "action spot “$key”"
+        .Text => "look-at text"
+        .Sound => "sound “$key”"
+        .Trigger => "trigger “$key”"
+        .Entrance => "entrance “$key”"
+        .Effect => "particle source"
+        .Building => "part of the building"
+        _ => if thing.piece == bleed_engine.things.Piece.Door { "door" } else if thing.parts > 1 { "group of ${thing.parts} parts" } else { "solid" }
+    }
+    "$room · $what"
+}
+
+fn App.card_many(s: App, mut out: Vec<PropRow>) {
+    let paths = s.chosen()
+    for k in 0..paths.len() {
+        if k >= 12 { note("and ${paths.len() - k} more", mut out); break }
+        if s.studio.things.itself(paths[k]) is .Some(i) { out.push(card_row(PropKind.Member, "", s.studio.things.all[i].name, "")) }
+    }
+    out.push(card_row(PropKind.Actions, paths[0], "", ""))
+    buttons([("Move together from now on", "join:"), ("Part them", "part:")], mut out)
+}
+
+// ---- what happens here ----
+
+fn App.card_happens(s: App, node: bleed_engine.data.Value, path: str, i: u64, mut out: Vec<PropRow>) {
+    let kind = s.studio.things.all[i].kind
+    if kind == bleed_engine.things.ThingKind.Lamp || kind == bleed_engine.things.ThingKind.Glow || kind == bleed_engine.things.ThingKind.Entrance || kind == bleed_engine.things.ThingKind.Building { return }
+    if !s.section("card:happens", "What happens here", mut out) { return }
+    let from = out.len()
+    for k in bleed_engine.things.belonging(s.studio.things, i, bleed_engine.things.ThingKind.Text) { s.texts_card(s.studio.things.all[k].path, mut out) }
+    if kind == bleed_engine.things.ThingKind.Spot && node.has("descriptions") { s.texts_card(path, mut out) }
+    for k in bleed_engine.things.belonging(s.studio.things, i, bleed_engine.things.ThingKind.Spot) { s.answer_cards(s.studio.things.all[k].path, "spot", mut out) }
+    if kind == bleed_engine.things.ThingKind.Person { s.answer_cards(path, "person", mut out) }
+    s.entry_cards(i, mut out)
+    let run = node.find("run") ?? bleed_engine.data.nothing()
+    if run.s.len() > 0 {
+        let card = out.len()
+        title(2.0, "Script “${run.s}”", "run here", mut out)
+        end_card(mut out, card)
+    }
+    for k in bleed_engine.things.sounds_at(s.studio.things, i) {
+        let one = s.studio.things.all[k].clone()
+        let card = out.len()
+        title(3.0, "Sound “${bleed_engine.data.last_step(one.path)}”", "", mut out)
+        buttons([("Choose", "pick:${one.path}")], mut out)
+        end_card(mut out, card)
+    }
+    if out.len() == from { note("Nothing happens here yet.", mut out) }
+    if kind == bleed_engine.things.ThingKind.Spot { buttons([("▶ Try it here", "try:$path"), ("+ Talk", "talk:"), ("+ Script", "script:"), ("+ Sound", "sound:$path")], mut out) }
+    else {
+        buttons([("▶ Try it here", "try:$path")], mut out)
+        buttons([("+ Talk", "talk:"), ("+ Script", "script:"), ("+ Sound", "sound:$path")], mut out)
+    }
+    end_panel(mut out, from)
+}
+
+/// The tables of the scripts that say something under a name this thing shows on the screen.
+fn App.entry_cards(s: App, i: u64, mut out: Vec<PropRow>) {
+    let names: Vec<str> = []
+    if s.studio.things.all[i].label.len() > 0 { names.push(s.studio.things.all[i].label.clone()) }
+    for kind in [bleed_engine.things.ThingKind.Text, bleed_engine.things.ThingKind.Spot] {
+        for k in bleed_engine.things.belonging(s.studio.things, i, kind) {
+            let label = s.studio.things.all[k].label.clone()
+            if label.len() > 0 && !has_text(names, label) { names.push(move label) }
+        }
+    }
+    if names.len() == 0 { return }
+    let found: Vec<bleed_engine.things.Call> = []
+    let scene = short_name(s.studio.scene)
+    for k in 0..s.whole.index.files.len() {
+        if s.whole.index.files[k].is_script() { bleed_engine.things.table_entries(s.whole.index.files[k].path, s.whole.index.files[k].text, names, scene, mut found) }
+    }
+    for c in found {
+        let table = c.method[6..c.method.len()].clone()
+        let file = c.file.clone()
+        let card = out.len()
+        title(2.0, if table.len() > 0 { bleed_engine.things.readable(table) } else { "Script" }, "${short_name(file)}, ${row_words_of(c.line)}", mut out)
+        buttons([("Open steps", "open:${c.line}:$file")], mut out)
+        end_card(mut out, card)
+    }
+}
+
+/// The words of one description and where in the record they stand.
+fn said_in(v: bleed_engine.data.Value, at: str) -> (str, str) {
+    if v.kind == bleed_engine.data.Kind.Text { return (v.s.clone(), at.clone()) }
+    for field in ["narration", "text", "say"] {
+        if v.find(field) is .Some(t) && t.kind == bleed_engine.data.Kind.Text { return (t.s.clone(), "$at/$field") }
+    }
+    ("", at.clone())
+}
+
+/// Every text of a record with where it stands: the plain ones, then those said under conditions.
+fn texts_of(node: bleed_engine.data.Value, record: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    add_texts(node, record, mut out)
+    let variants = node.find("variants") ?? bleed_engine.data.nothing()
+    for k in 0..variants.items.len() { add_texts(variants.items[k], "$record/variants/$k", mut out) }
+    out
+}
+
+fn add_texts(node: bleed_engine.data.Value, at: str, mut out: Vec<(str, str)>) {
+    let texts = node.find("descriptions") ?? bleed_engine.data.nothing()
+    for k in 0..texts.items.len() {
+        let one = said_in(texts.items[k], "$at/descriptions/$k")
+        if one.0.len() > 0 { out.push(one) }
+    }
+}
+
+/// What is read when the player looks at it.
+fn App.texts_card(s: App, record: str, mut out: Vec<PropRow>) {
+    let node = s.studio.value_at(s.file, record)
+    let card = out.len()
+    title(1.0, "When looked at", "", mut out)
+    let editing = s.list.editing == record
+    let all = texts_of(node, record)
+    if editing { for one in all { out.push(card_row(PropKind.Words, one.1, "", one.0)) } }
+    else if all.len() > 0 {
+        // The text that holds with no condition is the one shown.
+        let shown: u64 = 0
+        let variants = node.find("variants") ?? bleed_engine.data.nothing()
+        for k in 0..all.len() {
+            if !under_condition(variants, record, all[k].1) { shown = k; break }
+        }
+        let words = all[shown].0.clone()
+        let lines = wrap_words("“$words”", s.right_width - 74.0)
+        for n in 0..lines.len() {
+            if n >= 3 { break }
+            out.push(card_row(PropKind.Quote, "", "", if n == 2 && lines.len() > 3 { "${lines[n]}…" } else { lines[n].clone() }))
+        }
+        let more = others(node, all.len())
+        if more.len() > 0 { note(more, mut out) }
+    } else { note("No text yet.", mut out) }
+    if editing { buttons([("Done", "texts:$record"), ("+ one more", "more:$record")], mut out) }
+    else { buttons([("Edit texts", "texts:$record")], mut out) }
+    end_card(mut out, card)
+}
+
+fn under_condition(variants: bleed_engine.data.Value, record: str, at: str) -> bool {
+    for k in 0..variants.items.len() { if at.starts_with("$record/variants/$k/") { return variants.items[k].has("when") } }
+    false
+}
+
+/// "and 1 more · when stage 6: 2 other texts"
+fn others(node: bleed_engine.data.Value, all: u64) -> str {
+    let variants = node.find("variants") ?? bleed_engine.data.nothing()
+    let said = ""
+    let conditional: u64 = 0
+    for k in 0..variants.items.len() {
+        let one = variants.items[k].clone()
+        let .Some(when) = one.find("when") else { continue }
+        let n = (one.find("descriptions") ?? bleed_engine.data.nothing()).items.len()
+        conditional += n
+        let words = "${condition_words(when)}: $n more"
+        said = if said.len() == 0 { words } else { "$said · $words" }
+    }
+    let plain = if conditional < all { all - conditional } else { 0 }
+    if plain > 1 { said = if said.len() == 0 { "and ${plain - 1} more" } else { "and ${plain - 1} more · $said" } }
+    said
+}
+
+fn condition_words(when: bleed_engine.data.Value) -> str {
+    if when.kind != bleed_engine.data.Kind.Record || when.items.len() != 1 { return "on condition" }
+    let v = when.items[0].clone()
+    let shown = if v.kind == bleed_engine.data.Kind.Number { bleed_engine.data.number_text(v.x) } else { v.s.clone() }
+    if shown.len() == 0 { return "on condition" }
+    "at ${when.names[0]} $shown"
+}
+
+/// The calls of the scripts that answer to this record.
+fn App.answer_cards(s: App, record: str, method: str, mut out: Vec<PropRow>) {
+    let key = bleed_engine.data.last_step(record)
+    for c in s.list.calls {
+        if c.name != key || !s.of_this_scene(c) || !(c.method == method || method == "person" && c.method == "addCharacter") { continue }
+        let file = c.file.clone()
+        let card = out.len()
+        title(2.0, if c.talk.len() > 0 { "Talk “${c.talk}”" } else { "Script" }, "${short_name(file)}, ${row_words_of(c.line)}", mut out)
+        buttons([(if c.talk.len() > 0 { "Open talk" } else { "Open steps" }, "open:${c.line}:$file")], mut out)
+        end_card(mut out, card)
+    }
+}
+
+/// What a row of a script is called; its words as steps will come with the steps editor.
+fn row_words_of(line: u64) -> str { "line $line" }
+
+// ---- settings, company, place, looks ----
+
+fn App.card_settings(s: App, node: bleed_engine.data.Value, path: str, i: u64, mut out: Vec<PropRow>) {
+    let all = bleed_engine.things.settings_of(s.studio.things.all[i].kind, path)
+    // A plain thing has little to set: its panel waits folded.
+    let section = if s.studio.things.all[i].kind == bleed_engine.things.ThingKind.Thing { "shut:settings" } else { "card:settings" }
+    if all.len() == 0 || !s.section(section, "Settings", mut out) { return }
+    let from = out.len()
+    for one in all {
+        let own = "$path/${one.field}"
+        if node.find(one.field) is .Some(v) {
+            // A yes or no that the file writes as 1 or 0 stays a number there.
+            if one.kind == bleed_engine.things.SettingKind.Truth && v.kind == bleed_engine.data.Kind.Number {
+                let written = card_row(PropKind.Unset, own, one.label, if v.x != 0.0 { "yes" } else { "no" })
+                written.n[0] = 8.0
+                written.n[1] = if v.x != 0.0 { 1.0 } else { 0.0 }
+                out.push(move written)
+            } else { s.value_row(v, own, one.label, one.field, 0, mut out) }
+            continue
+        }
+        let unset = card_row(PropKind.Unset, own, one.label, one.unset)
+        unset.n[0] = kind_number(one.kind)
+        unset.n[1] = if one.unset == "yes" { 1.0 } else { 0.0 }
+        out.push(move unset)
+    }
+    end_panel(mut out, from)
+}
+
+fn kind_number(kind: bleed_engine.things.SettingKind) -> f64 {
+    match kind { .Number => 0.0, .Text => 1.0, .Truth => 2.0, .Condition => 3.0, .Pose => 4.0, .Rhythm => 5.0, .Colour => 6.0, .Effect => 7.0 }
+}
+
+fn App.card_company(s: App, path: str, i: u64, mut out: Vec<PropRow>) {
+    let (with, near) = bleed_engine.things.company(s.studio.things, i)
+    if with.len() + near.len() == 0 { return }
+    let all: Vec<str> = []
+    for p in with { all.push(p.clone()) }
+    for p in near { all.push(p.clone()) }
+    let open = s.section("card:together", "Goes together", mut out)
+    panel_note("${all.len()}", out.len(), mut out)
+    if !open { return }
+    let from = out.len()
+    s.member_rows(all, mut out)
+    let joined = near.len() == 0
+    let check = card_row(PropKind.Check, if joined { "part:$path" } else { "join:$path" }, "Move them with it", "")
+    check.n[0] = if joined { 1.0 } else { 0.0 }
+    out.push(move check)
+    end_panel(mut out, from)
+}
+
+/// One row for each of them, lamps gathered into one.
+fn App.member_rows(s: App, all: [str], mut out: Vec<PropRow>) {
+    let lamps = ""
+    let names = ""
+    for p in all {
+        let .Some(k) = s.studio.things.itself(p) else { continue }
+        let one = s.studio.things.all[k].clone()
+        if one.kind == bleed_engine.things.ThingKind.Lamp {
+            lamps = if lamps.len() == 0 { p.clone() } else { "$lamps|$p" }
+            names = if names.len() == 0 { one.name.clone() } else { "$names, ${one.name}" }
+            continue
+        }
+        let name = if one.kind == bleed_engine.things.ThingKind.Text && one.label.len() > 0 { "Look-at text “${one.label}”" } else { one.name.clone() }
+        member(p, name, bleed_engine.things.icon_of(one), mut out)
+    }
+    if lamps.len() > 0 { member(lamps, names, bleed_engine.things.RowIcon.Lamp, mut out) }
+}
+
+fn member(path: str, name: str, icon: bleed_engine.things.RowIcon, mut out: Vec<PropRow>) {
+    let r = card_row(PropKind.Member, path, name, "")
+    r.n[0] = icon_number(icon)
+    out.push(move r)
+}
+
+/// Three fields side by side; `paths` are the fields, "" for one that is not there.
+fn triple(label: str, paths: [str], values: [f64], name: str, mut out: Vec<PropRow>) {
+    let text = ""
+    for k in 0..paths.len() { text = if k == 0 { paths[k].clone() } else { "$text\t${paths[k]}" } }
+    let r = card_row(PropKind.Triple, name, label, text)
+    for k in 0..paths.len() { r.n[k] = values[k] }
+    out.push(move r)
+}
+
+fn App.card_place(s: App, node: bleed_engine.data.Value, path: str, mut out: Vec<PropRow>) {
+    let open = s.section("card:place", "Place", mut out)
+    if s.on_the_floor(path) { panel_note("stands on the floor", out.len(), mut out) }
+    if !open { return }
+    let from = out.len()
+    s.place_fields(node, path, mut out)
+    if turns_all_ways(node, path) {
+        let angles = bleed_engine.editor.angles_of(node)
+        // One field while it stands upright; all three once it is tipped.
+        if angles[1].abs() < 0.001 && angles[2].abs() < 0.001 {
+            let turn = card_row(PropKind.Number, "@angle/0#$path", "Turn", "rotation")
+            turn.n[0] = angles[0]
+            out.push(move turn)
+        } else { triple("Turn X Y Z", ["@angle/1#$path", "@angle/0#$path", "@angle/2#$path"], [angles[1], angles[0], angles[2]], "turn", mut out) }
+    } else if node.has("rotation") {
+        let turn = card_row(PropKind.Number, "$path/rotation", "Turn", "rotation")
+        turn.n[0] = node.number_or("rotation", 0.0)
+        out.push(move turn)
+    }
+    if path.starts_with("actors/") {
+        if node.find("scale") is .Some(v) { s.value_row(v, "$path/scale", "Size", "scale", 0, mut out) }
+        else { out.push(card_row(PropKind.Unset, "$path/scale", "Size", "1 ×")) }
+    }
+    end_panel(mut out, from)
+}
+
+fn App.on_the_floor(s: App, path: str) -> bool {
+    let .Some(i) = s.studio.things.itself(path) else { return false }
+    let b = s.studio.things.all[i].bounds
+    let .Some(r) = s.studio.things.all[i].room else { return false }
+    !b.is_nothing() && (b.low.y - s.studio.things.rooms[r].bounds.low.y).abs() < 0.03
+}
+
+fn App.place_fields(s: App, node: bleed_engine.data.Value, path: str, mut out: Vec<PropRow>) {
+    for field in ["at", "position"] {
+        if node.find(field) is .Some(p) && p.items.len() == 3 {
+            triple("X, Y, Z", ["$path/$field/0", "$path/$field/1", "$path/$field/2"], [p.items[0].x, p.items[1].x, p.items[2].x], "at", mut out)
+            return
+        }
+    }
+    if placed_apart(node) {
+        let axes = axes_of(node, path)
+        triple(if axes.len() == 3 { "X, Y, Z" } else { "X, Z" }, ["$path/${p}" for p in axes], [node.number_or(p, 0.0) for p in axes], "at", mut out)
+        return
+    }
+    // A group or a shape without a place of its own: the middle of what is seen, at its foot.
+    if path.starts_with("actors/") {
+        let m = s.studio.middle_of(path)
+        triple("X, Y, Z", ["@mid/0#$path", "@mid/1#$path", "@mid/2#$path"], [m.x, m.y, m.z], "at", mut out)
+    } else { note("It has no place of its own.", mut out) }
+}
+
+fn App.card_looks(s: App, node: bleed_engine.data.Value, path: str, mut out: Vec<PropRow>) {
+    if !path.starts_with("actors/") { return }
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    textures_of(node, 0, mut names, mut counts)
+    if names.len() == 0 && !has_material(node, 0) { return }
+    if !s.section("card:look", "Look", mut out) { return }
+    let from = out.len()
+    let open = has_text(s.open, "@card/looks")
+    if !open {
+        // The texture most of it wears, and how many others there are.
+        let most: u64 = 0
+        for k in 1..names.len() { if counts[k] > counts[most] { most = k } }
+        let first = if names.len() > 0 { bleed_engine.things.readable(names[most]) } else { "Colors" }
+        if names.len() > 1 { buttons([(first, "open-looks:"), ("${names.len() - 1} more ▾", "open-looks:")], mut out) }
+        else { buttons([(first, "open-looks:")], mut out) }
+    } else {
+        s.material_rows(node, path, 0, mut out)
+        buttons([("Fewer ▴", "close-looks:")], mut out)
+    }
+    end_panel(mut out, from)
+}
+
+fn textures_of(node: bleed_engine.data.Value, deep: u64, mut names: Vec<str>, mut counts: Vec<u64>) {
+    if deep > 6 { return }
+    for k in 0..node.items.len() {
+        if node.kind == bleed_engine.data.Kind.Record && node.names[k] == "texture" && node.items[k].kind == bleed_engine.data.Kind.Text {
+            let name = node.items[k].s.clone()
+            let found = false
+            for n in 0..names.len() { if names[n] == name { counts[n] += 1; found = true } }
+            if !found { names.push(move name); counts.push(1) }
+        } else { textures_of(node.items[k], deep + 1, mut names, mut counts) }
+    }
+}
+
+/// Everything else the record holds, folded until asked for.
+fn App.card_technical(s: App, node: bleed_engine.data.Value, path: str, i: u64, mut out: Vec<PropRow>) {
+    let open = s.section("shut:technical", "Technical", mut out)
+    if !open { panel_note("detail, collision, id", out.len(), mut out); return }
+    let from = out.len()
+    note(path, mut out)
+    out.push(card_row(PropKind.Actions, path, "", ""))
+    let settings = bleed_engine.things.settings_of(s.studio.things.all[i].kind, path)
+    for k in 0..node.items.len() {
+        if node.kind != bleed_engine.data.Kind.Record { break }
+        let name = node.names[k].clone()
+        if bleed_engine.things.is_place_field(name) || name == "name" || name == "texture" { continue }
+        let shown = false
+        for one in settings { if one.field == name && s.studio.things.all[i].path == path { shown = true } }
+        if shown { continue }
+        s.value_row(node.items[k], bleed_engine.data.join(path, name), field_name(name), name, 0, mut out)
+    }
+    buttons([("All properties, as the file has them", "records:")], mut out)
+    end_panel(mut out, from)
+}
+
+// ---- what the buttons do ----
+
+pub fn App.card_act(mut s: App, what: str) needs { bleed_engine.gl.Gl } {
+    let cut = what.len()
+    for k in 0..what.len() { if what.byte(k) == ':' { cut = k; break } }
+    if cut == what.len() { return }
+    let verb = what[0..cut].clone()
+    let rest = what[cut + 1..what.len()].clone()
+    match verb {
+        "pick" => s.pick_paths([p.clone() for p in rest.split("|")])
+        "rename" => s.start_typing(rest.clone())
+        "texts" => { s.list.editing = if s.list.editing == rest { "" } else { rest.clone() } }
+        "more" => s.add_text(rest)
+        "open" => s.open_call(rest)
+        "try" => s.try_here(rest)
+        "talk" | "script" => s.ask(Question.NewScript)
+        "sound" => s.add_sound_at(rest)
+        "join" => { let _ = s.studio.join_things(s.company_paths(rest)) }
+        "part" => { let _ = s.studio.part_things(s.company_paths(rest)) }
+        "open-looks" => s.open.push("@card/looks")
+        "close-looks" => s.fold("@card/looks")
+        "records" => s.list_records()
+        _ => { let _ = s.scene_card_act(verb, rest) }
+    }
+    s.view_changed = true
+}
+
+/// The records a button of "goes together" is about: the thing and its company, or all that are chosen.
+fn App.company_paths(s: App, path: str) -> Vec<str> {
+    if path.len() == 0 { return s.studio.chosen.clone() }
+    let .Some(i) = s.studio.things.of(path) else { return [] }
+    let (with, near) = bleed_engine.things.company(s.studio.things, i)
+    let out: Vec<str> = [path.clone()]
+    for p in with { out.push(p.clone()) }
+    for p in near { out.push(p.clone()) }
+    out
+}
+
+fn App.add_text(mut s: App, record: str) {
+    let at = "$record/descriptions"
+    let now = s.studio.value_at(s.file, at)
+    if now.kind == bleed_engine.data.Kind.Nothing { let _ = s.studio.put(s.file, at, bleed_engine.data.list([bleed_engine.data.text("…")]), "New text", false) }
+    else { let _ = s.studio.insert(s.file, "$at/${now.size()}", bleed_engine.data.text("…"), "New text") }
+}
+
+/// "<line>:<file>"
+fn App.open_call(mut s: App, what: str) needs { bleed_engine.gl.Gl } {
+    for k in 0..what.len() {
+        if what.byte(k) != ':' { continue }
+        if bleed_engine.data.index_of(what[0..k].clone()) is .Some(line) { s.open_line(what[k + 1..what.len()].clone(), line) }
+        return
+    }
+}
+
+/// Starts the game a step from the thing toward the middle of its room, looking at it.
+fn App.try_here(mut s: App, path: str) {
+    let at = s.studio.middle_of(path)
+    let x: f64 = 0.0
+    let z: f64 = 1.0
+    if s.studio.things.of(path) is .Some(i) && s.studio.things.all[i].room is .Some(r) {
+        let middle = s.studio.things.rooms[r].bounds.middle()
+        let (dx, dz) = (middle.x - at.x, middle.z - at.z)
+        let long = (dx * dx + dz * dz).sqrt()
+        if long > 0.1 { x = dx / long; z = dz / long }
+    }
+    let floor = if s.studio.things.of(path) is .Some(i) && s.studio.things.all[i].room is .Some(r) { s.studio.things.rooms[r].bounds.low.y } else { at.y }
+    // The game looks for the floor under this point, so it is a little above it.
+    let feet = bleed_engine.space.Vec3.new(at.x + x * 0.9, floor + 0.05, at.z + z * 0.9)
+    s.list.try_at = .Some((feet, std.f64.atan2(-x, z) * 180.0 / 3.141592653589793))
+    s.start_play(false, 1000000)
+    s.list.try_at = .None
+}
+
+fn App.add_sound_at(mut s: App, path: str) {
+    let m = s.studio.middle_of(path)
+    let sounds = s.studio.value_at(s.file, "sounds")
+    let k: u64 = 1
+    while sounds.has("sound-$k") { k += 1 }
+    let node = bleed_engine.data.record()
+        .with("position", bleed_engine.data.point(bleed_engine.space.Vec3.new(round_cm(m.x), round_cm(m.y + 0.5), round_cm(m.z))))
+        .with("range", bleed_engine.data.number(4.0))
+    if sounds.kind == bleed_engine.data.Kind.Nothing { let _ = s.studio.put(s.file, "sounds", bleed_engine.data.record().with("sound-$k", node), "New sound", false) }
+    else { let _ = s.studio.put(s.file, "sounds/sound-$k", node, "New sound", false) }
+    s.pick_paths(["sounds/sound-$k"])
+    s.say("Added a sound here; give it its recordings under Technical.", false)
+}
+
+fn round_cm(x: f64) -> f64 { (x * 100.0).round() / 100.0 }

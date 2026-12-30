@@ -5,7 +5,7 @@ const KEY_UP = 18;
 /** Keys that are not letters, in the codes of the window. */
 const KEYS = {
   Tab: 9, Enter: 13, Escape: 27, Backspace: 127, ' ': 32, ArrowUp: 63232, ArrowDown: 63233, ArrowLeft: 63234,
-  ArrowRight: 63235, F1: 63236, F2: 63237, F3: 63238, F5: 63240, Insert: 63271, Delete: 63272, Home: 63273, End: 63275,
+  ArrowRight: 63235, F1: 63236, F2: 63237, F3: 63238, F5: 63240, F9: 63244, F10: 63245, Insert: 63271, Delete: 63272, Home: 63273, End: 63275,
   PageUp: 63276, PageDown: 63277,
 };
 /** Buttons of the browser (left, middle, right) as the window counts them. */

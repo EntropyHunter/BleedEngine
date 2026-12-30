@@ -36,46 +36,113 @@ pub fn App.send_stops(mut s: App) {
 
 /// Puts a stop before the statement of a node, or takes it away.
 pub fn App.toggle_stop(mut s: App, node: str) {
+    if s.game_file().len() == 0 { return }
+    for p in s.boards[0].places() { if p.node == node { s.toggle_stop_at(p.at); return } }
+    s.say("Cannot stop at this node: it is not a statement.", true)
+}
+
+/// Puts a stop before the statement that begins here, or takes it away. It waits for the next game when none runs.
+pub fn App.toggle_stop_at(mut s: App, at: u64) {
     let file = s.game_file()
     if file.len() == 0 { return }
-    let places = s.boards[0].places()
-    let at: u64 = 0
-    let found = false
-    for p in places { if p.node == node { at = p.at; found = true; break } }
-    if !found { s.say("Cannot stop at this node: it is not a statement.", true); return }
     let rest: Vec<Stop> = []
-    let had = false
-    for p in s.play.stops {
-        if p.file == file && p.at == at { had = true } else { rest.push(Stop { file: p.file.clone(), node: p.node.clone(), at: p.at }) }
-    }
-    if !had { rest.push(Stop { file, node: node.clone(), at }) }
-    s.play.stops = rest
+    for p in s.play.stops { if p.file != file || p.at != at { rest.push(p.clone()) } }
+    if rest.len() == s.play.stops.len() { rest.push(Stop { file, at }) }
+    s.play.stops = move rest
     s.play.watched = ""
     s.send_stops()
 }
 
+/// F9: a stop at the chosen step, or at the chosen node.
+pub fn App.stop_here(mut s: App) {
+    if s.look_now() == ScriptLook.Graph { if s.canvas.chosen.len() == 1 { let node = s.canvas.chosen[0].clone(); s.toggle_stop(node) }; return }
+    if s.steps.chosen >= s.steps.rows.len() { return }
+    s.stop_at_row(s.steps.chosen)
+}
+
+pub fn App.stop_at_row(mut s: App, i: u64) {
+    if i >= s.steps.rows.len() { return }
+    if s.steps.rows[i].role != bleed_engine.steps.Role.Step { s.say("The game can't stop here: choose a step inside.", true); return }
+    s.toggle_stop_at(s.steps.rows[i].from)
+}
+
 pub fn App.has_stop(s: App, node: str) -> bool {
-    let file = s.game_file()
-    for p in s.play.stops { if p.node == node && p.file == file { return true } }
+    if s.play.stops.len() == 0 { return false }
+    for p in s.boards[0].places() { if p.node == node { return s.has_stop_at(p.at) } }
     false
 }
 
+pub fn App.has_stop_at(s: App, at: u64) -> bool {
+    if s.play.stops.len() == 0 { return false }
+    let file = s.game_file()
+    for p in s.play.stops { if p.at == at && p.file == file { return true } }
+    false
+}
+
+/// Stops stay with their statements when the text around them changes.
+pub fn App.stops_follow(mut s: App, file: str, old: str, new: str) {
+    let name = if file.starts_with("scripts/") { file["scripts/".len()..file.len()].clone() } else { file.clone() }
+    for i in 0..s.play.stops.len() {
+        if s.play.stops[i].file == name { s.play.stops[i].at = bleed_engine.steps.moved_place(old, new, s.play.stops[i].at) }
+    }
+}
+
+/// What the walk through the steps means for the rows on screen; counted again when one of them changes.
+pub fn App.live_refresh(mut s: App) {
+    if !s.play.caught || !s.script_shown() || s.game_file() != (if s.play.step < s.play.passed.len() { s.play.passed[s.play.step].file.clone() } else { "" }) {
+        if s.play.rows_of.len() > 0 { s.play.lit = []; s.play.lit_wires = [] }
+        s.play.rows = []
+        s.play.rows_of = ""
+        return
+    }
+    let key = "${s.play.step}|${s.steps.stamp}|${s.look_now() == ScriptLook.Graph}|${s.boards[0].file}|${s.boards[0].piece}|${s.boards[0].graph.nodes.len()}"
+    if key == s.play.rows_of { return }
+    s.play.rows_of = key
+    let hits = [s.play.passed[k].at for k in bleed_engine.steps.same_call(s.play.passed, s.play.step)]
+    let (nodes, wires) = s.boards[0].trail(s.boards[0].places(), hits)
+    s.play.lit = nodes
+    s.play.lit_wires = wires
+    s.play.rows = bleed_engine.steps.live_rows(s.steps.rows, s.play.passed, s.play.step)
+}
+
+/// What the game did with a row: its walk when it stopped, otherwise whether it has just passed there.
+pub fn App.row_live(s: App, i: u64) -> bleed_engine.steps.RowLive {
+    if i < s.play.rows.len() { return s.play.rows[i].clone() }
+    bleed_engine.steps.RowLive { ran: s.playing && s.play.passing.contains(i) }
+}
+
 fn App.light_up(mut s: App, m: bleed_engine.data.Value) {
-    if s.game_file().len() == 0 { return }
+    // While the game stands, the walk shows the way it came, not what the waiting picture runs.
+    if s.play.caught || s.game_file().len() == 0 { return }
     let places = s.boards[0].places()
     let hits: Vec<u64> = [h.x.to_u64() for h in (m.find("hits") ?? bleed_engine.data.nothing()).items]
     let (nodes, wires) = s.boards[0].trail(places, hits)
     s.play.lit = nodes
+    s.play.passing = []
+    for at in hits { if bleed_engine.steps.row_at(s.steps.rows, at) is .Some(i) { if !s.play.passing.contains(i) { s.play.passing.push(i) } } }
     s.play.lit_wires = wires
 }
 
 fn App.caught(mut s: App, m: bleed_engine.data.Value) needs { bleed_engine.gl.Gl } {
     s.play.steps = []
     for x in (m.find("steps") ?? bleed_engine.data.nothing()).items { s.play.steps.push(x.clone()) }
+    s.play.passed = [passed_of(x) for x in s.play.steps]
+    s.play.around = (m.find("around") ?? bleed_engine.data.nothing()).items.clone()
     s.play.step = 0
     s.play.caught = true
+    s.play.rows_of = ""
+    s.play.lit = []
+    s.play.lit_wires = []
+    s.play.passing = []
+    s.steps.panel_scroll = 0.0
     s.say(if m.truth_or("cut", false) { "Stopped. There were too many further steps to record." } else { "Stopped: step through it." }, false)
     s.show_step()
+}
+
+fn passed_of(x: bleed_engine.data.Value) -> bleed_engine.steps.Passed {
+    let values = x.find("values") ?? bleed_engine.data.record()
+    bleed_engine.steps.Passed { file: x.text_or("file", ""), at: x.number_or("at", 0.0).to_u64(), depth: x.number_or("depth", 0.0).to_u64(),
+        values: [(values.names[i].clone(), values.items[i].s.clone()) for i in 0..values.names.len()] }
 }
 
 /// Shows the step that is looked at: the board of its function, with the node in the middle.
@@ -83,6 +150,13 @@ pub fn App.show_step(mut s: App) needs { bleed_engine.gl.Gl } {
     if s.play.step >= s.play.steps.len() { return }
     let file = "scripts/${s.play.steps[s.play.step].text_or("file", "")}"
     let at = s.play.steps[s.play.step].number_or("at", 0.0).to_u64()
+    if s.look_now() != ScriptLook.Graph {
+        if !s.script_shown() || "scripts/${s.game_file()}" != file || bleed_engine.steps.row_at(s.steps.rows, at) is .None { s.go_to(file, "", at, "") }
+        s.steps_refresh()
+        if s.steps_shown() { s.steps_choose_at(at) }
+        s.live_refresh()
+        return
+    }
     if s.step_node().len() == 0 { s.go_to(file, "", at, "") }
     s.follow_step()
 }
@@ -107,14 +181,41 @@ pub fn App.step_node(s: App) -> str {
     ""
 }
 
-pub fn App.walk(mut s: App, forward: bool) needs { bleed_engine.gl.Gl } {
-    if forward { if s.play.step + 1 < s.play.steps.len() { s.play.step += 1 } } else if s.play.step > 0 { s.play.step -= 1 }
+pub fn App.walk(mut s: App, way: bleed_engine.steps.Walk) needs { bleed_engine.gl.Gl } { s.walk_to(bleed_engine.steps.walked(s.play.passed, s.play.step, way)) }
+
+pub fn App.walk_to(mut s: App, step: u64) needs { bleed_engine.gl.Gl } {
+    if step >= s.play.steps.len() { return }
+    s.play.step = step
+    let tabs = s.tabs.len()
     s.show_step()
+    if s.tabs.len() == tabs { return }
+    // Walking goes through many files: one it only passed gives its tab to the next.
+    let last = s.play.tab.clone()
+    let kept: Vec<str> = []
+    for t in s.tabs { if t != last { kept.push(t.clone()) } }
+    s.tabs = kept
+    s.play.tab = s.file.clone()
+}
+
+/// A press on a value: an object opens to its fields, anything else is watched or no longer.
+pub fn App.toggle_watch(mut s: App, name: str) {
+    let said = if s.passed_now() is .Some(now) { bleed_engine.steps.value_of(now.values, name) ?? "" } else { "" }
+    if bleed_engine.steps.fields_said(said).len() > 0 && !s.play.watch.contains(name) { s.play.opened = turned_in(s.play.opened, name) }
+    else { s.play.watch = turned_in(s.play.watch, name) }
+}
+
+/// The list without the name, or with it when it wasn't there.
+fn turned_in(list: Vec<str>, name: str) -> Vec<str> {
+    let out = [n.clone() for n in list if n != name]
+    if out.len() == list.len() { out.push(name.clone()) }
+    out
 }
 
 /// Lets the game go on after a stop.
 pub fn App.go_on(mut s: App) {
     s.play.caught = false
     s.play.steps = []
+    s.play.passed = []
+    s.play.rows = []
     s.tell(order_of("go"))
 }

@@ -1,0 +1,247 @@
+namespace bleed_engine.things
+
+// Rooms of an interior, guessed from its floors and walls; zones of an open scene. Rooms that were named or bounded by
+// hand are written in the scene and come before the guessed ones.
+
+/// A surface of a floor, seen from above.
+struct Area { x0: f64, z0: f64, x1: f64, z1: f64, skin: str }
+
+/// Smaller surfaces are steps, sills and rugs.
+const LEAST_AREA: f64 = 1.2
+
+fn find_rooms(mut out: Things, scene: bleed_engine.data.Value) {
+    read_rooms(mut out, scene)
+    let written = out.rooms.len()
+    if out.outdoors || !rooms_from_floors(mut out, scene) { zones(mut out) }
+    else {
+        place_in_rooms(mut out)
+        name_rooms(mut out, written)
+    }
+    drop_empty(mut out)
+}
+
+/// Rooms written by hand.
+fn read_rooms(mut out: Things, scene: bleed_engine.data.Value) {
+    let .Some(e) = scene.where_is("editor") else { return }
+    let .Some(r) = scene.items[e].where_is("rooms") else { return }
+    let rooms = scene.items[e].items[r]
+    for i in 0..rooms.items.len() {
+        let room = rooms.items[i]
+        let b = bleed_engine.space.Bounds.nothing()
+        for field in ["from", "to"] {
+            if room.where_is(field) is .Some(k) && room.items[k].items.len() == 2 {
+                b.add(bleed_engine.space.Vec3.new(room.items[k].items[0].x, 0.0, room.items[k].items[1].x))
+            }
+        }
+        if !b.is_nothing() { b.high.y = 3.0; out.rooms.push(Room { name: room.text_or("name", "Room"), bounds: b }) }
+    }
+}
+
+fn entrance_floor(scene: bleed_engine.data.Value) -> f64 {
+    if scene.where_is("entrances") is .Some(k) && scene.items[k].items.len() > 0 { scene.items[k].items[0].number_or("y", 0.0) } else { 0.0 }
+}
+
+/// The floors and walls among the parts of the building, at the height of the first entrance.
+fn surfaces(t: Things, scene: bleed_engine.data.Value, mut floors: Vec<Area>, mut walls: Vec<Area>) {
+    let level = entrance_floor(scene)
+    let footsteps: Vec<Area> = []
+    for thing in t.all {
+        if thing.kind != ThingKind.Building || thing.bounds.is_nothing() { continue }
+        let b = thing.bounds
+        let area = Area { x0: b.low.x, z0: b.low.z, x1: b.high.x, z1: b.high.z, skin: thing.name.clone() }
+        if thing.piece == Piece.Floor && std.f64.abs(b.high.y - level) < 0.35 {
+            // The grounds of footsteps count only where no floor is drawn.
+            if thing.name.starts_with("Ground") { footsteps.push(area) } else { floors.push(area) }
+        } else if thing.piece == Piece.Wall && b.high.y - b.low.y > 0.8 && b.low.y - level < 0.6 { walls.push(area) }
+    }
+    if floors.len() == 0 { for a in footsteps { floors.push(Area { x0: a.x0, z0: a.z0, x1: a.x1, z1: a.z1, skin: a.skin.clone() }) } }
+}
+
+fn size_of(a: Area) -> f64 { (a.x1 - a.x0) * (a.z1 - a.z0) }
+
+/// How much of one area lies in another, from 0 to 1.
+fn inside(a: Area, b: Area) -> f64 {
+    let x = a.x1.min(b.x1) - a.x0.max(b.x0)
+    let z = a.z1.min(b.z1) - a.z0.max(b.z0)
+    if x <= 0.0 || z <= 0.0 { 0.0 } else { x * z / size_of(a).max(0.001) }
+}
+
+/// How much of the edge that two floors share has a wall on it; `None` when they share no edge.
+fn walled(a: Area, b: Area, walls: Vec<Area>) -> Option<f64> {
+    let along_x = std.f64.abs(a.z1 - b.z0) < 0.12 || std.f64.abs(b.z1 - a.z0) < 0.12
+    let along_z = std.f64.abs(a.x1 - b.x0) < 0.12 || std.f64.abs(b.x1 - a.x0) < 0.12
+    let from = if along_x { a.x0.max(b.x0) } else { a.z0.max(b.z0) }
+    let to = if along_x { a.x1.min(b.x1) } else { a.z1.min(b.z1) }
+    if !(along_x || along_z) || to - from < 0.5 { return .None }
+    let line = if along_x { if std.f64.abs(a.z1 - b.z0) < 0.12 { a.z1 } else { a.z0 } } else if std.f64.abs(a.x1 - b.x0) < 0.12 { a.x1 } else { a.x0 }
+    let hit: u64 = 0
+    for k in 0u64..10u64 {
+        let at = from + (to - from) * (k.to_f64() + 0.5) / 10.0
+        let x = if along_x { at } else { line }
+        let z = if along_x { line } else { at }
+        for w in walls {
+            if x >= w.x0 - 0.15 && x <= w.x1 + 0.15 && z >= w.z0 - 0.15 && z <= w.z1 + 0.15 { hit += 1; break }
+        }
+    }
+    .Some(hit.to_f64() / 10.0)
+}
+
+/// Floors of one picture that touch with no wall between them are one room.
+fn merge_floors(mut floors: Vec<Area>, walls: Vec<Area>) {
+    let i: u64 = 0
+    while i < floors.len() {
+        let j = i + 1
+        while j < floors.len() {
+            let same = floors[i].skin == floors[j].skin && walled(floors[i], floors[j], walls) is .Some(part) && part < 0.25
+            if same {
+                floors[i] = Area { x0: floors[i].x0.min(floors[j].x0), z0: floors[i].z0.min(floors[j].z0), x1: floors[i].x1.max(floors[j].x1), z1: floors[i].z1.max(floors[j].z1), skin: floors[i].skin.clone() }
+                let _ = (try floors.remove(j)).ok()
+                j = i + 1
+            } else { j += 1 }
+        }
+        i += 1
+    }
+}
+
+fn rooms_from_floors(mut out: Things, scene: bleed_engine.data.Value) -> bool {
+    let floors: Vec<Area> = []
+    let walls: Vec<Area> = []
+    surfaces(out, scene, mut floors, mut walls)
+    // A yard of planks would take too long and would not be rooms anyway.
+    if floors.len() > 300 { return out.rooms.len() > 0 }
+    merge_floors(mut floors, walls)
+    let written = out.rooms.len()
+    for i in 0..floors.len() {
+        let a = floors[i]
+        if size_of(a) < LEAST_AREA || (a.x1 - a.x0).min(a.z1 - a.z0) < 0.8 { continue }
+        let taken = false
+        for j in 0..floors.len() { if i != j && inside(a, floors[j]) > 0.85 && (size_of(floors[j]) > size_of(a) || j < i) { taken = true; break } }
+        // A room written by hand stands where this one was guessed.
+        for k in 0..written {
+            let b = out.rooms[k].bounds
+            if inside(a, Area { x0: b.low.x, z0: b.low.z, x1: b.high.x, z1: b.high.z, skin: "" }) > 0.5 { taken = true }
+        }
+        if taken { continue }
+        let b = bleed_engine.space.Bounds.nothing()
+        let level = entrance_floor(scene)
+        b.add(bleed_engine.space.Vec3.new(a.x0, level, a.z0))
+        b.add(bleed_engine.space.Vec3.new(a.x1, level + 2.6, a.z1))
+        out.rooms.push(Room { name: "", bounds: b, guessed: true })
+    }
+    out.rooms.len() > 0
+}
+
+/// The smallest room that a point stands in, or nearly does: things on a wall stick out of it.
+fn room_at(rooms: Vec<Room>, p: bleed_engine.space.Vec3) -> Option<u64> {
+    let best: Option<u64> = .None
+    let score = 1.0e9
+    for i in 0..rooms.len() {
+        let b = rooms[i].bounds
+        let dx = (b.low.x - p.x).max(p.x - b.high.x).max(0.0)
+        let dz = (b.low.z - p.z).max(p.z - b.high.z).max(0.0)
+        if dx > 0.3 || dz > 0.3 { continue }
+        let size = (dx + dz) * 1000.0 + (b.high.x - b.low.x) * (b.high.z - b.low.z)
+        if size < score { score = size; best = .Some(i) }
+    }
+    best
+}
+
+fn place_in_rooms(mut out: Things) {
+    for i in 0..out.all.len() {
+        if out.all[i].kind == ThingKind.Building || out.all[i].bounds.is_nothing() { continue }
+        let p = out.all[i].bounds.middle()
+        out.all[i].room = room_at(out.rooms, p)
+    }
+}
+
+/// In an open scene the groups at the top are the places: "Playground and stop".
+fn zones(mut out: Things) {
+    let first = out.rooms.len()
+    let number: Map<str, u64> = Map.new()
+    for i in 0..out.all.len() {
+        if out.all[i].kind == ThingKind.Building || out.all[i].home.len() == 0 { continue }
+        let k = if (try number.get(out.all[i].home)).ok() is .Some(found) { found } else {
+            let said = readable(out.all[i].home)
+            let at = out.rooms.len()
+            for j in first..out.rooms.len() { if out.rooms[j].name == said { at = j; break } }
+            if at == out.rooms.len() { out.rooms.push(Room { name: said, bounds: bleed_engine.space.Bounds.nothing(), guessed: true }) }
+            let _ = number.insert(out.all[i].home.clone(), at)
+            at
+        }
+        out.all[i].room = .Some(k)
+        if !out.all[i].bounds.is_nothing() { out.rooms[k].bounds.join(out.all[i].bounds) }
+    }
+    // Marks go to the smallest zone that holds them.
+    for i in 0..out.all.len() {
+        if out.all[i].room is .Some(_) || out.all[i].kind == ThingKind.Building || out.all[i].bounds.is_nothing() { continue }
+        let p = out.all[i].bounds.middle()
+        out.all[i].room = room_at(out.rooms, p)
+    }
+}
+
+/// Words that name the use of a room, as they appear in names of groups.
+const ROOM_WORDS: [(str, str); 12] = [("living", "Living room"), ("kitchen", "Kitchen"), ("bathroom", "Bathroom"), ("toilet", "Toilet"), ("hallway", "Hallway"),
+    ("corridor", "Corridor"), ("bedroom", "Bedroom"), ("cellar", "Cellar"), ("office", "Office"), ("classroom", "Classroom"), ("shop", "Shop"), ("stair", "Stairs")]
+
+/// A guessed room is named after the groups that the things in it stand in.
+fn name_rooms(mut out: Things, written: u64) {
+    for k in written..out.rooms.len() {
+        let homes: Vec<str> = []
+        let beds = false
+        for thing in out.all {
+            if !(thing.room is .Some(r) && r == k) { continue }
+            if thing.home.len() > 0 && thing.kind == ThingKind.Thing { homes.push(thing.home.clone()) }
+            if has_word(thing.name, "bed") { beds = true }
+        }
+        let name = named_after(homes, beds)
+        let said = if name.len() == 0 { "Room ${k + 1}" } else { name }
+        out.rooms[k].name = numbered(out.rooms, said, k)
+    }
+}
+
+fn named_after(homes: Vec<str>, beds: bool) -> str {
+    let best = ""
+    let most: u64 = 0
+    for (word, said) in ROOM_WORDS {
+        let n: u64 = 0
+        for home in homes { if lower(home).contains(word) { n += 1 } }
+        if n > most { most = n; best = said.clone() }
+    }
+    if most * 3 >= homes.len() && most > 0 { return best }
+    if beds { return "Bedroom" }
+    // Else the group most things stand in, when its name isn't about walls and floors.
+    for home in homes {
+        if of_the_building(home) { continue }
+        let n: u64 = 0
+        for other in homes { if other == home { n += 1 } }
+        if n > most { most = n; best = home.clone() }
+    }
+    if best.len() == 0 { "" } else { readable(best) }
+}
+
+/// "Kitchen", "Kitchen 2", …
+fn numbered(rooms: Vec<Room>, name: str, before: u64) -> str {
+    let said = name.clone()
+    let n: u64 = 1
+    let free = false
+    while !free {
+        free = true
+        for i in 0..before { if rooms[i].name == said { free = false } }
+        if !free { n += 1; said = "$name $n" }
+    }
+    said
+}
+
+/// Guessed rooms with nothing in them are left out.
+fn drop_empty(mut out: Things) {
+    let used: Vec<u64> = Vec.filled(out.rooms.len(), 0u64)
+    for thing in out.all { if thing.room is .Some(k) { used[k] += 1 } }
+    let number: Vec<u64> = []
+    let kept: Vec<Room> = []
+    for k in 0..out.rooms.len() {
+        number.push(kept.len())
+        if used[k] > 0 || !out.rooms[k].guessed { kept.push(Room { name: out.rooms[k].name.clone(), bounds: out.rooms[k].bounds, guessed: out.rooms[k].guessed }) }
+    }
+    out.rooms = kept
+    for i in 0..out.all.len() { if out.all[i].room is .Some(k) { out.all[i].room = .Some(number[k]) } }
+}

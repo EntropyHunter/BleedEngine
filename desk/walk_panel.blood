@@ -1,0 +1,178 @@
+namespace desk
+
+// The panel of a game that stopped at a step: walking to and fro through what it did, the values it had there, and what
+// is watched. It stands under the picture of the game. See `engine/steps/live.blood` for what a walk is.
+
+/// Room for the buttons, the slider and the number of the step.
+const WALK_TOP: f32 = 92.0
+const VALUE_LINE: f32 = 24.0
+
+/// The step the walk is at.
+fn App.passed_now(s: App) -> Option<bleed_engine.steps.Passed> {
+    if !s.play.caught || s.play.step >= s.play.passed.len() { return .None }
+    .Some(s.play.passed[s.play.step].clone())
+}
+
+fn walk_buttons(mut v: ui.View<Msg>) {
+    v.row("walk", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 28.0 }, gap: 4.0, align: ui.Align.Center }) { mut v =>
+        small(mut v, "go", "▶ Resume", true, Msg.GoOn)
+        small(mut v, "back", "◀ Back", false, Msg.Walk(bleed_engine.steps.Walk.Back))
+        small(mut v, "step", "Step ▶", false, Msg.Walk(bleed_engine.steps.Walk.Step))
+        small(mut v, "into", "Into", false, Msg.Walk(bleed_engine.steps.Walk.Into))
+        small(mut v, "out", "Out", false, Msg.Walk(bleed_engine.steps.Walk.Out))
+    }
+}
+
+/// All steps as a line with a mark on the one looked at; pressing or pulling goes there.
+fn walk_slider(s: App, mut v: ui.View<Msg>, width: f32) {
+    let count = s.play.passed.len()
+    let last = (if count > 1 { count - 1 } else { 1 }).to_f32()
+    let ground = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
+    v.stack("slider", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 52.0 } }) { mut v =>
+        let x = s.play.step.to_f32() / last * (width - 2.0)
+        box_mark(mut v, 0.0, 17.0, width, 4.0, rgb(0x5A5A5A), 2.0)
+        box_mark(mut v, 0.0, 17.0, x, 4.0, rgb(0x8A6A20), 2.0)
+        box_mark(mut v, x, 10.0, 2.0, 18.0, rgb(AMBER), 0.0)
+        paint(mut v, "step ${s.play.step + 1}", 0.0, 33.0, 120.0, 0xFFC766, 12.5, false)
+        let all = "$count"
+        let w = text_wide(all, 12.5, false)
+        paint(mut v, all, width - w, 33.0, w + 6.0, 0xA8A8A8, 12.5, false)
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.0)) })
+        v.stack("ear", ui.Box { style: clear, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 52.0 } }) { mut v => () }
+        let pulling = s.play.pulling
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button, clicks } => .Send(Msg.WalkTo(step_at(ev.x, width, last)))
+                .Move => if pulling { .Send(Msg.WalkTo(step_at(ev.x, width, last))) } else { .Pass }
+                .Up { button } => .Send(Msg.WalkEnd)
+                _ => .Pass
+            }
+        })
+    }
+}
+
+fn step_at(x: f32, width: f32, last: f32) -> u64 { ((x / width).max(0.0).min(1.0) * last).round().to_u64() }
+
+/// A name and its value; a press watches it, or opens an object to its fields.
+fn walk_value(s: App, mut v: ui.View<Msg>, name: str, shown: str, said: str, y: f32, width: f32, mut hot: Vec<Hot>) {
+    let watched = s.play.watch.contains(name)
+    let inner = shown.contains("  ")
+    paint(mut v, fitted_to(shown, 104.0, 13.0), 0.0, y + 4.0, 110.0, if watched { 0xFFC766 } else { 0xA8A8A8 }, 13.0, false)
+    let room = width - 112.0
+    let value = bleed_engine.steps.plain_value(said, (room / 6.4).max(8.0).to_u64())
+    paint(mut v, fitted_to(value, room, 13.0), 112.0, y + 4.0, room, if inner { 0xC8CCD2 } else { 0xEDEDED }, 13.0, false)
+    hot.push(Hot { x: 0.0, y, w: width, h: VALUE_LINE, msg: StepsMsg.Watch(name.clone()) })
+}
+
+fn walk_heading(mut v: ui.View<Msg>, what: str, y: f32, width: f32) -> f32 {
+    box_mark(mut v, 0.0, y + 8.0, width, 1.0, rgb(0x444444), 0.0)
+    paint(mut v, what, 0.0, y + 21.0, width, 0xF0F0F0, 13.0, true)
+    y + 45.0
+}
+
+/// How a watched number went over all steps, with a mark where the walk is.
+struct Course { name: str, y: f32, points: Vec<(f32, f32)>, here: f32 }
+
+fn App.course(s: App, name: str, y: f32, width: f32) -> Course {
+    let told = bleed_engine.steps.watched(s.play.passed, name)
+    let low: f64 = 1.0e18
+    let high: f64 = -1.0e18
+    for t in told { low = low.min(t.1); high = high.max(t.1) }
+    let span = if high > low { high - low } else { 1.0 }
+    let last = (if s.play.passed.len() > 1 { s.play.passed.len() - 1 } else { 1 }).to_f32()
+    let points: Vec<(f32, f32)> = []
+    for t in told {
+        let x = 112.0 + t.0.to_f32() / last * (width - 170.0)
+        let level = if high > low { ((t.1 - low) / span).to_f32() } else { 0.5 }
+        // A step at which nothing changed adds nothing to the drawing.
+        let at = y + 18.0 - level * 13.0
+        let n = points.len()
+        if n > 1 && points[n - 1].1 == at && points[n - 2].1 == at { points[n - 1] = (x, at) } else { points.push((x, at)) }
+    }
+    Course { name: name.clone(), y, points, here: 112.0 + s.play.step.to_f32() / last * (width - 170.0) }
+}
+
+/// What is under the slider: the values at this step, what is watched and who called.
+fn walk_values(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let .Some(now) = s.passed_now() else { return }
+    let ground = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    v.stack("values", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let hot: Vec<Hot> = []
+        let courses: Vec<Course> = []
+        let y = walk_heading(mut v, "Values now", 0.0 - s.steps.panel_scroll, width)
+        if now.values.len() == 0 { paint(mut v, "No variables here yet.", 0.0, y + 4.0, width, 0x8B929B, 12.5, false); y += VALUE_LINE }
+        for (name, said) in now.values {
+            walk_value(s, mut v, name, name, said, y, width, mut hot)
+            y += VALUE_LINE
+            if !s.play.opened.contains(name) { continue }
+            for (field, value) in bleed_engine.steps.fields_said(said) {
+                walk_value(s, mut v, "$name.$field", "    $field", value, y, width, mut hot)
+                y += VALUE_LINE
+            }
+        }
+        y = walk_heading(mut v, "Watched", y, width)
+        for name in s.play.watch {
+            let course = s.course(name, y, width)
+            paint(mut v, fitted_to(name, 104.0, 13.0), 0.0, y + 4.0, 110.0, 0xA8A8A8, 13.0, false)
+            let said = bleed_engine.steps.value_of(now.values, name) ?? "–"
+            let short = fitted_to(bleed_engine.steps.plain_value(said, 20), if course.points.len() > 1 { 50.0 } else { width - 112.0 }, 12.5)
+            let long = text_wide(short, 12.5, false)
+            paint(mut v, short, if course.points.len() > 1 { width - long } else { 112.0 }, y + 4.0, long + 6.0, 0xEDEDED, 12.5, false)
+            hot.push(Hot { x: 0.0, y, w: width, h: VALUE_LINE, msg: StepsMsg.Watch(name.clone()) })
+            if course.points.len() > 1 { courses.push(move course) }
+            y += VALUE_LINE
+        }
+        paint(mut v, "Press a value to watch it.", 0.0, y + 4.0, width, 0x8B929B, 12.5, false)
+        y += VALUE_LINE
+        let around = s.callers_now()
+        if around.len() > 0 {
+            y = walk_heading(mut v, "Called by", y, width)
+            for i in 0..around.len() {
+                if i == 6 { break }
+                let (step, msg) = around[i].clone()
+                let name = step.text_or("function", "")
+                let title = if name.len() == 0 { "function" } else { name }
+                paint(mut v, title, 0.0, y + 4.0, width, 0xEDEDED, 13.0, false)
+                paint(mut v, "line ${step.number_or("line", 0.0).to_u64()}", text_wide(title, 13.0, false) + 8.0, y + 4.0, 100.0, 0x8B929B, 13.0, false)
+                hot.push(Hot { x: 0.0, y, w: width, h: VALUE_LINE, msg })
+                y += VALUE_LINE
+            }
+        }
+        course_lines(mut v, move courses, width, height)
+        hears(mut v, width, height, 1u8, move hot, [])
+    }
+}
+
+/// Who called the function the walk is in, the nearest first, and what a press on each does: goes back to that step, or
+/// shows the line when the call began before the stop.
+fn App.callers_now(s: App) -> Vec<(bleed_engine.data.Value, StepsMsg)> {
+    let out: Vec<(bleed_engine.data.Value, StepsMsg)> = []
+    let deep = s.play.passed[s.play.step].depth
+    for k in bleed_engine.steps.callers(s.play.passed, s.play.step) { out.push((s.play.steps[k].clone(), StepsMsg.WalkTo(k))); deep = s.play.passed[k].depth }
+    for one in s.play.around {
+        if one.number_or("depth", 0.0).to_u64() >= deep { continue }
+        out.push((one.clone(), StepsMsg.Go("scripts/${one.text_or("file", "")}", one.number_or("at", 0.0).to_u64())))
+    }
+    out
+}
+
+fn course_lines(mut v: ui.View<Msg>, move courses: Vec<Course>, width: f32, height: f32) {
+    if courses.len() == 0 { return }
+    v.canvas("courses", ui.Size.new(width, height)) { mut c, t =>
+        for one in courses {
+            c.line(pt(one.here, one.y + 2.0), pt(one.here, one.y + 21.0), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x6A6A6A) })
+            for i in 1..one.points.len() {
+                let a = one.points[i - 1]
+                let b = one.points[i]
+                c.line(pt(a.0, a.1), pt(b.0, b.1), ui.canvas.StrokeStyle { width: 1.6, ink: rgb(AMBER) })
+            }
+        }
+    }
+}
+
+/// The panel under the picture of a game that stopped.
+pub fn walk_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    walk_buttons(mut v)
+    walk_slider(s, mut v, width)
+    walk_values(s, mut v, width, (height - WALK_TOP).max(40.0))
+}

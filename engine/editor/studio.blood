@@ -35,6 +35,9 @@ pub struct Shown {
     pub fog: bool = false,
     /// What every person sees, not only the chosen one.
     pub sight: bool = false,
+    /// The names of the rooms written over them, and the marks of spots and texts besides those of people.
+    pub rooms: bool = true,
+    pub spots: bool = true,
     /// Nothing above this height is shown, so that rooms can be seen from above; 0 = everything is shown.
     pub cut: f64 = 0.0,
     /// The light of the scene; without it only what shines by itself and the daylight stay.
@@ -51,7 +54,7 @@ struct Drag { nodes: Vec<bleed_engine.data.Value>, last: Pull, copied: bool }
 
 /// What the mouse does while a button is held.
 @derive(Copy, Eq)
-enum Hold { Nothing, Look, Circle, Slide, Handle, Click, Wall, Pose, Path, Box }
+enum Hold { Nothing, Look, Circle, Slide, Handle, Click, Wall, Pose, Path, Box, Grab, Carry }
 
 pub struct Studio {
     renderer: bleed_engine.draw.Renderer,
@@ -61,6 +64,9 @@ pub struct Studio {
     hover_mark: str,
     /// The thing that a dragged texture would go to, outlined.
     drop_on: str,
+    /// The thing a click would choose now, outlined, and where the button went down.
+    hover_thing: str,
+    press_at: [f64; 2],
     /// Things hidden from the view and things a click passes by, by the names on the way to them.
     hidden: Vec<str>,
     locked: Vec<str>,
@@ -83,6 +89,8 @@ pub struct Studio {
     density: Vec<u8>,
 
     built: bleed_engine.geo.Built,
+    /// What stands in the scene, read again whenever it is built.
+    pub things: bleed_engine.things.Things,
     marks: Vec<Mark>,
     solid: bleed_engine.draw.Drawable,
     glass: bleed_engine.draw.Drawable,
@@ -114,6 +122,12 @@ pub struct Studio {
     pub local_axes: bool,
     /// What is moved comes to rest on what is below it.
     pub snap_floor: bool,
+    /// What is carried also comes to stand against walls and in line with what is beside it.
+    pub snap_walls: bool,
+    /// What scrolls, and whether the last scroll came from fingers.
+    pub pointing: Pointing,
+    fingers: bool,
+    pub snap_near: bool,
     drag: Option<Drag>,
     /// A move, turn or resizing by keys that is going on, and the last one that was accepted.
     pub modal: Option<Modal>,
@@ -163,9 +177,9 @@ fn no_mesh() -> bleed_engine.draw.Drawable { bleed_engine.draw.Drawable { bounds
 
 pub fn Studio.new() -> Studio needs { bleed_engine.gl.Gl } {
     Studio {
-        renderer: bleed_engine.draw.Renderer.new(), snow: bleed_engine.draw.AirDrawing.new(), lines: bleed_engine.draw.Lines.new(), viewer: Viewer.new(), left_view: .None, wires: bleed_engine.draw.Lines.new(), handles: Handles.new(), shown: Shown {}, hover_mark: "", drop_on: "", hidden: [], locked: [],
-        around: bleed_engine.draw.Surroundings {}, names: [], places: Map.new(), documents: [], scene: "", textures: Map.new(), density: [], built: nothing_built(), marks: [],
-        solid: no_mesh(), glass: no_mesh(), whole: no_mesh(), whole_glass: no_mesh(), solid_boxes: [], glass_boxes: [], through: false, lit: no_light(), apart: LightApart {}, relight: .None, light_in: -1.0, stale: [], stale_all: true, light_words: "", slice: 1500, scene_version: 0, chosen: [], pivot: Pivot.Own, local_axes: false, snap_floor: false, drag: .None, modal: .None, last: .None,
+        renderer: bleed_engine.draw.Renderer.new(), snow: bleed_engine.draw.AirDrawing.new(), lines: bleed_engine.draw.Lines.new(), viewer: Viewer.new(), left_view: .None, wires: bleed_engine.draw.Lines.new(), handles: Handles.new(), shown: Shown {}, hover_mark: "", drop_on: "", hover_thing: "", press_at: [0.0, 0.0], hidden: [], locked: [],
+        around: bleed_engine.draw.Surroundings {}, names: [], places: Map.new(), documents: [], scene: "", textures: Map.new(), density: [], built: nothing_built(), things: bleed_engine.things.Things.none(), marks: [],
+        solid: no_mesh(), glass: no_mesh(), whole: no_mesh(), whole_glass: no_mesh(), solid_boxes: [], glass_boxes: [], through: false, lit: no_light(), apart: LightApart {}, relight: .None, light_in: -1.0, stale: [], stale_all: true, light_words: "", slice: 1500, scene_version: 0, chosen: [], pivot: Pivot.Own, local_axes: false, snap_floor: false, snap_walls: true, pointing: Pointing.Auto, fingers: false, snap_near: true, drag: .None, modal: .None, last: .None,
         hold: Hold.Nothing, spot: [-1.0, -1.0], passed: [], went_behind: false, before_click: [], boxing: false, box_from: [0.0, 0.0], mouse: [0.0, 0.0], moved: 0.0, flight: [0.0; 3], news: bleed_engine.data.record(), measure: [], wall: .None, moment: Moment {}, follow_moment: false, cover: Cover.None, cover_mesh: no_mesh(), cover_of: "", dark_light: .None, pulled: 0.0, path: CameraPath.new(), time: 0.0, posing: Posing.none(), mannequin: Mannequin { bone: no_mesh(), ball: no_mesh() }, effects: EffectView.new()
     }
 }
@@ -257,13 +271,18 @@ pub fn Studio.choose(mut s: Studio, paths: Vec<str>) {
     s.tell_chosen()
 }
 
-/// Chosen things without those that lie inside other chosen things.
+/// Chosen things without those that lie inside other chosen things, and with the records joined to them.
 fn Studio.chosen_roots(s: Studio) -> Vec<str> {
     let out: Vec<str> = []
     for p in s.chosen {
         let inside = false
         for q in s.chosen { if p != q && p.starts_with("$q/") { inside = true } }
         if !inside { out.push(p.clone()) }
+    }
+    // What was joined to a thing by hand moves, turns, is copied and goes with it.
+    for i in 0..s.things.all.len() {
+        if !out.contains(s.things.all[i].path) { continue }
+        for other in s.things.all[i].with { if !out.contains(other) && s.node(other) is .Some(_) { out.push(other.clone()) } }
     }
     out
 }

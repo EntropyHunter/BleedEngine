@@ -144,7 +144,7 @@ pub fn wrap_to(what: str, room: f32, size: f32, bold: bool) -> Vec<str> {
 const LINK_LINE: f32 = 20.0
 
 /// Where the links of the card stand: the word before them or a link, with x and line.
-struct CardWord { text: str, x: f32, line: u64, link: Option<bleed_engine.steps.Link>, caller: bool }
+struct CardWord { text: str, x: f32, line: u64, link: Option<bleed_engine.steps.Link>, caller: bool, now: bool }
 
 /// The name of a function without the object the shown one stands in too.
 fn near_name(name: str, shown: str) -> str {
@@ -154,20 +154,29 @@ fn near_name(name: str, shown: str) -> str {
     if i > 0 && name.starts_with(shown[0..i]) { name[i..name.len()].clone() } else { name.clone() }
 }
 
-fn card_words(card: bleed_engine.steps.Card, width: f32) -> Vec<CardWord> {
+/// The words under the note; where a game stopped takes the place of what the function calls.
+fn App.card_words(s: App, card: bleed_engine.steps.Card, width: f32) -> Vec<CardWord> {
     let out: Vec<CardWord> = []
     let x: f32 = 16.0
     let line: u64 = 0
     for side in 0..2u64 {
+        if side == 1 && s.play.rows.len() > 0 {
+            let line_no = s.play.steps[s.play.step].number_or("line", 0.0).to_u64()
+            let said = "stopped at line $line_no · step ${s.play.step + 1} of ${s.play.steps.len()}"
+            if out.len() > 0 { out.push(CardWord { text: "·", x: x + 2.0, line, link: .None, now: false, caller: false }); x += 14.0 }
+            if x + text_wide(said, 12.0, false) > width - 16.0 { x = 16.0; line += 1 }
+            out.push(CardWord { text: said, x, line, link: .None, now: true, caller: false })
+            continue
+        }
         let count = if side == 0 { card.callers.len() } else { card.calls.len() }
         if count == 0 { continue }
         if out.len() > 0 {
-            out.push(CardWord { text: "·", x: x + 2.0, line, link: .None, caller: false })
+            out.push(CardWord { text: "·", x: x + 2.0, line, link: .None, now: false, caller: false })
             x += 14.0
         }
         let head = if side == 0 { "Called from:" } else { "Calls:" }
         if x + text_wide(head, 12.0, false) + 60.0 > width { x = 16.0; line += 1 }
-        out.push(CardWord { text: head.clone(), x, line, link: .None, caller: side == 0 })
+        out.push(CardWord { text: head.clone(), x, line, link: .None, now: false, caller: side == 0 })
         x += text_wide(head, 12.0, false) + 4.0
         for i in 0..count {
             let l = if side == 0 { card.callers[i].clone() } else { card.calls[i].clone() }
@@ -177,10 +186,10 @@ fn card_words(card: bleed_engine.steps.Card, width: f32) -> Vec<CardWord> {
             let w = text_wide(name, 12.0, false)
             let after = if tail.len() > 0 { text_wide(tail, 12.0, false) } else { 0.0 }
             if x + w + after > width - 16.0 { x = 30.0; line += 1 }
-            if line >= 3 { out.push(CardWord { text: "…", x, line: 2, link: .None, caller: false }); return out }
-            out.push(CardWord { text: name, x, line, link: .Some(l), caller: side == 0 })
+            if line >= 3 { out.push(CardWord { text: "…", x, line: 2, link: .None, now: false, caller: false }); return out }
+            out.push(CardWord { text: name, x, line, link: .Some(l), now: false, caller: side == 0 })
             x += w
-            if tail.len() > 0 { out.push(CardWord { text: tail, x, line, link: .None, caller: false }); x += after }
+            if tail.len() > 0 { out.push(CardWord { text: tail, x, line, link: .None, now: false, caller: false }); x += after }
             x += 5.0
         }
     }
@@ -190,7 +199,7 @@ fn card_words(card: bleed_engine.steps.Card, width: f32) -> Vec<CardWord> {
 /// How high the card on top is.
 pub fn App.card_high(s: App, width: f32) -> f32 {
     let .Some(card) = s.steps.card else { return 0.0 }
-    let words = card_words(card, width)
+    let words = s.card_words(card, width)
     let links: u64 = if words.len() == 0 { 0 } else { words[words.len() - 1].line + 1 }
     16.0 + 20.0 + (card_lines(card.note, width).len() + links).to_f32() * 20.0
 }
@@ -239,17 +248,22 @@ fn App.paint_row(s: App, mut v: ui.View<Msg>, i: u64, y: f32, width: f32, mut ho
     let high = s.step_high(i, width)
     let x = text_left(row.depth)
     if s.steps.chosen == i { box_mark(mut v, 0.0, y, width, high, rgb(if s.steps.mode == StepsMode.Grab { 0x4A3710 } else { 0x2B3A52 }), 0.0) }
+    let live = s.row_live(i)
+    let quiet = row.off || live.skipped
+    if live.now { box_mark(mut v, 0.0, y, width, high, rgb(0x4A3710), 0.0) }
+    if s.has_stop_at(row.from) && row.role == bleed_engine.steps.Role.Step { box_mark(mut v, 1.0, y + 8.0, 10.0, 10.0, rgb(0xF0544C), 5.0) }
     let number = "${row.line}"
-    let _ = v.paint_text(number, ui.PaintText { at: ui.Rect.new((34.0 - number.len().to_f32() * 6.6).max(0.0), y + 7.0, 40.0, 15.0), color: rgb(0x565C64), font: ui.Font.sized(11.0, 4u8) })
+    let _ = v.paint_text(number, ui.PaintText { at: ui.Rect.new((34.0 - number.len().to_f32() * 6.6).max(0.0), y + 7.0, 40.0, 15.0), color: rgb(if live.ran { 0xE8A93A } else { 0x565C64 }), font: ui.Font.sized(11.0, 4u8) })
     for d in 0..row.depth { box_mark(mut v, 51.0 + d.to_f32() * DEPTH, y, 1.0, high, rgb(0x33383F), 0.0) }
     hot.push(Hot { x: 0.0, y, w: width, h: high, msg: StepsMsg.Press(i) })
+    hot.push(Hot { x: 0.0, y, w: 38.0, h: ROW_LINE, msg: StepsMsg.Stop(i) })
     if row.holds > 0 {
         let at = x - 39.0
         paint(mut v, if s.steps_folded(i) { "▸" } else { "▾" }, at + 1.0, y + 6.0, 14.0, 0xB5BBC3, 11.0, false)
         hot.push(Hot { x: at - 3.0, y, w: 17.0, h: ROW_LINE, msg: StepsMsg.Fold(i) })
     }
     let (icon, colour) = step_sign(row.kind)
-    if row.kind != bleed_engine.steps.RowKind.Note { icons.push(IconMark { icon, x: x - 24.0, y: y + 5.0, size: 16.0, colour: if row.off { 0x5A5F66 } else { colour } }) }
+    if row.kind != bleed_engine.steps.RowKind.Note { icons.push(IconMark { icon, x: x - 24.0, y: y + 5.0, size: 16.0, colour: if quiet { 0x5A5F66 } else { colour } }) }
     let problem = s.step_problem(i)
     let pieces = broken(row, width, s.row_wide(i))
     let at = x
@@ -265,13 +279,13 @@ fn App.paint_row(s: App, mut v: ui.View<Msg>, i: u64, y: f32, width: f32, mut ho
         if piece.boxed {
             let (fill, ink_colour) = value_colours(p)
             let pad: f32 = if p.tone == bleed_engine.steps.Tone.Reference { 6.0 } else { 5.0 }
-            box_mark(mut v, at, top + 4.0, w, 19.0, rgb(if row.off { 0x2A2D31 } else { fill }), 3.0)
-            paint(mut v, p.text, at + pad, top + 6.0, w - pad, if row.off { 0x6E747C } else { ink_colour }, 13.0, false)
+            box_mark(mut v, at, top + 4.0, w, 19.0, rgb(if quiet { 0x2A2D31 } else { fill }), 3.0)
+            paint(mut v, p.text, at + pad, top + 6.0, w - pad, if quiet { 0x6E747C } else { ink_colour }, 13.0, false)
             hot.push(Hot { x: at, y: top + 4.0, w, h: 19.0, msg: StepsMsg.Value(i, piece.part) })
         } else {
             let size: f32 = if p.tone == bleed_engine.steps.Tone.Label { 12.0 } else { 13.0 }
             let pad: f32 = if p.tone == bleed_engine.steps.Tone.Label { 5.0 } else if p.tone == bleed_engine.steps.Tone.Sign { 2.0 } else { 0.0 }
-            paint(mut v, p.text, at + pad, top + (if size < 13.0 { 7.0 } else { 6.0 }), room, if row.off { 0x6E747C } else { colour }, size, bold)
+            paint(mut v, p.text, at + pad, top + (if size < 13.0 { 7.0 } else { 6.0 }), room, if quiet { 0x6E747C } else { colour }, size, bold)
             if p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Function { hot.push(Hot { x: at, y: top + 3.0, w, h: 20.0, msg: StepsMsg.Callee(i, piece.part) }) }
         }
         // A name that leads nowhere is underlined.
@@ -317,6 +331,19 @@ fn App.paint_row_end(s: App, mut v: ui.View<Msg>, i: u64, from: f32, y: f32, wid
     let row = s.steps.rows[i].clone()
     let at = from
     let end = width - 12.0
+    let live = s.row_live(i)
+    if live.now {
+        let here = text_wide("now here", 13.0, true)
+        paint(mut v, "◀ now here", end - here - 18.0, y + 6.0, here + 24.0, 0xFFC766, 13.0, true)
+        return
+    }
+    if live.value.len() > 0 {
+        let said = fitted_to(bleed_engine.steps.plain_value(live.value, 44), (end - at - 20.0).max(40.0), 12.5)
+        let w = text_wide(said, 12.5, false) + 16.0
+        line_mark(mut v, end - w, y + 3.0, w, 20.0, rgb(0x2A2210), 4.0, rgb(0x8A6A20), 1.0)
+        paint(mut v, said, end - w + 8.0, y + 6.0, w, 0xFFC766, 12.5, false)
+        return
+    }
     for p in row.parts {
         if p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Sound && p.text.len() > 2 && at + 70.0 < end {
             paint(mut v, "▶ listen", end - 52.0, y + 7.0, 56.0, 0x8B929B, 12.0, false)
@@ -380,9 +407,9 @@ fn App.paint_card(s: App, mut v: ui.View<Msg>, width: f32, mut hot: Vec<Hot>, mu
         paint(mut v, line, 16.0, y + 2.0, width - 24.0, 0xB9CDB3, 13.0, false)
         y += 20.0
     }
-    for w in card_words(card, width) {
+    for w in s.card_words(card, width) {
         let top = y + w.line.to_f32() * LINK_LINE
-        paint(mut v, w.text, w.x, top + 3.0, width, 0x9AA1A9, 12.0, false)
+        paint(mut v, w.text, w.x, top + 3.0, width, if w.now { 0xFFC766 } else { 0x9AA1A9 }, 12.0, false)
         if w.link is .Some(l) {
             let long = text_wide(w.text, 12.0, false)
             box_mark(mut v, w.x, top + 17.0, long, 1.0, rgb(0x6E747C), 0.0)

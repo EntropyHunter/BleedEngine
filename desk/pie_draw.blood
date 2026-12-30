@@ -1,0 +1,401 @@
+namespace desk
+
+// Drawing the wheel and the palette over the window, and hearing the mouse and the keys on them.
+// Sizes, colours and opacities are those of the mock-up; angles go clockwise from the top.
+
+const BLUE_PIECE: u32 = 0x4772B3
+const YELLOW: u32 = 0xFFD35C
+const PALETTE_WIDE: f32 = 364.0
+
+/// A point `far` from the middle at this angle.
+fn around(cx: f32, cy: f32, degrees: f64, far: f64) -> (f32, f32) {
+    let a = degrees / 57.29577951308232
+    (cx + (std.f64.sin(a) * far).to_f32(), cy - (std.f64.cos(a) * far).to_f32())
+}
+
+/// A piece of a ring from `inner` to `outer`, between two angles, with a little room left at its sides.
+fn piece(mut c: ui.canvas.Ctx, cx: f32, cy: f32, inner: f64, outer: f64, from: f64, to: f64, gap: f64, ink: ui.Color) {
+    let middle = (inner + outer) / 2.0
+    let trim = if gap > 0.0 { gap / middle } else { 0.0 }
+    let a0 = ((from - 90.0) / 57.29577951308232 + trim).to_f32()
+    let a1 = ((to - 90.0) / 57.29577951308232 - trim).to_f32()
+    c.arc(ui.canvas.Pt.new(cx, cy), middle.to_f32(), a0, a1, ui.canvas.StrokeStyle { width: (outer - inner).to_f32(), ink })
+}
+
+fn disc(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f64, ink: ui.Color) { piece(mut c, x, y, 0.0, r, 0.0, 360.0, 0.0, ink) }
+
+fn line_on(mut c: ui.canvas.Ctx, a: (f32, f32), b: (f32, f32), width: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(a.0, a.1), ui.canvas.Pt.new(b.0, b.1), ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND })
+}
+
+/// One of the pictures of the wheel, `size` points large with its middle at `x`, `y`.
+pub fn pie_icon(mut c: ui.canvas.Ctx, name: str, x: f32, y: f32, size: f32, ink: ui.Color) {
+    let k = size / 16.0
+    let dashed = bleed_engine.pie.is_dashed(name)
+    for stroke in bleed_engine.pie.strokes(bleed_engine.pie.picture(name)) {
+        let n = stroke.points.len()
+        let points = [(x + (p[0].to_f32() - 8.0) * k, y + (p[1].to_f32() - 8.0) * k) for p in stroke.points]
+        for i in 1..n { if !dashed || i % 2 == 1 { line_on(mut c, points[i - 1], points[i], 1.4 * k.max(1.0), ink) } }
+        if stroke.closed && n > 2 { line_on(mut c, points[n - 1], points[0], 1.4 * k.max(1.0), ink) }
+    }
+}
+
+/// Words with a dark edge, to be read over any picture.
+fn said(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, size: f32, colour: ui.Color) {
+    let dark = ui.Color.from_rgb(0x000000, 0.6)
+    let shifts: [(f32, f32); 4] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+    for d in shifts { words(mut v, text, x - w / 2.0 + d.0, y - size * 0.75 + d.1, w, size, dark, .Center, false) }
+    words(mut v, text, x - w / 2.0, y - size * 0.75, w, size, colour, .Center, false)
+}
+
+/// A long name in two lines, cut at the space nearest its middle.
+fn two_lines(name: str) -> (str, str) {
+    if name.len() <= 9 { return (name.clone(), "") }
+    let best: Option<u64> = .None
+    let middle = name.len() / 2
+    for i in 0..name.len() {
+        if name.byte(i) != ' ' { continue }
+        let far = if i > middle { i - middle } else { middle - i }
+        if best is .Some(b) && (if b > middle { b - middle } else { middle - b }) <= far { continue }
+        best = .Some(i)
+    }
+    if best is .Some(at) { (name[0..at].clone(), name[at + 1..name.len()].clone()) } else { (name.clone(), "") }
+}
+
+/// A canvas over the whole window.
+fn sheet(mut v: ui.View<Msg>, name: str, ix: u64, width: f32, height: f32, draw: |mut ui.canvas.Ctx| -> ()) {
+    v.col_at(name, ix, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        v.canvas("sheet", ui.Size.new(width, height)) { mut c, t => draw(mut c) }
+    }
+}
+
+/// Puts `body` at this place of the window.
+fn placed(mut v: ui.View<Msg>, name: str, ix: u64, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col_at(name, ix, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+        v.spacer("down", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: y.max(0.0) })
+        v.row("across", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: h } }) { mut v =>
+            v.spacer("along", ui.Sizing.Fixed { pt: x.max(0.0) }, ui.Sizing.Fixed { pt: 1.0 })
+            v.col("here", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h } }) { mut v => body(mut v) }
+        }
+    }
+}
+
+/// The open wheel or palette over everything.
+pub fn pie_layer(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let .Some(m) = s.pie.open else { return }
+    let back = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("pie", ui.Box { style: back, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        pie_keys(m, mut v)
+        if m.palette { palette_layer(s, m, mut v, width, height) } else { wheel_layer(s, m, mut v, width, height) }
+    }
+    pie_input(s, m, mut v)
+}
+
+fn pie_keys(m: PieMenu, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.PieClose)
+    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.PieEnter)
+    v.key(ui.KeyIn.Backspace, ui.Mods {}, Msg.PieKey("<"))
+    if m.palette {
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.PieStep(-2))
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.PieStep(2))
+        v.key(ui.KeyIn.Left, ui.Mods {}, Msg.PieStep(-1))
+        v.key(ui.KeyIn.Right, ui.Mods {}, Msg.PieStep(1))
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.PieKey(" "))
+    } else if !m.wheel.held {
+        v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods {}, Msg.Noop)
+    }
+    for code in 33u32..127u32 {
+        let upper = code >= 65u32 && code <= 90u32
+        let text = "0123456789abcdefghijklmnopqrstuvwxyz.-,'"
+        for i in 0..text.len() {
+            let c = text.byte(i).to_u32()
+            if c != code && !(upper && c == code + 32u32) { continue }
+            let typed = text[i..i + 1].clone()
+            if m.palette || (typed.byte(0) >= '0' && typed.byte(0) <= '9') || typed == "." || typed == "-" || typed == "," {
+                v.key(ui.KeyIn.Char { ch: code }, ui.Mods { shift: upper }, Msg.PieKey(if typed == "," { "." } else { typed }))
+            }
+        }
+    }
+    for n in 0..10u64 { v.key(ui.KeyIn.Char { ch: PAD_CODE + n.to_u32() }, ui.Mods {}, Msg.PieKey("$n")) }
+}
+
+fn pie_input(s: App, m: PieMenu, mut v: ui.View<Msg>) {
+    let palette = m.palette
+    let held = m.dragged.len() > 0
+    let box = if palette { s.palette_box(m) } else { [0.0f32; 4] }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Move => if palette && !held { .Pass } else { .Send(Msg.PieMove(ev.x, ev.y, ev.mods.shift)) }
+            .Down { button, clicks } => {
+                let b: u32 = match button { .Left => 0u32, .Right => 2u32, .Middle => 1u32 }
+                if !palette { .Send(Msg.PieClick(ev.x, ev.y, b, ev.mods.shift)) }
+                else if ev.x < box[0] || ev.x > box[0] + box[2] || ev.y < box[1] || ev.y > box[1] + box[3] { .Send(Msg.PieClose) }
+                else { .Pass }
+            }
+            .Up { button } => if held { .Send(Msg.PieDrop) } else { .Pass }
+            _ => .Pass
+        }
+    })
+}
+
+// ---- the wheel ----
+
+fn wheel_layer(s: App, m: PieMenu, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let z = m.z.to_f64()
+    let cx = m.x
+    let cy = m.y
+    let dialing = m.wheel.held
+    let dim: f32 = if dialing { 0.62 } else { 1.0 }
+    sheet(mut v, "back", 0, width, height) { mut c =>
+        disc(mut c, cx, cy, bleed_engine.pie.RING * z, ui.Color.from_rgb(0x101010, 0.22 * dim))
+    }
+    for k in 0..m.items.len() {
+        let .Some(item) = m.items[k] else { continue }
+        let lit = m.wheel.on == k.to_i64()
+        let at = k.to_f64() * bleed_engine.pie.STEP
+        let has_more = m.subs[k].len() > 0 || item.does == bleed_engine.pie.Does.Turn || item.does == bleed_engine.pie.Does.Size || item.does == bleed_engine.pie.Does.Reach || item.does == bleed_engine.pie.Does.Power || item.does == bleed_engine.pie.Does.Height || item.does == bleed_engine.pie.Does.Width
+        let (ix, iy) = around(cx, cy, at, ((bleed_engine.pie.HOLE + bleed_engine.pie.RING) / 2.0 + 4.0) * z)
+        sheet(mut v, "slice", k, width, height) { mut c =>
+            let ink = if lit { ui.Color.from_rgb(BLUE_PIECE, 0.94 * dim) } else { ui.Color.from_rgb(0x262626, 0.74 * dim) }
+            piece(mut c, cx, cy, (bleed_engine.pie.HOLE + 4.0) * z, bleed_engine.pie.RING * z, at - 30.0, at + 30.0, 0.75, ink)
+            let tint = if lit { 0xFFFFFFu32 } else { bleed_engine.pie.tint(item.icon) }
+            pie_icon(mut c, item.icon, ix, iy - 11.0 * m.z, 17.0 * m.z, ui.Color.from_rgb(tint, dim))
+            if has_more {
+                let (tx, ty) = around(cx, cy, at, (bleed_engine.pie.RING - 6.0) * z)
+                let (ax, ay) = around(cx, cy, at - 2.4, (bleed_engine.pie.RING - 11.0) * z)
+                let (bx, by) = around(cx, cy, at + 2.4, (bleed_engine.pie.RING - 11.0) * z)
+                c.tri_solid(ui.canvas.Pt.new(tx, ty), ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), ui.Color.from_rgb(if lit { 0xFFFFFFu32 } else { 0x9A9A9Au32 }, dim), 0u32)
+            }
+        }
+    }
+    if !dialing && m.wheel.on >= 0i64 && m.subs[m.wheel.on.to_u64()].len() > 0 { second_ring(s, m, mut v, width, height) }
+    if dialing { dial_face(m, mut v, width, height) }
+    sheet(mut v, "middle", 0, width, height) { mut c =>
+        disc(mut c, cx, cy, bleed_engine.pie.HOLE * z, ui.Color.from_rgb(0x141414, 0.82))
+        c.arc(ui.canvas.Pt.new(cx, cy), (bleed_engine.pie.HOLE * z).to_f32(), 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(if m.kind == bleed_engine.pie.PieKind.Floor { 0x3D7A58u32 } else { 0x5A5A5Au32 }, 1.0) })
+        pie_icon(mut c, m.icon, cx, cy - 13.0 * m.z, 24.0 * m.z, ui.Color.from_rgb(bleed_engine.pie.tint(m.icon), 1.0))
+    }
+    // The words stand over all the pieces.
+    v.col("words", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        for k in 0..m.items.len() {
+            let .Some(item) = m.items[k] else { continue }
+            let (ix, iy) = around(cx, cy, k.to_f64() * bleed_engine.pie.STEP, ((bleed_engine.pie.HOLE + bleed_engine.pie.RING) / 2.0 + 4.0) * z)
+            let (first, second) = two_lines(item.name)
+            let white = ui.Color.from_rgb(0xFFFFFF, dim)
+            said(mut v, first, ix, iy + (if second.len() > 0 { 7.0 } else { 11.0 }) * m.z, 130.0, 11.5 * m.z, white)
+            if second.len() > 0 { said(mut v, second, ix, iy + 20.0 * m.z, 130.0, 11.5 * m.z, white) }
+        }
+        let title = fitted(mut v, m.title, 80.0 * m.z)
+        words(mut v, title, cx - 44.0 * m.z, cy + 5.0 * m.z, 88.0 * m.z, 11.5 * m.z, rgb(0xF0F0F0), .Center, true)
+        words(mut v, m.word, cx - 50.0 * m.z, cy + 19.0 * m.z, 100.0 * m.z, 10.0 * m.z, rgb(0xA8A8A8), .Center, false)
+        if !dialing && m.wheel.on >= 0i64 { sub_words(m, mut v) }
+        if dialing { dial_words(m, mut v) }
+    }
+    if !dialing && m.wheel.on >= 0i64 { sub_pictures(s, m, mut v) }
+}
+
+fn second_ring(s: App, m: PieMenu, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let z = m.z.to_f64()
+    let k = m.wheel.on.to_u64()
+    let count = m.subs[k].len()
+    for i in 0..count {
+        let at = bleed_engine.pie.sub_angle(k, i, count)
+        let lit = m.wheel.sub == i.to_i64()
+        let (ix, iy) = around(m.x, m.y, at, (bleed_engine.pie.OUTER_IN + bleed_engine.pie.OUTER) / 2.0 * z)
+        sheet(mut v, "sub", i, width, height) { mut c =>
+            let ink = if lit { ui.Color.from_rgb(BLUE_PIECE, 0.94) } else { ui.Color.from_rgb(0x333333, 0.78) }
+            piece(mut c, m.x, m.y, bleed_engine.pie.OUTER_IN * z, bleed_engine.pie.OUTER * z, at - bleed_engine.pie.SUB_WIDE / 2.0, at + bleed_engine.pie.SUB_WIDE / 2.0, 0.75, ink)
+            let one = m.subs[k][i]
+            if one.colour != 0u32 { disc(mut c, ix, iy - 8.0 * m.z, 12.0 * z, rgb(one.colour)) }
+            else if one.texture.len() == 0 { pie_icon(mut c, one.icon, ix, iy - 9.0 * m.z, 17.0 * m.z, ui.Color.from_rgb(if lit { 0xFFFFFFu32 } else { bleed_engine.pie.tint(one.icon) }, 1.0)) }
+        }
+    }
+}
+
+fn sub_words(m: PieMenu, mut v: ui.View<Msg>) {
+    let z = m.z.to_f64()
+    let k = m.wheel.on.to_u64()
+    let count = m.subs[k].len()
+    for i in 0..count {
+        let (ix, iy) = around(m.x, m.y, bleed_engine.pie.sub_angle(k, i, count), (bleed_engine.pie.OUTER_IN + bleed_engine.pie.OUTER) / 2.0 * z)
+        let name = fitted(mut v, m.subs[k][i].name, 84.0 * m.z)
+        said(mut v, name, ix, iy + 16.0 * m.z, 90.0, 10.5 * m.z, rgb(0xFFFFFF))
+    }
+}
+
+/// The textures of the second ring are pictures of their own over it.
+fn sub_pictures(s: App, m: PieMenu, mut v: ui.View<Msg>) {
+    let z = m.z.to_f64()
+    let k = m.wheel.on.to_u64()
+    let count = m.subs[k].len()
+    for i in 0..count {
+        let texture = m.subs[k][i].texture.clone()
+        if texture.len() == 0 { continue }
+        let (ix, iy) = around(m.x, m.y, bleed_engine.pie.sub_angle(k, i, count), (bleed_engine.pie.OUTER_IN + bleed_engine.pie.OUTER) / 2.0 * z)
+        let side = 30.0 * m.z
+        placed(mut v, "picture", i, ix - side / 2.0, iy - 24.0 * m.z, side, side) { mut v =>
+            v.surface("texture", picture_slot(7u32, layer_of(s, texture)), ui.Sizing.Fixed { pt: side }, ui.Sizing.Fixed { pt: side })
+        }
+    }
+}
+
+// ---- the dial ----
+
+fn dial_face(m: PieMenu, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let .Some(d) = m.wheel.lit_dial() else { return }
+    let z = m.z.to_f64()
+    let cx = m.x
+    let cy = m.y
+    let value = m.wheel.value
+    let zero = m.wheel.start - d.from * d.per_unit()
+    let count = if d.round { 24u64 } else { ((d.most - d.least) / d.step).round().to_u64() }
+    sheet(mut v, "dial", 0, width, height) { mut c =>
+        piece(mut c, cx, cy, bleed_engine.pie.OUTER_IN * z, bleed_engine.pie.DIAL_OUT * z, 0.0, 360.0, 0.0, ui.Color.from_rgb(0x1C1C1C, 0.68))
+        if d.round && value.abs() >= 360.0 { piece(mut c, cx, cy, bleed_engine.pie.OUTER_IN * z, bleed_engine.pie.DIAL_OUT * z, 0.0, 360.0, 0.0, ui.Color.from_rgb(BLUE_PIECE, 0.45)) }
+        let to = if d.round { (value - d.from) - ((value - d.from) / 360.0).floor() * 360.0 + m.wheel.start } else { m.wheel.angle(value) }
+        let from = if d.round { m.wheel.start } else { zero + d.least.max(0.0) * d.per_unit() }
+        let low = from.min(to)
+        let high = from.max(to)
+        if high - low > 0.5 { piece(mut c, cx, cy, bleed_engine.pie.OUTER_IN * z, bleed_engine.pie.DIAL_OUT * z, low, high, 0.0, ui.Color.from_rgb(BLUE_PIECE, 0.75)) }
+    }
+    sheet(mut v, "marks", 0, width, height) { mut c =>
+        let lit = d.on_mark(value)
+        for i in 0..count + (if d.round { 0u64 } else { 1u64 }) {
+            let mark = if d.round { d.from } else { d.least + i.to_f64() * d.step }
+            let angle = if d.round { i.to_f64() * 15.0 - d.from + m.wheel.start } else { m.wheel.angle(mark) }
+            let long = if d.round { i % 3 == 0 } else { i % 5 == 0 }
+            let at_value = if d.round { turn_gap(angle, m.wheel.angle(value)) < 0.5 } else { (mark - value).abs() < 1.0e-6 }
+            let here = lit && at_value
+            let inner: f64 = if here { 140.0 } else if long { 152.0 } else { 160.0 }
+            line_on(mut c, around(cx, cy, angle, inner * z), around(cx, cy, angle, 168.0 * z), if here { 3.0 } else if long { 2.0 } else { 1.0 }, rgb(if here { YELLOW } else { 0xCFCFCFu32 }))
+        }
+        let (hx, hy) = around(cx, cy, m.wheel.angle(value), 153.0 * z)
+        disc(mut c, hx, hy, 9.0 * z, ui.Color.from_rgb(0xFFFFFF, 1.0))
+        c.arc(ui.canvas.Pt.new(hx, hy), (9.0 * z).to_f32(), 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 3.0, ink: rgb(if lit { YELLOW } else { BLUE_PIECE }) })
+    }
+}
+
+fn turn_gap(a: f64, b: f64) -> f64 {
+    let d = a - b
+    (d - (d / 360.0).round() * 360.0).abs()
+}
+
+fn dial_words(m: PieMenu, mut v: ui.View<Msg>) {
+    let .Some(d) = m.wheel.lit_dial() else { return }
+    let text = d.said(m.wheel.value)
+    let (x, y) = around(m.x, m.y, m.wheel.angle(m.wheel.value), 192.0 * m.z.to_f64())
+    let wide_of = text.len().to_f32() * (if text.len() > 7 { 7.0 } else { 8.0 }) + 14.0
+    box_mark(mut v, x - wide_of / 2.0, y - 11.0, wide_of, 22.0, rgb(YELLOW), 4.0)
+    words(mut v, text, x - wide_of / 2.0, y - 9.0, wide_of, 13.0, rgb(0x1A1200), .Center, true)
+}
+
+// ---- the palette ----
+
+/// The height of the groups as they are shown.
+fn App.palette_high(s: App, m: PieMenu) -> f32 {
+    let h: f32 = 8.0 + 34.0 + 8.0
+    if s.palette_groups(m).len() == 0 { h += 30.0 }
+    for g in s.palette_groups(m) {
+        h += 27.0
+        let high: f32 = if g.head == "Look" { 36.0 } else { 28.0 }
+        h += ((g.rows.len() + 1) / 2).to_f32() * (high + 1.0)
+    }
+    h
+}
+
+/// Where the palette opens: beside the thing, inside the view, on the side where it covers less of it.
+pub fn App.palette_box(s: App, m: PieMenu) -> [f32; 4] {
+    let view = m.view
+    let h = s.palette_high(m).min(view[3] - 16.0)
+    let left = m.x
+    let right = m.x
+    let box = s.studio.thing_bounds(m.path)
+    if m.path.len() > 0 && !box.is_nothing() {
+        let corners: [[f64; 2]; 4] = [[box.low.x, box.low.z], [box.high.x, box.low.z], [box.low.x, box.high.z], [box.high.x, box.high.z]]
+        for c in corners {
+            if s.studio.seen_at(bleed_engine.space.Vec3.new(c[0], box.low.y, c[1])) is .Some(p) { let x = view[0] + p[0].to_f32() * view[2]; left = left.min(x); right = right.max(x) }
+            if s.studio.seen_at(bleed_engine.space.Vec3.new(c[0], box.high.y, c[1])) is .Some(p) { let x = view[0] + p[0].to_f32() * view[2]; left = left.min(x); right = right.max(x) }
+        }
+    }
+    let after = view[0] + view[2] - (right + 12.0)
+    let before = left - 12.0 - view[0]
+    let x = if after >= PALETTE_WIDE || after >= before { right + 12.0 } else { left - PALETTE_WIDE - 12.0 }
+    let inside = x.min(view[0] + view[2] - PALETTE_WIDE - 8.0).max(view[0] + 8.0)
+    let y = (m.y - 150.0).min(view[1] + view[3] - h - 8.0).max(view[1] + 8.0)
+    [inside, y, PALETTE_WIDE, h]
+}
+
+fn palette_layer(s: App, m: PieMenu, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let box = s.palette_box(m)
+    let groups = s.palette_groups(m)
+    let pins = s.pie.pins_of(bleed_engine.pie.kind_key(m.kind))
+    placed(mut v, "palette", 0, box[0], box[1], box[2], box[3]) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x161616, 0.84)), border_w: 1.0, border: .Some(rgb(0x4A4A4A)), radius: 10.0, pad: ui.Insets.all(8.0), clip_children: true })
+        v.col("list", ui.Box { style, w: ui.Sizing.Fixed { pt: box[2] }, h: ui.Sizing.Fixed { pt: box[3] } }) { mut v =>
+            let inner = box[2] - 16.0
+            v.stack("search", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 34.0 } }) { mut v =>
+                line_mark(mut v, 0.0, 0.0, inner, 34.0, ui.Color.from_rgb(0x0C0C0C, 0.6), 7.0, rgb(BLUE_PIECE), 1.0)
+                let shown = if m.find.len() > 0 { "${m.find}|" } else { "${m.title}: what to do?" }
+                words(mut v, shown, 12.0, 8.0, inner - 16.0, 13.0, rgb(if m.find.len() > 0 { 0xF0F0F0u32 } else { 0x9A9A9Au32 }), .Left, false)
+            }
+            if groups.len() == 0 {
+                v.stack("none", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 30.0 } }) { mut v => words(mut v, "Nothing by that name", 6.0, 9.0, inner, 12.0, rgb(0x9A9A9A), .Left, false) }
+            }
+            let n: u64 = 0
+            for g in 0..groups.len() {
+                v.row_ix(g, ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 27.0 } }) { mut v =>
+                    v.stack("head", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 27.0 } }) { mut v => words(mut v, groups[g].head, 6.0, 9.0, inner, 12.0, rgb(0xC9C9C9), .Left, true) }
+                }
+                let high: f32 = if groups[g].head == "Look" { 36.0 } else { 28.0 }
+                let count = groups[g].rows.len()
+                for line in 0..(count + 1) / 2 {
+                    v.row_at("line", g * 100 + line, ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: high + 1.0 }, gap: 4.0 }) { mut v =>
+                        for side in 0..2u64 {
+                            let i = line * 2 + side
+                            if i >= count { break }
+                            let r = bleed_engine.pie.row(groups[g].rows[i].name, groups[g].rows[i].icon, groups[g].rows[i].key, groups[g].rows[i].command)
+                            let pinned = pins.contains(r.name)
+                            palette_row(s, m, mut v, n + i, move r, pinned, (inner - 4.0) / 2.0, high)
+                        }
+                    }
+                }
+                n += count
+            }
+        }
+    }
+}
+
+fn palette_row(s: App, m: PieMenu, mut v: ui.View<Msg>, n: u64, move r: bleed_engine.pie.Row, pinned: bool, width: f32, high: f32) {
+    let lit = m.lit == n
+    let texture = r.command == bleed_engine.pie.Command.Texture
+    v.stack_at("row", n, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        if pinned { box_mark(mut v, 0.0, 0.0, width, high, ui.Color.from_rgb(0xFFFFFF, 0.11), 5.0) }
+        if lit { box_mark(mut v, 0.0, 0.0, width, high, ui.Color.from_rgb(BLUE_PIECE, 0.85), 5.0) }
+        if m.dragged == r.name { line_mark(mut v, 0.0, 0.0, width, high, ui.Color.from_rgb(0, 0.0), 5.0, rgb(YELLOW), 2.0) }
+        let left: f32 = if texture { 42.0 } else { 30.0 }
+        if !texture { v.canvas("icon", ui.Size.new(30.0, high)) { mut c, t => pie_icon(mut c, r.icon, 15.0, high / 2.0, 15.0, ui.Color.from_rgb(if lit { 0xFFFFFFu32 } else { bleed_engine.pie.tint(r.icon) }, 1.0)) } }
+        // Words in a layer of their own: they would lie under the picture beside them.
+        v.col("words", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+            let room = width - left - 18.0 - (if r.key.len() > 0 { wide(r.key) + 4.0 } else { 0.0 })
+            let name = fitted(mut v, r.name, room)
+            words(mut v, name, left, high / 2.0 - 8.0, room + 4.0, 12.5, rgb(0xE6E6E6), .Left, false)
+            if r.key.len() > 0 { words(mut v, r.key, width - 24.0 - 60.0, high / 2.0 - 7.0, 60.0, 11.0, rgb(0xCFCFCF), .Right, false) }
+        }
+        if texture {
+            v.row("swatch", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: high }, align: ui.Align.Center }) { mut v =>
+                v.spacer("in", ui.Sizing.Fixed { pt: 7.0 }, ui.Sizing.Fixed { pt: 1.0 })
+                v.surface("texture", picture_slot(4u32, layer_of(s, r.name)), ui.Sizing.Fixed { pt: 28.0 }, ui.Sizing.Fixed { pt: 28.0 })
+            }
+        }
+        if lit || pinned { v.canvas("tack", ui.Size.new(width, high)) { mut c, t => pie_icon(mut c, "tack", width - 11.0, high / 2.0, 13.0, rgb(if pinned { YELLOW } else { 0xE6E6E6u32 })) } }
+    }
+    let dragging = m.dragged.len() > 0
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Up { button } => if dragging { .Send(Msg.PieDrop) } else { .Pass }
+            .Move => if lit { .Pass } else { .Send(Msg.PieLit(n)) }
+            .Down { button, clicks } => if button != .Left { .Pass } else if ev.x > width - 22.0 { .Send(Msg.PiePin(n)) } else if pinned { .Send(Msg.PieDrag(n)) } else { .Send(Msg.PieRow(n)) }
+            _ => .Pass
+        }
+    })
+}

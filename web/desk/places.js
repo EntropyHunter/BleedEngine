@@ -180,7 +180,7 @@ export class Places {
     picture.width = picture.height = 96;
     picture.getContext('2d').drawImage(from, (from.width - side) / 2, (from.height - side) / 2, side, side, 0, 0, 96, 96);
     this.portraits.set(slot, picture);
-    this.pictures.get(slot)?.getContext('2d').drawImage(picture, 0, 0, 64, 64);
+    this.pictures.get(slot)?.getContext('2d').drawImage(picture, 0, 0, 96, 96);
   }
 
   thumbnail(s) {
@@ -192,8 +192,8 @@ export class Places {
       const picture = portrait ? this.portraits.get(s.slotId) : this.files.pictures[layer];
       // The large ones keep the texture's own pixels, enlarged without smoothing; the small ones are drawn smoothly.
       const large = !portrait && s.slotId >= LARGE;
-      canvas.width = large && picture ? picture.width : 64;
-      canvas.height = large && picture ? picture.height : 64;
+      canvas.width = large && picture ? picture.width : portrait ? 96 : 64;
+      canvas.height = large && picture ? picture.height : portrait ? 96 : 64;
       if (large) canvas.style.imageRendering = 'pixelated';
       // A squared ground shows where a texture is see-through.
       if (!portrait) canvas.style.background = SQUARES;

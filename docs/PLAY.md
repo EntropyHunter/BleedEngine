@@ -121,7 +121,7 @@ The editor sends only the field that changed. Its stage buttons step through the
 | `status` | `held`, `speed`, `ejected`, `scene`; after changes of them |
 | `error` | `text`, `file`, `line`, `column` (`null` when unknown), `stack`, `count` (how often since the last one; at most one a second for the same) |
 | `hits` | `hits: [at]`, at most 10 times a second |
-| `caught` | `steps`, `cut` (the game holds until `go`) |
+| `caught` | `steps`, `around` (the calls the stop stands in, the nearest first), `cut` (the game holds until `go`) |
 | `state` | `state` |
 | `changes` | `list: [{scene, kind: person/prop/place, name, was: {place, turn}, now: {place, turn}}]` |
 | `people` | `scene`, `list: [{name, character, place, turn, pose, present, sees: {reach, angle, headTurn}}]`. `name` is the key in the scene file. `sees`: they turn their head to the player within `reach` metres and `angle` degrees |

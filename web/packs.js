@@ -23,11 +23,17 @@
 
 /** Calls the pack functions of the engine. */
 class PackDesk {
-  /** `module` is the compiled bleed-engine.wasm. */
-  constructor(module) {
+  static stubs = new Proxy({}, { get: (_, name) => (name.startsWith('js_address') ? (at) => at : () => 0) });
+
+  /** A desk of a module of any size: a page may not start one above 8 MB without waiting for it. */
+  static async start(module) {
+    return new PackDesk(module, await WebAssembly.instantiate(module, { env: PackDesk.stubs }));
+  }
+
+  /** `module` is the compiled bleed-engine.wasm, `instance` what was started from it already. */
+  constructor(module, instance) {
     this.module = module;
-    const stubs = new Proxy({}, { get: (_, name) => (name.startsWith('js_address') ? (at) => at : () => 0) });
-    this.wasm = new WebAssembly.Instance(module, { env: stubs }).exports;
+    this.wasm = (instance ?? new WebAssembly.Instance(module, { env: PackDesk.stubs })).exports;
     const stack = 1 << 20;
     this.wasm.stack.value = ((this.wasm.blood_alloc(stack, 16) + stack) & ~15) >>> 0;
     this.desk = this.wasm.bleed_engine_pack_new();
@@ -405,7 +411,7 @@ const Packs = (() => {
     const [module, answer] = await Promise.all([engineModule(engine), fetch(url)]);
     if (!answer.ok) throw new Error(`There is no list of containers ${address} (${answer.status})`);
     const text = await answer.text();
-    desk = new PackDesk(module);
+    desk = await PackDesk.start(module);
     signature = hash(text);
     manifest = JSON.parse(text);
     published = manifest;

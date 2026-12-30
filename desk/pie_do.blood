@@ -1,0 +1,296 @@
+namespace desk
+
+// The mouse and the keys on the wheel, and what its choices do to the scene.
+
+/// The mouse moved to this place of the window.
+pub fn App.pie_move(mut s: App, x: f32, y: f32, free: bool) needs { bleed_engine.gl.Gl } {
+    let .Some(m) = s.pie.open.take() else { return }
+    if !m.palette {
+        let _ = m.wheel.point(((x - m.x) / m.z).to_f64(), ((y - m.y) / m.z).to_f64(), s.pie.clock, free)
+        s.pie_apply(mut m)
+    }
+    s.pie.open = .Some(move m)
+}
+
+/// The frames go on: a dial settles on its mark. True while it moves.
+pub fn App.pie_frame(mut s: App, passed: f64) -> bool needs { bleed_engine.gl.Gl } {
+    s.pie.clock += passed * 1000.0
+    let .Some(m) = s.pie.open.take() else { return false }
+    let moving = m.wheel.settle(s.pie.clock)
+    if m.wheel.held { s.pie_apply(mut m) }
+    s.pie.open = .Some(move m)
+    moving
+}
+
+/// The wheel goes away; a dial that was not accepted gives back what was there.
+pub fn App.close_pie(mut s: App) {
+    let .Some(m) = s.pie.open.take() else { return }
+    s.studio.live_end(false)
+    if m.changed { let _ = s.studio.undo(s.studio.scene.clone()) }
+    s.view_changed = true
+}
+
+/// A click on the wheel; the right button takes it away.
+pub fn App.pie_click(mut s: App, x: f32, y: f32, button: u32, free: bool) needs { bleed_engine.gl.Gl } {
+    if button != 0u32 { s.close_pie(); return }
+    s.pie_move(x, y, free)
+    let .Some(m) = s.pie.open.take() else { return }
+    let chosen = m.wheel.choose()
+    s.pie.open = .Some(move m)
+    s.pie_chosen(chosen)
+}
+
+/// The keys 1 to 6.
+pub fn App.pie_press(mut s: App, k: u64) needs { bleed_engine.gl.Gl } {
+    let .Some(m) = s.pie.open.take() else { return }
+    let chosen = m.wheel.press(k)
+    s.pie.open = .Some(move m)
+    s.pie_chosen(chosen)
+}
+
+/// The held key that opened the wheel is let go.
+pub fn App.pie_let_go(mut s: App) needs { bleed_engine.gl.Gl } {
+    let .Some(m) = s.pie.open.take() else { return }
+    let chosen = m.wheel.let_go()
+    s.pie.open = .Some(move m)
+    s.pie_chosen(chosen)
+}
+
+fn App.pie_chosen(mut s: App, chosen: bleed_engine.pie.Chosen) needs { bleed_engine.gl.Gl } {
+    match chosen {
+        .Nothing => s.close_pie()
+        .Stays => {
+            let .Some(m) = s.pie.open.take() else { return }
+            s.pie_apply(mut m)
+            s.pie.open = .Some(move m)
+        }
+        .Place(k, piece) => s.pie_place(k, piece)
+        .Set(k, value) => s.pie_set(k, value)
+    }
+}
+
+/// A key of a number while a dial is held, or of the words looked for in the palette; "<" takes the last one away.
+pub fn App.pie_type(mut s: App, key: str) needs { bleed_engine.gl.Gl } {
+    let .Some(m) = s.pie.open.take() else { return }
+    if m.palette {
+        m.find = if key == "<" { if m.find.len() > 0 { m.find[0..m.find.len() - 1].clone() } else { "" } } else { "${m.find}$key" }
+        m.lit = 0
+    } else if !m.wheel.held && key.len() == 1 && key.byte(0) >= '1' && key.byte(0) <= '6' {
+        let k = (key.byte(0) - '1').to_u64()
+        s.pie.open = .Some(move m)
+        s.pie_press(k)
+        return
+    } else {
+        m.wheel.type_key(key)
+        s.pie_apply(mut m)
+    }
+    s.pie.open = .Some(move m)
+}
+
+/// Enter takes the typed number or the lit row.
+pub fn App.pie_enter(mut s: App) needs { bleed_engine.gl.Gl } {
+    let .Some(m) = s.pie.open.take() else { return }
+    if m.palette {
+        let rows = s.palette_rows(m)
+        let lit = m.lit
+        s.pie.open = .Some(move m)
+        if lit < rows.len() { s.pie_row(lit) }
+        return
+    }
+    let chosen = m.wheel.choose()
+    s.pie.open = .Some(move m)
+    s.pie_chosen(chosen)
+}
+
+/// The arrows of the palette: two columns side by side.
+pub fn App.pie_step(mut s: App, by: i64) {
+    let .Some(m) = s.pie.open.take() else { return }
+    let count = s.palette_rows(m).len()
+    if m.palette && count > 0 {
+        let to = m.lit.to_i64() + by
+        m.lit = if to < 0i64 { 0 } else if to.to_u64() >= count { count - 1 } else { to.to_u64() }
+    }
+    s.pie.open = .Some(move m)
+}
+
+// ---- dials ----
+
+/// Shows what the dial says on the thing itself.
+fn App.pie_apply(mut s: App, mut m: PieMenu) {
+    if !m.wheel.held || m.wheel.on < 0i64 { return }
+    let k = m.wheel.on.to_u64()
+    let .Some(item) = m.items[k] else { return }
+    let .Some(d) = m.wheel.lit_dial() else { return }
+    let value = m.wheel.value
+    match item.does {
+        .Turn => s.studio.live_pull(bleed_engine.editor.Pull.Around { axis: bleed_engine.space.Vec3.new(0.0, 1.0, 0.0), degrees: value - d.from })
+        .Size => if d.from > 0.0 { s.studio.live_pull(bleed_engine.editor.Pull.Times { by: bleed_engine.space.Vec3.new(value / d.from, value / d.from, value / d.from) }) }
+        .Width => if d.from > 0.0 { s.studio.live_pull(bleed_engine.editor.Pull.Times { by: s.widened(m.path, value / d.from) }) }
+        .Reach => s.pie_field(mut m, if s.studio.value_at(s.studio.scene, m.path).has("range") { "range" } else { "radius" }, value, value == d.from)
+        .Power => s.pie_field(mut m, "power", value, value == d.from)
+        _ => return
+    }
+    s.view_changed = true
+}
+
+fn App.widened(s: App, path: str, k: f64) -> bleed_engine.space.Vec3 {
+    let size = s.studio.thing_bounds(path)
+    let along_x = size.high.x - size.low.x >= size.high.z - size.low.z
+    bleed_engine.space.Vec3.new(if along_x { k } else { 1.0 }, 1.0, if along_x { 1.0 } else { k })
+}
+
+/// Writes a number of the thing while the dial turns; the whole turn is one step.
+fn App.pie_field(mut s: App, mut m: PieMenu, name: str, value: f64, untouched: bool) {
+    if untouched && !m.changed { return }
+    let now = s.studio.value_at(s.studio.scene, m.path).number_or(name, -1.0e9)
+    let tidy = (value * 1000.0).round() / 1000.0
+    if now == tidy { return }
+    if s.studio.put(s.studio.scene.clone(), "${m.path}/$name", bleed_engine.data.number(tidy), "Change value", true) { m.changed = true }
+}
+
+/// A dial was left at this value.
+fn App.pie_set(mut s: App, k: u64, value: f64) needs { bleed_engine.gl.Gl } {
+    let .Some(m) = s.pie.open.take() else { return }
+    s.pie_apply(mut m)
+    let .Some(item) = m.items[k] else { return }
+    let .Some(d) = m.wheel.lit_dial() else { return }
+    if item.does == bleed_engine.pie.Does.Height && value != d.from && d.from > 0.0 { s.set_height(m.path, value / d.from) }
+    s.studio.live_end(true)
+    if m.changed { s.studio.end_step(s.studio.scene.clone()) }
+    s.view_changed = true
+}
+
+/// Makes a thing higher or lower from its foot, as one step.
+fn App.set_height(mut s: App, path: str, k: f64) {
+    let node = s.studio.value_at(s.studio.scene, path)
+    let size = s.studio.thing_bounds(path)
+    let taller = bleed_engine.editor.resized(node, bleed_engine.space.Vec3.new(1.0, k, 1.0))
+    // A shape with sides of its own grows around its middle: it is lifted back onto its foot.
+    if bleed_engine.editor.sides_of(node) is .Some(_) { taller = bleed_engine.editor.shifted(taller, bleed_engine.space.Vec3.new(0.0, (k - 1.0) * (size.high.y - size.low.y) / 2.0, 0.0)) }
+    let _ = s.studio.put(s.studio.scene.clone(), path, taller, "Change height", false)
+}
+
+// ---- places ----
+
+/// A place or a piece of its second ring was chosen.
+fn App.pie_place(mut s: App, k: u64, piece: i64) needs { bleed_engine.gl.Gl } {
+    let .Some(m) = s.pie.open.take() else { return }
+    let .Some(item) = m.items[k] else { return }
+    if item.does == bleed_engine.pie.Does.More {
+        m.palette = true
+        m.lit = 0
+        s.pie.open = .Some(move m)
+        return
+    }
+    if piece >= 0i64 && piece.to_u64() < m.subs[k].len() { s.pie_sub(m, k, piece.to_u64()); return }
+    s.pie_do(item.does, m)
+}
+
+fn App.pie_do(mut s: App, does: bleed_engine.pie.Does, m: PieMenu) needs { bleed_engine.gl.Gl } {
+    match does {
+        .Move => s.carry_chosen(m, false)
+        .Duplicate => s.carry_chosen(m, true)
+        .Group => { if !s.studio.group() { s.say("Only things of one list can be grouped.", false) } }
+        .AddPerson => s.pie_add("Person", m.at_x, m.at_y)
+        .AddLamp => s.pie_add("Lamp", m.at_x, m.at_y)
+        .AddSpot => s.pie_add("Action spot", m.at_x, m.at_y)
+        .AddRoom => s.pull_walls()
+        .Talk => s.find_uses(m.path)
+        .LeadsTo => s.choose_passage(m.path)
+        _ => ()
+    }
+    s.view_changed = true
+}
+
+fn App.pie_sub(mut s: App, m: PieMenu, k: u64, piece: u64) needs { bleed_engine.gl.Gl } {
+    s.view_changed = true
+    match m.subs[k][piece].pick {
+        .Thing(path) => s.studio.choose([path.clone()])
+        .Texture(name) => s.apply_texture_named(name)
+        .AllTextures => s.all_textures()
+        .Model(name) => s.put_model(name, m.at_x, m.at_y)
+        .AllModels => s.choose_list(Tab.Models)
+        .Add(title) => s.pie_add(title, m.at_x, m.at_y)
+        .Walls => s.pull_walls()
+        .Colour(r, g, b) => {
+            let tint = bleed_engine.data.list([bleed_engine.data.number(r), bleed_engine.data.number(g), bleed_engine.data.number(b)])
+            let _ = s.studio.put(s.studio.scene.clone(), "${m.path}/tint", tint, "Change colour", false)
+        }
+        .Posture(name) => { let _ = s.studio.put(s.studio.scene.clone(), "${m.path}/posture", bleed_engine.data.text(name.clone()), "Change pose", false) }
+        .EditPose => s.open_poses()
+        .InRow => { let _ = s.studio.line_up_chosen(s.row_axis(), "middle") }
+        .EvenGaps => { if !s.studio.spread_chosen(s.row_axis()) { s.say("Even gaps need three things or more.", false) } }
+    }
+}
+
+/// Things stand in a row across the way they are spread the least.
+fn App.row_axis(s: App) -> str {
+    let box = bleed_engine.space.Bounds.nothing()
+    for p in s.studio.chosen { box.add(s.studio.thing_bounds(p).middle()) }
+    if box.high.x - box.low.x >= box.high.z - box.low.z { "z" } else { "x" }
+}
+
+/// The chosen things follow the mouse until a click puts them down.
+fn App.carry_chosen(mut s: App, m: PieMenu, copies: bool) needs { bleed_engine.gl.Gl } {
+    let x = ((s.pointer_x - m.view[0]) / m.view[2]).to_f64()
+    let y = ((s.pointer_y - m.view[1]) / m.view[3]).to_f64()
+    let taken = if copies { s.studio.carry_copies() } else { s.studio.begin_carry(false) }
+    if !taken { s.say("This can't be moved.", false); return }
+    s.studio.move_modal(x, y, false, false)
+}
+
+fn App.pull_walls(mut s: App) {
+    s.studio.handles.tool = bleed_engine.editor.Tool.Walls
+    s.say("Pull a side of a wall; drag on an empty side for a new one.", false)
+}
+
+fn App.all_textures(mut s: App) {
+    s.choose_list(Tab.Textures)
+    s.say("Click a texture in the list to put it on what is chosen.", false)
+}
+
+fn App.apply_texture_named(mut s: App, name: str) {
+    let put = false
+    let chosen = s.studio.chosen.clone()
+    for p in chosen { if s.studio.texture_whole(p, name, put) { put = true } }
+    if !put { s.say("This has no side that takes a texture.", false) }
+}
+
+/// Puts an entry of the menu "Add" where the wheel was opened.
+pub fn App.pie_add(mut s: App, title: str, x: f64, y: f64) needs { bleed_engine.gl.Gl } {
+    let things = new_things()
+    for i in 0..things.len() {
+        if things[i].title == title { s.add_thing_at(i, x, y) }
+    }
+}
+
+fn App.put_model(mut s: App, name: str, x: f64, y: f64) needs { bleed_engine.gl.Gl } {
+    let node = bleed_engine.data.record().with("name", bleed_engine.data.text(name.clone())).with("model", bleed_engine.data.text(name.clone()))
+        .with("at", bleed_engine.data.point(bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)))
+    let _ = s.studio.place(move node, x, y)
+}
+
+/// Looks through the project for what the thing is called in it, to reach its talks and scripts.
+fn App.find_uses(mut s: App, path: str) needs { bleed_engine.gl.Gl } {
+    let parts = bleed_engine.data.steps(path)
+    if parts.len() == 0 { return }
+    s.open_search()
+    s.answer = parts[parts.len() - 1].clone()
+    s.search_for(parts[parts.len() - 1].clone())
+}
+
+/// Chooses the passage that stands at a door.
+fn App.choose_passage(mut s: App, path: str) {
+    let door = s.studio.thing_bounds(path).middle()
+    let all = s.studio.value_at(s.studio.scene, "passages")
+    let best = ""
+    let near: f64 = 1.6
+    for i in 0..all.items.len() {
+        let dx = all.items[i].number_or("x", 0.0) - door.x
+        let dz = all.items[i].number_or("z", 0.0) - door.z
+        let far = std.f64.sqrt(dx * dx + dz * dz)
+        if far < near { near = far; best = "passages/$i" }
+    }
+    if best.len() == 0 { s.say("No passage stands at this door; Add one under “passages” to say where it leads.", false); return }
+    s.studio.choose([best])
+}

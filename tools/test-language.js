@@ -589,6 +589,24 @@ function run(module, code) {
     return logged;
 }
 
+/** Who the editor says called the function the game stands in. */
+function calledAtStop(module) {
+    const machine = new BleedEngine.Machine(module);
+    const code = `function inner() {
+    let here = 1
+}
+function outer() {
+    let before = 1
+    inner()
+}
+`;
+    machine.trace({ on: true });
+    machine.run('stop.bleed', code);
+    machine.trace({ stops: [{ file: 'stop.bleed', at: code.indexOf('let here') }] });
+    machine.run('call.bleed', 'outer()');
+    return `${machine.trace({ steps: true }).around[0].function}:${machine.trace({ steps: true }).around[0].line}`;
+}
+
 /** What the editor is told about a variable when the game stands at a stop. */
 function seenAtStop(module) {
     const machine = new BleedEngine.Machine(module);
@@ -618,12 +636,18 @@ async function main() {
         }
     }
     try {
+        assert.strictEqual(calledAtStop(module), 'outer:6');
+    } catch (error) {
+        failed += 1;
+        console.log(`FAILED: a stop tells where its function was called\n${error.message}`);
+    }
+    try {
         assert.deepStrictEqual(seenAtStop(module), '{x: 6.1, z: 5.2, name: "door"}');
     } catch (error) {
         failed += 1;
         console.log(`FAILED: the values seen at a stop are those of their own fields\n${error.message}`);
     }
-    console.log(`Language tests: ${Object.keys(TESTS).length + 1 - failed} of ${Object.keys(TESTS).length + 1}.`);
+    console.log(`Language tests: ${Object.keys(TESTS).length + 2 - failed} of ${Object.keys(TESTS).length + 2}.`);
     process.exit(failed ? 1 : 0);
 }
 

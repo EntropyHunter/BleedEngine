@@ -1,0 +1,164 @@
+namespace bleed_engine.editor
+
+// Choosing by things: a click means a thing and never its room, a double click goes one step into it, Esc comes back
+// out. Also what the path over the view says, and how far the chosen thing is from what stands beside it.
+
+/// What a click on the record `hit` means: the `thing` around it, or a part while one is inside it.
+/// `chosen` is what is chosen now, "" for nothing; `deeper` is a double click.
+pub fn meant(hit: str, thing: str, chosen: str, deeper: bool) -> str {
+    if chosen.starts_with("$thing/") {
+        // Inside a thing a click stays on the level one is at.
+        let beside = bleed_engine.data.parent_path(bleed_engine.data.parent_path(chosen))
+        if hit.starts_with("$beside/") {
+            let level = bleed_engine.data.steps(chosen).len()
+            return cut(hit, if deeper && hit.starts_with("$chosen/") { level + 2 } else { level })
+        }
+    }
+    if deeper && chosen.len() > 0 && hit.starts_with("$chosen/") { return cut(hit, bleed_engine.data.steps(chosen).len() + 2) }
+    thing.clone()
+}
+
+/// Where Esc leads from `chosen`: one level up inside its thing, "" from the thing itself.
+pub fn up_from(chosen: str, thing: str) -> str {
+    if !chosen.starts_with("$thing/") { return "" }
+    let up = bleed_engine.data.parent_path(bleed_engine.data.parent_path(chosen))
+    if up == thing || up.starts_with("$thing/") { up } else { thing.clone() }
+}
+
+fn cut(path: str, levels: u64) -> str {
+    let all = bleed_engine.data.steps(path)
+    let out = ""
+    for i in 0..(if levels < all.len() { levels } else { all.len() }) { out = bleed_engine.data.join(out, all[i]) }
+    out
+}
+
+fn Studio.meant_by(s: Studio, hit: str, deeper: bool) -> str {
+    meant(hit, s.thing_around(hit), if s.chosen.len() == 1 { s.chosen[0] } else { "" }, deeper)
+}
+
+/// Esc: out of a part to what holds it, then nothing. `false`: nothing was chosen.
+pub fn Studio.choose_up(mut s: Studio) -> bool {
+    if s.chosen.len() == 0 { return false }
+    let up = if s.chosen.len() == 1 { up_from(s.chosen[0], s.thing_around(s.chosen[0])) } else { "" }
+    s.choose(if up.len() > 0 { [up] } else { [] })
+    true
+}
+
+/// What a click where the mouse is would choose: its name and the point of the view, nothing over nothing.
+pub fn Studio.hovered(s: Studio) -> Option<(str, [f64; 2])> {
+    if s.hover_thing.len() == 0 || s.chosen.contains(s.hover_thing) || s.hold != Hold.Nothing || s.modal is .Some(_) { return .None }
+    .Some((s.name_of(s.hover_thing), s.mouse))
+}
+
+/// The twelve edges of the box around what a click would choose, as far as they are in front of the eye; places
+/// are shares of the picture.
+pub fn Studio.hover_outline(s: Studio) -> Vec<[[f64; 2]; 2]> {
+    let out: Vec<[[f64; 2]; 2]> = []
+    if s.hovered() is .None { return out }
+    let b = s.thing_bounds(s.hover_thing)
+    if b.is_nothing() { return out }
+    let edges: [[u64; 2]; 12] = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]]
+    for e in edges {
+        let .Some(from) = s.seen_at(corner_of(b, e[0])) else { continue }
+        let .Some(to) = s.seen_at(corner_of(b, e[1])) else { continue }
+        out.push([from, to])
+    }
+    out
+}
+
+fn corner_of(b: bleed_engine.space.Bounds, n: u64) -> bleed_engine.space.Vec3 {
+    bleed_engine.space.Vec3.new(if n % 2 == 0 { b.low.x } else { b.high.x }, if n / 2 % 2 == 0 { b.low.y } else { b.high.y }, if n / 4 == 0 { b.low.z } else { b.high.z })
+}
+
+/// The name a person calls a record by.
+pub fn Studio.name_of(s: Studio, path: str) -> str {
+    if s.things.itself(path) is .Some(i) { return s.things.all[i].name.clone() }
+    if s.node(path) is .Some(node) {
+        let own = node.text_or("name", "")
+        if own.len() > 0 { return bleed_engine.things.readable(own) }
+        return kind_of(node)
+    }
+    bleed_engine.data.last_step(path)
+}
+
+/// One step of the path over the view.
+pub struct Crumb { pub words: str, pub path: str, pub room: bool = false }
+
+/// The way to what is chosen: its room, the thing, the parts gone into, and how many parts there are to go into.
+pub fn Studio.crumbs(s: Studio) -> Vec<Crumb> {
+    let out: Vec<Crumb> = []
+    if s.chosen.len() == 0 { return out }
+    if s.chosen.len() > 1 { out.push(Crumb { words: "${s.chosen.len()} things", path: "" }); return out }
+    let path = s.chosen[0].clone()
+    let thing = s.thing_around(path)
+    if s.things.of(thing) is .Some(i) && s.things.all[i].room is .Some(r) && r < s.things.rooms.len() {
+        out.push(Crumb { words: s.things.rooms[r].name.clone(), path: "", room: true })
+    }
+    out.push(Crumb { words: s.name_of(thing), path: thing.clone() })
+    if path.starts_with("$thing/") {
+        let at = bleed_engine.data.steps(thing).len() + 2
+        let all = bleed_engine.data.steps(path).len()
+        while at <= all {
+            let inner = cut(path, at)
+            out.push(Crumb { words: s.name_of(inner), path: inner })
+            at += 2
+        }
+    }
+    let node = s.node(path).unwrap_or(bleed_engine.data.nothing())
+    if node.find("parts") is .Some(parts) && parts.items.len() > 0 { out.push(Crumb { words: "${parts.items.len()} parts", path: "$path/parts/0" }) }
+    out
+}
+
+/// The free way from a side of the chosen thing to what stands next to it.
+pub struct Gap { pub from: bleed_engine.space.Vec3, pub to: bleed_engine.space.Vec3, pub words: str }
+
+const NEAR: f64 = 1.2
+
+/// The two nearest neighbours to the sides of the one chosen thing, where it is being moved to.
+pub fn Studio.gaps(s: Studio) -> Vec<Gap> {
+    let out: Vec<Gap> = []
+    if s.chosen.len() != 1 || !s.handles.shown { return out }
+    let path = s.chosen[0].clone()
+    let .Some(i) = s.things.of(path) else { return out }
+    // Walls and floors touch everything: only what stands among them is measured.
+    if s.things.all[i].kind != bleed_engine.things.ThingKind.Thing { return out }
+    let box = s.thing_bounds(path)
+    if box.is_nothing() { return out }
+    let moved = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+    if s.drag is .Some(d) && d.last is .By { way } { moved = way }
+    let middle = box.middle().plus(moved)
+    let half = box.high.minus(box.low).times(0.5)
+    let buts = s.chosen_roots()
+    let sides: [[f64; 2]; 4] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]]
+    for side in sides {
+        let way = bleed_engine.space.Vec3.new(side[0], 0.0, side[1])
+        let from = middle.plus(bleed_engine.space.Vec3.new(side[0] * half.x, 0.0, side[1] * half.z))
+        let .Some(hit) = s.surface_without(from, way, buts.clone()) else { continue }
+        let far = hit.at.minus(from).length()
+        if far < 0.01 || far > NEAR { continue }
+        let other = s.thing_around(hit.path)
+        let wall = s.things.itself(other) is .Some(k) && s.things.all[k].piece == bleed_engine.things.Piece.Wall
+        let beside = if wall { "wall" } else { s.name_of(other).lower() }
+        let words = "$beside ${bleed_engine.pie.fixed(far, 2u32)} m"
+        out.push(Gap { from, to: hit.at, words })
+    }
+    nearest_two(move out)
+}
+
+fn length_of(g: Gap) -> f64 { g.to.minus(g.from).length() }
+
+fn nearest_two(move gaps: Vec<Gap>) -> Vec<Gap> {
+    let first: u64 = 0
+    for i in 1..gaps.len() { if length_of(gaps[i]) < length_of(gaps[first]) { first = i } }
+    let second: Option<u64> = .None
+    for i in 0..gaps.len() {
+        if i == first { continue }
+        if second is .Some(k) && length_of(gaps[k]) <= length_of(gaps[i]) { continue }
+        second = .Some(i)
+    }
+    let out: Vec<Gap> = []
+    for i in 0..gaps.len() {
+        if i == first || (second is .Some(k) && i == k) { out.push(Gap { from: gaps[i].from, to: gaps[i].to, words: gaps[i].words.clone() }) }
+    }
+    out
+}

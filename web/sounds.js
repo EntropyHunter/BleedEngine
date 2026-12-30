@@ -15,9 +15,15 @@
 
 /** Calls the sound functions of the engine. */
 class SoundDesk {
-  constructor(module) {
-    const stubs = new Proxy({}, { get: (_, name) => (name.startsWith('js_address') ? (at) => at : () => 0) });
-    this.wasm = new WebAssembly.Instance(module, { env: stubs }).exports;
+  static stubs = new Proxy({}, { get: (_, name) => (name.startsWith('js_address') ? (at) => at : () => 0) });
+
+  /** A desk of a module of any size: a page may not start one above 8 MB without waiting for it. */
+  static async start(module) {
+    return new SoundDesk(module, await WebAssembly.instantiate(module, { env: SoundDesk.stubs }));
+  }
+
+  constructor(module, instance) {
+    this.wasm = (instance ?? new WebAssembly.Instance(module, { env: SoundDesk.stubs })).exports;
     const stack = 1 << 20;
     this.wasm.stack.value = ((this.wasm.blood_alloc(stack, 16) + stack) & ~15) >>> 0;
     this.desk = this.wasm.bleed_engine_sound_new();
@@ -99,8 +105,8 @@ const SoundEdits = (() => {
 
   async function open(engine) {
     if (module === engine) return;
+    desk = await SoundDesk.start(engine);
     module = engine;
-    desk = new SoundDesk(engine);
     worker?.terminate();
     worker = null;
   }

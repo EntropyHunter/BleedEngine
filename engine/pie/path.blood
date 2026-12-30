@@ -1,0 +1,136 @@
+namespace bleed_engine.pie
+
+// The part of SVG paths that the pictures are written in, turned into lines: M L H V C S A Z and their small forms.
+
+pub struct Stroke { pub points: Vec<[f64; 2]>, pub closed: bool }
+
+struct Reader { text: str, at: u64 }
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+fn Reader.skip(mut r: Reader) {
+    while r.at < r.text.len() && (r.text.byte(r.at) == ' ' || r.text.byte(r.at) == ',') { r.at += 1 }
+}
+
+/// The next number; "1.5-2" and ".9.5" are two each.
+fn Reader.number(mut r: Reader) -> f64 {
+    r.skip()
+    let sign: f64 = 1.0
+    if r.at < r.text.len() && r.text.byte(r.at) == '-' { sign = -1.0; r.at += 1 }
+    let x: f64 = 0.0
+    let place: f64 = 0.0
+    while r.at < r.text.len() {
+        let c = r.text.byte(r.at)
+        if c >= '0' && c <= '9' {
+            let digit = (c - '0').to_f64()
+            if place == 0.0 { x = x * 10.0 + digit } else { x += digit * place; place *= 0.1 }
+        } else if c == '.' && place == 0.0 { place = 0.1 } else { break }
+        r.at += 1
+    }
+    sign * x
+}
+
+/// The lines of a path, curves and arcs cut into short straight pieces.
+pub fn strokes(path: str) -> Vec<Stroke> {
+    let out: Vec<Stroke> = []
+    let r = Reader { text: path.clone(), at: 0 }
+    let points: Vec<[f64; 2]> = []
+    let pen: [f64; 2] = [0.0, 0.0]
+    let first: [f64; 2] = [0.0, 0.0]
+    // Where the last curve pulled from, for "s".
+    let pulled: [f64; 2] = [0.0, 0.0]
+    let command: u8 = 'M'
+    while true {
+        r.skip()
+        if r.at >= r.text.len() { break }
+        if is_letter(r.text.byte(r.at)) { command = r.text.byte(r.at); r.at += 1 }
+        let small = command >= 'a'
+        let c: u8 = if small { command - 32u8 } else { command }
+        let base: [f64; 2] = if small { pen } else { [0.0, 0.0] }
+        if c == 'Z' {
+            if points.len() > 1 { out.push(Stroke { points: points.clone(), closed: true }) }
+            points = []
+            pen = first
+            continue
+        }
+        if points.len() == 0 && c != 'M' { points.push(pen) }
+        if c == 'M' {
+            let x = r.number()
+            let y = r.number()
+            if points.len() > 1 { out.push(Stroke { points: points.clone(), closed: false }) }
+            pen = [base[0] + x, base[1] + y]
+            first = pen
+            points = [pen]
+            // More pairs after a move are lines.
+            command = if small { 'l' } else { 'L' }
+        } else if c == 'L' {
+            let x = r.number()
+            let y = r.number()
+            pen = [base[0] + x, base[1] + y]
+            points.push(pen)
+        } else if c == 'H' {
+            let x = r.number()
+            pen = [base[0] + x, pen[1]]
+            points.push(pen)
+        } else if c == 'V' {
+            let y = r.number()
+            pen = [pen[0], base[1] + y]
+            points.push(pen)
+        } else if c == 'C' || c == 'S' {
+            let one: [f64; 2] = if c == 'S' { [2.0 * pen[0] - pulled[0], 2.0 * pen[1] - pulled[1]] } else {
+                let x = r.number()
+                let y = r.number()
+                [base[0] + x, base[1] + y]
+            }
+            let x2 = r.number()
+            let y2 = r.number()
+            let x = r.number()
+            let y = r.number()
+            let two: [f64; 2] = [base[0] + x2, base[1] + y2]
+            let to: [f64; 2] = [base[0] + x, base[1] + y]
+            for i in 1..9u64 {
+                let t = i.to_f64() / 8.0
+                let u = 1.0 - t
+                points.push([u * u * u * pen[0] + 3.0 * u * u * t * one[0] + 3.0 * u * t * t * two[0] + t * t * t * to[0],
+                    u * u * u * pen[1] + 3.0 * u * u * t * one[1] + 3.0 * u * t * t * two[1] + t * t * t * to[1]])
+            }
+            pulled = two
+            pen = to
+        } else if c == 'A' {
+            let rx = r.number()
+            let ry = r.number()
+            let _ = r.number()
+            let large = r.number() != 0.0
+            let sweep = r.number() != 0.0
+            let x = r.number()
+            let y = r.number()
+            let to: [f64; 2] = [base[0] + x, base[1] + y]
+            arc(mut points, pen, to, rx.max(ry), large, sweep)
+            pen = to
+        } else { break }
+    }
+    if points.len() > 1 { out.push(Stroke { points, closed: false }) }
+    out
+}
+
+/// A round arc from `a` to `b`: the pictures have no flattened or tilted ones.
+fn arc(mut points: Vec<[f64; 2]>, a: [f64; 2], b: [f64; 2], radius: f64, large: bool, sweep: bool) {
+    let mx = (a[0] - b[0]) / 2.0
+    let my = (a[1] - b[1]) / 2.0
+    let half2 = mx * mx + my * my
+    if half2 == 0.0 { return }
+    let r = radius.max(std.f64.sqrt(half2))
+    let side: f64 = if large == sweep { -1.0 } else { 1.0 }
+    let out = side * std.f64.sqrt(((r * r - half2) / half2).max(0.0))
+    let cx = (a[0] + b[0]) / 2.0 + out * my
+    let cy = (a[1] + b[1]) / 2.0 - out * mx
+    let from = std.f64.atan2(a[1] - cy, a[0] - cx)
+    let by = std.f64.atan2(b[1] - cy, b[0] - cx) - from
+    if sweep && by < 0.0 { by += 6.283185307179586 }
+    if !sweep && by > 0.0 { by -= 6.283185307179586 }
+    let steps = (by.abs() / 0.35).ceil().max(1.0).to_u64()
+    for i in 1..steps + 1 {
+        let t = from + by * i.to_f64() / steps.to_f64()
+        points.push([cx + std.f64.cos(t) * r, cy + std.f64.sin(t) * r])
+    }
+}

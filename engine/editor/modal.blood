@@ -36,7 +36,9 @@ pub struct Modal {
     middle: bleed_engine.space.Vec3,
     /// Which way the thing is turned in the world, for its own axes.
     own: bleed_engine.space.Rotation,
-    pub snap: bool
+    pub snap: bool,
+    /// The things follow the surface under the mouse instead of the picture plane.
+    carry: Option<Carry> = .None
 }
 
 const RADIANS: f64 = 0.017453292519943295
@@ -98,6 +100,7 @@ fn Studio.mouse_in_picture(s: Studio, place: [f64; 2]) -> [f64; 2] {
 /// What the mouse alone says now, counted from where the change began.
 fn Studio.raw_amount(s: Studio, m: Modal) -> bleed_engine.space.Vec3 {
     let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
+    if m.carry is .Some(c) && m.lock.axis == 3u32 { return s.carried(c, m.snap) }
     if m.change == Shaping.Move {
         let turn = if m.lock.local { m.own } else { bleed_engine.space.Rotation {} }
         let way = s.ray(s.mouse[0], s.mouse[1])
@@ -134,7 +137,8 @@ fn Studio.amount(s: Studio, m: Modal) -> bleed_engine.space.Vec3 {
         // Without a held axis a typed distance goes along X.
         return axis_way(if m.lock.axis == 3u32 || m.lock.plane { 0u32 } else { m.lock.axis }, turn).times(x)
     }
-    if !m.snap { return m.value }
+    // What is carried over a surface is already rounded where it stands.
+    if !m.snap || m.carry is .Some(_) && m.lock.axis == 3u32 { return m.value }
     let v = m.value
     if m.change == Shaping.Turn { return bleed_engine.space.Vec3.new(rounded(v.x, if s.handles.turn_step > 0.0 { s.handles.turn_step } else { 5.0 }), 0.0, 0.0) }
     let step = if s.handles.step > 0.0 { s.handles.step } else { 0.1 }
@@ -169,12 +173,16 @@ pub fn Studio.begin_modal(mut s: Studio, change: Shaping) -> bool {
 
 /// The mouse moved; `fine` slows what it does ten times, `snap` rounds to the steps.
 pub fn Studio.move_modal(mut s: Studio, x: f64, y: f64, fine: bool, snap: bool) {
+    let fine = fine
+    let snap = snap
     s.mouse = [x, y]
     let .Some(m) = s.modal.take() else { return }
-    let raw = s.raw_amount(m)
+    // What is carried rests on round places unless Shift is held.
+    if m.carry is .Some(_) { snap = !fine; fine = false }
+    let raw = s.raw_amount(Modal { change: m.change, lock: m.lock, typed: "", raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap, carry: m.carry })
     let step = raw.minus(m.raw).times(if fine { 0.1 } else { 1.0 })
     let value = m.value.plus(step)
-    s.modal = .Some(Modal { change: m.change, lock: m.lock, typed: m.typed.clone(), raw, value, from: m.from, middle: m.middle, own: m.own, snap })
+    s.modal = .Some(Modal { change: m.change, lock: m.lock, typed: m.typed.clone(), raw, value, from: m.from, middle: m.middle, own: m.own, snap, carry: m.carry })
     s.show_modal()
 }
 
@@ -186,7 +194,7 @@ pub fn Studio.lock_modal(mut s: Studio, axis: u32, plane: bool) {
     let lock = if !turning && axis == LOOKING { m.lock } else if s.local_axes { other_axes(next_lock(other_axes(m.lock), axis, plane && !turning)) } else { next_lock(m.lock, axis, plane && !turning) }
     // Resizing has no other axes than the thing's own, so there is nothing to switch to.
     if m.change == Shaping.Resize && lock.local { lock = Lock {} }
-    let again = Modal { change: m.change, lock, typed: m.typed.clone(), raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: m.snap }
+    let again = Modal { change: m.change, lock, typed: m.typed.clone(), raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: m.snap, carry: m.carry }
     // Counted anew, so that the value is what the held axis makes of the whole way of the mouse.
     let raw = s.raw_amount(again)
     again.raw = raw
@@ -202,14 +210,15 @@ pub fn Studio.type_modal(mut s: Studio, key: str) {
         else if key == "-" && m.typed.len() > 0 && m.typed.byte(0) == '-' { m.typed[1..m.typed.len()].clone() }
         else if key == "-" { "-${m.typed}" }
         else { "${m.typed}$key" }
-    s.modal = .Some(Modal { change: m.change, lock: m.lock, typed, raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: m.snap })
+    s.modal = .Some(Modal { change: m.change, lock: m.lock, typed, raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: m.snap, carry: m.carry })
     s.show_modal()
 }
 
 /// Accepts what is shown as one step, or puts everything back.
 pub fn Studio.end_modal(mut s: Studio, accept: bool) {
-    if s.modal.take() is .None { return }
+    let .Some(m) = s.modal.take() else { return }
     if accept { s.end_drag() } else { s.drag = .None }
+    if m.carry is .Some(c) && c.joins is .Some(from) { s.join_steps(from) }
 }
 
 fn metres(x: f64) -> str { bleed_engine.data.number_text((x * 1000.0).round() / 1000.0) }
@@ -250,7 +259,7 @@ fn Studio.add_modal_axis(mut s: Studio) {
 /// Holds the axis the mouse has gone along the most.
 pub fn Studio.lock_by_way(mut s: Studio) {
     let .Some(m) = s.modal.take() else { return }
-    let free = Modal { change: m.change, lock: Lock {}, typed: m.typed.clone(), raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: m.snap }
+    let free = Modal { change: m.change, lock: Lock {}, typed: m.typed.clone(), raw: m.raw, value: m.value, from: m.from, middle: m.middle, own: m.own, snap: m.snap, carry: m.carry }
     let way = s.raw_amount(free)
     s.modal = .Some(move m)
     let parts: [f64; 3] = [way.x.abs(), way.y.abs(), way.z.abs()]

@@ -75,10 +75,39 @@ into the file too.
 
 ### Outliner
 
-The header chooses the list (**Scene**, **Graphs**, **Data**, **Models**, **Textures**, **Sounds**) and searches it; the
-scene list also has a filter (**Only selected**) and a button that groups the selection. In the scene tree each row has
-an eye (hide in the viewport) and a pointer (ignore clicks in the viewport); drag down a column to set many at once.
-Double-click a name to rename it, **Shift**+click a triangle to open everything below, and walk with the arrow keys.
+The header chooses the list (**Scene**, **Graphs**, **Data**, **Models**, **Textures**, **Sounds**) and searches it.
+
+The **Scene** list shows things, not records. They stand in rooms, which are found from the floors and walls; what is
+outside every room, the **Building** and the settings of the **Scene** have their own headings. A thing carries what
+belongs to it (**+4** beside its name): its lamps, glows and look-at texts, and its parts under **Parts**. Things of one
+name stand in one row (**Chair, 3 of them**). The filters above the list show one kind with its count, and the search
+looks at names, labels and texts and says in which room each find is.
+
+Each row has an eye (hide in the viewport); the chosen one also a pointer (ignore clicks in the viewport). Drag down a
+column to set many at once, and double-click a name to rename it. **Scene ▾ → Records of the file** shows the scene as
+the file writes it, with its groups, and **Only selected** narrows the list.
+
+### The chosen thing
+
+The **Properties** show one page about what is chosen:
+
+- its picture, name and room;
+- **What happens here**: the texts read when the player looks at it (**Edit texts**), and the places in scripts that
+  answer to it, each with **Open steps** or **Open talk**. **+ Talk**, **+ Script**, **+ Sound** add one, and **▶ Try it
+  here** starts the game beside the thing;
+- **Settings**: every setting of its kind; one that is not written shows in grey what holds then;
+- **Goes together**: what moves with it. What only lies on it or inside it can be joined with **Move them with it**;
+- **Place**, **Look** (its textures) and, folded, **Technical** with everything else the record holds.
+
+A link to a script is found only where the script names the thing (its key, or its label in a table by scene). A script
+that reaches a thing another way is not listed.
+
+### The scene
+
+With nothing chosen the page is about the scene: ways to start playing, the first steps, the problems of this scene,
+light and weather, and folded the entrances, sounds and technical settings. In a big scene the things that hang in the
+air or block the way are looked for only when you press the button. A scene with nothing in it offers **Draw a room**,
+**Add something** and **Copy from another scene**. **File → New scene…** makes an empty one.
 
 ## Search, usages and problems
 
@@ -97,8 +126,11 @@ Double-click a name to rename it, **Shift**+click a triangle to open everything 
 
 - The axis gizmo in the corner orbits when dragged and looks along an axis when clicked. The buttons under it zoom, pan,
   look through the selected person's eyes and switch perspective off.
-- The middle button orbits (with **Shift**, pans), the wheel zooms. Hold the right button to look around and fly with
-  **W A S D Q E**.
+- The middle button orbits (with **Shift**, pans). Hold the right button and move to look around, and fly with
+  **W A S D Q E**; the eye slows before walls.
+- A wheel zooms to what the pointer is on, by as much as it was turned. On a trackpad two fingers slide, a pinch zooms
+  and **Option**+drag circles. **View → Scrolling** says which of the two it is (**Auto**, **Mouse**, **Trackpad**).
+- When nothing of the scene is in the picture, **Back to the scene** brings it back.
 - Number pad: **1**, **3**, **7** front, right, top (with **Ctrl** the opposite side), **5** perspective, **0** eyes,
   **.** frame the selection. **F** frames the selection and **Home** everything.
 - When the graphics card can't keep up, the picture is less sharp while it moves, and sharp again a moment after it
@@ -106,10 +138,12 @@ Double-click a name to rename it, **Shift**+click a triangle to open everything 
 
 ### Header
 
-The header chooses what can be selected, the gizmos, the overlays (grid, people and places, lamps, sight range,
-triggers, sound ranges, colliders, floors, light blockers, darkness map, triangle density, game light, fog, ceilings cut
-off), **X-ray**, and four ways of shading: **Wireframe**, **Solid**, **Textured** and **As in the game**. In a wider
-area it also sets the axes (**Global** or **Local**), the pivot and the snapping.
+The header has three groups. The first sets the axes (**Global** or **Local**) and the pivot. The second is the magnet,
+with its switches **floor**, **walls** and **neighbours** and a list with the step. The third chooses what can be
+selected, the gizmos, what is shown (grid, room names, people, places, lamps, sight range, triggers, sound ranges,
+colliders, floors, light blockers, darkness map, triangle density, game light, fog, ceilings cut off), **X-ray**, and
+four ways of shading: **Wireframe**, **Solid**, **Textured** and **As in the game**. A narrow area leaves out the words
+and the switches of the magnet; they are in its list.
 
 **Viewport shading** (the arrow after the four discs) offers, depending on the shading, **Studio** or **Flat** lighting,
 **Material**, **Texture**, **Single** or **Random** colour, **Backface culling**, **Wireframe** and **X-ray**. **Z** opens
@@ -117,6 +151,23 @@ the choice of shading at the mouse.
 
 **Section and time** cuts the scene at a height, shows it at a chosen night, power, black sky and snow, and switches
 **Sight range**, **Darkness map** and **Triangles**.
+
+### Choosing
+
+A click chooses a whole thing (a table, not its leg); the outline and name under the mouse say which. A double click
+goes into it, **Esc** goes back up, and the path at the top left (house ▸ room ▸ thing ▸ parts) goes anywhere on the
+way. Drag the chosen thing to move it over what is under the mouse; **Shift** keeps it from snapping. The yellow numbers
+are the free way to the walls and things around it. Records joined to a thing move, turn and are copied with it.
+
+### The wheel
+
+Click the right button without moving (or tap with two fingers), or hold **Q**, flick towards a place and let go. There
+are six places, chosen with the mouse or **1**–**6**; **Esc** closes. Which they are depends on the kind of thing. A dial
+(turn, size, height, reach…) follows the mouse: turned slowly it leans to its marks, **Shift** stops that, a number can
+be typed, **Enter** accepts.
+
+The place below is always **More**: every other command for that kind of thing, with a search field and the keys. Pinned
+commands come first and can be dragged into another order; the editor keeps the pins for each kind.
 
 ### Editing objects
 
@@ -138,7 +189,8 @@ the choice of shading at the mouse.
 | **Ctrl+G**, **Ctrl+Shift+G** | group, ungroup |
 | **Ctrl+D** | duplicate |
 | **Ctrl+Z**, **Ctrl+Y** | undo, redo |
-| **T**, **N** | tool shelf, sidebar |
+| **T** | tool shelf |
+| **Q** | the wheel |
 | **F9** | fold the panel of the last operation |
 
 **G**, **R** and **S** start at once under the mouse. **X**, **Y** or **Z** holds an axis (again: the object's own axis,
@@ -149,14 +201,15 @@ or **Esc** cancels. Afterwards you can correct the numbers in the panel at the b
 **R** alone rotates around the upright axis; a second **R** rotates around the view. People and lamps turn only around
 the upright axis.
 
-Click again to select the thing behind.
+Click again to select the thing behind, or take **Under here** from the wheel.
 
 ### Building
 
 - **Add** makes boxes, planes, lathes, tubes, crosses, groups, lamps and light effects, light blockers, colliders,
   floors, people, action spots, entrances, triggers, sounds and models.
-- The tool shelf has **Select**, **Move**, **Rotate**, **Scale**, **Walls** and **Measure**. With **Walls**, click a face
-  of a solid and drag it; the properties set its texture, tile and offset.
+- The tool shelf has **Select**, **Move**, **Turn**, **Size**, **Room**, **Door or window**, **Face** and **Measure**.
+  With **Room**, click a face of a wall and drag it; the properties set its texture, tile and offset. **Door or window**
+  opens **Add**.
 - With several things selected the properties offer **Line up** and **Equal gaps**. **Scatter on selection…** places
   copies of models at random over the selected area.
 - **Make model…** turns the selection into a model used in many places. Changing the model changes every instance. An
@@ -412,9 +465,18 @@ only**, **Shadows only**, **Normals** or **Depth**.
 
 ### Watching a script
 
-While the game runs, open a script's graph: the wires the game goes along light up. Click the dot at the corner of a
-node to set a stop. When it is reached the game holds; **◀ Step back** and **Step forward ▶** walk through what happened,
-with the values of the variables, and **Run** goes on.
+While the game runs, open a script: the rows, or the wires, the game goes along light up.
+
+Set a stop with **F9** on the chosen step or node, or click left of a row's number (in the graph, the dot at a node's
+corner). It can be set before the game starts, and stays with its statement when you edit around it. When the game
+reaches it, it holds, and everything the game did from there to the end of that frame can be walked through:
+
+- **Step ▶** (**F10**) goes to the next step of this function, **◀ Back** (**Shift+F10**) to the one before; **Into**
+  enters the function that is called, **Out** leaves it. The slider goes to any step.
+- A row the game passed has an amber number and, on the right, the value it gave; the branches it did not take are grey.
+- **Values now** lists the variables. Press an object to see its fields, and any other value to watch it: **Watched**
+  draws how it changed. **Called by** leads to the calls around.
+- **▶ Resume** (**F5**) lets the game go on.
 
 ## Bring changes back to the sources
 

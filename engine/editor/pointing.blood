@@ -1,0 +1,80 @@
+namespace bleed_engine.editor
+
+// What is under the mouse, said in things: one record or several that are chosen, moved and named as one.
+
+/// What a click or the wheel meant.
+pub struct Pointed {
+    /// The record the thing is known by, "" over empty floor or nothing.
+    pub path: str,
+    /// The surface there: where, and which way it faces.
+    pub at: bleed_engine.space.Vec3,
+    pub normal: bleed_engine.space.Vec3,
+    /// A surface or a thing was hit at all.
+    pub hit: bool
+}
+
+/// The thing around a record, the record's whole group when no thing is known there.
+pub fn Studio.thing_around(s: Studio, path: str) -> str {
+    if s.things.of(path) is .Some(i) { return s.things.all[i].path.clone() }
+    s.whole_thing(path, false)
+}
+
+pub fn Studio.pointed(s: Studio, x: f64, y: f64) -> Pointed {
+    let surface = s.surface(x, y)
+    let path = if s.under(s.ray(x, y)) is .Some(hit) { s.thing_around(hit.0) } else { "" }
+    let ahead = s.viewer.lens().at.plus(s.ray(x, y).times(4.0))
+    let hit = path.len() > 0 || surface is .Some(_)
+    if surface is .Some(found) { return Pointed { path, at: found.at, normal: found.normal, hit } }
+    Pointed { path, at: ahead, normal: bleed_engine.space.Vec3.new(0.0, 1.0, 0.0), hit }
+}
+
+/// The things under the mouse, the nearest first, at most `most` of them.
+pub fn Studio.things_under(s: Studio, x: f64, y: f64, most: u64) -> Vec<str> {
+    let way = s.ray(x, y)
+    let out: Vec<str> = []
+    let passed: Vec<str> = []
+    // A few more looks than asked for: several records can be one thing.
+    for i in 0..most * 3u64 {
+        if out.len() >= most { break }
+        let .Some(hit) = s.under_skipping(way, passed.clone()) else { break }
+        let thing = s.thing_around(hit.0)
+        passed.push(hit.0)
+        if !out.contains(thing) { out.push(thing) }
+    }
+    out
+}
+
+/// The place in the view, as parts of it, where a point of the world is seen; nothing behind the eye.
+pub fn Studio.seen_at(s: Studio, at: bleed_engine.space.Vec3) -> Option<[f64; 2]> {
+    let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
+    if at.minus(view.eye).dot(view.ahead) <= 0.05 { return .None }
+    let place = on_screen(view, at)
+    let shape = s.renderer.width.to_f64() / s.renderer.height.to_f64()
+    .Some([(place[0] / shape + 1.0) / 2.0, (1.0 - place[1]) / 2.0])
+}
+
+/// The box around a thing and what is joined to it.
+pub fn Studio.thing_bounds(s: Studio, path: str) -> bleed_engine.space.Bounds {
+    let box = s.bounds_at(path)
+    if s.things.of(path) is .Some(i) {
+        for other in s.things.all[i].with {
+            let own = s.bounds_at(other)
+            if !own.is_nothing() { box.join(own) }
+        }
+    }
+    box
+}
+
+/// Puts a record into a list of the scene and chooses it: `name` for a list that goes by names, "" for a plain one.
+pub fn Studio.insert_record(mut s: Studio, list: str, name: str, move node: bleed_engine.data.Value) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    s.documents[i].start("New object", false)
+    if !s.documents[i].value.has(list) { let _ = s.documents[i].put(list, if name.len() > 0 { bleed_engine.data.record() } else { bleed_engine.data.list([]) }) }
+    let all = s.documents[i].value.find(list).unwrap_or(bleed_engine.data.nothing())
+    let path = bleed_engine.data.join(list, if name.len() > 0 { free_name(all, name) } else { "${all.size()}" })
+    let done = s.documents[i].insert(path, move node)
+    s.documents[i].finish()
+    if done { s.chosen = [path] }
+    s.after_change(i)
+    done
+}

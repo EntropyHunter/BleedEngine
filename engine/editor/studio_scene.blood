@@ -99,6 +99,12 @@ fn Studio.current_version(s: Studio) -> u64 {
     n
 }
 
+/// The things of the scene, with the boxes of what was built.
+fn Studio.read_things(mut s: Studio, i: u64) {
+    let seen: Vec<bleed_engine.things.Seen> = [bleed_engine.things.Seen { path: p.path.clone(), bounds: p.bounds } for p in s.built.pieces]
+    s.things = bleed_engine.things.read_things(s.documents[i].value, seen)
+}
+
 /// Builds the scene from its file. The light of what did not change stays; the rest gets simple shading for a moment.
 pub fn Studio.rebuild(mut s: Studio) needs { bleed_engine.gl.Gl } {
     let .Some(i) = s.number_of(s.scene) else { return }
@@ -115,6 +121,7 @@ pub fn Studio.rebuild(mut s: Studio) needs { bleed_engine.gl.Gl } {
     s.whole_glass = if s.shown.cut == 0.0 { no_mesh() } else { drawable(glass.clone()) }
     s.glass = drawable(cut_off(glass, s.shown.cut))
     s.marks = find_marks(s.documents[i].value)
+    s.read_things(i)
     s.around = surroundings_of(s.documents[i].value)
     s.relight = .None
     s.drop_light_task()
@@ -353,12 +360,21 @@ fn find_marks(scene: bleed_engine.data.Value) -> Vec<Mark> {
 
 // ---- drawing ----
 
+/// A step of flying, slower the nearer a surface is in the way.
+fn Studio.fly_on(mut s: Studio, seconds: f64) {
+    let view = s.viewer.camera.view(100, 100)
+    let way = view.right.times(s.flight[0]).plus(bleed_engine.space.Vec3.new(0.0, s.flight[1], 0.0)).plus(view.ahead.times(s.flight[2]))
+    let near: f64 = 9.0
+    if way.length() > 0.001 && s.surface_without(s.viewer.camera.at, way.times(1.0 / way.length()), []) is .Some(hit) { near = hit.at.minus(s.viewer.camera.at).length() }
+    s.viewer.fly(s.flight[0], s.flight[1], s.flight[2], seconds * slowed(near))
+}
+
 /// What happens by itself in a frame: flying, building a changed scene, counting its light. True when the picture has
 /// to be drawn again; counting light alone leaves the old picture, which in a yard costs far more than the counting.
 pub fn Studio.advance(mut s: Studio, passed: f64) -> bool needs { bleed_engine.gl.Gl } {
     s.time += passed
     let changed = false
-    if s.flight[0] != 0.0 || s.flight[1] != 0.0 || s.flight[2] != 0.0 { s.viewer.fly(s.flight[0], s.flight[1], s.flight[2], passed); changed = true }
+    if s.flight[0] != 0.0 || s.flight[1] != 0.0 || s.flight[2] != 0.0 { s.fly_on(passed); changed = true }
     if s.viewer.turn_on(passed) { changed = true }
     if s.scene_version != s.current_version() && s.drag is .None { s.rebuild(); changed = true }
     if s.count_light(passed) { changed = true }
@@ -566,7 +582,7 @@ fn Studio.add_marks(mut s: Studio) {
         // The mannequin stands where this person's mark would be.
         if s.posing.open && s.posing.person == s.marks[i].path { continue }
         let chosen = s.chosen.contains(s.marks[i].path)
-        let colour = if chosen { CHOSEN_COLOUR } else { s.marks[i].colour }
+        let colour = if chosen { CHOSEN_COLOUR } else { s.kind_colour(s.marks[i].path) ?? s.marks[i].colour }
         if s.inside_of(s.hidden, s.marks[i].path) { continue }
         // The chosen ones follow the mouse while they are changed.
         if chosen && s.being_changed(s.marks[i].path) is .Some(node) {
@@ -619,11 +635,27 @@ fn Studio.mark_under(s: Studio, ray: bleed_engine.space.Vec3) -> str {
     found
 }
 
+/// The colour of a dot by what it stands for, the same in every scene: the colours of the pictures of the list.
+fn Studio.kind_colour(s: Studio, path: str) -> Option<u32> {
+    let .Some(i) = s.things.itself(path) else { return .None }
+    match s.things.all[i].kind {
+        .Person => .Some(0xF0A04B)
+        .Lamp | .Glow => .Some(LAMP_COLOUR)
+        .Spot => .Some(0xF06292)
+        .Text => .Some(0xBA68C8)
+        .Sound => .Some(0xF2B63C)
+        .Trigger => .Some(0x4DD0C8)
+        .Entrance => .Some(0x5BB98B)
+        _ => .None
+    }
+}
+
 /// Whether the marks of this kind are shown.
 fn Studio.mark_shown(s: Studio, path: str, is_lamp: bool) -> bool {
     if is_lamp { return s.shown.lamps }
     if path.starts_with("triggers/") { return s.shown.triggers }
-    s.shown.points
+    if path.starts_with("actors/") { return s.shown.points }
+    s.shown.spots
 }
 
 /// The outline of what a dragged texture is over.

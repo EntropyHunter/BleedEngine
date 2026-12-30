@@ -1,0 +1,129 @@
+namespace bleed_engine.things
+
+fn scene(text: str) -> bleed_engine.data.Value {
+    match (try bleed_engine.data.parse(std.bytes.of_str(text))) {
+        .Ok(v) => v
+        .Err(e) => bleed_engine.data.record()
+    }
+}
+
+fn seen(path: str, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> Seen {
+    let b = bleed_engine.space.Bounds.nothing()
+    b.add(bleed_engine.space.Vec3.new(x0, y0, z0))
+    b.add(bleed_engine.space.Vec3.new(x1, y1, z1))
+    Seen { path: path.clone(), bounds: b }
+}
+
+test "names of records can be read" {
+    assert readable("christmasTree") == "Christmas tree"
+    assert readable("armchair-3") == "Armchair 3"
+    assert readable("Kartka od pani") == "Kartka od pani"
+    assert readable("lampS") == "Lamp S"
+}
+
+const TWO_ROOMS: str = "{\"actors\": [{\"name\": \"homeFloors\", \"parts\": [{\"quad\": {\"texture\": \"lino\"}}, {\"quad\": {\"texture\": \"parquet\"}}]}, {\"name\": \"kitchen\", \"parts\": [{\"name\": \"table\", \"parts\": [{\"box\": {}}, {\"box\": {}}]}, {\"name\": \"chair\", \"parts\": [{\"box\": {}}]}]}, {\"name\": \"bed\", \"parts\": [{\"box\": {}}]}], \"lights\": [{\"name\": \"lamp-1\", \"at\": [1, 1, 1]}], \"things\": [{\"label\": \"Stół\", \"x\": 1.1, \"y\": 0.8, \"z\": 1.1}]}"
+
+fn two_rooms() -> Vec<Seen> {
+    [seen("actors/0", 0.0, 0.0, 0.0, 6.0, 0.0, 3.0), seen("actors/0/parts/0", 0.0, 0.0, 0.0, 3.0, 0.0, 3.0), seen("actors/0/parts/1", 3.0, 0.0, 0.0, 6.0, 0.0, 3.0),
+        seen("actors/1", 0.5, 0.0, 0.5, 2.6, 1.0, 2.0), seen("actors/1/parts/0", 0.5, 0.0, 0.5, 1.5, 0.8, 1.5), seen("actors/1/parts/0/parts/0", 0.5, 0.0, 0.5, 1.5, 0.8, 1.5),
+        seen("actors/1/parts/0/parts/1", 0.5, 0.0, 0.5, 1.5, 0.8, 1.5), seen("actors/1/parts/1", 2.1, 0.0, 1.5, 2.6, 1.0, 2.0), seen("actors/1/parts/1/parts/0", 2.1, 0.0, 1.5, 2.6, 1.0, 2.0),
+        seen("actors/2", 4.0, 0.0, 1.0, 5.0, 0.6, 2.0), seen("actors/2/parts/0", 4.0, 0.0, 1.0, 5.0, 0.6, 2.0)]
+}
+
+test "a click on a part means the smallest thing around it, never the room" {
+    let t = read_things(scene(TWO_ROOMS), two_rooms())
+    let table = t.of("actors/1/parts/0/parts/1") ?? 99
+    assert t.all[table].name == "Table"
+    assert t.all[table].parts == 2
+    assert t.of("actors/1") is .None
+    assert t.all[t.of("lights/0") ?? 99].kind == ThingKind.Lamp
+}
+
+test "floors make rooms, and what lies near a thing is perhaps its own" {
+    let t = read_things(scene(TWO_ROOMS), two_rooms())
+    assert t.rooms.len() == 2
+    assert t.rooms[0].name == "Kitchen"
+    assert t.rooms[1].name == "Bedroom"
+    let table = t.of("actors/1/parts/0") ?? 99
+    assert t.all[table].perhaps.len() == 2
+    assert t.all[table].label == "Stół"
+    assert t.all[t.of("actors/0/parts/0") ?? 99].name == "Floor · lino"
+    assert t.all[t.of("lights/0") ?? 99].room == .Some(0)
+}
+
+test "joined records are one thing and can be parted again" {
+    let s = scene(TWO_ROOMS)
+    let paths: Vec<str> = ["actors/1/parts/0", "lights/0"]
+    for e in join_edits(s, paths) { if e.value is .Some(v) { assert s.put(e.path, v.clone()) } }
+    let t = read_things(s, two_rooms())
+    let table = t.of("lights/0") ?? 99
+    assert t.all[table].name == "Table"
+    assert t.all[table].with == ["lights/0"]
+    assert t.all[t.itself("lights/0") ?? 99].kind == ThingKind.Lamp
+    assert part_edits(s, ["lights/0"]).len() == 2
+}
+
+test "a room named by hand is written in the scene and stays" {
+    let s = scene(TWO_ROOMS)
+    let t = read_things(s, two_rooms())
+    let e = room_edit(s, t.rooms[1].bounds, "Grandpa's room")
+    if e.value is .Some(v) { assert s.put(e.path, v.clone()) }
+    let again = read_things(s, two_rooms())
+    assert again.rooms.len() == 2
+    assert again.rooms[0].name == "Grandpa's room"
+    assert !again.rooms[0].guessed
+}
+
+test "copies are gathered" {
+    let t = read_things(scene("{\"actors\": [{\"name\": \"chair\", \"box\": {}}, {\"name\": \"table\", \"box\": {}}, {\"name\": \"chair\", \"box\": {}}]}"), [])
+    let all = gather(t, [0, 1, 2])
+    assert all.len() == 2
+    assert all[0].of == [0, 2]
+}
+
+fn keys(rows: Vec<ListRow>) -> str {
+    let out = ""
+    for r in rows { out = "$out ${r.depth}:${r.title}" }
+    out
+}
+
+test "the list shows rooms, things, what belongs to them and their parts" {
+    let s = scene(TWO_ROOMS)
+    let t = read_things(s, two_rooms())
+    let closed = list_rows(s, t, ListAsk {})
+    assert keys(closed).starts_with(" 0:Kitchen 1:Table 1:Chair")
+    let opened = list_rows(s, t, ListAsk { toggled: ["@in/actors/1/parts/0", "@parts/actors/1/parts/0"] })
+    assert keys(opened).contains("1:Table 2:lamp-1 2:Look-at text 2:Parts 3:Box 3:Box")
+    for k in keys_to_open(t, "actors/1/parts/0/parts/1", 0u32) { assert k.0 != "" }
+    let texts = list_rows(s, t, ListAsk { filter: 5u32 })
+    assert keys(texts) == " 0:Kitchen 1:Stół"
+}
+
+test "a search gathers equal names and says where they are" {
+    let s = scene(TWO_ROOMS)
+    let t = read_things(s, two_rooms())
+    let found = list_rows(s, t, ListAsk { words: "tab" })
+    assert found.len() == 1
+    assert found[0].dim == "Kitchen"
+}
+
+test "calls of the scene are read with the talk they name" {
+    let out: Vec<Call> = []
+    scene_calls("a.bleed", "x()\nscene.spot(\n  \"phone\", task () => { wait for go(Talks.a.ringing) }, { c: \")\" })\nscene.spot(\"key\", null)", mut out)
+    assert out.len() == 2
+    assert out[0].name == "phone" && out[0].talk == "ringing" && out[0].line == 2
+    assert out[1].talk == ""
+    assert out[1].scene == ""
+    scene_calls("b.bleed", "scene(\"yard\", (scene) => { scene.spot(\"gate\", null) })", mut out)
+    assert out[2].scene == "yard"
+}
+
+test "tables by scene and name are found" {
+    let out: Vec<Call> = []
+    let text = "let T = {\n  morning: { // { not counted\n    yard: { \"Old gate\": Texts.a, Well: () => { go() } },\n    house: { Well: 1 }\n  }\n}"
+    table_entries("a.bleed", text, ["Old gate", "Well"], "yard", mut out)
+    assert out.len() == 2
+    assert out[0].name == "Old gate" && out[0].line == 3
+    assert out[0].method == "entry:morning"
+    assert out[1].name == "Well"
+}

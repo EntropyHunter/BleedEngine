@@ -79,7 +79,7 @@ pub enum Menu {
 
 /// What the question in a dialog is for.
 @derive(Copy, Eq)
-pub enum Question { MakeModel, NewScript, DropChanges, Rename, NewName, Delete, PoseName, NewFrame, FrameName, SpaceName }
+pub enum Question { MakeModel, NewScript, DropChanges, Rename, NewName, Delete, PoseName, NewFrame, FrameName, SpaceName, NewScene }
 
 /// What the mouse drags across the window.
 @derive(Copy, Eq)
@@ -155,7 +155,7 @@ pub enum Msg {
     Press(u32, f32, f32, bool, bool, bool),
     Move(f32, f32, bool, bool, bool),
     Release(f32, f32, bool, bool, bool, bool),
-    Wheel(f32),
+    Wheel(f32, f32, f32, f32, bool),
     Fly(u32, bool, bool),
     Land,
     // properties
@@ -179,8 +179,6 @@ pub enum Msg {
     ShowAll,
     RenameChosen,
     ToggleAdjust,
-    ToggleSidebar,
-    SidebarTab(u32),
     StepGroup(bool),
     JoinOrShow,
     AtMouse(Menu),
@@ -364,7 +362,12 @@ pub enum Msg {
     KeepChanges,
     OpenLine(str, u64),
     ErrorOpen(u64),
-    Walk(bool),
+    Walk(bleed_engine.steps.Walk),
+    /// The slider of the steps: to a step, and let go.
+    WalkTo(u64),
+    WalkEnd,
+    /// A stop at the chosen step or node.
+    StopHere,
     GoOn,
     Paint(u64),
     PaintDown(f32, f32),
@@ -397,6 +400,31 @@ pub enum Msg {
     PoseScroll(bool),
     Rename,
     SweepBack(bool),
+    // the wheel of the view and its palette (pie_*.blood)
+    PieOpen(bool),
+    PieMove(f32, f32, bool),
+    PieClick(f32, f32, u32, bool),
+    PieClose,
+    PieEnter,
+    PieKey(str),
+    PieStep(i64),
+    PieLit(u64),
+    PieRow(u64),
+    PiePin(u64),
+    PieDrag(u64),
+    PieDrop,
+    PieLift,
+    // the path over the view (view_marks.blood)
+    Crumb(str),
+    // getting around (engine/editor/camera_moves.blood)
+    Pointing(u32),
+    // The list by things (things_list.blood).
+    ListFilter(u32),
+    ListPick(u64, bool),
+    ListRecords,
+    ListMore,
+    Card(str),
+    CardAdd(str, u32, bool),
 }
 
 /// A row of a flat list.
@@ -435,6 +463,8 @@ pub struct App {
     pub layout_saved: str,
     /// Counts what may change the picture of the other views, and what each of them was last drawn from.
     pub shelf_hidden: bool,
+    /// When the view was last scrolled, by the clock of the pie.
+    scrolled: f64,
     /// Which part of the properties is shown: the chosen thing, its material, its motion, the lamps or the scene.
     pub prop_tab: u32,
     pub others_serial: u64,
@@ -535,10 +565,8 @@ pub struct App {
     pub switching: Option<SwitchDrag>,
     pub renaming: str,
     pub only_chosen: bool,
-    /// The panel of the last change folded, the sidebar of the view open, and its tab.
+    /// The panel of the last change folded.
     pub adjust_shut: bool,
-    pub sidebar: bool,
-    pub sidebar_tab: u32,
     pub copied_value: Option<bleed_engine.data.Value>,
     /// The thing the properties keep showing while another is chosen, and the words searched for in them.
     pub pinned: str,
@@ -613,7 +641,11 @@ pub struct App {
     pub basics: Vec<Basic>,
     pub notice: Vec<str>,
     /// The sound editor (sound_*.blood).
-    pub tune: Tune
+    pub tune: Tune,
+    /// The wheel of the view (pie_*.blood).
+    pub pie: Pies,
+    /// The list of a scene by things (things_list.blood).
+    pub list: ThingsList
 }
 
 /// A window with nothing in it yet.
@@ -621,7 +653,7 @@ pub fn App.new() -> App needs { bleed_engine.gl.Gl } {
     App {
         spaces: [standard_space(name) for name in space_names()], space: 0, places: [], live_view: 1000000, live_graph: 1000000, main_area: 1000000, active: 1000000,
         full: .None, pointer_x: 0.0, pointer_y: 0.0, cameras: Map.new(), board_seen: Map.new(), menu_area: 0, border_held: .None, corner_held: .None, corner_swaps: false, border_was: 0.5,
-        corner_x: 0.0, corner_y: 0.0, layout_kept: "", layout_saved: "", others_serial: 0, shelf_hidden: false, prop_tab: 2, other_keys: Map.new(), searches: ["", "", "", "", "", ""], scrolls: [0.0; 6], others: [[], [], [], [], [], []],
+        corner_x: 0.0, corner_y: 0.0, layout_kept: "", layout_saved: "", others_serial: 0, shelf_hidden: false, scrolled: 0.0, prop_tab: 2, other_keys: Map.new(), searches: ["", "", "", "", "", ""], scrolls: [0.0; 6], others: [[], [], [], [], [], []],
         right_x: 0.0, right_high: 400.0, left_high: 400.0, view_place: Place { node: 0, x: 0.0, y: 0.0, w: 600.0, h: 400.0 },
         board_place: Place { node: 0, x: 0.0, y: 0.0, w: 600.0, h: 400.0 }, line_place: Place { node: 0, x: 0.0, y: 0.0, w: 600.0, h: 220.0 },
         tip: "", tip_x: 0.0, tip_y: 0.0, nav_hidden: false, nav_held: 0, nav_over: 0, nav_x: 0.0, nav_y: 0.0, nav_moved: 0.0,
@@ -632,9 +664,9 @@ pub fn App.new() -> App needs { bleed_engine.gl.Gl } {
         message: "Loading game files…", bad: false, message_number: 0, light: 1.0,
         left_width: 300.0, right_width: 310.0, width: 1280.0, height: 800.0,
         dragging: Dragging.Nothing, drag_x: 0.0, drag_y: 0.0, drag_from: "", drop_at: .None, picked_texture: "", preview: false, drag_moved: false, drag_to_x: 0.0, drag_to_y: 0.0,
-        scrub: Scrub { path: "", start: 0.0, at: 0.0, at_y: 0.0, moved: false, id: ui.Id.none(), by: 0.0, paths: [], starts: [] }, editing: "", typing_joins: false, typed: "", over_field: "", switching: .None, renaming: "", only_chosen: false, adjust_shut: false, sidebar: false, sidebar_tab: 0, copied_value: .None, pinned: "", prop_search: "",
+        scrub: Scrub { path: "", start: 0.0, at: 0.0, at_y: 0.0, moved: false, id: ui.Id.none(), by: 0.0, paths: [], starts: [] }, editing: "", typing_joins: false, typed: "", over_field: "", switching: .None, renaming: "", only_chosen: false, adjust_shut: false, copied_value: .None, pinned: "", prop_search: "",
         flight: [false; 6], fast: false, looking: false, view_changed: true, playing: false,
-        items: [], talks_fold: .None, panel_order: [], double: false, writing: [], after_save: "", file_version: 0, unsaved: false, scripts: [], catalog: bleed_engine.graph.Catalog.new(), boards: [], parked: [], script_look: ScriptLook.Steps, steps: StepsState.new(), hints: HintsBox.new(), code: TextState.new(), pasts: Map.new(), kept: bleed_engine.data.record(), canvas: Canvas.new(), typing_in: "", effect_state: "", wanted_talk: "", board_version: 0, picked_pin: "", long_stamp: "", timeline_high: 260.0, whole: Whole.new(), doomed: [], past: Past.new(), trial: Trial.new(), build: Build.new(), view: View.new(), map: MapState.new(), play: Play.new(), paint: Paint.new(), disputes: Disputes.new(), poses: PosePanel.new(), marks: Marks.new(), line: LineState {}, incoming: [], basics: [], notice: [], tune: Tune {}
+        items: [], talks_fold: .None, panel_order: [], double: false, writing: [], after_save: "", file_version: 0, unsaved: false, scripts: [], catalog: bleed_engine.graph.Catalog.new(), boards: [], parked: [], script_look: ScriptLook.Steps, steps: StepsState.new(), hints: HintsBox.new(), code: TextState.new(), pasts: Map.new(), kept: bleed_engine.data.record(), canvas: Canvas.new(), typing_in: "", effect_state: "", wanted_talk: "", board_version: 0, picked_pin: "", long_stamp: "", timeline_high: 260.0, whole: Whole.new(), doomed: [], past: Past.new(), trial: Trial.new(), build: Build.new(), view: View.new(), map: MapState.new(), play: Play.new(), paint: Paint.new(), disputes: Disputes.new(), poses: PosePanel.new(), marks: Marks.new(), line: LineState {}, incoming: [], basics: [], notice: [], tune: Tune {}, pie: Pies.new(), list: ThingsList {}
     }
 }
 
