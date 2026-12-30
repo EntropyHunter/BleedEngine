@@ -70,6 +70,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .FrameChosen => s.ask(Question.NewFrame)
         .FrameRename => s.ask(Question.FrameName)
         .FrameDrop => { s.menu = Menu.Closed; s.board_frame_drop() }
+        .Effect(what) => s.effect_order(what)
+        .NewEffect(k) => s.new_effect(k)
         .Take => { if s.graph_shown() { s.graph_delete() } else { s.take_chosen() } }
         .OpenPiece(k) => { if s.graph_shown() { s.open_graph(s.file.clone(), k) } }
         .OpenScript(file, k) => s.open_graph(file, k)
@@ -288,7 +290,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .PasteValue(path) => s.paste_value(path)
         .Flip(path) => s.flip(path)
         .AddEntry(path) => s.add_entry(path)
-        .DropEntry(path) => { let _ = s.studio.take(s.file, [path]) }
+        .DropEntry(path) => { let _ = s.studio.take(s.file, [if s.is_effect_path(path) { s.whole_field(path) } else { path }]) }
         .Pick(path, x, y, menu) => { s.pick_path = path; s.menu = menu; s.menu_x = x; s.menu_y = y; s.answer = "" }
         .Choose(what) => s.picked_value(what)
         .Answer(what) => s.answer = what
@@ -665,6 +667,11 @@ fn App.add_thing(mut s: App, i: u64) needs { bleed.gl.Gl } {
     let things = new_things()
     if i >= things.len() || s.studio.scene.len() == 0 { return }
     let .Ok(node) = (try bleed.data.parse(std.bytes.of_str(things[i].value))) else { return }
+    if things[i].list == "sources" {
+        let names = if s.studio.effects_file() is .Some(file) { s.studio.value_at(file, "").names } else { [] }
+        if names.len() == 0 { s.say("There is no effect of particles yet: Add → Particle effect.", true); return }
+        let _ = node.put("effect", bleed.data.text(names[0].clone()))
+    }
     if !s.in_scene() { s.show_file(s.studio.scene.clone()) }
     let _ = s.studio.add(things[i].list, things[i].name, move node, 0.5, 0.5)
 }
@@ -727,6 +734,7 @@ fn App.toggle_shown(mut s: App, n: u32) {
         16u32 => s.nav_hidden = !s.nav_hidden
         17u32 => s.studio.shown.triggers = !s.studio.shown.triggers
         18u32 => s.studio.shown.sounds = !s.studio.shown.sounds
+        19u32 => { s.studio.shown.particles = !s.studio.shown.particles; s.view_changed = true }
         _ => s.order(deed("blunt"))
     }
 }
@@ -747,7 +755,7 @@ pub fn App.land(mut s: App) {
 // ---- properties ----
 
 fn App.start_typing(mut s: App, move path: str) {
-    let v = if path.starts_with("@angle/") { bleed.data.number(s.angle_number(path)) } else if path.starts_with("@line/") { bleed.data.number(s.line_number(path)) } else if path.starts_with("@last/") { bleed.data.number(s.last_number(path)) } else if path.starts_with("@view/") { bleed.data.number(s.view_number(path)) } else if path.starts_with("@key/") { bleed.data.number(s.key_number(path)) } else { s.studio.value_at(s.file, path) }
+    let v = if path.starts_with("@angle/") { bleed.data.number(s.angle_number(path)) } else if path.starts_with("@line/") { bleed.data.number(s.line_number(path)) } else if path.starts_with("@last/") { bleed.data.number(s.last_number(path)) } else if path.starts_with("@view/") { bleed.data.number(s.view_number(path)) } else if path.starts_with("@key/") { bleed.data.number(s.key_number(path)) } else if s.is_effect_path(path) { bleed.data.number(s.effect_number(path)) } else { s.studio.value_at(s.file, path) }
     s.typed = if v.kind == bleed.data.Kind.Number { bleed.data.number_text(v.x) } else { v.s.clone() }
     s.editing = move path
     s.typing_joins = false
@@ -779,6 +787,10 @@ fn App.type_value(mut s: App, move path: str, move what: str) {
         if bleed.editor.sum_of(what) is .Some(x) { s.set_key_number(path, x) }
         return
     }
+    if s.is_effect_path(path) {
+        if bleed.editor.sum_of(what) is .Some(x) { s.set_effect_number(path, x) }
+        return
+    }
     let old = s.studio.value_at(s.file, path)
     if old.kind == bleed.data.Kind.Number {
         if bleed.editor.sum_of(what) is .Some(x) { let _ = s.studio.put(s.file, path, bleed.data.number(x), "Change value", true) }
@@ -788,6 +800,7 @@ fn App.type_value(mut s: App, move path: str, move what: str) {
 }
 
 fn App.flip(mut s: App, move path: str) {
+    if s.is_effect_path(path) { s.flip_effect(path); return }
     if s.studio.value_at(s.file, path).kind == bleed.data.Kind.Truth {
         let now = s.studio.value_at(s.file, path).x != 0.0
         let _ = s.studio.put(s.file, path, bleed.data.truth(!now), "Change value", false)

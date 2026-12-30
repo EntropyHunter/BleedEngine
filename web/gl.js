@@ -85,6 +85,23 @@ function glForEngine(gl, machine, pictures) {
     usedArray = array;
   }
 
+  /** A buffer whose numbers are shared out to attributes from `first` on; `each` 1 = a new set for every copy, 0 = for every vertex. */
+  function shareOut(at, n, sizesAt, sizesCount, first, each) {
+    const sizes = Array.from(new Uint32Array(machine.wasm.memory.buffer, sizesAt, sizesCount));
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, numbers(at, n), gl.STATIC_DRAW);
+    const whole = sizes.reduce((sum, size) => sum + size, 0) * 4;
+    let from = 0;
+    sizes.forEach((size, i) => {
+      gl.enableVertexAttribArray(first + i);
+      gl.vertexAttribPointer(first + i, size, gl.FLOAT, false, whole, from);
+      gl.vertexAttribDivisor(first + i, each);
+      from += size * 4;
+    });
+    return buffer;
+  }
+
   function useTexture(slot, { kind, texture }) {
     if (usedTextures[slot] === texture && slot !== BENCH) return;
     gl.activeTexture(gl.TEXTURE0 + slot);
@@ -209,26 +226,21 @@ function glForEngine(gl, machine, pictures) {
       if (usedArray === things[mesh].array) useArray(empty);
       gl.deleteVertexArray(things[mesh].array);
       gl.deleteBuffer(things[mesh].buffer);
+      if (things[mesh].shape) gl.deleteBuffer(things[mesh].shape);
       drop(mesh);
     },
     gl_bind_mesh: (mesh) => useArray(mesh ? things[mesh].array : empty),
     gl_draw: (mode, first, count) => gl.drawArrays(mode, first, count),
     gl_layout(at, n, sizesAt, sizesCount) {
-      const sizes = Array.from(new Uint32Array(machine.wasm.memory.buffer, sizesAt, sizesCount));
       const array = gl.createVertexArray();
-      const buffer = gl.createBuffer();
       useArray(array);
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      gl.bufferData(gl.ARRAY_BUFFER, numbers(at, n), gl.STATIC_DRAW);
-      const whole = sizes.reduce((sum, size) => sum + size, 0) * 4;
-      let from = 0;
-      sizes.forEach((size, i) => {
-        gl.enableVertexAttribArray(i);
-        gl.vertexAttribPointer(i, size, gl.FLOAT, false, whole, from);
-        gl.vertexAttribDivisor(i, 1);
-        from += size * 4;
-      });
-      return keep({ array, buffer });
+      return keep({ array, buffer: shareOut(at, n, sizesAt, sizesCount, 0, 1) });
+    },
+    gl_shaped_layout(at, n, sizesAt, sizesCount, shapeAt, shapeN, partsAt, partsCount) {
+      const array = gl.createVertexArray();
+      useArray(array);
+      const buffer = shareOut(at, n, sizesAt, sizesCount, 0, 1);
+      return keep({ array, buffer, shape: shareOut(shapeAt, shapeN, partsAt, partsCount, sizesCount, 0) });
     },
     gl_write_mesh(mesh, from, at, n) {
       gl.bindBuffer(gl.ARRAY_BUFFER, things[mesh].buffer);

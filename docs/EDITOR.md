@@ -1,6 +1,6 @@
 # The editor
 
-The editor changes a game's scenes, scripts, talks, sequences, textures and sounds in the browser, and runs the game
+The editor changes a game's scenes, scripts, talks, sequences, particles, textures and sounds in the browser, and runs the game
 beside them. This guide covers its window, its tools and how to bring your changes back into the game's sources.
 
 ## Start the editor
@@ -231,6 +231,31 @@ every time it plays.
 sound is chosen. **Delete variant** removes it. **Load your own file…** adds an mp3, ogg or wav file as a new mono
 recording, and **Export WAV** saves the result to disk. A dialogue line is found by its speaker and text, so to change
 how a line sounds, edit its own recording rather than making a variant.
+
+## Particles
+
+Smoke, sparks, dust, drops, debris, fireflies and birds are effects described in `effects.json`. Open that file from the **Data**
+list, or press **Add → Particle effect ▸** and pick a ready one: smoke, steam, fire, sparks, dust, drops, debris,
+fireflies or birds. A project without the file gets one.
+
+While an effect is chosen the 3D view shows it alive on an empty floor, and **Properties** list everything an effect can
+have, also what the file does not write yet. Every change is seen at once.
+
+- **Pause**, **Restart** and **On and on / All at once** drive the preview. The **Preview** panel sets how fast the time
+  goes, how high above the floor the pieces are born and the wind. None of it is saved.
+- **New ▾**, **Duplicate**, **Rename…** and **Delete** work on the effect. Renaming finds the name in scenes and in
+  `Particles.release("name", …)` of scripts too.
+- **Based on** takes another effect as the start; the file then keeps only the differences. Right-click a field and
+  **Delete this field** to go back to the inherited or default value.
+- **Shape** takes any model of the project as the shape of every piece; **Solid block** makes them plain blocks. Solid pieces
+  take the light of their place, fall and lie on the floor. Without both they are glowing squares.
+- **Front goes ahead**, **Circling** and **Sides beat like wings** work with any shape. The ready **birds** are nothing more:
+  a small model of a bird with these three on.
+- **Put into the scene** adds a source of the effect where the eye looks. A chosen source runs in the view of the scene;
+  **Overlays → Particles** runs all of them.
+
+A game runs the sources with `Particles.run`, see [Particle sources](SCENES.md#particle-sources); one-time effects are
+released by scripts with `Particles.release`.
 
 ## Play
 

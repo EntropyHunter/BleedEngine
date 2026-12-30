@@ -12,6 +12,7 @@ for part in "${@:-space data gl draw geo people motion physics particles world w
     [ -d "$folder" ] && cp -r "$folder" "$out/"
     # A recipe for a sound is data.
     [ "$folder" = sound ] && cp -r data space "$out/"
+    [ "$folder" = particles ] && cp -r data space "$out/"
     # The nodes need only the part of the language that reads scripts.
     if [ "$folder" = graph ] || [ "$folder" = project ]; then
       mkdir -p "$out/vm"

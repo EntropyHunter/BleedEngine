@@ -325,7 +325,8 @@ A record of effects by name, read by `Particles.describe(effects, textures)` and
 | Field | Meaning |
 |---|---|
 | `picture` | texture of a piece |
-| `block` | sides of a solid piece; without it, a glowing square that faces the viewer |
+| `shape` | a model whose walls are the shape of every piece; without `shape` and `block`, a piece is a glowing square that faces the viewer |
+| `block` | sides of a solid block covered with `picture` |
 | `count`, `every` | pieces at once; seconds between, for a source |
 | `lasts` | seconds a piece lives |
 | `spread` | size of the box pieces are born in |
@@ -334,9 +335,16 @@ A record of effects by name, read by `Particles.describe(effects, textures)` and
 | `gravity`, `wind`, `spins`, `rests` | fall, share of the wind, turning, seconds lying where it fell |
 | `color`, `brightness`, `appears`, `fades` | look, and the parts of life in which it appears and fades |
 | `far` | stands far away, moves with the viewer, no fog |
-| `wings` | `span`, `width`, `beats`, `by`, `glides`: a flying thing |
-| `circles` | `radius`, `stretch`, `speed`, `bob`, `sinks`: it circles where it was born |
-| `like` | another effect to start from |
+| `faces` | a solid piece keeps its front, the side of +z, ahead and leans into turns |
+| `circles` | a piece goes round the place where it was born: `radius`, `speed` in metres a second, `stretch` of the circle along x and z, `bob` (how high, how many times a second), `comes` and `goes` (the parts of life at which it joins the circle and leaves it), `sinks` (how fast it comes down on its way in) |
+| `flaps` | the sides of a solid piece, along x, beat like wings: `beats` a second, `by` how many radians, `glides` (the share of time without beating), `from` (how far from the middle the moving part starts), `joint` (how long its first part is; the rest beats a little later) |
+| `like` | another effect of the file to start from |
+
+There is no special kind of effect for birds: a flock is the model `library/models/bird.json` with `faces`, `flaps` and
+`circles`. Leaves, bats, fish, butterflies or a swarm of bolts are the same few fields with another model. A shape may have
+at most 2000 triangles; each piece has one light, that of the place where it was born.
+
+The editor has [an editor of effects](EDITOR.md#particles) with a live preview. `library/data/effects.json` is a ready set.
 
 ### Layers of air (`data/weather.json`)
 

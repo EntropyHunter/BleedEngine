@@ -179,8 +179,9 @@ is data.
 - **Released pieces** (`Particles`, `data/effects.json`): smoke, breath, sparks, crumbs of glass. A piece is written
   to the card once, at birth (from where, how fast, how long), and a program does the rest. A script calls
   `Particles.release("steam", x, y, z)`; what never stops is a source of the scene.
-- **Winged pieces** (`wings`, `circles`): flocks of birds. The card computes the approach, circling, wing beats,
-  banking and departure.
+- **Solid pieces** have the shape of a block or of any model (`shape`): the model is on the card once and is drawn for all
+  its pieces together. Circling, leaning into turns and beating sides are plain numbers of a piece, so a flock of birds needs
+  no code of its own.
 - **Pieces that fill the air around the eye** (`Air`): flakes, snow dragged along the ground, plumes off roofs,
   curtains, haze. A script says once a frame how much there is and which way it blows. A map of ground and roofs
   tells the program where nothing falls. Window panes (`Air.panes`) have their own flakes and rime.

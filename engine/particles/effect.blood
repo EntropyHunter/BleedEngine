@@ -18,8 +18,11 @@ pub fn Range.at(r: Range, part: f64) -> f64 { r.least + (r.most - r.least) * par
 pub struct Effect {
     /// The number of the picture on the piece.
     pub picture: f64 = 0.0
-    /// The sides of a solid piece in metres; without them a piece is a glowing square that always faces the viewer.
+    /// The sides of a solid block in metres. Without them and without a shape a piece is a glowing square that always faces
+    /// the viewer.
     pub block: Option<[f64; 3]> = .None
+    /// The number of a model that is the shape of a solid piece; 0 = none.
+    pub shape: u32 = 0
     /// How many pieces come at once.
     pub count: f64 = 1.0
     /// How many seconds a piece lives.
@@ -29,6 +32,12 @@ pub struct Effect {
     /// Size at birth, and by how much it changes until the end; both in metres, for a solid in times its sides.
     pub size: Range = Range { least: 1.0, most: 1.0 }
     pub grows: f64 = 0.0
+    /// A solid piece turns its front, the side of +z, to where it goes, and leans into turns; without it, it tumbles.
+    pub faces: bool = false
+    /// The sides of a solid piece beat up and down.
+    pub flaps: Option<Flaps> = .None
+    /// It goes round the place where it was born.
+    pub circles: Circles = Circles {}
     /// Speed, in metres a second: the same for all pieces, sideways in any direction, and up.
     pub motion: [f64; 3] = [0.0; 3]
     pub flies: Range = Range {}
@@ -49,26 +58,23 @@ pub struct Effect {
     pub every: Range = Range { least: 1.0, most: 1.0 }
     /// Stands far away and goes along with the viewer; no fog reaches it.
     pub far: bool = false
-    /// With them a solid piece flies on two beating wings, head first, and nothing pulls it down.
-    pub wings: Option<Wings> = .None
-    /// A winged piece goes round and round the place where it was born.
-    pub circles: Circles = Circles {}
 }
 
-/// The wings of a piece.
+/// How the sides of a solid piece beat: wings of a bird, of a butterfly or of a bat, fins of a ray.
 @derive(Copy)
-pub struct Wings {
-    /// From tip to tip, and from the front edge to the back one, in metres.
-    pub span: f64 = 0.9
-    pub width: f64 = 0.25
+pub struct Flaps {
     /// Beats in a second, and how far up and down, in radians.
     pub beats: Range = Range { least: 3.0, most: 3.0 }
     pub by: f64 = 0.7
-    /// The part of the time it only glides on spread wings, 0 to 1.
+    /// The part of the time it only glides, 0 to 1.
     pub glides: f64 = 0.0
+    /// How far from the middle of the shape, along x, the beating part starts, in metres.
+    pub from: f64 = 0.0
+    /// The length of the first part of a side, up to its joint, in metres; the rest beats a little later. 0 = no joint.
+    pub joint: f64 = 0.0
 }
 
-/// How a winged piece circles. Until `appears` it comes straight on from afar, and from `fades` on it goes straight away.
+/// How a piece circles.
 @derive(Copy)
 pub struct Circles {
     /// Metres; the circle may be longer along x or z.
@@ -78,13 +84,19 @@ pub struct Circles {
     pub speed: Range = Range {}
     /// How many metres it rises and sinks, and how many times in a second.
     pub bob: [f64; 2] = [0.0, 0.0]
+    /// The parts of its life at which it joins the circle and leaves it: before and after it goes straight, at the same pace.
+    pub comes: f64 = 0.0
+    pub goes: f64 = 1.0
     /// Metres a second it comes down on its way in, and climbs on its way out.
     pub sinks: f64 = 0.0
 }
 
+/// Whether the pieces are solid; if not, they are glowing squares.
+pub fn Effect.is_solid(e: Effect) -> bool { e.shape != 0 || e.block is .Some(_) }
+
 /// How many numbers tell the graphics card about one piece, and how they are shared out.
-pub const NUMBERS: u64 = 26
-pub const SHARES: [u32; 7] = [4, 4, 4, 4, 4, 3, 3]
+pub const NUMBERS: u64 = 43
+pub const SHARES: [u32; 11] = [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3]
 
 /// One piece at its birth.
 @derive(Copy)
@@ -107,6 +119,16 @@ pub struct Piece {
     pub block: [f64; 3]
     /// The light at the place of a solid piece.
     pub light: [f64; 3] = [1.0; 3]
+    pub faces: bool = false
+    /// The circle: its radius, where on it the piece starts and by how much it turns in a second, in radians.
+    pub circles: Circles = Circles {}
+    pub radius: f64 = 0.0
+    pub angle: f64 = 0.0
+    pub turn: f64 = 0.0
+    pub flaps: Flaps = Flaps { by: 0.0 }
+    pub beats: f64 = 0.0
+    /// What makes its beats and bobbing different from the others, 0 to 1.
+    pub phase: f64 = 0.0
 }
 
 /// A new piece of an effect at a place. `wind` is the speed of the air there.
@@ -114,7 +136,7 @@ pub fn Effect.piece(e: Effect, at: [f64; 3], born: f64, wind: [f64; 3], mut dice
     let angle = dice.next() * 2.0 * std.f64.PI
     let away = e.flies.at(dice.next())
     let size = e.size.at(dice.next())
-    Piece {
+    let p = Piece {
         at: [at[0] + (dice.next() - 0.5) * e.spread[0], at[1] + (dice.next() - 0.5) * e.spread[1], at[2] + (dice.next() - 0.5) * e.spread[2]],
         born,
         speed: [
@@ -125,15 +147,29 @@ pub fn Effect.piece(e: Effect, at: [f64; 3], born: f64, wind: [f64; 3], mut dice
         gravity: e.gravity,
         lasts: e.lasts.at(dice.next()),
         size,
-        grows: if e.block is .None { e.grows } else { e.grows * size },
+        grows: if e.is_solid() { e.grows * size } else { e.grows },
         color: [e.color[0] * e.brightness, e.color[1] * e.brightness, e.color[2] * e.brightness],
         picture: e.picture,
         appears: e.appears,
         fades: e.fades,
         rests: e.rests,
         spins: (dice.next() * 2.0 - 1.0) * e.spins,
-        block: e.block ?? [0.0; 3],
+        // A model has its own size.
+        block: if e.shape != 0 { [1.0; 3] } else { e.block ?? [0.0; 3] },
+        faces: e.faces,
+        circles: e.circles,
     }
+    if e.circles.radius.most > 0.0 {
+        p.radius = e.circles.radius.at(dice.next())
+        p.angle = dice.next() * 2.0 * std.f64.PI
+        p.turn = if p.radius > 0.0 { e.circles.speed.at(dice.next()) / p.radius } else { 0.0 }
+    }
+    if e.flaps is .Some(flaps) {
+        p.flaps = flaps
+        p.beats = flaps.beats.at(dice.next())
+    }
+    if e.flaps is .Some(_) || e.circles.bob[0] != 0.0 { p.phase = dice.next() }
+    p
 }
 
 /// Seconds until a piece thrown from its place reaches a floor at height `floor`; below 0 when it never does.
@@ -161,81 +197,9 @@ pub fn Piece.land_after(mut p: Piece, seconds: f64) {
 pub fn Piece.write(p: Piece, mut out: Vec<f32>) {
     for v in [
         p.at[0], p.at[1], p.at[2], p.born, p.speed[0], p.speed[1], p.speed[2], p.gravity, p.lasts, p.size, p.grows, p.lands,
-        p.color[0], p.color[1], p.color[2], p.picture, p.appears, p.fades, p.rests, p.spins, p.block[0], p.block[1], p.block[2],
-        p.light[0], p.light[1], p.light[2],
-    ] { out.push(v.to_f32()) }
-}
-
-/// How many numbers tell the graphics card about one winged piece, and how they are shared out.
-pub const FLYER_NUMBERS: u64 = 35
-pub const FLYER_SHARES: [u32; 9] = [4, 4, 4, 4, 4, 4, 4, 4, 3]
-
-/// One winged piece at its birth. The card works out its way round, its beats and its banking.
-@derive(Copy)
-pub struct Flyer {
-    pub at: [f64; 3]
-    pub born: f64
-    /// The whole circle drifts with this speed.
-    pub drift: [f64; 3]
-    pub lasts: f64
-    pub radius: f64
-    /// Where on the circle it starts, and by how much it turns in a second, in radians.
-    pub angle: f64
-    pub turn: f64
-    pub color: [f64; 3]
-    pub picture: f64
-    pub beats: f64
-    pub by: f64
-    pub glides: f64
-    /// What makes it different from the others, 0 to 1.
-    pub phase: f64
-    pub block: [f64; 3]
-    pub size: f64
-    pub span: f64
-    pub width: f64
-    pub bob: [f64; 2]
-    pub stretch: [f64; 2]
-    pub appears: f64
-    pub fades: f64
-    pub sinks: f64
-    pub light: [f64; 3] = [1.0; 3]
-}
-
-/// A new winged piece of an effect at a place.
-pub fn Effect.flyer(e: Effect, wings: Wings, at: [f64; 3], born: f64, wind: [f64; 3], mut dice: bleed.people.Rng) -> Flyer {
-    let radius = e.circles.radius.at(dice.next())
-    let speed = e.circles.speed.at(dice.next())
-    Flyer {
-        at: [at[0] + (dice.next() - 0.5) * e.spread[0], at[1] + (dice.next() - 0.5) * e.spread[1], at[2] + (dice.next() - 0.5) * e.spread[2]],
-        born,
-        drift: [e.motion[0] + wind[0] * e.wind, e.motion[1] + wind[1] * e.wind, e.motion[2] + wind[2] * e.wind],
-        lasts: e.lasts.at(dice.next()),
-        radius,
-        angle: dice.next() * 2.0 * std.f64.PI,
-        turn: if radius > 0.0 { speed / radius } else { 0.0 },
-        color: [e.color[0] * e.brightness, e.color[1] * e.brightness, e.color[2] * e.brightness],
-        picture: e.picture,
-        beats: wings.beats.at(dice.next()),
-        by: wings.by,
-        glides: wings.glides,
-        phase: dice.next(),
-        block: e.block ?? [0.1, 0.1, 0.4],
-        size: e.size.at(dice.next()),
-        span: wings.span,
-        width: wings.width,
-        bob: e.circles.bob,
-        stretch: e.circles.stretch,
-        appears: e.appears,
-        fades: e.fades,
-        sinks: e.circles.sinks,
-    }
-}
-
-/// The numbers for the graphics card, in the order of `FLYER_SHARES`.
-pub fn Flyer.write(f: Flyer, mut out: Vec<f32>) {
-    for v in [
-        f.at[0], f.at[1], f.at[2], f.born, f.drift[0], f.drift[1], f.drift[2], f.lasts, f.radius, f.angle, f.turn, f.picture,
-        f.color[0], f.color[1], f.color[2], f.phase, f.beats, f.by, f.glides, f.size, f.block[0], f.block[1], f.block[2], f.span,
-        f.light[0], f.light[1], f.light[2], f.width, f.bob[0], f.bob[1], f.stretch[0], f.stretch[1], f.appears, f.fades, f.sinks,
+        p.color[0], p.color[1], p.color[2], p.picture, p.appears, p.fades, p.rests, p.spins, p.block[0], p.block[1], p.block[2], p.phase,
+        p.light[0], p.light[1], p.light[2], p.circles.sinks, p.radius, p.angle, p.turn, p.circles.comes, p.circles.bob[0], p.circles.bob[1],
+        p.circles.stretch[0], p.circles.stretch[1], p.beats, p.flaps.by, p.flaps.glides, p.circles.goes, p.flaps.from, p.flaps.joint,
+        if p.faces { 1.0 } else { 0.0 },
     ] { out.push(v.to_f32()) }
 }

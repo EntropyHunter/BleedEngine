@@ -301,7 +301,7 @@ Before you write a per-frame function, check whether an entry in the data is eno
 | Something is there only sometimes | a `condition` function on a lamp, glow or thing. A scene file's `when` is for the game's scripts to turn into one |
 | A thing shines by itself, now brighter, now dimmer | `glowing`: a colour, a function, or `{ base, tint, power }`, also with `rhythm` or `follows` |
 | A chimney smokes, something drips in a corner | `Particles.run(sources)`: each source has `effect`, `x`, `y`, `z`, maybe a `condition` and changes of its own |
-| A flock of birds circles over the roofs | an effect with `wings` and `circles` (`radius`, speed, `sinks`: how fast it comes down) in the effects data. Birds that sit or react to something are `World.flock` |
+| A flock of birds circles over the roofs | an effect in the effects data whose `shape` is a model of a bird, with `faces`, `flaps` and `circles`. Birds that sit or react to something are `World.flock` |
 | Smoke, sparks or crumbs at the moment of an event | `Particles.release("puff", x, y, z)`; looks are read with `Particles.describe` (`data/effects.json`), and `like` starts from another effect |
 | Several sounds one after another | `Sequence.cue("bang")`, a set such as `data/cues/bang.json` |
 | Something hangs and sways, turns when pushed, flaps | `Hinge.step`, `World.swing`, `World.spin` |

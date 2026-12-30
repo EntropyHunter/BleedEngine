@@ -17,7 +17,7 @@ out=${2:-$game/dist}
 web="$tools/../web"
 node "$tools/check-scripts.js" "$game"
 mkdir -p "$out"
-cp "$web"/*.js "$web"/*.wasm "$web/editor.html" "$out/"
+cp "$web"/*.js "$web"/*.wasm "$web/editor.html" "$web/icon.svg" "$out/"
 cp -r "$web/desk" "$web/ui" "$out/"
 cp -r "$game/page/." "$out/"
 cp "$game/scripts.json" "$out/"
