@@ -253,6 +253,9 @@ browser can be awaited by a task.
 The editor works on the same world with the same engine. Choosing, moving, undo, adding, saving a scene and baking
 light again all happen in Blood.
 
+- The 3D view asks the graphics card for a deep buffer (`engine/draw/depth.blood`), so that hidden points aren't worked
+  out, and draws the nearest stretches of the scene first (`engine/draw/stretches.blood`). The game keeps the way that
+  works on every card.
 - `engine/editor/`: the open files, the scene being edited, choosing and placing, handles, snapping, relighting.
 - `desk/`: the window and its panels (outliner, properties, timeline, sounds, painting, play), drawn with the `ui`
   package.

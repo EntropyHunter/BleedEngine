@@ -9,6 +9,14 @@ pub const STRETCH: u64 = 3072
 /// Trees sway and snow lies a little outside the box of the still vertices.
 const SPARE: f64 = 0.5
 
+/// Bands of distance for drawing the nearest first: so many, the first one up to so many metres from the eye.
+const BANDS: u64 = 8
+const FIRST_BAND: f64 = 1.5
+
+/// With more vertices than this for a point of the picture, going over them twice costs more than hidden points do. It
+/// happens when a slow card moves a less sharp picture of a big scene; a back may show through a thin thing meanwhile.
+const CROWDED: f64 = 4.0
+
 /// The boxes of the stretches of a mesh. A vertex has `width` numbers and begins with its place.
 pub fn stretches(values: [f32], width: u64) -> Vec<bleed_engine.space.Bounds> {
     let out: Vec<bleed_engine.space.Bounds> = []
@@ -48,10 +56,40 @@ pub fn View.seen_ranges(v: View, boxes: [bleed_engine.space.Bounds], count: u32)
     out
 }
 
-/// Draws only those stretches of a mesh, standing where it was built, that may be in the picture.
+/// The same from the nearest to the farthest, in a few bands of distance, so that what is near hides what is far before
+/// that is worked out. Each band is twice as far as the one before.
+pub fn View.near_first(v: View, boxes: [bleed_engine.space.Bounds], count: u32) -> Vec<(u32, u32)> {
+    let bands: Vec<Vec<(u32, u32)>> = [[] for i in 0..BANDS]
+    for part in v.seen_ranges(boxes, count) {
+        let from = part.0
+        while from < part.1 {
+            let i = (from / STRETCH.to_u32()).to_u64()
+            let end = from + STRETCH.to_u32()
+            let to = if end < part.1 { end } else { part.1 }
+            let k: u64 = 0
+            let reach = FIRST_BAND
+            let far = boxes[i].distance(v.eye)
+            while k < BANDS - 1 && far > reach { reach *= 2.0; k += 1 }
+            let n = bands[k].len()
+            if n > 0 && bands[k][n - 1].1 == from { bands[k][n - 1] = (bands[k][n - 1].0, to) } else { bands[k].push((from, to)) }
+            from = to
+        }
+    }
+    let out: Vec<(u32, u32)> = []
+    for band in bands { for part in band { out.push(part) } }
+    out
+}
+
+/// Draws only those stretches of a mesh, standing where it was built, that may be in the picture. See-through meshes
+/// keep the order of their triangles.
 pub fn Renderer.draw_seen(mut r: Renderer, mesh: Drawable, boxes: [bleed_engine.space.Bounds], lit: [f64; 3], electric: [f64; 3]) needs { bleed_engine.gl.Gl } {
     let still = bleed_engine.space.Matrix.identity()
-    for part in r.view.seen_ranges(boxes, mesh.count) { r.draw_part(mesh, part.0, part.1, still, lit, electric) }
+    let parts = if r.deep && !r.see_through { r.view.near_first(boxes, mesh.count) } else { r.view.seen_ranges(boxes, mesh.count) }
+    let vertices: u32 = 0
+    for part in parts { vertices += part.1 - part.0 }
+    r.sides_at_once = vertices.to_f64() > r.width.to_f64() * r.height.to_f64() * CROWDED
+    for part in parts { r.draw_part(mesh, part.0, part.1, still, lit, electric) }
+    r.sides_at_once = false
 }
 
 test "stretches outside the picture are left out" {
@@ -70,4 +108,19 @@ test "stretches outside the picture are left out" {
     assert seen.len() == 2
     assert seen[0] == (0u32, STRETCH.to_u32())
     assert seen[1] == ((STRETCH * 2).to_u32(), (STRETCH * 2 + 6).to_u32())
+}
+
+test "what is near is drawn first" {
+    let values: Vec<f32> = []
+    for i in 0..STRETCH * 3 {
+        values.push(0.0f32)
+        values.push(0.0f32)
+        values.push(if i < STRETCH { -40.0f32 } else if i < STRETCH * 2 { -1.0f32 } else { -41.0f32 })
+    }
+    let n = STRETCH.to_u32()
+    let order = Camera { at: bleed_engine.space.Vec3.new(0.0, 0.0, 0.0) }.view(100, 100).near_first(stretches(values, 3), n * 3)
+    assert order.len() == 3
+    assert order[0] == (n, n * 2)
+    assert order[1] == (0u32, n)
+    assert order[2] == (n * 2, n * 3)
 }

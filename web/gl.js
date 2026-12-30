@@ -3,9 +3,10 @@
 
 /**
  * Functions for the engine; `machine` gives its memory, `pictures` are images waiting for textures. When the page has
- * no canvas yet, `gl` is null and `open(gl)` gives it later.
+ * no canvas yet, `gl` is null and `open(gl)` gives it later. `wantsDeep`: keep depths from 1 near to 0 far if the card
+ * can, so that it leaves out hidden points by itself (engine/draw/depth.blood).
  */
-function glForEngine(gl, machine, pictures) {
+function glForEngine(gl, machine, pictures, wantsDeep = false) {
   const things = [null];
   const free = [];
   const keep = (thing) => {
@@ -44,6 +45,7 @@ function glForEngine(gl, machine, pictures) {
     usedTextures.length = 0;
     usedProgram = usedBlend = usedDepth = usedView = null;
     switched.clear();
+    deep = wantsDeep && deepen();
     gl.activeTexture(gl.TEXTURE0 + BENCH);
     empty = gl.createVertexArray();
     const whole = (set) => (place, values) => gl[set](place, Int32Array.from(values));
@@ -54,6 +56,16 @@ function glForEngine(gl, machine, pictures) {
       [gl.INT, whole('uniform1iv')], [gl.INT_VEC2, whole('uniform2iv')], [gl.INT_VEC3, whole('uniform3iv')],
       [gl.INT_VEC4, whole('uniform4iv')],
     ]);
+  }
+
+  let deep = false;
+  function deepen() {
+    const clip = gl.getExtension('EXT_clip_control');
+    if (!clip) return false;
+    clip.clipControlEXT(clip.LOWER_LEFT_EXT, clip.ZERO_TO_ONE_EXT);
+    gl.depthFunc(gl.GREATER);
+    gl.clearDepth(0);
+    return true;
   }
 
   /* What the card uses now; telling it the same again takes time in every frame. */
@@ -231,6 +243,17 @@ function glForEngine(gl, machine, pictures) {
     },
     gl_bind_mesh: (mesh) => useArray(mesh ? things[mesh].array : empty),
     gl_draw: (mode, first, count) => gl.drawArrays(mode, first, count),
+    gl_draw_sides(first, count) {
+      turn(gl.CULL_FACE, true);
+      gl.cullFace(gl.BACK);
+      gl.drawArrays(gl.TRIANGLES, first, count);
+      turn(gl.POLYGON_OFFSET_FILL, true);
+      gl.polygonOffset(0, -200);
+      gl.cullFace(gl.FRONT);
+      gl.drawArrays(gl.TRIANGLES, first, count);
+      turn(gl.POLYGON_OFFSET_FILL, false);
+      turn(gl.CULL_FACE, false);
+    },
     gl_layout(at, n, sizesAt, sizesCount) {
       const array = gl.createVertexArray();
       useArray(array);
@@ -353,7 +376,8 @@ function glForEngine(gl, machine, pictures) {
       setting(gl.TEXTURE_2D, sharp);
       gl.bindTexture(gl.TEXTURE_2D, depth);
       gl.texImage2D(
-        gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, width, height, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null,
+        gl.TEXTURE_2D, 0, deep ? gl.DEPTH_COMPONENT32F : gl.DEPTH_COMPONENT24, width, height, 0, gl.DEPTH_COMPONENT,
+        deep ? gl.FLOAT : gl.UNSIGNED_INT, null,
       );
       setting(gl.TEXTURE_2D, sharp);
       gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
@@ -422,7 +446,11 @@ function glForEngine(gl, machine, pictures) {
       if (usedDepth !== !!write) gl.depthMask(!!write);
       usedDepth = !!write;
     },
-    gl_depth_equal: (on) => gl.depthFunc(on ? gl.LEQUAL : gl.LESS),
+    gl_deep: () => (deep ? 1 : 0),
+    gl_depth_equal(on) {
+      if (deep) gl.depthFunc(on ? gl.GEQUAL : gl.GREATER);
+      else gl.depthFunc(on ? gl.LEQUAL : gl.LESS);
+    },
     /** The colour of one point of the picture: red, green and blue in one number. */
     gl_colour(x, y) {
       const point = new Uint8Array(4);

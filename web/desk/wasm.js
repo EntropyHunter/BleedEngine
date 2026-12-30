@@ -13,7 +13,7 @@ export class Editor {
 
   constructor(module, gl, pictures) {
     const given = {
-      ...glForEngine(gl, this, pictures),
+      ...glForEngine(gl, this, pictures, true),
       js_address: (at) => at,
       js_address_of_text: (at) => at,
       js_address_of_words: (at) => at,

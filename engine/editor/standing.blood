@@ -1,0 +1,80 @@
+namespace bleed_engine.editor
+
+// Where the player stands when a game is tried from the camera. The camera may hang above a house or outside a wall, where
+// nobody can stand, so then the player stands at what the camera looks at.
+
+/// An eye this high above a floor is one of somebody who stands or jumps there, not a look from above.
+const HIGHEST_EYE: f64 = 2.6
+/// Half the width of somebody who stands.
+const BODY: f64 = 0.3
+const LOOK_AROUND: f64 = 5.0
+const LOOK_STEP: f64 = 0.2
+
+/// The highest floor here that isn't above `top`.
+fn floor_here(floors: [bleed_engine.geo.Floor], x: f64, z: f64, top: f64) -> Option<f64> {
+    let best: Option<f64> = .None
+    for i in 0..floors.len() {
+        let f = floors[i]
+        if x < f.x0 || x > f.x1 || z < f.z0 || z > f.z1 { continue }
+        let part = if f.axis == "z" { (z - f.z0) / (f.z1 - f.z0) } else { (x - f.x0) / (f.x1 - f.x0) }
+        let y = f.y + (f.y2 - f.y) * part
+        if y > top { continue }
+        if best is .Some(b) && b >= y { continue }
+        best = .Some(y)
+    }
+    best
+}
+
+fn is_free(solids: [bleed_engine.geo.Solid], x: f64, y: f64, z: f64) -> bool {
+    for i in 0..solids.len() {
+        let o = solids[i]
+        if x > o.x0 - BODY && x < o.x1 + BODY && z > o.z0 - BODY && z < o.z1 + BODY && o.y0 < y + 1.0 && o.y1 > y + 0.3 { return false }
+    }
+    true
+}
+
+/// The nearest place to stand around a point, on a floor not much above it.
+fn nearest_place(floors: [bleed_engine.geo.Floor], solids: [bleed_engine.geo.Solid], point: bleed_engine.space.Vec3) -> Option<bleed_engine.space.Vec3> {
+    let best: Option<bleed_engine.space.Vec3> = .None
+    let nearest: f64 = 1.0e9
+    let n = (LOOK_AROUND / LOOK_STEP).to_i64()
+    for i in -n..n + 1 { for j in -n..n + 1 {
+        let x = point.x + i.to_f64() * LOOK_STEP
+        let z = point.z + j.to_f64() * LOOK_STEP
+        let .Some(y) = floor_here(floors, x, z, point.y + 0.3) else { continue }
+        let place = bleed_engine.space.Vec3.new(x, y, z)
+        let far = place.minus(point).length()
+        if far >= nearest || !is_free(solids, x, y, z) { continue }
+        nearest = far
+        best = .Some(place)
+    } }
+    best
+}
+
+/// Where to put the player's feet, and whether the camera's own place will do, so that its tilt can be kept too.
+pub fn Studio.place_to_play(s: Studio) -> (bleed_engine.space.Vec3, bool) {
+    let eye = s.viewer.camera.at
+    let floor = floor_here(s.built.mesh.floors, eye.x, eye.z, eye.y)
+    if floor is .Some(y) && eye.y - y < HIGHEST_EYE && is_free(s.built.mesh.solids, eye.x, y, eye.z) {
+        return (bleed_engine.space.Vec3.new(eye.x, y, eye.z), true)
+    }
+    let seen = match s.surface_along(s.viewer.lens().at, s.viewer.camera.ahead(), "") {
+        .Some(surface) => surface.at
+        .None => s.viewer.middle
+    }
+    (nearest_place(s.built.mesh.floors, s.built.mesh.solids, seen) ?? s.floor_under_view(), false)
+}
+
+test "the player stands beside a thing, not in it, and on the floor below what is looked at" {
+    let floors: Vec<bleed_engine.geo.Floor> = [
+        bleed_engine.geo.Floor { x0: -3.0, z0: -3.0, x1: 3.0, z1: 3.0, y: 0.0, y2: 0.0, axis: "x", ground: "" },
+        bleed_engine.geo.Floor { x0: -3.0, z0: -3.0, x1: 3.0, z1: 3.0, y: 3.0, y2: 3.0, axis: "x", ground: "" }
+    ]
+    let table: Vec<bleed_engine.geo.Solid> = [bleed_engine.geo.Solid { x0: -0.5, z0: -1.0, x1: 0.5, z1: 1.0, y0: 0.0, y1: 0.8 }]
+    let place = nearest_place(floors, table, bleed_engine.space.Vec3.new(0.1, 0.8, 0.0))
+    assert place is .Some(_)
+    if place is .Some(p) {
+        assert p.y == 0.0 && is_free(table, p.x, p.y, p.z) && p.x > 0.7 && p.x < 1.1
+    }
+    assert nearest_place(floors, table, bleed_engine.space.Vec3.new(40.0, 0.0, 0.0)) is .None
+}

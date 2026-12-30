@@ -66,7 +66,12 @@ pub struct Renderer {
     pub view: View,
     time: f64,
     /// Where the last mesh stood and its light: the card keeps them, so the same ones are not sent again.
-    placed: Option<Placed>
+    placed: Option<Placed>,
+    /// See `depth.blood`.
+    deep: bool,
+    see_through: bool,
+    /// Fronts and backs together, for a picture with few points.
+    sides_at_once: bool
 }
 
 struct ChangedTexture { layer: u32, points: Vec<u32> }
@@ -77,7 +82,8 @@ struct Placed { matrix: [f64; 16], lit: [f64; 3], electric: [f64; 3] }
 fn place_of(program: u32, name: str) -> u32 needs { bleed_engine.gl.Gl } { bleed_engine.gl.Gl.uniform(program, std.bytes.of_str(name)) }
 
 fn program_of(vertex: str, fragment: str, attributes: str) -> u32 needs { bleed_engine.gl.Gl } {
-    bleed_engine.gl.Gl.program(std.bytes.of_str(vertex), std.bytes.of_str(fragment), std.bytes.of_str(attributes))
+    let deep = bleed_engine.gl.Gl.deep() != 0
+    bleed_engine.gl.Gl.program(std.bytes.of_str(with_depth(vertex, deep)), std.bytes.of_str(with_depth(fragment, deep)), std.bytes.of_str(attributes))
 }
 
 fn WarpPlaces.of(id: u32) -> WarpPlaces needs { bleed_engine.gl.Gl } {
@@ -155,7 +161,7 @@ pub fn Renderer.empty() -> Renderer {
         look: .Usual, wires: false, solid: SolidLook {}, inspecting: .None, usual: SceneProgram.none(),
         sky: SkyProgram { id: 0, uR: 0, uU: 0, uF: 0, uH: 0, uZ: 0, uG: 0, uTan: 0, uSt: 0, uTm: 0, uNb: 0, uKs: 0, uKo: 0 }
         plain_lens: LensProgram {}, lens: LensProgram {}
-        stacks: [], texture_side: 0, changed: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None
+        stacks: [], texture_side: 0, changed: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None, deep: false, see_through: false, sides_at_once: false
     }
 }
 
@@ -166,7 +172,7 @@ pub fn Renderer.new() -> Renderer needs { bleed_engine.gl.Gl } {
     let plain = LensProgram.make(PLAIN_LENS)
     Renderer {
         scene: usual, usual, inspecting: .None, look: .Usual, wires: false, solid: SolidLook {}, sky: SkyProgram.make(), plain_lens: plain, lens: plain,
-        stacks: [], texture_side: 0, changed: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None
+        stacks: [], texture_side: 0, changed: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None, deep: false, see_through: false, sides_at_once: false
     }
 }
 
@@ -254,6 +260,9 @@ pub fn Renderer.look_solid(mut r: Renderer, solid: SolidLook) needs { bleed_engi
 /// Starts a frame: sets the camera, paints the sky and gets the program of the scene ready.
 pub fn Renderer.begin(mut r: Renderer, camera: Camera, around: Surroundings, time: f64) needs { bleed_engine.gl.Gl } {
     r.view = camera.view(r.width, r.height)
+    r.deep = bleed_engine.gl.Gl.deep() != 0
+    r.see_through = false
+    if r.deep { r.view.whole = r.view.whole.deep_lens() }
     r.time = time
     bleed_engine.gl.Gl.use_target(r.target)
     bleed_engine.gl.Gl.viewport(r.width, r.height)
@@ -470,13 +479,14 @@ pub fn Renderer.draw_part(mut r: Renderer, mesh: Drawable, from: u32, to: u32, m
     }
     r.placed = .Some(Placed { matrix: matrix.m, lit, electric })
     bleed_engine.gl.Gl.bind_mesh(mesh.gl)
-    bleed_engine.gl.Gl.draw(4, from, to - from)
+    if r.deep && !r.see_through && !r.sides_at_once { bleed_engine.gl.Gl.draw_sides(from, to - from) } else { bleed_engine.gl.Gl.draw(4, from, to - from) }
 }
 
 /// How the next meshes mix with the picture; `cover` 1 hides everything behind, 0 is invisible.
-pub fn Renderer.mix(r: Renderer, mix: Mix, cover: f64) needs { bleed_engine.gl.Gl } {
+pub fn Renderer.mix(mut r: Renderer, mix: Mix, cover: f64) needs { bleed_engine.gl.Gl } {
     let p = r.scene
     let solid = mix == Mix.Solid
+    r.see_through = !solid
     bleed_engine.gl.Gl.blend(match mix { .Solid => 0, .SeeThrough => 1, .AddLight => 2 })
     bleed_engine.gl.Gl.depth(true, solid)
     set_1(p.uAdd, if mix == Mix.AddLight { 1.0 } else { 0.0 })
@@ -501,6 +511,7 @@ pub fn Renderer.colour_at(r: Renderer, at: bleed_engine.space.Vec3) -> [f64; 3] 
 /// and call `end_corner`.
 pub fn Renderer.begin_corner(mut r: Renderer, camera: Camera, around: Surroundings, time: f64, width: u32, height: u32) needs { bleed_engine.gl.Gl } {
     r.view = camera.view(width, height)
+    if r.deep { r.view.whole = r.view.whole.deep_lens() }
     r.time = time
     bleed_engine.gl.Gl.viewport_at(0, 0, width, height)
     bleed_engine.gl.Gl.scissor(0, 0, width, height)

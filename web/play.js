@@ -424,6 +424,8 @@ const Play = (() => {
         if (script.failed) return fail(new Error('Error in the scripts or game files'));
         if (performance.now() - since > 180000) return fail(new Error(`The game did not finish: ${what}`));
         clock.pass(clock.now + 250);
+        // Movements, a fade for example, go on only with the frames of the game.
+        clock.draw();
         setTimeout(step, 4);
       };
       work(() => (finished = true));

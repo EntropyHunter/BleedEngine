@@ -131,7 +131,6 @@ async function start() {
       if (state & 4) {
         stats.views++;
         stats.view = performance.now() - from;
-        pace.worked(stats.view);
         pace.drew((state & 8) !== 0);
       }
       last = state & 1 ? now : 0;

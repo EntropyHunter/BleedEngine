@@ -281,6 +281,8 @@ released by scripts with `Particles.release`.
 
 **▶ Play** offers **Play from the entrance**, **Play from camera** and the ready situations in `data/situations.json`, if
 the game has that file. **F5** starts from the entrance, and stops a running game. Your changes, saved or not, are used.
+From the camera means where the camera stands when a player could stand there, else, for a look from above for example,
+the nearest free place to what the camera looks at.
 Playing never writes the player's saves or settings.
 
 Click the picture to control the game; **Esc** releases the mouse.
