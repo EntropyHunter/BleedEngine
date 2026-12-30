@@ -19,6 +19,8 @@ const PIECE_HEAD: str = """
     void gone(){gl_Position=vec4(2.,2.,2.,1.);}
     """
 
+const PIECE_ATTRIBUTES: str = "aS aV aL aC aE aB aK"
+
 const SQUARE_VERTEX: str = """
     void main(){
       float t=uNow-aS.w,k=t/aL.x;if(t<0.||k>=1.){gone();return;}
@@ -42,6 +44,48 @@ const BLOCK_VERTEX: str = """
       p*=aB*(aL.y+aL.z*k);float a=aS.x*31.+aS.z*17.+aE.w*f,b=aE.w*f*.7+aV.x;
       float ca=cos(a),sa=sin(a),cb=cos(b),sb=sin(b);mat3 m=mat3(1.,0.,0.,0.,ca,sa,0.,-sa,ca)*mat3(cb,sb,0.,-sb,cb,0.,0.,0.,1.);
       w=warp(w,vec4(0.))+m*p;n=m*n;vC=aC.rgb*(.78+.44*n.y);vK=aK;vU=vec3((c+.5)*(aB.x+aB.z)*.5+fract(aS.xz*7.),aC.w);vW=w-uEye;gl_Position=uVP*vec4(w,1.);
+    }
+    """
+
+/// Winged pieces: a body of 36 vertices and two wings of two parts each. aS place and birth, aV drift and life, aR radius, angle, turn
+/// and picture, aC colour and what makes it different, aW beats, how far, gliding, size, aB sides of the body and span, aK light and
+/// width of a wing, aO bobbing and stretch of the circle, aE coming, leaving
+/// and how fast it comes down.
+const FLYER_VERTEX: str = """
+    #version 300 es
+    precision highp float;
+    in vec4 aS,aV,aR,aC,aW,aB,aK,aO;in vec3 aE;
+    uniform mat4 uVP;uniform vec3 uEye;uniform float uNow;
+    out vec3 vU;flat out vec3 vC;out vec3 vW;flat out vec3 vK;
+    const vec2 CO[6]=vec2[6](vec2(0.,0.),vec2(1.,0.),vec2(1.,1.),vec2(0.,0.),vec2(1.,1.),vec2(0.,1.));
+    const float PI2=6.28318;
+    WARP
+    void main(){
+      float t=uNow-aS.w,L=aV.w;if(t<0.||t>=L){gl_Position=vec4(2.,2.,2.,1.);return;}
+      // on the circle between `came` and `goes`; before and after it straight along the tangent, at the same pace
+      float came=aE.x*L,goes=aE.y*L,s=clamp(t,came,goes),a=aR.y+aR.z*(s-came),ph=PI2*(aO.y*t+aC.w);
+      vec2 way=aR.x*aR.z*aO.zw*vec2(-sin(a),cos(a)),at=aR.x*aO.zw*vec2(cos(a),sin(a))+way*(t-s);
+      float off=t-s,far=sqrt(off*off+9.);vec3 w=aS.xyz+aV.xyz*t+vec3(at.x,aO.x*sin(ph)+aE.z*(far-3.),at.y);
+      vec3 f=aV.xyz+vec3(way.x,aO.x*PI2*aO.y*cos(ph)+aE.z*off/far,way.y);f=length(f.xz)<.001?vec3(0.,0.,1.):normalize(f);
+      // it leans into the turn as much as its pace asks for
+      float lean=atan(length(way)*aR.z/9.81)*smoothstep(-1.,1.,t-came)*(1.-smoothstep(-1.,1.,t-goes));
+      vec3 r=normalize(cross(vec3(0.,1.,0.),f)),u=cross(f,r);vec3 up=u*cos(lean)-r*sin(lean);r=r*cos(lean)+u*sin(lean);
+      float beats=smoothstep(aW.z-.1,aW.z,.5+.5*sin(t*.45+aC.w*40.)),b=PI2*(aW.x*t+aC.w*17.);
+      float size=aW.w*smoothstep(0.,.03,t/L)*(1.-smoothstep(.97,1.,t/L)),shade=.8;vec3 q;vec2 c=CO[gl_VertexID%6];
+      if(gl_VertexID<36){
+        int face=gl_VertexID/6,x=face/2;float side=(face&1)==0?-.5:.5;c-=.5;
+        q=x==0?vec3(side,c.x,c.y):x==1?vec3(c.x,side,c.y):vec3(c.x,c.y,side);if(x==1)shade+=.4*side;
+        // flat towards the tail, narrow at the head
+        q.y*=q.z<0.?.35:.8;if(q.z>0.)q.x*=.6;q*=aB.xyz;c+=.5;
+      }else{
+        int part=(gl_VertexID-36)/6;float side=(part&1)==0?-1.:1.,half_=aB.w*.5;bool tip=part>1;
+        float h=.1+aW.y*beats*sin(b),h2=h*.4+aW.y*beats*sin(b-.9);
+        vec2 d=.45*vec2(cos(h),sin(h));d=tip?d+.55*c.x*vec2(cos(h2),sin(h2)):d*c.x;
+        float wide=aK.w*(tip?1.-.55*c.x:.8+.2*c.x);
+        q=vec3(side*(d.x*half_+aB.x*.3),d.y*half_,(.5-c.y)*wide+aB.z*.08-(tip?.35*c.x*aK.w:0.));shade-=.12*sin(b)*beats;
+      }
+      q*=size;vec3 v=warp(w+r*q.x+up*q.y+f*q.z,vec4(w,1.));
+      vC=aC.rgb*shade;vK=aK.rgb;vU=vec3(c,aR.w);vW=v-uEye;gl_Position=uVP*vec4(v,1.);
     }
     """
 
@@ -72,8 +116,8 @@ struct PieceProgram {
     uZ: u32, uG: u32, uFog: u32, uFp: u32, uFl: u32, uFw: u32, uAdd: u32, uMn: u32, warp: WarpPlaces
 }
 
-fn PieceProgram.make(vertex: str) -> PieceProgram needs { bleed.gl.Gl } {
-    let id = program_of("${PIECE_HEAD.replace("WARP", WARP)}${vertex}", PIECE_FRAGMENT, "aS aV aL aC aE aB aK")
+fn PieceProgram.make(vertex: str, attributes: str) -> PieceProgram needs { bleed.gl.Gl } {
+    let id = program_of(vertex.replace("WARP", WARP), PIECE_FRAGMENT, attributes)
     PieceProgram {
         id, uVP: place_of(id, "uVP"), uEye: place_of(id, "uEye"), uR: place_of(id, "uR"), uU: place_of(id, "uU"), uNow: place_of(id, "uNow"),
         uFar: place_of(id, "uFar"), uDim: place_of(id, "uDim"), uT: place_of(id, "uT"), uT2: place_of(id, "uT2"), uT3: place_of(id, "uT3"),
@@ -83,9 +127,9 @@ fn PieceProgram.make(vertex: str) -> PieceProgram needs { bleed.gl.Gl } {
     }
 }
 
-/// Which pieces: glowing squares, solid blocks, or squares that stand far away.
+/// Which pieces: glowing squares, solid blocks, squares that stand far away, or solid ones on wings.
 @derive(Copy, Eq)
-pub enum PieceKind { Squares, Blocks, Far }
+pub enum PieceKind { Squares, Blocks, Far, Winged }
 
 /// One row of pieces on the card.
 struct PieceRow {
@@ -95,17 +139,20 @@ struct PieceRow {
     used: u32 = 0
     /// When the last living piece is gone.
     until: f64 = 0.0
-    /// Pieces born since the last picture.
+    /// Pieces born since the last picture; in the row of the winged ones they are `flyers`.
     fresh: Vec<bleed.particles.Piece> = []
+    flyers: Vec<bleed.particles.Flyer> = []
 }
 
 /// All the pieces that live now.
 pub struct Pieces {
     squares: Option<PieceProgram> = .None
     blocks: Option<PieceProgram> = .None
+    wings: Option<PieceProgram> = .None
     near: PieceRow = PieceRow {}
     solid: PieceRow = PieceRow {}
     far: PieceRow = PieceRow {}
+    winged: PieceRow = PieceRow {}
     numbers: Vec<f32> = []
 }
 
@@ -115,21 +162,30 @@ pub fn Pieces.add(mut p: Pieces, kind: PieceKind, piece: bleed.particles.Piece) 
     match kind {
         .Squares => p.near.fresh.push(piece)
         .Blocks => p.solid.fresh.push(piece)
-        .Far => p.far.fresh.push(piece)
+        .Far | .Winged => p.far.fresh.push(piece)
     }
 }
 
+pub fn Pieces.add_winged(mut p: Pieces, flyer: bleed.particles.Flyer) { p.winged.flyers.push(flyer) }
+
 /// How many solid pieces wait for the light of their place, where one of them is, and giving it the light.
-pub fn Pieces.unlit(p: Pieces) -> u64 { p.solid.fresh.len() }
+pub fn Pieces.unlit(p: Pieces) -> u64 { p.solid.fresh.len() + p.winged.flyers.len() }
 
-pub fn Pieces.place_of_unlit(p: Pieces, i: u64) -> [f64; 3] { p.solid.fresh[i].at }
+pub fn Pieces.place_of_unlit(p: Pieces, i: u64) -> [f64; 3] {
+    let blocks = p.solid.fresh.len()
+    if i < blocks { p.solid.fresh[i].at } else { p.winged.flyers[i - blocks].at }
+}
 
-pub fn Pieces.give_light(mut p: Pieces, i: u64, light: [f64; 3]) { p.solid.fresh[i].light = light }
+pub fn Pieces.give_light(mut p: Pieces, i: u64, light: [f64; 3]) {
+    let blocks = p.solid.fresh.len()
+    if i < blocks { p.solid.fresh[i].light = light } else { p.winged.flyers[i - blocks].light = light }
+}
 
 /// Forgets the pieces close by, when the place changes.
 pub fn Pieces.clear(mut p: Pieces) {
     p.near.forget()
     p.solid.forget()
+    p.winged.forget()
 }
 
 fn PieceRow.forget(mut r: PieceRow) {
@@ -137,6 +193,7 @@ fn PieceRow.forget(mut r: PieceRow) {
     r.used = 0
     r.until = 0.0
     r.fresh.clear()
+    r.flyers.clear()
 }
 
 /// Writes the pieces born since the last picture. Gives back whether any piece of the row lives.
@@ -168,18 +225,44 @@ fn PieceRow.send(mut r: PieceRow, now: f64, mut numbers: Vec<f32>) -> bool needs
     r.used > 0 && now < r.until
 }
 
+/// The same for the row of the winged ones.
+fn PieceRow.send_winged(mut r: PieceRow, now: f64, mut numbers: Vec<f32>) -> bool needs { bleed.gl.Gl } {
+    if r.flyers.len() > 0 {
+        let each = bleed.particles.FLYER_NUMBERS.to_u32()
+        if r.mesh == 0 {
+            let empty: Vec<f32> = Vec.filled(ROW.to_u64() * bleed.particles.FLYER_NUMBERS, 0.0)
+            r.mesh = bleed.gl.Gl.layout(empty, bleed.particles.FLYER_SHARES)
+        }
+        if now >= r.until { r.next = 0; r.used = 0 }
+        for flyer in r.flyers {
+            if r.next == ROW { r.next = 0 }
+            numbers.clear()
+            flyer.write(mut numbers)
+            bleed.gl.Gl.write_mesh(r.mesh, r.next * each, numbers)
+            r.next += 1
+            if r.next > r.used { r.used = r.next }
+            r.until = bleed.people.larger(r.until, flyer.born + flyer.lasts)
+        }
+        r.flyers.clear()
+    }
+    r.used > 0 && now < r.until
+}
+
 /// Draws the pieces of one kind as they are at the moment `now`. `dim` weakens the light of squares.
 pub fn Renderer.draw_pieces(mut r: Renderer, mut p: Pieces, kind: PieceKind, around: Surroundings, now: f64, dim: f64) needs { bleed.gl.Gl } {
     let alive = match kind {
         .Squares => p.near.send(now, mut p.numbers)
         .Blocks => p.solid.send(now, mut p.numbers)
         .Far => p.far.send(now, mut p.numbers)
+        .Winged => p.winged.send_winged(now, mut p.numbers)
     }
     if !alive || !r.look.has_weather() || r.stacks.len() < STACKS { return }
-    let glowing = kind != PieceKind.Blocks
-    if glowing && p.squares is .None { p.squares = .Some(PieceProgram.make(SQUARE_VERTEX)) }
-    if !glowing && p.blocks is .None { p.blocks = .Some(PieceProgram.make(BLOCK_VERTEX)) }
-    let made = if glowing { p.squares } else { p.blocks }
+    let winged = kind == PieceKind.Winged
+    let glowing = kind != PieceKind.Blocks && !winged
+    if glowing && p.squares is .None { p.squares = .Some(PieceProgram.make("${PIECE_HEAD}${SQUARE_VERTEX}", PIECE_ATTRIBUTES)) }
+    if winged && p.wings is .None { p.wings = .Some(PieceProgram.make(FLYER_VERTEX, "aS aV aR aC aW aB aK aO aE")) }
+    if kind == PieceKind.Blocks && p.blocks is .None { p.blocks = .Some(PieceProgram.make("${PIECE_HEAD}${BLOCK_VERTEX}", PIECE_ATTRIBUTES)) }
+    let made = if glowing { p.squares } else if winged { p.wings } else { p.blocks }
     if made is .Some(g) {
         bleed.gl.Gl.use_program(g.id)
         set_matrix(g.uVP, r.view.whole)
@@ -210,9 +293,10 @@ pub fn Renderer.draw_pieces(mut r: Renderer, mut p: Pieces, kind: PieceKind, aro
             .Squares => (p.near.mesh, p.near.used)
             .Blocks => (p.solid.mesh, p.solid.used)
             .Far => (p.far.mesh, p.far.used)
+            .Winged => (p.winged.mesh, p.winged.used)
         }
         bleed.gl.Gl.bind_mesh(mesh)
-        bleed.gl.Gl.draw_many(4, if glowing { 6 } else { 36 }, used)
+        bleed.gl.Gl.draw_many(4, if glowing { 6 } else if winged { 60 } else { 36 }, used)
         bleed.gl.Gl.use_program(r.scene.id)
     }
 }

@@ -19,13 +19,12 @@ const access = byId('access');
 const view3d = byId('view3d');
 const labels = byId('labels');
 
-/** Ready situations to start the game from, when the game folder has them. */
+/** Ready situations to start the game from; they lie in the packs, a game being worked on may have them beside. */
 async function situations() {
-  for (const address of ['data/situations.json', '../game/data/situations.json']) {
-    const answer = await fetch(address).catch(() => null);
-    if (answer?.ok) return answer.json();
-  }
-  return [];
+  const name = 'data/situations.json';
+  if (Packs.info(name)) return JSON.parse(new TextDecoder().decode(await Packs.bytes(name)));
+  const answer = await fetch(`../game/${name}`).catch(() => null);
+  return answer?.ok ? answer.json() : [];
 }
 
 const decoder = new TextDecoder();

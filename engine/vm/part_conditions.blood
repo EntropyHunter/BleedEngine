@@ -1,0 +1,201 @@
+namespace bleed.vm
+
+// The global object `Conditions` of scripts: conditions written as data, such as `{ "stage": ">=2", "has": ["key"] }`. What
+// the fields of a condition mean is told once by the game (`describe`); every pattern is read once and then only compared.
+
+@derive(Copy, Eq, Part)
+pub enum ConditionsFun {
+    /// describe(fields): What each field of a condition asks about: `{ compare: "name" }` a value among the facts, `{ ask: function }` a value a function gives, `{ every: "name" }` or `{ none: "name" }` a list of names that must all, or none, be there, `{ each: "name" }` a pattern for each name.
+    Describe
+    /// holds(condition, facts, values): Whether every field of a condition holds. No condition always does. Besides the described fields there are `any`, `all`, `not`, and `check` with `checkNot`, which ask `values` by name.
+    Holds
+    /// fits(value, pattern): Whether a value is like a pattern: the same, or as `">=3"`, `"<1"`, `"!=2"` tells.
+    Fits
+}
+
+@derive(Copy, Eq)
+enum Sign {
+    Same
+    Other
+    Less
+    More
+    AtMost
+    AtLeast
+}
+
+/// A pattern that has been read: how to compare and with what.
+@derive(Copy)
+struct Pattern { sign: Sign, with: u64 }
+
+@derive(Copy, Eq)
+enum Asks {
+    Compare
+    Ask
+    Every
+    None
+    Each
+    Any
+    All
+    Not
+    Check
+    CheckNot
+}
+
+/// What a field of a condition asks about, and the name of the fact it looks at.
+@derive(Copy)
+struct ConditionField { asks: Asks, of: u32 }
+
+struct ConditionRules {
+    /// The descriptions as the game gave them; it holds the functions of `ask`.
+    described: u64 = UNDEF
+    fields: Map<u32, ConditionField>
+    /// By the word of the pattern.
+    patterns: Map<u32, Pattern>
+    ask: u32 = 0
+}
+
+fn ConditionRules.new() -> ConditionRules { ConditionRules { fields: Map.new(), patterns: Map.new() } }
+
+fn Vm.make_conditions(mut vm: Vm) {
+    vm.conditions.ask = vm.st.word("ask")
+    for (name, asks) in [("any", Asks.Any), ("all", Asks.All), ("not", Asks.Not), ("check", Asks.Check), ("checkNot", Asks.CheckNot)] {
+        let atom = vm.st.word(name)
+        vm.conditions.fields.insert(atom, ConditionField { asks, of: 0 })
+    }
+    vm.engine_part("Conditions", ConditionsFun.descriptions(), [Fun.Conditions { f } for f in ConditionsFun.functions()])
+}
+
+fn Vm.native_conditions(mut vm: Vm, f: ConditionsFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    let b = vm.arg(at, n, 1)
+    match f {
+        .Describe => {
+            vm.describe_conditions(a)?
+            UNDEF
+        }
+        .Holds => boolean(vm.condition_holds(a, b, vm.arg(at, n, 2))?)
+        .Fits => boolean(vm.fits_pattern(a, b)?)
+    }
+}
+
+fn Vm.describe_conditions(mut vm: Vm, all: u64) needs { Page } fails { Thrown } {
+    vm.conditions.described = all
+    for name in vm.bkeys(all) {
+        let description = vm.bf(all, name)?
+        for word in vm.bkeys(description) {
+            let asks: Asks = match vm.atom_text(word) {
+                "compare" => .Compare
+                "ask" => .Ask
+                "every" => .Every
+                "none" => .None
+                "each" => .Each
+                _ => fail vm.error("A field of a condition can't ask with “${vm.atom_text(word)}”")
+            }
+            let of = vm.batom(vm.bf(description, word)?)
+            vm.conditions.fields.insert(name, ConditionField { asks, of })
+        }
+    }
+}
+
+fn Vm.condition_holds(mut vm: Vm, condition: u64, facts: u64, values: u64) -> bool needs { Page } fails { Thrown } {
+    if !vm.truthy(condition) || !is_obj(condition) { return true }
+    let shape = vm.objs[id_of(condition).to_u64()].shape
+    for i in 0..vm.shapes.fields(shape).len() {
+        let name = vm.shapes.fields(shape)[i].0
+        if name == 0 { continue }
+        let wanted = vm.bf(condition, name)?
+        let field = match vm.conditions.fields.get_cloned(name) {
+            .Some(known) => known
+            .None => fail vm.error("A condition has no field “${vm.atom_text(name)}”")
+        }
+        if !vm.field_holds(name, field, wanted, facts, values)? { return false }
+    }
+    true
+}
+
+fn Vm.field_holds(mut vm: Vm, name: u32, field: ConditionField, wanted: u64, facts: u64, values: u64) -> bool needs { Page } fails { Thrown } {
+    match field.asks {
+        .Compare => {
+            let value = vm.bf(facts, field.of)?
+            vm.fits_pattern(value, wanted)?
+        }
+        .Ask => {
+            let description = vm.bf(vm.conditions.described, name)?
+            let value = vm.call(vm.bf(description, vm.conditions.ask)?, description, [])?
+            vm.fits_pattern(value, wanted)?
+        }
+        .Every | .None => {
+            let there = vm.bf(facts, field.of)?
+            for i in 0..vm.list_length(wanted)? {
+                let thing = vm.batom(vm.bat(wanted, i)?)
+                if vm.truthy(vm.bf(there, thing)?) != (field.asks == Asks.Every) { return false }
+            }
+            true
+        }
+        .Each => {
+            let there = vm.bf(facts, field.of)?
+            for one in vm.bkeys(wanted) {
+                let value = vm.bf(there, one)?
+                let pattern = vm.bf(wanted, one)?
+                if !vm.fits_pattern(value, pattern)? { return false }
+            }
+            true
+        }
+        .Any => {
+            for i in 0..vm.list_length(wanted)? {
+                let one = vm.bat(wanted, i)?
+                if vm.condition_holds(one, facts, values)? { return true }
+            }
+            false
+        }
+        .All => {
+            for i in 0..vm.list_length(wanted)? {
+                let one = vm.bat(wanted, i)?
+                if !vm.condition_holds(one, facts, values)? { return false }
+            }
+            true
+        }
+        .Not => !vm.condition_holds(wanted, facts, values)?
+        .Check | .CheckNot => {
+            let value = if is_nullish(values) { UNDEF } else { vm.bf(values, vm.batom(wanted))? }
+            if vm.callable(value) { value = vm.call(value, values, [])? }
+            vm.truthy(value) == (field.asks == Asks.Check)
+        }
+    }
+}
+
+fn Vm.fits_pattern(mut vm: Vm, value: u64, pattern: u64) -> bool needs { Page } fails { Thrown } {
+    if !is_str(pattern) { return vm.same(value, pattern) }
+    let word = vm.batom(pattern)
+    let known = match vm.conditions.patterns.get_cloned(word) {
+        .Some(p) => p
+        .None => {
+            let p = vm.read_pattern(pattern)?
+            vm.conditions.patterns.insert(word, p)
+            p
+        }
+    }
+    match known.sign {
+        .Same => vm.same(value, known.with)
+        .Other => !vm.same(value, known.with)
+        .Less => vm.less(value, known.with)?
+        .More => vm.less(known.with, value)?
+        .AtMost => vm.less_or_same(value, known.with)?
+        .AtLeast => vm.less_or_same(known.with, value)?
+    }
+}
+
+/// Splits a pattern into its sign and what comes after it, which is a number whenever it looks like one.
+fn Vm.read_pattern(mut vm: Vm, pattern: u64) -> Pattern needs { Page } fails { Thrown } {
+    let text = vm.string_text(pattern)
+    let read: Option<(Sign, u64)> = if text.starts_with("<=") { .Some((Sign.AtMost, 2)) } else if text.starts_with(">=") { .Some((Sign.AtLeast, 2)) } else if text.starts_with("!=") {
+        .Some((Sign.Other, 2))
+    } else if text.starts_with("<") { .Some((Sign.Less, 1)) } else if text.starts_with(">") { .Some((Sign.More, 1)) } else { .None }
+    if read is .Some(r) {
+        let rest = vm.word_value(text[r.1..])
+        let number = vm.number_of(rest)?
+        return Pattern { sign: r.0, with: if r.1 < text.len() && number == number { num(number) } else { rest } }
+    }
+    // Words are kept as long as the machine, so the pattern may be too.
+    Pattern { sign: Sign.Same, with: vm.word_value(text) }
+}

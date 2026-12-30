@@ -30,6 +30,28 @@ function stride(person, x, z, speed, dt, turnSpeed) {
 const RHYTHMS = JSON.stringify(JSON.parse(fs.readFileSync(path.join(__dirname, '../game/data/lampRhythms.json'), 'utf8')));
 
 const TESTS = {
+    'conditions written as data hold, or not, by what the game told their fields mean': {
+        code: `let facts = { stage: 3, money: 0, stuff: { key: 1, torch: 0 }, flags: { rang: true, met: 2, name: "ola" } }
+            let place = "yard"
+            Conditions.describe({
+                stage: { compare: "stage" }, coins: { compare: "money" }, scene: { ask: () => place },
+                has: { every: "stuff" }, lacks: { none: "stuff" }, flags: { each: "flags" },
+            })
+            let holds = (condition, values) => Conditions.holds(condition, facts, values)
+            log([3, ">=3", ">3", "<=2", "<4", "!=3", "!=2", "3", "", "!3", ">"].map((p) => Conditions.fits(3, p) ? 1 : 0).join(""))
+            log([Conditions.fits(none, none), Conditions.fits(none, "!=1"), Conditions.fits(none, ">=0"), Conditions.fits("ola", "ola"), Conditions.fits("b", ">a"), Conditions.fits("ola", "!=ola")])
+            log([holds(none), holds({}), holds({ stage: ">=2", coins: 0 }), holds({ stage: ">=2", coins: 1 })])
+            log([holds({ has: ["key"] }), holds({ has: ["key", "torch"] }), holds({ lacks: ["torch", "map"] }), holds({ lacks: ["key"] }), holds({ has: [] })])
+            log([holds({ flags: { met: ">=2", rang: true } }), holds({ flags: { met: 3 } }), holds({ flags: { gone: none } })])
+            log([holds({ scene: "yard" }), holds({ any: [{ stage: 1 }, { scene: "yard" }] }), holds({ any: [] }), holds({ all: [{ stage: 3 }, { coins: 1 }] }), holds({ not: { stage: 3 } })])
+            place = "home"
+            log([holds({ scene: "yard" }), holds({ check: "free" }, { free: () => 1 }), holds({ check: "free" }, { free: 0 }), holds({ checkNot: "free" }, {}), holds({ checkNot: "free" })])
+            try { holds({ stagee: 1 }) } catch error { log(error.message.includes("stagee")) }`,
+        expect: [
+            '11001010001', [true, true, false, true, true, false], [true, true, true, false], [true, false, true, false, true],
+            [true, false, true], [true, true, false, false, false], [false, true, false, true, true], true,
+        ],
+    },
     'approaching a goal gets as far at any number of frames a second': {
         code: `let fast = 0
             for i in 0..60 { fast = Math.approach(fast, 10, 2.45, 1 / 60) }

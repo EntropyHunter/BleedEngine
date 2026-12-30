@@ -7,6 +7,9 @@ namespace bleed.draw
 pub const VERTEX_BYTES: u64 = 32
 /// Layers in one texture stack. Every browser can do 256.
 const LAYERS_IN_STACK: u32 = 256
+
+/// How many copies a texture has, each half the size of the one before.
+const TEXTURE_STEPS: u32 = 6
 const STACKS: u64 = 4
 
 /// A mesh ready to be drawn. `gl` 0 is an empty one.
@@ -52,6 +55,9 @@ pub struct Renderer {
     sky: SkyProgram,
     picture: PictureProgram,
     stacks: Vec<u32>,
+    texture_side: u32,
+    /// Pictures that have changed since they were loaded, as they are now.
+    changed: Vec<ChangedTexture>,
     target: u32,
     pub width: u32,
     pub height: u32,
@@ -60,6 +66,8 @@ pub struct Renderer {
     /// Where the last mesh stood and its light: the card keeps them, so the same ones are not sent again.
     placed: Option<Placed>
 }
+
+struct ChangedTexture { layer: u32, points: Vec<u32> }
 
 @derive(Copy)
 struct Placed { matrix: [f64; 16], lit: [f64; 3], electric: [f64; 3] }
@@ -144,7 +152,7 @@ pub fn Renderer.empty() -> Renderer {
         look: .Usual, wires: false, solid: SolidLook {}, inspecting: .None, usual: SceneProgram.none(),
         sky: SkyProgram { id: 0, uR: 0, uU: 0, uF: 0, uH: 0, uZ: 0, uG: 0, uTan: 0, uSt: 0, uTm: 0, uNb: 0, uKs: 0, uKo: 0 }
         picture: PictureProgram { id: 0, uS: 0, uFade: 0, uTm: 0, uNz: 0, uGr: 0, uCia: 0, uSz: 0 }
-        stacks: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None
+        stacks: [], texture_side: 0, changed: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None
     }
 }
 
@@ -154,7 +162,7 @@ pub fn Renderer.new() -> Renderer needs { bleed.gl.Gl } {
     let usual = SceneProgram.make(SCENE_VERTEX, SCENE_FRAGMENT)
     Renderer {
         scene: usual, usual, inspecting: .None, look: .Usual, wires: false, solid: SolidLook {}, sky: SkyProgram.make(), picture: PictureProgram.make(),
-        stacks: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None
+        stacks: [], texture_side: 0, changed: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None
     }
 }
 
@@ -170,6 +178,8 @@ pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { bleed.g
 /// Makes room for `count` square textures, `side` points wide.
 pub fn Renderer.make_textures(mut r: Renderer, count: u32, side: u32) needs { bleed.gl.Gl } {
     r.stacks = []
+    r.texture_side = side
+    r.changed = []
     for i in 0..STACKS.to_u32() {
         let left = count.saturating_sub(i * LAYERS_IN_STACK)
         r.stacks.push(bleed.gl.Gl.texture_stack(side, if left == 0 { 1 } else if left > LAYERS_IN_STACK { LAYERS_IN_STACK } else { left }))
@@ -181,9 +191,26 @@ pub fn Renderer.set_texture(r: Renderer, layer: u32, picture: u32) needs { bleed
     bleed.gl.Gl.put_picture(r.stacks[(layer / LAYERS_IN_STACK).to_u64()], layer % LAYERS_IN_STACK, picture)
 }
 
-/// Changes a picture that is already in use, with its smaller copies.
-pub fn Renderer.change_texture(r: Renderer, layer: u32, picture: u32) needs { bleed.gl.Gl } {
-    bleed.gl.Gl.change_picture(r.stacks[(layer / LAYERS_IN_STACK).to_u64()], layer % LAYERS_IN_STACK, picture)
+/// Changes a picture that is already in use, with its smaller copies. One that looks the same as before is not sent.
+pub fn Renderer.change_texture(mut r: Renderer, layer: u32, picture: u32) needs { bleed.gl.Gl } {
+    let side = r.texture_side
+    let points: Vec<u32> = Vec.filled((side * side).to_u64(), 0)
+    bleed.gl.Gl.read_picture(picture, side, mut points)
+    for shown in r.changed { if shown.layer == layer && shown.points.view_of() == points.view_of() { return } }
+    let step: u32 = 0
+    let smaller = points.clone()
+    loop {
+        bleed.gl.Gl.change_layer(r.stacks[(layer / LAYERS_IN_STACK).to_u64()], layer % LAYERS_IN_STACK, step, side, smaller.view_of())
+        step += 1
+        if step == TEXTURE_STEPS || side == 1 { break }
+        smaller = half_picture(smaller.view_of(), side.to_u64())
+        side /= 2
+    }
+    for i in 0..r.changed.len() { if r.changed[i].layer == layer {
+        r.changed[i].points = move points
+        return
+    } }
+    r.changed.push(ChangedTexture { layer, points: move points })
 }
 
 pub fn Renderer.textures_ready(r: Renderer) needs { bleed.gl.Gl } { for s in r.stacks { bleed.gl.Gl.make_smaller(s) } }

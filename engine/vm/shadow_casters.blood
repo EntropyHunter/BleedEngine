@@ -26,7 +26,19 @@ struct Body {
 
 /// A lamp that reaches a caster.
 @derive(Copy)
-struct Reach { lamp: u64, seen: bool }
+struct Reach { lamp: u64, seen: bool, share: Share = Share {} }
+
+/// The part of the strength of a lamp that gets to a caster: to the floor by it and to its side. It is the same as long as
+/// both stand where they were, however the lamp flickers.
+@derive(Copy)
+struct Share {
+    floor: f64 = 0.0
+    side: f64 = 0.0
+    /// What it was counted for: the place and range of the lamp, the measure of the caster.
+    lamp_at: [f64; 3] = [0.0; 3]
+    range: f64 = -1.0
+    fits: u32 = 0
+}
 
 struct Caster {
     /// The person or the thing of the script; 0 in a free record.
@@ -63,6 +75,9 @@ struct Caster {
     /// Light of the brightest lamps at its feet and the number of the list of those lamps; the pass in which it was asked for them.
     bright: f64 = 0.0
     bright_list: u64 = 0
+    /// The part of the strength of each of them that gets there, and for which places of lamps it was counted.
+    bright_shares: [f64; 10] = [0.0; 10]
+    bright_places: u64 = 0
     asked: u64 = 0
 }
 
@@ -102,6 +117,14 @@ struct Pair {
     used: bool = false
 }
 
+/// The fields of the picture under one shadow: columns and rows, both ends included.
+@derive(Copy, Eq)
+struct FieldSpan { row: u64, left: u64, right: u64, bottom: u64, top: u64 }
+
+/// The picture the fields were described for, and how many of them there were.
+@derive(Copy)
+struct FieldsFor { width: u32 = 0, height: u32 = 0, walls: bool = false, count: u64 = 0 }
+
 /// Everything the engine remembers of shadows.
 struct ShadowWork {
     /// Of one caster: strengths of its shadows with their lamps, light of the lamps that see it with places in `rows`.
@@ -119,6 +142,10 @@ struct ShadowWork {
     /// For every field of the picture the rows of the shadows that reach it, a bit for each, and how many they are.
     in_fields: Vec<[u64; 4]> = []
     crowd: Vec<u64> = []
+    /// Which fields each shadow reaches, now and when the fields were last described.
+    spans: Vec<FieldSpan> = []
+    last_spans: Vec<FieldSpan> = []
+    described: FieldsFor = FieldsFor {}
 }
 
 struct Casting {
@@ -147,6 +174,8 @@ struct Casting {
     /// The brightest lamps of the last frame and their number: another one whenever they change.
     bright: Vec<[f64; 5]> = []
     bright_list: u64 = 1
+    /// Another one whenever one of them stands elsewhere, not when it only flickers.
+    bright_places: u64 = 1
     /// For every lamp of the table the pass in which it was counted among them.
     bright_asked: Vec<u64> = []
     paintings: u64 = 0
@@ -251,6 +280,7 @@ fn Caster.fit(mut c: Caster, box: [f64; 6]) {
     c.fits += 1
     c.counted = 0
     c.bright_list = 0
+    c.bright_places = 0
     c.body.box = box
     c.body.at = [(box[0] + box[3]) / 2.0, (box[1] + box[4]) / 2.0, (box[2] + box[5]) / 2.0]
     c.body.radius = bleed.people.length3(box[3] - box[0], box[4] - box[1], box[5] - box[2]) / 2.0
@@ -451,20 +481,27 @@ fn Body.has_lamp(b: Body, lamp: [f64; 3], distance: f64) -> bool {
 }
 
 /// How much light a lamp gives to a thing: on the floor by it and on its side, half way up, that stands facing the lamp.
-fn light_on(lit: Lit, lamp: LampRow, body: Body) -> (f64, f64) {
+fn Reach.light_on(mut r: Reach, lit: Lit, lamp: LampRow, body: Body, fits: u32) -> (f64, f64) {
     if lamp.moon {
         let all = lamp.power * lit.around * lit.sky * 0.46
         return (all, all)
     }
+    if r.share.fits != fits || r.share.range != lamp.range || !are_near(r.share.lamp_at, lamp.at, 0.0) { r.share = share_of(lamp, body, fits) }
+    if r.share.floor == 0.0 && r.share.side == 0.0 { return (0.0, 0.0) }
+    let power = lamp.brightness(lit)
+    (power * r.share.floor, power * r.share.side)
+}
+
+fn share_of(lamp: LampRow, body: Body, fits: u32) -> Share {
     let at = lamp.at
     let bottom = body.box[1]
     let to_floor = bleed.people.length3(at[0] - body.at[0], at[1] - bottom, at[2] - body.at[2])
     let to_side = bleed.people.length3(at[0] - body.at[0], at[1] - body.at[1], at[2] - body.at[2])
-    if to_floor >= lamp.range && to_side >= lamp.range { return (0.0, 0.0) }
-    let power = lamp.brightness(lit)
-    let low = if to_floor >= lamp.range { 0.0 } else { power * bleed.shade.fade(to_floor / lamp.range) * bleed.shade.floor_share(at[1] - bottom, to_floor) }
-    let high = if to_side >= lamp.range { 0.0 } else { power * bleed.shade.fade(to_side / lamp.range) }
-    (low, high)
+    Share {
+        floor: if to_floor >= lamp.range { 0.0 } else { bleed.shade.fade(to_floor / lamp.range) * bleed.shade.floor_share(at[1] - bottom, to_floor) }
+        side: if to_side >= lamp.range { 0.0 } else { bleed.shade.fade(to_side / lamp.range) }
+        lamp_at: at, range: lamp.range, fits,
+    }
 }
 
 /// Whether a thing that stands still is lit exactly as in the last pass, so that its shadows want the same as then.
@@ -520,7 +557,8 @@ fn Vm.lamps_of(mut vm: Vm, around: Shading, k: u64, mut work: ShadowWork) needs 
         let reach = vm.casting.casters[k].lamps[i]
         let row = vm.lamp_row(around.scene, reach.lamp)?
         // A candle on a table hardly reaches the floor, but its shadow falls on the wall.
-        let light = light_on(around.lit, row, body)
+        let light = reach.light_on(around.lit, row, body, vm.casting.casters[k].fits)
+        vm.casting.casters[k].lamps[i] = reach
         let brightness = bleed.people.larger(light.0, light.1 * 0.55)
         if !reach.seen {
             total += brightness * 0.25

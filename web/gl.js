@@ -23,8 +23,6 @@ function glForEngine(gl, machine, pictures) {
   /** The slot in which textures are made and changed, so that those of the scene stay in theirs. */
   const BENCH = 15;
   let empty = null;
-  // Smaller copies of a single picture are drawn on these.
-  let copies = null;
   /** Setters of uniforms by their kind, for `gl_set`. */
   let setters = null;
 
@@ -257,27 +255,22 @@ function glForEngine(gl, machine, pictures) {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, things[stack].texture);
       gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
     },
-    /** One picture of a stack changes, together with its smaller copies. */
-    gl_change_picture(stack, layer, picture) {
-      const { texture, side } = things[stack];
-      if (copies?.[0].width !== side >> 1) {
-        copies = [1, 2, 3, 4, 5].map((step) => {
-          const canvas = document.createElement('canvas');
-          canvas.width = canvas.height = side >> step;
-          return canvas;
-        });
+    /** The points of a picture of the page. */
+    gl_read_picture(picture, side, at, n) {
+      let canvas = pictures[picture];
+      if (!canvas.getContext) {
+        canvas = new OffscreenCanvas(side, side);
+        canvas.getContext('2d', { willReadFrequently: true }).drawImage(pictures[picture], 0, 0, side, side);
       }
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
-      const put = (step, image) => gl.texSubImage3D(
-        gl.TEXTURE_2D_ARRAY, step, 0, 0, layer, side >> step, side >> step, 1, gl.RGBA, gl.UNSIGNED_BYTE, image,
+      const points = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, side, side);
+      bytes(at, n * 4).set(points.data);
+    },
+    /** One of the copies of a picture in a stack changes. */
+    gl_change_layer(stack, layer, step, side, at, n) {
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, things[stack].texture);
+      gl.texSubImage3D(
+        gl.TEXTURE_2D_ARRAY, step, 0, 0, layer, side, side, 1, gl.RGBA, gl.UNSIGNED_BYTE, bytes(at, n * 4),
       );
-      put(0, pictures[picture]);
-      copies.forEach((canvas, i) => {
-        const pen = canvas.getContext('2d', { willReadFrequently: true });
-        pen.clearRect(0, 0, canvas.width, canvas.width);
-        pen.drawImage(i ? copies[i - 1] : pictures[picture], 0, 0, canvas.width, canvas.width);
-        put(i + 1, canvas);
-      });
     },
     /** A stack of pictures without smaller copies, given as bytes. */
     gl_byte_stack(side, layers) {

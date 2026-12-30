@@ -102,8 +102,14 @@ fn Vm.light_at_caster(mut vm: Vm, p: u64, bright: Vec<[f64; 5]>) -> [f64; 2] {
     if vm.casting.pairs[p].staged { return [1000.0, 1000.0] }
     let k = vm.casting.pairs[p].caster.to_u64()
     if vm.casting.casters[k].bright_list != vm.casting.bright_list {
-        let body = vm.casting.casters[k].body
-        vm.casting.casters[k].bright = light_of(bright, [body.at[0], body.box[1], body.at[2]])
+        if vm.casting.casters[k].bright_places != vm.casting.bright_places {
+            let body = vm.casting.casters[k].body
+            vm.casting.casters[k].bright_shares = shares_at(bright, [body.at[0], body.box[1], body.at[2]])
+            vm.casting.casters[k].bright_places = vm.casting.bright_places
+        }
+        let total: f64 = 0.0
+        for i in 0..bright.len() { total += bright[i][4] * vm.casting.casters[k].bright_shares[i] }
+        vm.casting.casters[k].bright = total
         vm.casting.casters[k].bright_list = vm.casting.bright_list
     }
     [vm.casting.casters[k].body.light, vm.casting.casters[k].bright]
@@ -314,25 +320,30 @@ fn Vm.brightest_lamps(mut vm: Vm, around: Shading, chosen: Vec<u64>) -> Vec<[f64
             rows.truncate(MOST_BRIGHT)
         }
     }
-    let same = rows.len() == vm.casting.bright.len()
-    if same { for i in 0..rows.len() { for j in 0..5 { if rows[i][j] != vm.casting.bright[i][j] { same = false } } } }
-    if !same {
+    let same_places = rows.len() == vm.casting.bright.len()
+    let same = same_places
+    if same { for i in 0..rows.len() {
+        for j in 0..4 { if rows[i][j] != vm.casting.bright[i][j] { same_places = false } }
+        if rows[i][4] != vm.casting.bright[i][4] { same = false }
+    } }
+    if !same_places { vm.casting.bright_places += 1 }
+    if !same || !same_places {
         vm.casting.bright = rows.clone()
         vm.casting.bright_list += 1
     }
     rows
 }
 
-/// Light of the brightest lamps at one point, the way the program that lays shadows counts it.
-fn light_of(lamps: Vec<[f64; 5]>, point: [f64; 3]) -> f64 {
-    let total: f64 = 0.0
-    for lamp in lamps {
+/// How much of the strength of each of the brightest lamps gets to one point, the way the program that lays shadows counts it.
+fn shares_at(lamps: Vec<[f64; 5]>, point: [f64; 3]) -> [f64; 10] {
+    let out: [f64; 10] = [0.0; 10]
+    for i in 0..lamps.len() {
+        let lamp = lamps[i]
         let distance = bleed.people.length3(lamp[0] - point[0], lamp[1] - point[1], lamp[2] - point[2])
         let part = distance / lamp[3]
-        if part >= 1.0 { continue }
-        total += lamp[4] * bleed.shade.fade(part) * bleed.shade.floor_share(lamp[1] - point[1], distance)
+        if part < 1.0 { out[i] = bleed.shade.fade(part) * bleed.shade.floor_share(lamp[1] - point[1], distance) }
     }
-    total
+    out
 }
 
 /// Walls that may hide the light of the torch from what the player sees: the nearest, as behind them the shadow is the widest.
@@ -366,8 +377,23 @@ fn Vm.walls_by_torch(mut vm: Vm, scene: u64, around: Shading) -> Vec<[f64; 6]> n
 /// weightiest when there are too many. Gives back how many fields there are.
 fn Vm.describe_fields(mut vm: Vm, mut work: ShadowWork, any_walls: bool) -> u64 {
     let view = vm.draw.renderer.view.whole.m
-    let width = vm.draw.renderer.width.to_u64()
-    let height = vm.draw.renderer.height.to_u64()
+    for row in 0..work.drawn.len() { vm.casting.pairs[work.drawn[row]].row = row.to_u32() }
+    work.spans.clear()
+    // The chosen pairs come from the weightiest, so a full field takes no more of them.
+    for n in work.chosen {
+        let p = n.to_u64()
+        let row = vm.casting.pairs[p].row.to_u64()
+        if row >= work.drawn.len() || work.drawn[row] != p { continue }
+        let r = bleed.shade.screen_rect(view, vm.casting.pairs[p].box)
+        if r[0] > 1.0 || r[2] < -1.0 || r[1] > 1.0 || r[3] < -1.0 { continue }
+        work.spans.push(FieldSpan {
+            row, left: bleed.shade.field_of(r[0], FIELDS_ACROSS), right: bleed.shade.field_of(r[2], FIELDS_ACROSS),
+            bottom: bleed.shade.field_of(r[1], FIELDS_UP), top: bleed.shade.field_of(r[3], FIELDS_UP),
+        })
+    }
+    let known = work.described
+    let (width, height) = (vm.draw.renderer.width, vm.draw.renderer.height)
+    if known.width == width && known.height == height && known.walls == any_walls && work.spans.view_of() == work.last_spans.view_of() { return known.count }
     let all = FIELDS_ACROSS * FIELDS_UP
     while work.in_fields.len() < all {
         work.in_fields.push([0; 4])
@@ -377,21 +403,14 @@ fn Vm.describe_fields(mut vm: Vm, mut work: ShadowWork, any_walls: bool) -> u64 
         work.in_fields[i] = [0; 4]
         work.crowd[i] = 0
     }
-    for row in 0..work.drawn.len() { vm.casting.pairs[work.drawn[row]].row = row.to_u32() }
-    // The chosen pairs come from the weightiest, so a full field takes no more of them.
-    for n in work.chosen {
-        let p = n.to_u64()
-        let row = vm.casting.pairs[p].row.to_u64()
-        if row >= work.drawn.len() || work.drawn[row] != p { continue }
-        let r = bleed.shade.screen_rect(view, vm.casting.pairs[p].box)
-        if r[0] > 1.0 || r[2] < -1.0 || r[1] > 1.0 || r[3] < -1.0 { continue }
-        let left = bleed.shade.field_of(r[0], FIELDS_ACROSS)
-        let right = bleed.shade.field_of(r[2], FIELDS_ACROSS)
-        for y in bleed.shade.field_of(r[1], FIELDS_UP)..bleed.shade.field_of(r[3], FIELDS_UP) + 1 {
-            for at in y * FIELDS_ACROSS + left..y * FIELDS_ACROSS + right + 1 {
+    for span in work.spans {
+        let part = span.row / 64
+        let bit = 1u64 << (span.row % 64)
+        for y in span.bottom..span.top + 1 {
+            for at in y * FIELDS_ACROSS + span.left..y * FIELDS_ACROSS + span.right + 1 {
                 if work.crowd[at] >= MOST_IN_FIELD { continue }
                 work.crowd[at] += 1
-                work.in_fields[at][row / 64] = work.in_fields[at][row / 64] | (1u64 << (row % 64))
+                work.in_fields[at][part] = work.in_fields[at][part] | bit
             }
         }
     }
@@ -400,14 +419,17 @@ fn Vm.describe_fields(mut vm: Vm, mut work: ShadowWork, any_walls: bool) -> u64 
         if work.crowd[which] == 0 && !any_walls { continue }
         let x = which % FIELDS_ACROSS
         let y = which / FIELDS_ACROSS
-        let left = (x * width) / FIELDS_ACROSS
-        let bottom = (y * height) / FIELDS_UP
+        let left = (x * width.to_u64()) / FIELDS_ACROSS
+        let bottom = (y * height.to_u64()) / FIELDS_UP
         vm.draw.shadows.describe_field(vm.draw.renderer, count, bleed.draw.Field {
-            x: left.to_u32(), y: bottom.to_u32(), width: (((x + 1) * width) / FIELDS_ACROSS - left).to_u32(),
-            height: (((y + 1) * height) / FIELDS_UP - bottom).to_u32()
+            x: left.to_u32(), y: bottom.to_u32(), width: (((x + 1) * width.to_u64()) / FIELDS_ACROSS - left).to_u32(),
+            height: (((y + 1) * height.to_u64()) / FIELDS_UP - bottom).to_u32()
         }, work.in_fields[which])
         count += 1
     }
+    let last = std.mem.replace(mut work.last_spans, [])
+    work.last_spans = std.mem.replace(mut work.spans, move last)
+    work.described = FieldsFor { width, height, walls: any_walls, count }
     count
 }
 
