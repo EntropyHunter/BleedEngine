@@ -227,6 +227,14 @@ the properties.
 
 ## Textures
 
+Each row of the **Textures** list shows its texture; click a row to choose it (it is then shown larger under the list, and
+goes on the selected solids). **Space** over the list opens a large preview with the size in pixels; the arrows go to the
+previous and next texture of the list, as the search leaves it, and **Space** or **Esc** closes it.
+
+Drag a texture from the list onto a solid in the 3D view: the solid under the mouse is outlined, and dropping puts the
+texture on the whole of it; with **Shift** or **Alt** held, only on the face of a box under the mouse. **Ctrl+Z** takes it
+back; **Esc** gives up the drag.
+
 **+** in the **Textures** list imports a picture; it is resized to the size of the game's textures. **paint** beside a
 texture opens it with **Pencil**, **Eraser**, **Fill**, **Eyedropper**, **Line**, **Rectangle**, **Ellipse**, **Select**
 and **Move**. **Save texture** writes it.

@@ -14,6 +14,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         s.view_changed = true
         return move cmds
     }
+    // A pulled texture follows the mouse: like the moves over the view, only what it lights up is drawn again.
+    if msg is .TextureDrag(x, y, side) { s.texture_drag(x, y, side); return move cmds }
     let said = s.message_number
     let quiet = leaves_picture(msg)
     if !quiet && !moves_only(msg) { s.others_serial += 1u64 }
@@ -62,12 +64,18 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .RowDown(path, button, shift, ctrl, clicks, x, y) => s.row_down(path, button, shift, ctrl, clicks, x, y)
         .RowMove(y) => s.row_move(y)
         .RowUp(y) => s.row_up(y)
-        .Scroll(side, by) => s.scroll[side] = s.scroll[side] + by
+        // The row that is being pulled must stay on the screen, or its release is lost.
+        .Scroll(side, by) => if s.dragging != Dragging.Texture { s.scroll[side] = s.scroll[side] + by }
         .ScrollTo(side, y) => s.scroll_drag(side, y)
         .OpenFile(file) => { s.map.open = false; s.paint.open = false; s.show_file(file) }
         .CloseTab(file) => s.close_tab(file)
         .PlaceModel(file) => s.place_model(file)
-        .Texture(layer) => { if !s.shelf_texture(s.texture_name(layer)) { s.apply_texture(layer) } }
+        .TextureDown(name, x, y) => s.texture_down(name, x, y)
+        .TextureDrag(_, _, _) => ()
+        .TextureDrop(x, y, side) => s.texture_drop(x, y, side)
+        .Preview => s.open_preview()
+        .PreviewClose => s.preview = false
+        .PreviewStep(forward) => s.preview_step(forward)
         .Import => s.order(deed("import").with("pictures", bleed_engine.data.truth(true)))
         .ImportFiles => { s.menu = Menu.Closed; s.order(deed("import")) }
         .OpenBasics => s.open_basics()
@@ -407,6 +415,8 @@ pub fn App.take_news(mut s: App) {
 
 fn App.escape(mut s: App) {
     if s.cancel_area_drag() { return }
+    if s.dragging == Dragging.Texture { s.drop_cancel(); return }
+    if s.preview { s.preview = false; return }
     if s.give_up_field() { return }
     if s.studio.boxing { s.studio.boxing = false; return }
     if s.menu != Menu.Closed { s.menu = Menu.Closed; return }
@@ -421,7 +431,7 @@ fn App.escape(mut s: App) {
 /// Messages that come in a stream while the mouse moves: the other views wait for the button to be let go.
 fn moves_only(msg: Msg) -> bool {
     match msg {
-        .Move(_, _, _, _, _) | .Wheel(_) => true
+        .Move(_, _, _, _, _) | .Wheel(_) | .TextureDrag(_, _, _) => true
         _ => false
     }
 }
@@ -698,27 +708,14 @@ fn App.place_model(mut s: App, file: str) needs { bleed_engine.gl.Gl } {
     let _ = s.studio.add("actors", "", move node, 0.5, 0.5)
 }
 
-fn takes_texture(node: bleed_engine.data.Value) -> Option<str> {
-    for shape in ["box", "quad", "lathe", "tube", "cross", "mesh"] { if node.has(shape) { return .Some(shape.clone()) } }
-    .None
-}
-
-/// Puts the texture on the chosen shapes.
-fn App.apply_texture(mut s: App, layer: u64) {
-    let name = ""
-    for t in s.textures { if t.layer == layer { name = t.name.clone() } }
+/// Puts a texture chosen in the list on the chosen shapes.
+pub fn App.apply_texture(mut s: App, layer: u64) {
+    let name = s.texture_name(layer)
     if name.len() == 0 { return }
+    let chosen = if s.in_scene() { s.studio.chosen.clone() } else { [] }
+    if chosen.len() == 0 { s.say("Space previews it; drag it onto a solid to put it there.", false); return }
     let put = false
-    if s.in_scene() {
-        for p in s.studio.chosen.clone() {
-            let node = s.studio.value_at(s.file, p)
-            if takes_texture(node) is .Some(shape) {
-                // A mesh has a texture for each of its groups.
-                let places: Vec<str> = if shape == "mesh" { ["mesh/groups/$i" for i in 0..(node.find("mesh/groups") ?? bleed_engine.data.nothing()).size()] } else { [shape] }
-                for at in places { if s.studio.put(s.file, "$p/$at/texture", bleed_engine.data.text(name.clone()), "Texture", put) { put = true } }
-            }
-        }
-    }
+    for p in chosen { if s.studio.texture_thing(p, name, put) { put = true } }
     if !put { s.say("First select the solid that gets the texture.", true) }
 }
 
@@ -903,7 +900,7 @@ fn App.new_script(mut s: App, name: str) needs { bleed_engine.gl.Gl } {
     s.open_graph(file, 0)
 }
 
-fn App.texture_name(s: App, layer: u64) -> str {
+pub fn App.texture_name(s: App, layer: u64) -> str {
     for t in s.textures { if t.layer == layer { return t.name.clone() } }
     ""
 }

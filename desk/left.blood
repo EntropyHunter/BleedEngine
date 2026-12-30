@@ -6,7 +6,9 @@ namespace desk
 pub fn left_panel(s: App, mut v: ui.View<Msg>, tab: Tab, width: f32, height: f32) {
     let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
     v.col("left", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
-        scrolled(s, mut v, 0u32, tab, width, s.list_room(tab, width, height))
+        let room = s.list_room(tab, width, height)
+        scrolled(s, mut v, 0u32, tab, width, room)
+        if room < height { picked_strip(s, mut v, width, height - room) }
     }
 }
 
@@ -179,7 +181,7 @@ fn tree_line(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
 /// The number of the slot of a picture of a texture: where it is shown and which texture.
 pub fn picture_slot(place: u32, layer: u64) -> u32 { place * 100000u32 + layer.to_u32() }
 
-fn layer_of(s: App, label: str) -> u64 {
+pub fn layer_of(s: App, label: str) -> u64 {
     for t in s.textures { if t.name == label { return t.layer } }
     0
 }
@@ -191,9 +193,8 @@ fn item_line(s: App, mut v: ui.View<Msg>, tab: Tab, i: u64, width: f32) {
     let path = items[i].path.clone()
     let label = items[i].label.clone()
     let height = s.row_high_of(tab, width + 8.0)
-    let shown = s.file == path
+    let shown = s.file == path || tab == Tab.Textures && s.picked_texture == label
     let msg = match tab {
-        .Textures => Msg.Texture(layer_of(s, label))
         .Sounds => Msg.Sound(path.clone())
         _ => Msg.OpenFile(path.clone())
     }
@@ -201,13 +202,13 @@ fn item_line(s: App, mut v: ui.View<Msg>, tab: Tab, i: u64, width: f32) {
     v.row_ix(i, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, gap: 8.0, align: ui.Align.Center }) { mut v =>
         v.spacer("indent", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: 1.0 })
         if tab == Tab.Textures {
-            if s.menu == Menu.Closed { v.surface("picture", picture_slot(1u32, layer_of(s, label)), ui.Sizing.Fixed { pt: 32.0 }, ui.Sizing.Fixed { pt: 32.0 }) }
+            if !s.covered() { v.surface("picture", picture_slot(1u32, layer_of(s, label)), ui.Sizing.Fixed { pt: 32.0 }, ui.Sizing.Fixed { pt: 32.0 }) }
             else { v.spacer("no-picture", ui.Sizing.Fixed { pt: 32.0 }, ui.Sizing.Fixed { pt: 32.0 }) }
         }
         if tab == Tab.Sounds { text(mut v, "note", "♪", DIM) }
         if tab == Tab.Models {
             let file = s.file_number(path)
-            if s.menu == Menu.Closed && file is .Some(n) { v.surface("portrait", (PORTRAIT_SLOT + n).to_u32(), ui.Sizing.Fixed { pt: 48.0 }, ui.Sizing.Fixed { pt: 48.0 }) }
+            if !s.covered() && file is .Some(n) { v.surface("portrait", (PORTRAIT_SLOT + n).to_u32(), ui.Sizing.Fixed { pt: 48.0 }, ui.Sizing.Fixed { pt: 48.0 }) }
             else { v.spacer("no-portrait", ui.Sizing.Fixed { pt: 48.0 }, ui.Sizing.Fixed { pt: 48.0 }) }
         }
         let marked = tab == Tab.Models && s.build.scatter && has_text(s.build.models, bleed_engine.editor.model_name(path))
@@ -221,16 +222,24 @@ fn item_line(s: App, mut v: ui.View<Msg>, tab: Tab, i: u64, width: f32) {
     let models = tab == Tab.Models
     let paints: u64 = if tab == Tab.Textures { layer_of(s, label) + 1 } else { 0 }
     let tunes = tab == Tab.Sounds
+    let textures = tab == Tab.Textures
+    let pulling = s.dragging == Dragging.Texture
+    let name = label.clone()
     v.on_input({ move ev =>
         match ev.kind {
             .Down { button, clicks } => {
                 if tunes && (clicks == 2u32 || ev.x > width - 56.0) { .Send(Msg.Tune(TuneMsg.Open(path.clone()))) }
                 else if paints > 0 && ev.x > width - 50.0 { .Send(Msg.Paint(paints - 1)) }
+                else if textures { .Send(Msg.TextureDown(name.clone(), ev.rect.x + ev.x, ev.rect.y + ev.y)) }
                 else if !models { .Send(msg.clone()) }
                 else if clicks == 2u32 || ev.x > width - 50.0 { .Send(Msg.PlaceModel(path.clone())) }
                 else { .Send(Msg.ModelDown(path.clone(), ev.rect.x + ev.x, ev.rect.y + ev.y)) }
             }
-            .Up { button } => if models { .Send(Msg.ModelUp(ev.rect.x + ev.x, ev.rect.y + ev.y)) } else { .Pass }
+            .Move => if pulling { .Send(Msg.TextureDrag(ev.rect.x + ev.x, ev.rect.y + ev.y, ev.mods.shift || ev.mods.opt)) } else { .Pass }
+            .Up { button } => if models { .Send(Msg.ModelUp(ev.rect.x + ev.x, ev.rect.y + ev.y)) }
+                else if textures { .Send(Msg.TextureDrop(ev.rect.x + ev.x, ev.rect.y + ev.y, ev.mods.shift || ev.mods.opt)) }
+                else { .Pass }
+            .Cancel => if pulling { .Send(Msg.Escape) } else { .Pass }
             .Wheel { dx, dy, precise } => .Send(Msg.Scroll(0u32, dy))
             _ => .Pass
         }

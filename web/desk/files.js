@@ -31,7 +31,7 @@ export class Files {
     const textures = list.map(({ file, layer, texture, coverage }, i) => {
       const name = texture ?? file.slice('textures/'.length, -'.png'.length);
       this.pictures[layer] = images[i];
-      return { name, layer, coverage: coverage ?? 1, file };
+      return { name, layer, coverage: coverage ?? 1, file, width: images[i].width, height: images[i].height };
     });
     for (let i = 0; i < this.pictures.length; i++) this.pictures[i] ??= images[0];
     this.side = images[0]?.width ?? 128;
@@ -61,7 +61,11 @@ export class Files {
       Packs.put(name, new Uint8Array(await png.arrayBuffer()), Packs.info(name));
       await Packs.save();
     }
-    return Packs.list('textures/').map((file) => ({ name: Packs.info(file).texture ?? file.slice(9, -4), layer: Packs.info(file).layer, coverage: Packs.info(file).coverage ?? 1 }));
+    return Packs.list('textures/').map((file) => {
+      const { texture, layer, coverage } = Packs.info(file);
+      const { width, height } = this.pictures[layer];
+      return { name: texture ?? file.slice(9, -4), layer, coverage: coverage ?? 1, file, width, height };
+    });
   }
 
   list() {

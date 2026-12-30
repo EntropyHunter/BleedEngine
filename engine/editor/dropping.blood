@@ -1,0 +1,84 @@
+namespace bleed_engine.editor
+
+// Textures put on the things of the scene: on what is chosen, or dragged onto what is under the mouse.
+
+/// What happened to a dropped texture.
+pub enum Dropped {
+    /// There was nothing under the mouse.
+    Nothing,
+    /// The name of the thing that has it now, and the side of its box when only one side got it.
+    Painted(str, str),
+    /// The name of the thing that takes no texture.
+    Refused(str)
+}
+
+/// The key of the shape of a node that a texture goes on.
+pub fn takes_texture(node: bleed_engine.data.Value) -> Option<str> {
+    for shape in ["box", "quad", "lathe", "tube", "cross", "mesh"] { if node.has(shape) { return .Some(shape.clone()) } }
+    .None
+}
+
+/// The places of a node that hold a texture; a mesh has one for each of its groups.
+pub fn texture_places(node: bleed_engine.data.Value) -> Vec<str> {
+    let .Some(shape) = takes_texture(node) else { return [] }
+    if shape != "mesh" { return ["$shape/texture"] }
+    ["mesh/groups/$i/texture" for i in 0..(node.find("mesh/groups") ?? bleed_engine.data.nothing()).size()]
+}
+
+/// Puts the texture on the whole of a thing; with `join` it belongs to the step of undo before.
+pub fn Studio.texture_thing(mut s: Studio, path: str, name: str, join: bool) -> bool {
+    let .Some(node) = s.node(path) else { return false }
+    let put = join
+    let any = false
+    for at in texture_places(node) { if s.put(s.scene, "$path/$at", bleed_engine.data.text(name.clone()), "Texture", put) { put = true; any = true } }
+    any
+}
+
+/// The solid under a place of the picture, as the scene file knows it.
+fn Studio.solid_under(s: Studio, x: f64, y: f64) -> str {
+    let .Some(hit) = s.piece_under(s.ray(x, y), []) else { return "" }
+    let path = s.built.pieces[hit.0].path.clone()
+    // The pieces of a model are not in the scene: there it is the copy of the model that is meant.
+    while s.node(path) is .None && bleed_engine.data.steps(path).len() > 2 { path = bleed_engine.data.parent_path(bleed_engine.data.parent_path(path)) }
+    path
+}
+
+/// Lights up what a dragged texture would go to: a face of a box when only one side is meant. Whether that changed.
+pub fn Studio.drag_over(mut s: Studio, x: f64, y: f64, one_side: bool) -> bool {
+    let before = s.drop_on.clone()
+    let side_before = if s.wall is .Some(w) { "${w.path} ${w.side}" } else { "" }
+    s.wall = .None
+    s.drop_on = if one_side && s.find_wall(x, y) { "" } else { s.solid_under(x, y) }
+    let side_now = if s.wall is .Some(w) { "${w.path} ${w.side}" } else { "" }
+    before != s.drop_on || side_before != side_now
+}
+
+/// The drag left the picture or ended. Whether something was lit.
+pub fn Studio.drag_off(mut s: Studio) -> bool {
+    let lit = s.drop_on.len() > 0 || s.wall is .Some(_)
+    s.drop_on = ""
+    s.wall = .None
+    lit
+}
+
+/// Drops a texture at a place of the picture; one step of undo.
+pub fn Studio.drop_texture(mut s: Studio, x: f64, y: f64, one_side: bool, name: str) -> Dropped {
+    s.drag_off()
+    if one_side && s.find_wall(x, y) && s.wall is .Some(w) {
+        let path = w.path.clone()
+        let side = bleed_engine.geo.BOX_SIDES[w.side].clone()
+        s.wall = .None
+        let called = s.called(path)
+        return if s.paint_side(path, side, name) { Dropped.Painted(called, side) } else { Dropped.Refused(called) }
+    }
+    let path = s.solid_under(x, y)
+    if path.len() == 0 { return Dropped.Nothing }
+    let called = s.called(path)
+    if s.texture_thing(path, name, false) { Dropped.Painted(called, "") } else { Dropped.Refused(called) }
+}
+
+/// What to call a thing in a message.
+fn Studio.called(s: Studio, path: str) -> str {
+    let name = (s.node(path) ?? bleed_engine.data.record()).text_or("name", "")
+    if name.len() > 0 { "“$name”" } else { "this solid" }
+}

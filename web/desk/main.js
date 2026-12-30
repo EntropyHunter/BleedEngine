@@ -293,6 +293,7 @@ async function start() {
       places.picture(editor.picture(), order.width, order.height, order.part);
     } else if (name === 'wear') {
       const textures = await files.wear(file, order.layer, places.last, order.save);
+      places.repainted();
       hear({ do: 'repaint', textures, side: files.side });
     } else if (name === 'project') {
       await project(order.what);

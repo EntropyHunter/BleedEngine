@@ -1,0 +1,212 @@
+namespace desk
+
+// The textures to hand: the chosen one larger under the list, the preview over the window (Space, as in macOS) and the
+// one that is dragged onto a solid.
+
+/// Where the hand must move before a press becomes a drag.
+const PULL: f32 = 4.0
+
+/// Whether something lies over the window, so that the pictures put in place by the page must be taken away.
+pub fn App.covered(s: App) -> bool { s.menu != Menu.Closed || s.preview }
+
+fn App.texture_number(s: App, name: str) -> Option<u64> {
+    for i in 0..s.textures.len() { if s.textures[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The size of a texture in pixels.
+fn App.texture_size(s: App, name: str) -> (f32, f32) {
+    let .Some(i) = s.texture_number(name) else { return (64.0, 64.0) }
+    let t = s.textures[i]
+    if t.width == 0 || t.height == 0 { (64.0, 64.0) } else { (t.width.to_f32(), t.height.to_f32()) }
+}
+
+/// The size in which a texture is shown in a room.
+fn App.fitted_size(s: App, name: str, width: f32, height: f32) -> (f32, f32) {
+    let (w, h) = s.texture_size(name)
+    let size = bleed_engine.editor.shown_size(w.to_f64(), h.to_f64(), width.to_f64(), height.to_f64())
+    (size[0].to_f32(), size[1].to_f32())
+}
+
+fn pixels(s: App, name: str) -> str {
+    let (w, h) = s.texture_size(name)
+    "${w.to_u32()} × ${h.to_u32()} px"
+}
+
+// ---- the chosen one under the list ----
+
+/// How much of a list of textures this high the chosen one takes; a low list keeps all its room.
+pub fn App.strip_high(s: App, width: f32, height: f32) -> f32 {
+    if height < 260.0 || s.texture_number(s.picked_texture) is .None { return 0.0 }
+    (width - 16.0).min(height * 0.35).min(200.0) + 34.0
+}
+
+pub fn picked_strip(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let name = s.picked_texture.clone()
+    let (w, h) = s.fitted_size(name, width - 16.0, height - 34.0)
+    let style = v.style(ui.Style { bg: .Some(rgb(HEAD)), clip_children: true })
+    v.col("picked", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, gap: 4.0, pad: ui.Insets.xy(8.0, 5.0) }) { mut v =>
+        let written = ink(mut v, INK)
+        v.text_box("name", "$name · ${pixels(s, name)}", ui.Sizing.Fixed { pt: width - 16.0 }, ui.Sizing.Fixed { pt: 18.0 }, written)
+        if !s.covered() { v.surface("large", picture_slot(8u32, layer_of(s, name)), ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: h }) }
+    }
+    v.on_click(Msg.Preview)
+}
+
+// ---- the preview ----
+
+/// Whether Space is the preview: the mouse is over a list of textures, or that list was the last one used and the mouse
+/// is not over something that has a Space of its own.
+pub fn App.previews_texture(s: App) -> bool {
+    let over = s.area_at(s.pointer_x, s.pointer_y)
+    if over is .Some(n) {
+        let kind = s.kind_at(n)
+        if kind == AreaKind.Textures { return true }
+        if kind == AreaKind.Graph || kind == AreaKind.Timeline { return false }
+    }
+    s.has_leaf(s.active) && s.kind_at(s.active) == AreaKind.Textures
+}
+
+/// The names in the list of textures, as its search leaves them.
+fn App.listed_textures(s: App) -> Vec<str> { [i.label.clone() for i in s.items_of(Tab.Textures)] }
+
+pub fn App.open_preview(mut s: App) {
+    let names = s.listed_textures()
+    if names.len() == 0 { return }
+    if s.texture_number(s.picked_texture) is .None { s.picked_texture = names[0].clone() }
+    s.preview = true
+    s.show_texture_row()
+}
+
+pub fn App.preview_step(mut s: App, forward: bool) {
+    s.picked_texture = bleed_engine.editor.neighbour(s.listed_textures(), s.picked_texture, forward)
+    s.show_texture_row()
+}
+
+/// Scrolls the list of textures to the chosen one.
+fn App.show_texture_row(mut s: App) {
+    let names = s.listed_textures()
+    for i in 0..names.len() {
+        if names[i] != s.picked_texture { continue }
+        let at_work = s.tab == Tab.Textures
+        let .Some(n) = s.area_of(AreaKind.Textures) else { return }
+        let place = s.content_place(n)
+        let high = s.row_high_of(Tab.Textures, place.w)
+        let room = s.list_room(Tab.Textures, place.w, place.h)
+        let top = i.to_f32() * high
+        let now = s.scroll_of(0u32, Tab.Textures)
+        let to = if top < now { top } else if top + high > now + room { top + high - room } else { now }
+        if at_work { s.scroll[0] = to } else { s.scrolls[tab_number(Tab.Textures)] = to }
+        return
+    }
+}
+
+/// The preview over the whole window.
+pub fn texture_preview(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let name = s.picked_texture.clone()
+    let (w, h) = s.fitted_size(name, (width - 120.0).min(640.0), (height - 200.0).min(640.0))
+    let wide_part = w.max(360.0) + 32.0
+    let high = h + 100.0
+    let x = ((width - wide_part) / 2.0).max(0.0)
+    let y = ((height - high) / 2.0).max(0.0)
+    let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.6)) })
+    v.col("preview", ui.Box { style: back, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.PreviewClose)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.PreviewClose)
+        v.key(ui.KeyIn.Up, ui.Mods {}, Msg.PreviewStep(false))
+        v.key(ui.KeyIn.Left, ui.Mods {}, Msg.PreviewStep(false))
+        v.key(ui.KeyIn.Down, ui.Mods {}, Msg.PreviewStep(true))
+        v.key(ui.KeyIn.Right, ui.Mods {}, Msg.PreviewStep(true))
+        v.spacer("above", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: y })
+        v.row("across", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+            v.spacer("before", ui.Sizing.Fixed { pt: x }, ui.Sizing.Fixed { pt: 1.0 })
+            let style = v.style(ui.Style { bg: .Some(rgb(MENU)), border_w: 1.0, border: .Some(rgb(0x3D3D3D)), radius: 8.0, clip_children: true })
+            v.col("window", ui.Box { style, w: ui.Sizing.Fixed { pt: wide_part }, h: ui.Sizing.Fixed { pt: high }, gap: 6.0, align: ui.Align.Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                let title = v.style(ui.Style { color: .Some(rgb(INK)), font: face(14.0, true), text_align: .Some(.Center) })
+                v.text_box("name", name.clone(), ui.Sizing.Fixed { pt: wide_part - 32.0 }, ui.Sizing.Fixed { pt: 20.0 }, title)
+                let dim = v.style(ui.Style { color: .Some(rgb(DIM)), font: face(12.0, false), text_align: .Some(.Center) })
+                v.text_box("size", pixels(s, name), ui.Sizing.Fixed { pt: wide_part - 32.0 }, ui.Sizing.Fixed { pt: 18.0 }, dim)
+                v.surface("large", picture_slot(9u32, layer_of(s, name)), ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: h })
+                v.text_box("keys", "Space or Esc closes · ↑ ↓ the next one", ui.Sizing.Fixed { pt: wide_part - 32.0 }, ui.Sizing.Fixed { pt: 18.0 }, dim)
+            }
+        }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                if ev.x < x || ev.x > x + wide_part || ev.y < y || ev.y > y + high { .Send(Msg.PreviewClose) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    })
+}
+
+// ---- dragging onto a solid ----
+
+pub fn App.texture_down(mut s: App, move name: str, x: f32, y: f32) {
+    s.dragging = Dragging.Texture
+    s.drag_from = name
+    s.drag_x = x
+    s.drag_y = y
+    s.drag_moved = false
+}
+
+/// The place in the live 3D view as parts of it, when the mouse is over it and it shows the scene.
+fn App.over_scene(s: App, x: f32, y: f32) -> Option<(f64, f64)> {
+    let (left, top, wide_part, high) = s.view_rect()
+    if !s.in_scene() || s.graph_shown() || s.playing || x < left || y < top || x > left + wide_part || y > top + high { return .None }
+    .Some((((x - left) / wide_part).to_f64(), ((y - top) / high).to_f64()))
+}
+
+pub fn App.texture_drag(mut s: App, x: f32, y: f32, one_side: bool) {
+    if s.dragging != Dragging.Texture { return }
+    if !s.drag_moved && (x - s.drag_x).abs() + (y - s.drag_y).abs() <= PULL { return }
+    s.drag_moved = true
+    s.drag_to_x = x
+    s.drag_to_y = y
+    let changed = if s.over_scene(x, y) is .Some(at) { s.studio.drag_over(at.0, at.1, one_side) } else { s.studio.drag_off() }
+    if changed { s.view_changed = true }
+}
+
+pub fn App.drop_cancel(mut s: App) {
+    s.dragging = Dragging.Nothing
+    if s.studio.drag_off() { s.view_changed = true }
+}
+
+/// The press ended: a click chooses the texture, a drag puts it where it was let go.
+pub fn App.texture_drop(mut s: App, x: f32, y: f32, one_side: bool) needs { bleed_engine.gl.Gl } {
+    if s.dragging != Dragging.Texture { return }
+    let pulled = s.drag_moved
+    let name = s.drag_from.clone()
+    s.drop_cancel()
+    if !pulled {
+        s.picked_texture = name.clone()
+        // The strip that appears under the list must not hide the row.
+        s.show_texture_row()
+        if !s.shelf_texture(name) { s.apply_texture(layer_of(s, name)) }
+        return
+    }
+    let .Some(at) = s.over_scene(x, y) else { return }
+    match s.studio.drop_texture(at.0, at.1, one_side, name) {
+        .Painted(thing, side) => {
+            let place = if side.len() == 0 { thing.clone() } else { "the ${side_name(side)} of $thing" }
+            s.say("“$name” is on $place.", false)
+        }
+        .Refused(thing) => s.say("${capitalized(thing)} takes no texture.", true)
+        .Nothing => ()
+    }
+}
+
+/// The picture that goes with the mouse.
+pub fn dragged_texture(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let x = (s.drag_to_x + 10.0).min(width - 52.0).max(0.0)
+    let y = (s.drag_to_y + 10.0).min(height - 52.0).max(0.0)
+    let back = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("dragged", ui.Box { style: back, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        v.spacer("above", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: y })
+        v.row("across", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 48.0 } }) { mut v =>
+            v.spacer("before", ui.Sizing.Fixed { pt: x }, ui.Sizing.Fixed { pt: 1.0 })
+            v.surface("picture", picture_slot(6u32, layer_of(s, s.drag_from)), ui.Sizing.Fixed { pt: 48.0 }, ui.Sizing.Fixed { pt: 48.0 })
+        }
+    }
+}

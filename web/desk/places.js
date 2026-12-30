@@ -2,6 +2,9 @@
 
 /** Surfaces numbered from here are the 3D views that are not live. */
 const VIEWS = 9000000;
+/** Slots of textures numbered from here are shown large (desk/textures.blood). */
+const LARGE = 800000;
+const SQUARES = 'repeating-conic-gradient(#2a2d31 0 25%,#1d2023 0 50%) 0 0/16px 16px';
 
 export class Places {
   constructor(files, view3d, game, thumbs, long) {
@@ -48,6 +51,12 @@ export class Places {
         ink.strokeRect(part[0] * scale, part[1] * scale, part[2] * scale, part[3] * scale);
       }
     }
+  }
+
+  /** A texture was painted: its small pictures are made again when they are next placed. */
+  repainted() {
+    for (const canvas of this.pictures.values()) canvas.remove();
+    this.pictures.clear();
   }
 
   /** `surfaces` of a frame; `resize(width, height)` hears the new size of the 3D picture in pixels. */
@@ -179,9 +188,16 @@ export class Places {
     const layer = s.slotId % 100000;
     if (!canvas) {
       canvas = document.createElement('canvas');
-      canvas.width = canvas.height = 64;
-      const picture = s.slotId >= 2000000 ? this.portraits.get(s.slotId) : this.files.pictures[layer];
-      if (picture) canvas.getContext('2d').drawImage(picture, 0, 0, 64, 64);
+      const portrait = s.slotId >= 2000000;
+      const picture = portrait ? this.portraits.get(s.slotId) : this.files.pictures[layer];
+      // The large ones keep the texture's own pixels, enlarged without smoothing; the small ones are drawn smoothly.
+      const large = !portrait && s.slotId >= LARGE;
+      canvas.width = large && picture ? picture.width : 64;
+      canvas.height = large && picture ? picture.height : 64;
+      if (large) canvas.style.imageRendering = 'pixelated';
+      // A squared ground shows where a texture is see-through.
+      if (!portrait) canvas.style.background = SQUARES;
+      if (picture) canvas.getContext('2d').drawImage(picture, 0, 0, canvas.width, canvas.height);
       this.thumbs.append(canvas);
       this.pictures.set(s.slotId, canvas);
     }
@@ -199,7 +215,7 @@ export class Places {
 
 function pictureCanvas(parent) {
   const canvas = document.createElement('canvas');
-  canvas.style.cssText = 'position:absolute;display:none;pointer-events:none;image-rendering:pixelated;background:repeating-conic-gradient(#2a2d31 0 25%,#1d2023 0 50%) 0 0/16px 16px';
+  canvas.style.cssText = `position:absolute;display:none;pointer-events:none;image-rendering:pixelated;background:${SQUARES}`;
   parent.append(canvas);
   return canvas;
 }
