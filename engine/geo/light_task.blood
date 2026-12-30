@@ -1,0 +1,112 @@
+namespace bleed_engine.geo
+
+// Counting the light of a scene somewhere else, in a worker of the browser for example, which shares no memory with the
+// editor. The worker gets a copy of what the light depends on, counts, and answers with the light of the asked vertices,
+// a part at a time; the editor puts the parts into its picture.
+
+/// Bytes of the light of one vertex: two colours as six numbers, the blinking lamp and its strength, the brightness of
+/// the texture, one byte to spare.
+pub const LIGHT_BYTES: u64 = 28
+const PLAN: u64 = 28
+const LAMP: u64 = 14
+
+fn flag(is_on: bool) -> f64 { if is_on { 1.0 } else { 0.0 } }
+
+fn LightPlan.numbers(p: LightPlan) -> [f64; 28] {
+    let sun = p.sky.sun ?? ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    let limits = p.limits ?? [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let s = p.settings
+    [
+        p.sky.above[0], p.sky.above[1], p.sky.above[2], p.sky.below[0], p.sky.below[1], p.sky.below[2],
+        flag(p.sky.sun is .Some(_)), sun.0[0], sun.0[1], sun.0[2], sun.1[0], sun.1[1], sun.1[2],
+        flag(s.outdoors), s.ambient, s.reach, s.core[0], s.core[1], flag(s.paths_clear), p.cube,
+        flag(p.limits is .Some(_)), limits[0], limits[1], limits[2], limits[3], limits[4], limits[5], 0.0
+    ]
+}
+
+fn plan_of(n: [f64; 28]) -> LightPlan {
+    LightPlan {
+        sky: Sky {
+            above: [n[0], n[1], n[2]], below: [n[3], n[4], n[5]],
+            sun: if n[6] != 0.0 { .Some(([n[7], n[8], n[9]], [n[10], n[11], n[12]])) } else { .None }
+        },
+        settings: BakeSettings { outdoors: n[13] != 0.0, ambient: n[14], reach: n[15], core: [n[16], n[17]], paths_clear: n[18] != 0.0 },
+        cube: n[19],
+        limits: if n[20] != 0.0 { .Some([n[21], n[22], n[23], n[24], n[25], n[26]]) } else { .None }
+    }
+}
+
+fn Lamp.numbers(l: Lamp) -> [f64; 14] {
+    [l.x, l.y, l.z, l.color[0], l.color[1], l.color[2], l.range, l.power, flag(l.electric), l.number, flag(l.shadows), flag(l.bounces), flag(l.soft), l.floor]
+}
+
+fn lamp_of(n: [f64; 14]) -> Lamp {
+    Lamp {
+        x: n[0], y: n[1], z: n[2], color: [n[3], n[4], n[5]], range: n[6], power: n[7], electric: n[8] != 0.0, number: n[9],
+        shadows: n[10] != 0.0, bounces: n[11] != 0.0, soft: n[12] != 0.0, floor: n[13]
+    }
+}
+
+/// The plan and the lamps of a built scene as numbers.
+pub fn light_head(built: Built, scene: bleed_engine.data.Value) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for x in light_plan(scene).numbers() { out.push(x) }
+    for l in lamps_on_floors(built) { for x in l.numbers() { out.push(x) } }
+    out
+}
+
+/// What a task is made of, copied as it lies in memory: the head, the vertices and the covers of the mesh, the numbers of
+/// the asked vertices, how full the textures are.
+pub struct LightParts { pub head: Vec<f64> = [], pub vertices: Vec<f64> = [], pub covers: Vec<f64> = [], pub order: Vec<u32> = [], pub density: Vec<u8> = [] }
+
+/// A task being counted.
+pub struct LightTask { parts: LightParts, relight: Relight, done: u64 = 0 }
+
+/// Fills the cubes for a task; none when its parts don't fit together.
+pub fn LightTask.open(move parts: LightParts) -> Option<LightTask> {
+    if parts.head.len() < PLAN || (parts.head.len() - PLAN) % LAMP != 0 { return .None }
+    let count = (parts.vertices.len() / VERTEX).to_u32()
+    for i in 0..parts.order.len() { if parts.order[i] >= count { return .None } }
+    let plan: [f64; 28] = [0.0; 28]
+    for i in 0..PLAN { plan[i] = parts.head[i] }
+    let lamps: Vec<Lamp> = []
+    for k in 0..(parts.head.len() - PLAN) / LAMP {
+        let l: [f64; 14] = [0.0; 14]
+        for i in 0..LAMP { l[i] = parts.head[PLAN + k * LAMP + i] }
+        lamps.push(lamp_of(l))
+    }
+    let relight = begin_bake(parts.vertices, parts.covers, parts.density, lamps, plan_of(plan), 0)
+    .Some(LightTask { parts: move parts, relight: move relight })
+}
+
+pub fn LightTask.left(t: LightTask) -> u64 { t.parts.order.len() - t.done }
+
+/// Counts the light of the next vertices asked for: `LIGHT_BYTES` for each, in the order of the task.
+pub fn LightTask.next(mut t: LightTask, count: u64) -> Vec<u8> {
+    let n = if count < t.left() { count } else { t.left() }
+    let some = Vec.filled(n * VERTEX, 0.0f64)
+    for i in 0..n {
+        let from = t.parts.order[t.done + i].to_u64() * VERTEX
+        for k in 0..VERTEX { some[i * VERTEX + k] = t.parts.vertices[from + k] }
+    }
+    let lit = t.relight.baker.light_part(some, t.parts.covers, t.relight.cells, t.relight.near)
+    t.done += n
+    let out = Vec.filled(n * LIGHT_BYTES, 0u8)
+    for i in 0..n {
+        let at = i * LIGHT_BYTES
+        for k in 0..6 { put_f32(mut out, at + k * 4, lit.data[i * LIT + 6 + k]) }
+        out[at + 24] = lit.blink[i * 2]
+        out[at + 25] = lit.blink[i * 2 + 1]
+        out[at + 26] = lit.shade[i]
+    }
+    out
+}
+
+/// Puts the light of one vertex, number `i` of a part, in its place among the vertices of a scene.
+pub fn put_light(mut lit: Baked, vertex: u64, part: [u8], i: u64) {
+    let at = i * LIGHT_BYTES
+    for k in 0..6 { lit.data[vertex * LIT + 6 + k] = std.f32.from_bits(std.bytes.load_u32_le(part, at + k * 4)) }
+    lit.blink[vertex * 2] = part[at + 24]
+    lit.blink[vertex * 2 + 1] = part[at + 25]
+    lit.shade[vertex] = part[at + 26]
+}

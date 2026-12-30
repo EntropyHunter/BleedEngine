@@ -46,6 +46,7 @@ async function start() {
   await SoundEdits.open(module);
   await SoundEdits.load();
   const ui = await openWindow(editor.surface(), innerWidth, innerHeight, false);
+  editor.countApart(module, () => look());
   const [, draw] = await renderer(byId('back'), (error) => console.error(error), overlayBack);
   const places = new Places(files, view3d, byId('game'), byId('thumbs'), byId('long'));
   const long = byId('long');
@@ -128,6 +129,7 @@ async function start() {
       const passed = last ? Math.min((now - last) / 1000, 0.1) : 0.016;
       const from = performance.now();
       const state = editor.wasm.desk_frame(editor.handle, passed);
+      editor.sendLight();
       if (state & 4) {
         stats.views++;
         stats.view = performance.now() - from;

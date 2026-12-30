@@ -1,0 +1,103 @@
+namespace bleed_engine.editor
+
+// The light of the scene counted outside the editor's thread. When the page can do that (`count_apart`), the studio gives
+// it a task (`desk_light_part`) and takes the light back in parts (`light_came`). Nothing waits for it: the view is moved and
+// the scene is changed meanwhile, and light of a scene that has changed since is thrown away.
+//
+// New light goes to the graphics card in blocks of the mesh, a few in a frame, so that no frame gets long.
+
+/// Vertices in a block; whole triangles.
+const BLOCK: u64 = 3072
+const BLOCKS_IN_FRAME: u64 = 12
+
+pub struct LightApart {
+    /// The page counts light.
+    is_on: bool = false,
+    /// The number of the last task, its head until the page has the task, and the vertices it asks for.
+    ticket: u32 = 0,
+    head: Vec<f64> = [],
+    order: Vec<u32> = [],
+    came: u64 = 0,
+    /// Blocks with light that the card doesn't have yet; `next` is where to look for them.
+    fresh: Vec<bool> = [],
+    waiting: u64 = 0,
+    next: u64 = 0
+}
+
+/// From now on the page counts light; what the studio was counting itself starts again there.
+pub fn Studio.count_apart(mut s: Studio) {
+    s.apart.is_on = true
+    if s.relight is .Some(_) { s.relight = .None; s.light_in = 0.0 }
+}
+
+/// Throws away what is being counted and what came of it.
+fn Studio.drop_light_task(mut s: Studio) {
+    s.apart.ticket += 1
+    s.apart.head = []
+    s.apart.order = []
+    s.apart.came = 0
+    s.apart.fresh = []
+    s.apart.waiting = 0
+}
+
+fn Studio.ask_for_light(mut s: Studio, scene: bleed_engine.data.Value, move order: Vec<u32>) {
+    s.drop_light_task()
+    s.apart.head = bleed_engine.geo.light_head(s.built, scene)
+    s.apart.order = move order
+    s.apart.fresh = Vec.filled(s.built.mesh.vertices.len() / bleed_engine.geo.VERTEX / BLOCK + 1, false)
+}
+
+/// The number of the task that waits for the page; 0 = none.
+pub fn Studio.light_ticket(s: Studio) -> u32 { if s.apart.head.len() > 0 { s.apart.ticket } else { 0 } }
+
+/// The page has copied the task.
+pub fn Studio.light_sent(mut s: Studio) { s.apart.head = [] }
+
+/// A part of the light of task `ticket`, in the order it was asked for.
+pub fn Studio.light_came(mut s: Studio, ticket: u32, part: [u8]) {
+    let count = part.len() / bleed_engine.geo.LIGHT_BYTES
+    if ticket != s.apart.ticket || s.apart.came + count > s.apart.order.len() { return }
+    for i in 0..count {
+        let vertex = s.apart.order[s.apart.came + i].to_u64()
+        bleed_engine.geo.put_light(mut s.lit, vertex, part, i)
+        if !s.apart.fresh[vertex / BLOCK] { s.apart.fresh[vertex / BLOCK] = true; s.apart.waiting += 1 }
+    }
+    s.apart.came += count
+    let done = s.apart.came == s.apart.order.len()
+    s.tell("light", bleed_engine.data.number(if done { 1.0 } else { (s.apart.came.to_f64() / s.apart.order.len().to_f64() * 100.0).floor() / 100.0 }))
+    if done { s.stale = []; s.stale_all = false }
+}
+
+/// Gives the card some of the new light. True when the picture changed.
+fn Studio.show_new_light(mut s: Studio) -> bool needs { bleed_engine.gl.Gl } {
+    let given: u64 = 0
+    while s.apart.waiting > 0 && given < BLOCKS_IN_FRAME {
+        if s.apart.next >= s.apart.fresh.len() { s.apart.next = 0 }
+        let block = s.apart.next
+        s.apart.next += 1
+        if !s.apart.fresh[block] { continue }
+        s.apart.fresh[block] = false
+        s.apart.waiting -= 1
+        s.show_block(block * BLOCK)
+        given += 1
+    }
+    given > 0
+}
+
+/// Writes the block that begins with vertex `from` into the meshes on the card.
+fn Studio.show_block(mut s: Studio, from: u64) needs { bleed_engine.gl.Gl } {
+    let count = s.lit.shade.len()
+    let to = if from + BLOCK < count { from + BLOCK } else { count }
+    if from >= to { return }
+    let one = bleed_engine.geo.LIT
+    let part = bleed_engine.geo.Baked {
+        data: s.lit.data[from * one..to * one].to_vec(), blink: s.lit.blink[from * 2..to * 2].to_vec(), shade: s.lit.shade[from..to].to_vec()
+    }
+    s.blank_hidden(mut part, from)
+    let place = (from * bleed_engine.draw.VERTEX_BYTES).to_u32()
+    if s.whole.count > 0 { bleed_engine.gl.Gl.change_mesh(s.whole.gl, place, bleed_engine.geo.pack_vertices(part.data, part.blink, part.shade)) }
+    if s.solid.count > 0 {
+        let cut = cut_off(part, s.shown.cut)
+        bleed_engine.gl.Gl.change_mesh(s.solid.gl, place, bleed_engine.geo.pack_vertices(cut.data, cut.blink, cut.shade))
+    }
+}

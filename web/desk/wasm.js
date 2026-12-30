@@ -17,6 +17,8 @@ export class Editor {
       js_address: (at) => at,
       js_address_of_text: (at) => at,
       js_address_of_words: (at) => at,
+      js_address_of_numbers: (at) => at,
+      js_address_of_counts: (at) => at,
     };
     const env = {};
     // The window asks for nothing of the rest: scripts are not run here and text is measured inside.
@@ -65,7 +67,36 @@ export class Editor {
     this.wasm.desk_file(this.handle, head.length);
   }
 
-  /** What the window asks of the page. */
+  /** Gives the light of the scene to a worker to count; `onLight` is called when some of it came. */
+  countApart(module, onLight) {
+    const worker = new Worker(new URL('./light-worker.js', import.meta.url), { type: 'module' });
+    worker.onmessage = ({ data }) => {
+      if (data.ready) {
+        // Until now, and always when there is no worker, the editor counts light itself.
+        this.worker = worker;
+        this.wasm.desk_light_apart(this.handle);
+        return onLight();
+      }
+      this.put(data.light);
+      this.wasm.desk_light_came(this.handle, data.ticket);
+      onLight();
+    };
+    worker.onerror = (event) => console.error(`The light can't be counted apart: ${event.message}`);
+    worker.postMessage({ module });
+  }
+
+  /** Sends the worker its next task, when there is one. */
+  sendLight() {
+    const ticket = this.worker ? this.wasm.desk_light_ticket(this.handle) : 0;
+    if (!ticket) return;
+    const task = [Float64Array, Float64Array, Float64Array, Uint32Array, Uint8Array].map((Numbers, which) => {
+      const answer = BigInt.asUintN(64, this.wasm.desk_light_part(this.handle, which));
+      return new Numbers(this.wasm.memory.buffer, Number(answer & 0xffffffffn), Number(answer >> 32n)).slice();
+    });
+    this.wasm.desk_light_sent(this.handle);
+    this.worker.postMessage({ ticket, task }, task.map((part) => part.buffer));
+  }
+
   /** The points of the painted picture. */
   picture() {
     const answer = BigInt.asUintN(64, this.wasm.desk_picture(this.handle));
@@ -79,6 +110,7 @@ export class Editor {
     return new Uint8Array(this.wasm.memory.buffer, Number(answer & 0xffffffffn), Number(answer >> 32n));
   }
 
+  /** What the window asks of the page. */
   take() {
     const answer = BigInt.asUintN(64, this.wasm.desk_take(this.handle));
     if (!answer) return [];

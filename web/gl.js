@@ -233,6 +233,10 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
       gl.bindBuffer(gl.ARRAY_BUFFER, things[mesh].buffer);
       gl.bufferData(gl.ARRAY_BUFFER, numbers(at, n), gl.DYNAMIC_DRAW);
     },
+    gl_change_mesh(mesh, from, at, n) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, things[mesh].buffer);
+      gl.bufferSubData(gl.ARRAY_BUFFER, from, new Uint8Array(machine.wasm.memory.buffer, at, n));
+    },
     gl_drop_mesh(mesh) {
       if (!mesh) return;
       if (usedArray === things[mesh].array) useArray(empty);

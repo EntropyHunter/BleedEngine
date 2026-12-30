@@ -256,6 +256,10 @@ light again all happen in Blood.
 - The 3D view asks the graphics card for a deep buffer (`engine/draw/depth.blood`), so that hidden points aren't worked
   out, and draws the nearest stretches of the scene first (`engine/draw/stretches.blood`). The game keeps the way that
   works on every card.
+- The light of the scene in the editor is counted by a worker (`web/desk/light-worker.js`), in which the editor's own
+  program runs a second time (`desk/bench.blood`). It gets a copy of the mesh and the lamps (`engine/geo/light_task.blood`)
+  and sends the light back in parts, which go to the card a few blocks in a frame (`engine/editor/light_apart.blood`).
+  Without a worker the editor counts light itself, a slice in a frame.
 - `engine/editor/`: the open files, the scene being edited, choosing and placing, handles, snapping, relighting.
 - `desk/`: the window and its panels (outliner, properties, timeline, sounds, painting, play), drawn with the `ui`
   package.
