@@ -1,0 +1,322 @@
+namespace bleed_engine.textedit
+
+// A text being typed: the letters, the cursor and what is selected. Places are bytes and always stand before a whole
+// letter.
+
+pub const INDENT: u64 = 4
+
+pub struct Buffer {
+    pub text: str,
+    pub cursor: u64,
+    /// The other end of the selection; the same as the cursor when nothing is selected.
+    pub anchor: u64,
+    /// The column the cursor wants to keep while it moves up and down.
+    pub column: u64
+}
+
+@derive(Copy, Eq)
+pub enum Motion { Left, Right, WordLeft, WordRight, Up, Down, Home, End, PageUp, PageDown, Start, Finish }
+
+pub fn Buffer.new(text: str) -> Buffer { Buffer { text: text.clone(), cursor: 0, anchor: 0, column: 0 } }
+
+fn Buffer.byte_at(b: Buffer, i: u64) -> u8 { if i < b.text.len() { b.text.byte(i) } else { 0u8 } }
+
+fn is_tail(c: u8) -> bool { (c & 0xC0u8) == 0x80u8 }
+
+/// The start of the letter before `at`, and of the one after.
+pub fn Buffer.before(b: Buffer, at: u64) -> u64 {
+    let i = at
+    if i == 0 { return 0 }
+    i -= 1
+    while i > 0 && is_tail(b.byte_at(i)) { i -= 1 }
+    i
+}
+
+pub fn Buffer.after(b: Buffer, at: u64) -> u64 {
+    let i = at
+    if i >= b.text.len() { return b.text.len() }
+    i += 1
+    while i < b.text.len() && is_tail(b.byte_at(i)) { i += 1 }
+    i
+}
+
+pub fn Buffer.line_start(b: Buffer, at: u64) -> u64 {
+    let i = if at < b.text.len() { at } else { b.text.len() }
+    while i > 0 && b.byte_at(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+pub fn Buffer.line_end(b: Buffer, at: u64) -> u64 {
+    let i = at
+    while i < b.text.len() && b.byte_at(i) != '\n' { i += 1 }
+    i
+}
+
+/// Letters between the start of the line and `at`.
+pub fn Buffer.column_of(b: Buffer, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in b.line_start(at)..at { if !is_tail(b.byte_at(i)) { n += 1 } }
+    n
+}
+
+/// The place that many letters into the line starting at `start`, or the end of the line.
+pub fn Buffer.at_column(b: Buffer, start: u64, column: u64) -> u64 {
+    let i = start
+    let n: u64 = 0
+    while n < column && i < b.text.len() && b.byte_at(i) != '\n' { i = b.after(i); n += 1 }
+    i
+}
+
+pub fn Buffer.has_selection(b: Buffer) -> bool { b.cursor != b.anchor }
+
+pub fn Buffer.from(b: Buffer) -> u64 { if b.cursor < b.anchor { b.cursor } else { b.anchor } }
+
+pub fn Buffer.to(b: Buffer) -> u64 { if b.cursor > b.anchor { b.cursor } else { b.anchor } }
+
+pub fn Buffer.selected(b: Buffer) -> str { b.text[b.from()..b.to()].clone() }
+
+/// Puts the cursor at `at`; with `extend` the selection reaches there.
+pub fn Buffer.go(mut b: Buffer, at: u64, extend: bool) {
+    let i = if at < b.text.len() { at } else { b.text.len() }
+    while i > 0 && is_tail(b.byte_at(i)) { i -= 1 }
+    b.cursor = i
+    if !extend { b.anchor = i }
+    b.column = b.column_of(i)
+}
+
+/// Puts `with` in place of the bytes `from..to`; the cursor lands `caret` bytes into it.
+pub fn Buffer.replace(mut b: Buffer, from: u64, to: u64, with: str, caret: u64) {
+    b.text = "${b.text[0..from]}$with${b.text[to..b.text.len()]}"
+    b.cursor = from + caret
+    b.anchor = b.cursor
+    b.column = b.column_of(b.cursor)
+}
+
+/// Types over the selection.
+pub fn Buffer.insert(mut b: Buffer, with: str) {
+    let (from, to) = (b.from(), b.to())
+    b.replace(from, to, with, with.len())
+}
+
+/// A letter typed. A bracket or a quote brings its partner when nothing is in the way, and typing the partner that
+/// already stands there steps over it.
+pub fn Buffer.letter(mut b: Buffer, key: str) {
+    let c = if key.len() == 1 { key.byte(0) } else { 0u8 }
+    let at = b.cursor
+    let next = b.byte_at(at)
+    if !b.has_selection() {
+        if next == c && (c == ')' || c == ']' || c == '}' || c == '"') { b.go(at + 1, false); return }
+        let free = at >= b.text.len() || is_blank(next) || next == '\n' || next == ')' || next == ']' || next == '}' || next == ',' || next == 0u8
+        let quoted = c == '"' && (at > 0 && (is_letter(b.byte_at(at - 1)) || b.byte_at(at - 1) == '"'))
+        if pair_of(c) != 0u8 && free && !quoted {
+            let both = if c == '(' { "()" } else if c == '[' { "[]" } else if c == '{' { "{}" } else { "\"\"" }
+            b.replace(at, at, both, 1)
+            return
+        }
+    }
+    b.insert(key)
+}
+
+/// Takes the word of a suggestion, `|` marking where the cursor lands.
+pub fn Buffer.take(mut b: Buffer, from: u64, to: u64, marked: str) {
+    let parts = std.bytes.of_str(marked)
+    let caret = marked.len()
+    for i in 0..parts.len() { if parts[i] == '|' { caret = i; break } }
+    let clean = if caret < marked.len() { "${marked[0..caret]}${marked[caret + 1..marked.len()]}" } else { marked.clone() }
+    b.replace(from, to, clean, caret)
+}
+
+fn is_letter(c: u8) -> bool { c == '_' || c == '$' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80u8 }
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// The end of the word (or run of signs) that starts after `at`.
+pub fn Buffer.word_right(b: Buffer, at: u64) -> u64 {
+    let i = at
+    if b.byte_at(i) == '\n' { return i + 1 }
+    while is_blank(b.byte_at(i)) { i += 1 }
+    if is_letter(b.byte_at(i)) { while is_letter(b.byte_at(i)) { i += 1 } }
+    else { while i < b.text.len() && !is_letter(b.byte_at(i)) && !is_blank(b.byte_at(i)) && b.byte_at(i) != '\n' { i += 1 } }
+    i
+}
+
+pub fn Buffer.word_left(b: Buffer, at: u64) -> u64 {
+    let i = at
+    if i > 0 && b.byte_at(i - 1) == '\n' { return i - 1 }
+    while i > 0 && is_blank(b.byte_at(i - 1)) { i -= 1 }
+    if i > 0 && is_letter(b.byte_at(i - 1)) { while i > 0 && is_letter(b.byte_at(i - 1)) { i -= 1 } }
+    else { while i > 0 && !is_letter(b.byte_at(i - 1)) && !is_blank(b.byte_at(i - 1)) && b.byte_at(i - 1) != '\n' { i -= 1 } }
+    i
+}
+
+/// Moves the cursor; `page` is how many lines are in sight.
+pub fn Buffer.step(mut b: Buffer, motion: Motion, extend: bool, page: u64) {
+    let selected = b.has_selection() && !extend
+    let at = b.cursor
+    let lines: u64 = match motion { .Up => 1, .Down => 1, .PageUp => page, .PageDown => page, _ => 0 }
+    if lines > 0 {
+        let column = b.column
+        let start = b.line_start(at)
+        let up = motion == Motion.Up || motion == Motion.PageUp
+        for _ in 0..lines {
+            if up { if start == 0 { break }; start = b.line_start(start - 1) }
+            else { let end = b.line_end(start); if end >= b.text.len() { break }; start = end + 1 }
+        }
+        b.go(b.at_column(start, column), extend)
+        b.column = column
+        return
+    }
+    let to = match motion {
+        .Left => if selected { b.from() } else { b.before(at) }
+        .Right => if selected { b.to() } else { b.after(at) }
+        .WordLeft => b.word_left(at)
+        .WordRight => b.word_right(at)
+        .Home => b.home(at)
+        .End => b.line_end(at)
+        .Start => 0
+        _ => b.text.len()
+    }
+    b.go(to, extend)
+}
+
+/// The first letter of the line, or the very start when the cursor is there already.
+fn Buffer.home(b: Buffer, at: u64) -> u64 {
+    let start = b.line_start(at)
+    let first = start
+    while is_blank(b.byte_at(first)) { first += 1 }
+    if at == first { start } else { first }
+}
+
+pub fn Buffer.backspace(mut b: Buffer, word: bool) {
+    if b.has_selection() { b.insert(""); return }
+    let at = b.cursor
+    let from = if word { b.word_left(at) } else { b.before(at) }
+    // In the margin a press takes a whole step of indent.
+    let start = b.line_start(at)
+    let margin = at > start
+    for i in start..at { if b.byte_at(i) != ' ' { margin = false } }
+    if margin && !word { from = start + (at - start - 1) / INDENT * INDENT }
+    // An empty pair goes together.
+    let to = at
+    if !word && at < b.text.len() && from + 1 == at && pair_of(b.byte_at(from)) == b.byte_at(at) && b.byte_at(at) != 0u8 { to = at + 1 }
+    b.replace(from, to, "", 0)
+}
+
+pub fn Buffer.delete(mut b: Buffer, word: bool) {
+    if b.has_selection() { b.insert(""); return }
+    let at = b.cursor
+    b.replace(at, if word { b.word_right(at) } else { b.after(at) }, "", 0)
+}
+
+fn pair_of(open: u8) -> u8 { if open == '(' { ')' } else if open == '[' { ']' } else if open == '{' { '}' } else if open == '"' { '"' } else { 0u8 } }
+
+/// A new line with the indent of the one left, one step deeper after an opening bracket.
+pub fn Buffer.enter(mut b: Buffer) {
+    let (from, to) = (b.from(), b.to())
+    let start = b.line_start(from)
+    let i = start
+    while i < from && is_blank(b.byte_at(i)) { i += 1 }
+    let indent = b.text[start..i].clone()
+    let last = from
+    while last > start && is_blank(b.byte_at(last - 1)) { last -= 1 }
+    let open = if last > start { b.byte_at(last - 1) } else { 0u8 }
+    let deeper = open == '{' || open == '(' || open == '['
+    let inner = if deeper { "$indent${spaces(INDENT)}" } else { indent.clone() }
+    let with = "\n$inner"
+    // Between a pair the closing one goes to its own line.
+    if deeper && b.byte_at(to) == pair_of(open) { b.replace(from, to, "$with\n$indent", with.len()) }
+    else { b.replace(from, to, with, with.len()) }
+}
+
+pub fn spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out = "$out " }
+    out
+}
+
+/// Tab: spaces to the next step, or the selected lines one step deeper; with `back` one step less.
+pub fn Buffer.tab(mut b: Buffer, back: bool) {
+    let (from, to) = (b.from(), b.to())
+    let several = b.line_start(from) != b.line_start(to)
+    if !back && !several {
+        let n = INDENT - b.column_of(from) % INDENT
+        b.insert(spaces(n))
+        return
+    }
+    let first = b.line_start(from)
+    // A selection that ends at the start of a line does not take that line.
+    let last = if to > from && to == b.line_start(to) { to - 1 } else { to }
+    let end = b.line_end(last)
+    let part: str = b.text[first..end].clone()
+    let lines = part.split("\n")
+    let out = ""
+    let change_first: u64 = 0
+    let change: u64 = 0
+    for k in 0..lines.len() {
+        let line: str = "${lines[k]}"
+        let lead: u64 = 0
+        while lead < line.len() && lead < INDENT && line.byte(lead) == ' ' { lead += 1 }
+        let next = if back { line[lead..line.len()].clone() } else if line.len() == 0 { "" } else { "${spaces(INDENT)}$line" }
+        let moved = if back { lead } else if line.len() == 0 { 0u64 } else { INDENT }
+        if k == 0 { change_first = moved }
+        change += moved
+        out = if k == 0 { next } else { "$out\n$next" }
+    }
+    let had = b.has_selection()
+    let cursor = b.cursor
+    b.text = "${b.text[0..first]}$out${b.text[end..b.text.len()]}"
+    if !had {
+        b.go(if back { if cursor >= first + change_first { cursor - change_first } else { first } } else { cursor + change_first }, false)
+        return
+    }
+    // The whole lines stay selected.
+    b.anchor = first
+    b.cursor = first + out.len()
+    b.column = b.column_of(b.cursor)
+}
+
+pub fn Buffer.select_all(mut b: Buffer) { b.anchor = 0; b.cursor = b.text.len(); b.column = b.column_of(b.cursor) }
+
+pub fn Buffer.select_word(mut b: Buffer, at: u64) {
+    let from = at
+    let to = at
+    while from > 0 && is_letter(b.byte_at(from - 1)) { from -= 1 }
+    while is_letter(b.byte_at(to)) { to += 1 }
+    if from == to { to = b.after(at) }
+    b.anchor = from
+    b.cursor = to
+    b.column = b.column_of(to)
+}
+
+pub fn Buffer.select_line(mut b: Buffer, at: u64) {
+    b.anchor = b.line_start(at)
+    let end = b.line_end(at)
+    b.cursor = if end < b.text.len() { end + 1 } else { end }
+    b.column = 0
+}
+
+/// Where each line begins.
+pub fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..text.len() { if text.byte(i) == '\n' { out.push(i + 1) } }
+    out
+}
+
+/// The next place of `words` from `at` on, round the end; capitals don't matter.
+pub fn find_next(text: str, words: str, at: u64, back: bool) -> Option<u64> {
+    if words.len() == 0 || words.len() > text.len() { return .None }
+    let t = std.bytes.of_str(text)
+    let w = std.bytes.of_str(words)
+    let last = t.len() - w.len()
+    let n = last + 1
+    for k in 0..n {
+        let start = if at > last { if back { last } else { 0 } } else { at }
+        let i = if back { (start + n - k) % n } else { (start + k) % n }
+        let same = true
+        for j in 0..w.len() { if small(t[i + j]) != small(w[j]) { same = false; break } }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32u8 } else { c } }

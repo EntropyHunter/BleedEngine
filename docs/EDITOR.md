@@ -82,7 +82,8 @@ Double-click a name to rename it, **Shift**+click a triangle to open everything 
 
 ## Search, usages and problems
 
-- **Ctrl+P** or **F3** searches everywhere: names, files and lines.
+- **Ctrl+P** or **F3** searches everywhere: names, files and lines. A function can be written as `Owner.function`; it
+  is listed with what it takes and does.
 - **Usages** lists where a name is created, set and read. **Rename everywhere…** changes all of them, and **Undo
   rename** takes it back. **Show on map** draws who sets and who reads a flag, item or stage.
 - **Problems** lists things floating or sunk, surfaces that z-fight, people or entrances inside colliders, lamps
@@ -176,8 +177,20 @@ Poses are kept in `data/poses.json`; the characters' builds come from `data/look
 
 ## Node graphs
 
-Scripts, talks and cut scenes are shown as graphs of nodes. Choose one in **Graphs**; **New graph** makes one. **View →
-The script as text** shows a script as written.
+Scripts, talks and cut scenes are shown as graphs of nodes. Choose one in **Graphs**; **New graph** makes one. A script's function can also
+be looked at as **Steps** or as **Text** (words above the area).
+
+A script's function reads from the top down: the white wire enters a node above and leaves it below, and what an `if`
+or a loop holds stands beside it. A condition or a calculation is one line in its pin, settings that follow one another
+share a box, and a function given inside a call shows its first lines; click them to open it. A node shows only what is
+used: click it to see all its pins. Talks keep their left-to-right boards.
+
+No gesture throws steps away unnoticed. Steps that no white wire leads to are outlined in red and a banner counts them;
+until they are joined or deleted (**Delete them**) the script keeps its last version.
+
+The list of new nodes describes each entry; the wheel or **Up** and **Down** move through it and **Enter** takes one.
+Opened from a wire it holds only what can be joined there, and for a pin of a call that takes a name, the names given to
+that call elsewhere come first.
 
 | Key or gesture | What it does |
 | --- | --- |
@@ -197,6 +210,44 @@ The script as text** shows a script as written.
 
 **▶ Rehearse** above a talk plays it without the game: choose answers, step with **Next**, start again with **Repeat** or
 **Restart**, and set the facts the talk asks about. **Edit recording** opens the sound of the current line.
+
+## Scripts as text
+
+**Text** above a script shows the whole file, opened at the function you were looking at; going back to **Graph** or
+**Steps** shows the function the cursor is in. What you type goes into the script when your hands rest for half a
+second (and before anything else happens), and letters typed one after another are one step of **Ctrl+Z**.
+
+A script that cannot be read yet, for instance with a bracket still open, is kept as a **draft**: a line above the text
+says so and where the trouble is, the game and **Save** keep the last version that could be read, and nothing typed is
+lost while the page is open (the browser asks before closing it). **Discard draft** goes back to that version.
+
+| Key or gesture | What it does |
+| --- | --- |
+| **Enter** | new line with the same indent, one step deeper after an open bracket |
+| **Tab**, **Shift+Tab** | indent or unindent; with a selection, its lines |
+| **Ctrl**+arrows, **Home**, **End**, **Page Up**, **Page Down** | move; with **Shift**, select |
+| double click, triple click, drag | select a word, a line, a range |
+| **Ctrl+A**, **C**, **X**, **V** | select all, copy, cut, paste (without a selection, the whole line) |
+| **Ctrl+F** | find in this file; **Enter** next, **Shift+Enter** previous |
+| **Ctrl+Space** | suggestions here |
+| **Alt+Enter** | take the repair of the underlined name at the cursor |
+
+Brackets and quotes are typed in pairs, and the partner of the bracket by the cursor is framed.
+
+### Suggestions
+
+While you type, a list shows what can stand at the cursor: words of the language and functions of this file and of the
+game at the start of a line, the members of an object after a dot, and inside quotes the names that fit that argument
+(sounds, textures, scenes, people, talks, effects and others, learned from how the scripts use each call). The names used
+often come first. **Up** and **Down** choose, **Enter** or **Tab** takes, **Esc** leaves. Inside a call a line shows its
+parameters, the one being written in colour.
+
+### Names that lead nowhere
+
+A sound, texture, scene or particle effect that does not exist, a member of an object or of the engine that nothing
+makes, and an object that was never made are underlined, and listed in **Problems**. Point at the underline to read what
+is wrong; **Change to …** (or **Alt+Enter**) replaces just that name. Only what can be told for certain is reported:
+names put together while the game runs are left alone, and members are reported only when a similar name exists.
 
 ## Timeline
 

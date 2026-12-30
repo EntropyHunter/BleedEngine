@@ -1,0 +1,266 @@
+namespace bleed_engine.suggest
+
+// Where in a script the cursor stands, read from the words around it: the script may be broken right there, because
+// someone is typing.
+
+/// An open `{`: the object it belongs to, if any, and the names that live inside.
+struct Scope { object: str, names: Vec<str> }
+
+pub struct Place {
+    /// The piece a chosen hint replaces.
+    pub from: u64,
+    pub to: u64,
+    /// What of it stands before the cursor.
+    pub typed: str,
+    pub in_comment: bool,
+    /// Inside of a text; `closed` when its quote is there.
+    pub in_text: bool,
+    pub closed: bool,
+    /// The name before the dot: `Door` of `Door.op|`; `self` is told as the object around.
+    pub owner: str,
+    pub after_dot: bool,
+    pub statement_start: bool,
+    /// Right after `wait for`.
+    pub waited: bool,
+    /// The call around: its name, which argument and where its `(` is.
+    pub call: str,
+    pub arg: u32,
+    pub open: u64,
+    /// `flags["|`, or the field that a text is compared with.
+    pub item_of: str,
+    pub field: str,
+    /// Variables and parameters that can be used here.
+    pub locals: Vec<str>,
+    /// The object whose `self` it is.
+    pub object: str,
+    /// Functions of the file written above.
+    pub written: Vec<str>
+}
+
+struct Words { src: Vec<u8>, t: Vec<bleed_engine.vm.Token> }
+
+fn Words.word(w: Words, k: u64) -> str { std.text.from_utf8_lossy(w.src[w.t[k].from..w.t[k].to]) }
+
+fn Words.ch(w: Words, k: u64, c: u8) -> bool { k < w.t.len() && w.t[k].kind == bleed_engine.vm.Tok.Op && w.t[k].op == bleed_engine.vm.op1(c) }
+
+fn Words.op2(w: Words, k: u64, a: u8, b: u8) -> bool { k < w.t.len() && w.t[k].kind == bleed_engine.vm.Tok.Op && w.t[k].op == bleed_engine.vm.op2(a, b) }
+
+fn Words.is_dot(w: Words, k: u64) -> bool { w.ch(k, '.') || w.op2(k, '?', '.') }
+
+fn Words.is_word(w: Words, k: u64) -> bool { k < w.t.len() && bleed_engine.vm.is_name_start(w.src[w.t[k].from]) }
+
+fn Words.newline_between(w: Words, a: u64, b: u64) -> bool {
+    for i in a..b { if w.src[i] == '\n' { return true } }
+    false
+}
+
+fn nowhere(at: u64) -> Place {
+    Place { from: at, to: at, typed: "", in_comment: false, in_text: false, closed: false, owner: "", after_dot: false, statement_start: false, waited: false,
+        call: "", arg: 0u32, open: 0, item_of: "", field: "", locals: [], object: "", written: [] }
+}
+
+fn name_byte(src: [u8], i: u64) -> bool { i < src.len() && bleed_engine.vm.is_name_char(src[i]) }
+
+pub fn place_at(text: str, at: u64) -> Place {
+    let src = std.bytes.of_str(text)
+    let at = if at > src.len() { src.len() } else { at }
+    // What stands further down than this line changes nothing here.
+    let end = at
+    while end < src.len() && src[end] != '\n' { end += 1 }
+    let w = Words { src: std.bytes.of_str(text), t: bleed_engine.project.script_tokens(src[0..end]) }
+    let out = nowhere(at)
+    // The token that holds the cursor, and how many stand wholly before it.
+    let before: u64 = 0
+    while before < w.t.len() && w.t[before].to <= at { before += 1 }
+    if before > 0 && w.t[before - 1].kind == bleed_engine.vm.Tok.Str && w.t[before - 1].to == at && !closed_text(w, before - 1) { before -= 1 }
+    if before < w.t.len() && w.t[before].kind == bleed_engine.vm.Tok.Str && w.t[before].from < at {
+        in_string(w, before, at, mut out)
+        return out
+    }
+    if in_comment(w, before, at) { out.in_comment = true; return out }
+    out.from = at
+    while out.from > 0 && name_byte(src, out.from - 1) { out.from -= 1 }
+    out.to = at
+    while name_byte(src, out.to) { out.to += 1 }
+    out.typed = std.text.from_utf8_lossy(src[out.from..at])
+    let k: u64 = 0
+    while k < w.t.len() && w.t[k].to <= out.from { k += 1 }
+    read_scopes(w, k, mut out)
+    if k > 0 && w.is_dot(k - 1) {
+        out.after_dot = true
+        out.owner = if k > 1 && w.is_word(k - 2) { w.word(k - 2) } else { "" }
+        if out.owner == "self" { out.owner = out.object.clone() }
+        k -= 1
+        while k > 1 && w.is_dot(k) && w.is_word(k - 1) { k -= 1; if k > 0 && w.is_dot(k - 1) { k -= 1 } else { break } }
+    }
+    out.waited = k > 1 && w.t[k - 1].kind == bleed_engine.vm.Tok.KwFor && w.t[k - 2].kind == bleed_engine.vm.Tok.KwWait
+    read_call(w, k, mut out)
+    out.statement_start = !out.after_dot && starts_statement(w, k, out.from)
+    out
+}
+
+fn closed_text(w: Words, k: u64) -> bool {
+    let (from, to) = (w.t[k].from, w.t[k].to)
+    to > from + 1 && w.src[to - 1] == '"'
+}
+
+fn in_comment(w: Words, before: u64, at: u64) -> bool {
+    let i = if before > 0 { w.t[before - 1].to } else { 0 }
+    let inside = false
+    while i < at {
+        if w.src[i] == '\n' { inside = false }
+        if w.src[i] == '/' && bleed_engine.vm.peek_at(w.src, i + 1) == '/' { inside = true }
+        i += 1
+    }
+    inside
+}
+
+/// Inside of the text that is token `k`, or of an expression `${…}` in it.
+fn in_string(w: Words, k: u64, at: u64, mut out: Place) {
+    let from = w.t[k].from + 1
+    let closed = closed_text(w, k)
+    let end = if closed { w.t[k].to - 1 } else { w.t[k].to }
+    let code: u64 = 0
+    let depth: u64 = 0
+    for i in from..at {
+        if code == 0 && w.src[i] == '{' && i > from && w.src[i - 1] == '$' { code = i + 1; depth = 1 }
+        else if code > 0 && w.src[i] == '{' { depth += 1 }
+        else if code > 0 && w.src[i] == '}' { depth -= 1; if depth == 0 { code = 0 } }
+    }
+    if code > 0 {
+        let inner = place_at(std.text.from_utf8_lossy(w.src[code..at]), at - code)
+        out = inner
+        out.from += code
+        out.to += code
+        out.statement_start = false
+        read_scopes(w, k, mut out)
+        return
+    }
+    if at > end { out.in_comment = true; return }
+    out.in_text = true
+    out.closed = closed
+    out.from = from
+    out.to = end
+    out.typed = std.text.from_utf8_lossy(w.src[from..at])
+    read_scopes(w, k, mut out)
+    read_call(w, k, mut out)
+    if k > 1 && w.ch(k - 1, '[') && w.is_word(k - 2) { out.item_of = w.word(k - 2) }
+    if k > 1 && w.is_word(k - 2) && (w.ch(k - 1, '=') || w.op2(k - 1, '=', '=') || w.op2(k - 1, '!', '=') || w.ch(k - 1, ':')) { out.field = w.word(k - 2) }
+}
+
+fn starts_statement(w: Words, k: u64, from: u64) -> bool {
+    if k == 0 { return true }
+    let p = k - 1
+    if w.ch(p, '{') || w.ch(p, '}') || w.ch(p, ';') { return true }
+    if w.t[p].kind == bleed_engine.vm.Tok.KwFor && p > 0 && w.t[p - 1].kind == bleed_engine.vm.Tok.KwWait { return true }
+    if !w.newline_between(w.t[p].to, from) { return false }
+    // A line that ends with an operator or a comma goes on.
+    if w.t[p].kind == bleed_engine.vm.Tok.Op { return w.ch(p, ')') || w.ch(p, ']') || w.op2(p, '+', '+') || w.op2(p, '-', '-') }
+    let kind = w.t[p].kind
+    !(kind == bleed_engine.vm.Tok.KwAnd || kind == bleed_engine.vm.Tok.KwOr || kind == bleed_engine.vm.Tok.KwNot)
+}
+
+/// The call whose `(` is still open at token `k`.
+fn read_call(w: Words, k: u64, mut out: Place) {
+    let i = k
+    let depth: u64 = 0
+    let arg: u32 = 0u32
+    while i > 0 && k - i < 200 {
+        i -= 1
+        if w.ch(i, ')') || w.ch(i, ']') || w.ch(i, '}') { depth += 1; continue }
+        let brace = w.ch(i, '{')
+        if w.ch(i, '(') || w.ch(i, '[') || brace {
+            if depth > 0 { depth -= 1; continue }
+            // An object given to a call: the call around is further out. A block ends the search.
+            if brace { if i > 0 && (w.ch(i - 1, '(') || w.ch(i - 1, ',') || w.ch(i - 1, ':')) { arg = 0u32; continue }; return }
+            if w.ch(i, '[') { arg = 0u32; continue }
+            if i == 0 || !w.is_word(i - 1) || w.t[i - 1].kind != bleed_engine.vm.Tok.Name { arg = 0u32; continue }
+            let name = w.word(i - 1)
+            let j = i - 1
+            while j > 1 && w.is_dot(j - 1) && w.is_word(j - 2) { name = "${w.word(j - 2)}.$name"; j -= 2 }
+            // `function open(|` declares; it is no call.
+            if j > 0 && (w.t[j - 1].kind == bleed_engine.vm.Tok.KwFunction || w.t[j - 1].kind == bleed_engine.vm.Tok.KwTask) { return }
+            out.call = name
+            out.arg = arg
+            out.open = w.t[i].from
+            return
+        }
+        if depth == 0 && w.ch(i, ',') { arg += 1u32 }
+    }
+}
+
+/// Follows the braces up to token `k`: the names that live there and the object around.
+fn read_scopes(w: Words, k: u64, mut out: Place) {
+    let open: Vec<Scope> = [Scope { object: "", names: [] }]
+    // Names between parentheses that wait for the brace of their function.
+    let waiting: Vec<str> = []
+    for i in 0..k {
+        if w.ch(i, '{') {
+            let object = if i > 1 && (w.ch(i - 1, '=') || w.ch(i - 1, ':')) && w.is_word(i - 2) { w.word(i - 2) }
+                else if i > 1 && w.t[i - 2].kind == bleed_engine.vm.Tok.KwClass { w.word(i - 1) }
+                else if i > 3 && w.ch(i - 1, ',') && w.ch(i - 3, '(') { w.word(i - 2) }
+                else { "" }
+            open.push(Scope { object, names: waiting.clone() })
+            waiting.clear()
+        } else if w.ch(i, '}') {
+            if open.len() > 1 { let _ = (try open.pop()).ok() }
+        } else if (w.t[i].kind == bleed_engine.vm.Tok.KwFunction || w.t[i].kind == bleed_engine.vm.Tok.KwTask) && i + 1 < k && w.t[i + 1].kind == bleed_engine.vm.Tok.Name {
+            out.written.push(w.word(i + 1))
+        } else if w.ch(i, '(') {
+            if is_parameters(w, i) { waiting.clear(); names_between(w, i, mut waiting) }
+        } else if w.op2(i, '=', '>') {
+            if i > 0 && w.t[i - 1].kind == bleed_engine.vm.Tok.Name { waiting.push(w.word(i - 1)) }
+            // Without braces the parameters live on in the same scope.
+            if !w.ch(i + 1, '{') { for n in waiting { open[open.len() - 1].names.push(n.clone()) }; waiting.clear() }
+        } else if w.t[i].kind == bleed_engine.vm.Tok.KwLet || w.t[i].kind == bleed_engine.vm.Tok.KwConst || w.t[i].kind == bleed_engine.vm.Tok.KwCatch {
+            let j = i + 1
+            if j < w.t.len() && w.t[j].kind == bleed_engine.vm.Tok.Name { open[open.len() - 1].names.push(w.word(j)) }
+            else if w.ch(j, '{') || w.ch(j, '[') {
+                j += 1
+                while j < k && !w.ch(j, '=') { if w.t[j].kind == bleed_engine.vm.Tok.Name && !w.ch(j + 1, ':') { open[open.len() - 1].names.push(w.word(j)) }; j += 1 }
+            }
+        } else if w.t[i].kind == bleed_engine.vm.Tok.KwFor {
+            let j = i + 1
+            if j < w.t.len() && w.t[j].kind == bleed_engine.vm.Tok.KwLet { j += 1 }
+            while j < k && !w.ch(j, '{') && w.t[j].kind != bleed_engine.vm.Tok.KwIn && !w.ch(j, '=') {
+                if w.t[j].kind == bleed_engine.vm.Tok.Name { waiting.push(w.word(j)) }
+                j += 1
+            }
+        }
+    }
+    let locals: Vec<str> = []
+    // The innermost first.
+    let s = open.len()
+    while s > 0 {
+        s -= 1
+        if out.object.len() == 0 { out.object = open[s].object.clone() }
+        for n in open[s].names { if !locals.contains(n) { locals.push(n.clone()) } }
+    }
+    out.locals = locals
+}
+
+/// Whether the `(` at `i` holds parameters: of `function f(`, `name(…) {` in an object, or `(…) =>`.
+fn is_parameters(w: Words, i: u64) -> bool {
+    if i > 0 && (w.t[i - 1].kind == bleed_engine.vm.Tok.KwFunction || w.t[i - 1].kind == bleed_engine.vm.Tok.KwTask) { return true }
+    if i > 1 && (w.t[i - 2].kind == bleed_engine.vm.Tok.KwFunction || w.t[i - 2].kind == bleed_engine.vm.Tok.KwTask) { return true }
+    if i > 3 && (w.t[i - 4].kind == bleed_engine.vm.Tok.KwFunction || w.t[i - 4].kind == bleed_engine.vm.Tok.KwTask) && w.is_dot(i - 2) { return true }
+    let depth: u64 = 0
+    let j = i
+    while j < w.t.len() && j - i < 80 {
+        if w.ch(j, '(') { depth += 1 }
+        if w.ch(j, ')') { depth -= 1; if depth == 0 { return w.op2(j + 1, '=', '>') } }
+        j += 1
+    }
+    false
+}
+
+fn names_between(w: Words, i: u64, mut out: Vec<str>) {
+    let depth: u64 = 0
+    let j = i
+    while j < w.t.len() {
+        if w.ch(j, '(') { depth += 1 }
+        if w.ch(j, ')') { depth -= 1; if depth == 0 { break } }
+        if depth == 1 && w.t[j].kind == bleed_engine.vm.Tok.Name && (w.ch(j - 1, '(') || w.ch(j - 1, ',') || w.ch(j - 1, '{') || w.ch(j - 1, '[') || w.op2(j - 1, '.', '.')) { out.push(w.word(j)) }
+        j += 1
+    }
+}

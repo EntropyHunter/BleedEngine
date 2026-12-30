@@ -1,0 +1,240 @@
+namespace bleed_engine.suggest
+
+// What can stand at the cursor, best first.
+
+/// A hint that fits, with what it is sorted by.
+struct Found { score: u64, group: u64, count: u64, hint: Hint }
+
+struct Search { typed: str, found: Vec<Found>, have: Map<str, bool> }
+
+/// Groups of hints, the first first.
+const NAME: u64 = 0
+const WORD: u64 = 1
+const LOCAL: u64 = 2
+const HERE: u64 = 3
+const GAME: u64 = 4
+const ENGINE: u64 = 5
+/// The words that stand inside of expressions come after everything else there.
+const LATE_WORD: u64 = 6
+
+fn Search.new(typed: str) -> Search { Search { typed: typed.clone(), found: [], have: Map.new() } }
+
+/// Adds a hint when its title fits what was typed and it is not there yet.
+fn Search.offer(mut s: Search, group: u64, count: u64, move hint: Hint) {
+    let .Some(score) = fit(hint.title, s.typed) else { return }
+    if s.have.contains(hint.title) { return }
+    let _ = s.have.insert(hint.title.clone(), true)
+    s.found.push(Found { score, group, count, hint: move hint })
+}
+
+fn Search.best(mut s: Search, most: u64) -> Vec<Hint> {
+    s.found.sort_by({ a, b =>
+        if a.score != b.score { return a.score.cmp(b.score) }
+        if a.group != b.group { return a.group.cmp(b.group) }
+        if a.count != b.count { return b.count.cmp(a.count) }
+        if a.hint.title.len() != b.hint.title.len() { return a.hint.title.len().cmp(b.hint.title.len()) }
+        a.hint.title.cmp(b.hint.title)
+    })
+    let out: Vec<Hint> = []
+    for f in s.found { if out.len() == most { break }; out.push(f.hint.clone()) }
+    out
+}
+
+/// What can stand at byte `at` of the script `text`, at most `most` of them.
+pub fn hints(p: bleed_engine.project.Project, c: bleed_engine.graph.Catalog, known: bleed_engine.project.Known, file: str, text: str, at: u64, most: u64) -> Hints {
+    let place = place_at(text, at)
+    let search = Search.new(place.typed)
+    if !place.in_comment {
+        if place.in_text { named(p, known, place, mut search) }
+        else if place.after_dot { members(p, c, file, place, mut search) }
+        else { plain(p, c, known, file, place, mut search) }
+    }
+    let out = Hints { from: place.from, to: place.to, list: search.best(most) }
+    finish(text, place, mut out)
+    out
+}
+
+/// What is typed in depends on what already stands around.
+fn finish(text: str, place: Place, mut out: Hints) {
+    let next: u8 = if place.to < text.len() { text.byte(place.to) } else { 0u8 }
+    for i in 0..out.list.len() {
+        if place.in_text { if !place.closed { out.list[i].insert = "${out.list[i].insert}\"" }; continue }
+        if next == '(' && (out.list[i].kind == HintKind.Function || out.list[i].kind == HintKind.Task) { out.list[i].insert = out.list[i].title.clone() }
+    }
+}
+
+fn simple(title: str, kind: HintKind, note: str) -> Hint { Hint { insert: title.clone(), title: title.clone(), kind, note: note.clone() } }
+
+/// A function to call: the brackets come with it, the cursor between them when it has parameters.
+fn call_hint(title: str, is_task: bool, params: str, note: str, file: str) -> Hint {
+    Hint { insert: if params.len() > 0 { "$title(|)" } else { "$title()|" }, title: title.clone(), kind: if is_task { HintKind.Task } else { HintKind.Function },
+        params: params.clone(), note: first_sentence(note), file: file.clone() }
+}
+
+fn first_sentence(note: str) -> str {
+    let b = std.bytes.of_str(note)
+    for i in 0..b.len() { if (b[i] == '.' || b[i] == '!' || b[i] == '?') && (i + 1 == b.len() || b[i + 1] == ' ' || b[i + 1] == '\n') { return "${note[0..i + 1]}".replace("\n", " ") } }
+    note.replace("\n", " ")
+}
+
+fn joined(params: Vec<str>) -> str {
+    let out = ""
+    for p in params { out = if out.len() == 0 { p.clone() } else { "$out, ${p}" } }
+    out
+}
+
+/// The sort of name that stands at this argument, when something tells.
+fn wanted_sort(p: bleed_engine.project.Project, known: bleed_engine.project.Known, place: Place) -> Option<bleed_engine.project.Sort> {
+    if place.item_of == "flags" { return .Some(bleed_engine.project.Sort.Flag) }
+    if place.item_of == "stuff" { return .Some(bleed_engine.project.Sort.Thing) }
+    if place.call.len() == 0 { return .None }
+    p.sort_given(full_call(place), place.arg, known)
+}
+
+/// The call as the index knows it: `self.open` is just `open` there.
+fn full_call(place: Place) -> str { if place.call.starts_with("self.") { place.call[5..place.call.len()].clone() } else { place.call.clone() } }
+
+/// Names of a sort of thing, the most used first.
+fn offer_names(p: bleed_engine.project.Project, known: bleed_engine.project.Known, sort: bleed_engine.project.Sort, quoted: bool, mut s: Search) {
+    let list = match sort { .Sound => known.sounds.clone(), .Texture => known.textures.clone(), .Model => known.models.clone(), _ => [] }
+    let made_only = sort == bleed_engine.project.Sort.Scene || sort == bleed_engine.project.Sort.Talk || sort == bleed_engine.project.Sort.Effect || sort == bleed_engine.project.Sort.Person
+    for (name, count) in p.counted(sort) {
+        // A list of what exists, when there is one, says more than what was written.
+        if list.len() > 0 || made_only && !p.is_made(name, sort) { continue }
+        offer_name(name, sort, count, quoted, mut s)
+    }
+    for name in list { offer_name(name, sort, p.count_of(name, sort), quoted, mut s) }
+}
+
+fn offer_name(name: str, sort: bleed_engine.project.Sort, count: u64, quoted: bool, mut s: Search) {
+    let insert = if quoted { "\"$name\"" } else { name.clone() }
+    s.offer(NAME, count, Hint { insert, title: name.clone(), kind: HintKind.Named, sort: .Some(sort) })
+}
+
+/// Inside of a text.
+fn named(p: bleed_engine.project.Project, known: bleed_engine.project.Known, place: Place, mut s: Search) {
+    if wanted_sort(p, known, place) is .Some(sort) { offer_names(p, known, sort, false, mut s); return }
+    // Otherwise what others wrote at the same place.
+    let texts = if place.field.len() > 0 { p.given_at(place.field, bleed_engine.project.FIELD_TEXT) }
+        else if place.call.len() > 0 { p.given_at(full_call(place), place.arg) } else { [] }
+    for t in texts { if t.text != place.typed || t.count > 1 { s.offer(LOCAL, t.count, simple(t.text, HintKind.Named, "")) } }
+}
+
+/// After a dot.
+fn members(p: bleed_engine.project.Project, c: bleed_engine.graph.Catalog, file: str, place: Place, mut s: Search) {
+    let owner = place.owner.clone()
+    if owner.len() > 0 {
+        let prefix = "$owner."
+        for i in 0..c.all.len() {
+            if !c.all[i].name.starts_with(prefix) { continue }
+            let name = c.all[i].name[prefix.len()..c.all[i].name.len()].clone()
+            let hint = call_hint(name, c.all[i].is_task, joined(c.all[i].params), c.all[i].note, c.all[i].file)
+            s.offer(if c.all[i].file == file { HERE } else if c.all[i].file.len() == 0 { ENGINE } else { GAME }, used_count(p, owner, name), hint)
+        }
+        for d in p.tally.declared {
+            if !p.files[d.0].code.declared[d.1].name.starts_with(prefix) { continue }
+            let (path, x) = p.declaration(d)
+            let name = x.name[prefix.len()..x.name.len()].clone()
+            s.offer(if path == file { HERE } else { GAME }, used_count(p, owner, name), call_hint(name, x.is_task, x.params, x.note, path))
+        }
+        for m in p.members_of(owner) {
+            // The word being typed is in the index too.
+            if m.name == place.typed && m.count < 2 { continue }
+            s.offer(GAME, m.count, simple(m.name, HintKind.Field, ""))
+        }
+        talk_keys(p, owner, mut s)
+        for name in built_in(owner) { s.offer(ENGINE, 0, simple(name, if name == "PI" { HintKind.Field } else { HintKind.Function }, "")) }
+    }
+    if s.have.len() == 0 { for m in METHODS { s.offer(ENGINE, 0, simple(m, HintKind.Field, "")) } }
+}
+
+/// `….door.` offers the talks of the file of talks `door.json`.
+fn talk_keys(p: bleed_engine.project.Project, owner: str, mut s: Search) {
+    for k in 0..p.files.len() {
+        let path = p.files[k].path.clone()
+        if !path.ends_with("/$owner.json") || !(path.starts_with("talks/") || path.contains("/talks/")) { continue }
+        for u in p.files[k].uses {
+            if u.sort == bleed_engine.project.Sort.Talk && u.deed == bleed_engine.project.Deed.Made {
+                let name = p.name_of(u)
+                s.offer(GAME, p.count_of(name, bleed_engine.project.Sort.Field), Hint { insert: name.clone(), title: name, kind: HintKind.Named, sort: .Some(bleed_engine.project.Sort.Talk) })
+            }
+        }
+    }
+}
+
+/// A word of its own: variables, functions, objects and the words of the language.
+fn plain(p: bleed_engine.project.Project, c: bleed_engine.graph.Catalog, known: bleed_engine.project.Known, file: str, place: Place, mut s: Search) {
+    if wanted_sort(p, known, place) is .Some(sort) && !place.statement_start { offer_names(p, known, sort, true, mut s) }
+    let start = place.statement_start && !place.waited
+    let list = words()
+    for i in 0..list.len() {
+        let w = list[i]
+        if place.waited || !(w.3 == ANYWHERE || w.3 == (if start { STATEMENT } else { EXPRESSION })) { continue }
+        // They stand in the order of their list.
+        s.offer(if start { WORD } else { LATE_WORD }, 100 - i, Hint { insert: w.1.clone(), title: w.0.clone(), kind: HintKind.Word, note: w.2.clone() })
+    }
+    for name in place.locals {
+        if !place.waited { s.offer(LOCAL, 0, simple(name, HintKind.Variable, "")) }
+    }
+    functions(p, c, file, place, mut s)
+    if place.waited { return }
+    for d in p.tally.declared {
+        if p.files[d.0].code.declared[d.1].is_function || fit(p.files[d.0].code.declared[d.1].name, place.typed) is .None { continue }
+        let (path, x) = p.declaration(d)
+        if x.name.contains(".") { continue }
+        s.offer(if path == file { HERE } else { GAME }, p.count_of(x.name, bleed_engine.project.Sort.Variable), Hint { insert: x.name.clone(), title: x.name.clone(), kind: HintKind.Variable, note: first_sentence(x.note), file: path })
+    }
+    for name in BUILT_IN_OBJECTS { s.offer(ENGINE, 0, simple(name, HintKind.Variable, "")) }
+}
+
+fn functions(p: bleed_engine.project.Project, c: bleed_engine.graph.Catalog, file: str, place: Place, mut s: Search) {
+    for i in 0..c.all.len() {
+        if !fits_here(c.all[i].name, place) { continue }
+        // Checked before the hint is built: there are thousands of functions.
+        if fit(c.all[i].name, place.typed) is .None { continue }
+        let group = if c.all[i].file == file { HERE } else if c.all[i].file.len() == 0 { ENGINE } else { GAME }
+        s.offer(group, uses_of(p, c.all[i].name), call_hint(c.all[i].name, c.all[i].is_task, joined(c.all[i].params), c.all[i].note, c.all[i].file))
+    }
+    for d in p.tally.declared {
+        if !p.files[d.0].code.declared[d.1].is_function || !fits_here(p.files[d.0].code.declared[d.1].name, place) || fit(p.files[d.0].code.declared[d.1].name, place.typed) is .None { continue }
+        let (path, x) = p.declaration(d)
+        s.offer(if path == file { HERE } else { GAME }, uses_of(p, x.name), call_hint(x.name, x.is_task, x.params, x.note, path))
+    }
+    // Functions written in this file since it was last read.
+    for name in place.written {
+        if fits_here(name, place) { s.offer(HERE, 0, call_hint(name, false, "", "", file)) }
+    }
+}
+
+/// With nothing typed the list stays short: no dotted names of other objects.
+fn fits_here(name: str, place: Place) -> bool { place.typed.len() > 0 || place.waited || !name.contains(".") }
+
+fn used_count(p: bleed_engine.project.Project, owner: str, name: str) -> u64 {
+    match p.member(owner, name) { .Some(m) => m.count, .None => 0 }
+}
+
+fn uses_of(p: bleed_engine.project.Project, name: str) -> u64 {
+    if !name.contains(".") { return p.count_of(name, bleed_engine.project.Sort.Function) }
+    let parts = name.split(".")
+    let n = parts.len()
+    used_count(p, parts[n - 2], parts[n - 1])
+}
+
+/// The call whose arguments the cursor stands in, when its parameters are known.
+pub fn call_at(p: bleed_engine.project.Project, c: bleed_engine.graph.Catalog, text: str, at: u64) -> Option<CallAt> {
+    let place = place_at(text, at)
+    if place.call.len() == 0 || place.in_comment { return .None }
+    let full = if place.call.starts_with("self.") && place.object.len() > 0 { "${place.object}.${place.call[5..place.call.len()]}" } else { place.call.clone() }
+    let arg = place.arg.to_u64()
+    if c.find(full, "") is .Some(i) {
+        return .Some(CallAt { name: place.call.clone(), params: c.all[i].params.clone(), note: first_sentence(c.all[i].note), arg, open: place.open })
+    }
+    for d in p.tally.declared {
+        let x = p.declaration(d).1
+        if !x.is_function || x.name != full { continue }
+        let params: Vec<str> = []
+        if x.params.len() > 0 { for q in x.params.split(",") { if q.trim().len() > 0 { params.push(q.trim().clone()) } } }
+        return .Some(CallAt { name: place.call.clone(), params, note: first_sentence(x.note), arg, open: place.open })
+    }
+    .None
+}

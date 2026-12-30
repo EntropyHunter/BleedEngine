@@ -1,0 +1,387 @@
+namespace desk
+
+// The text look of a script: drawing it and what the pointer does in it. Typing comes from the page as messages
+// (text_keys.blood), because the window itself only knows keys as shortcuts.
+
+/// What was typed into a script that cannot be read yet; the game keeps the last version that could.
+pub struct Draft { pub file: str, pub text: str }
+
+pub struct TextSnap { pub text: str, pub cursor: u64 }
+
+pub struct TextState {
+    pub file: str,
+    pub buffer: bleed_engine.textedit.Buffer,
+    /// The text of the script this buffer was taken from or last put as.
+    pub seen: str,
+    /// Typed, not yet put into the script.
+    pub pending: bool,
+    pub drafts: Vec<Draft>,
+    /// The next put joins the step of undo of the one before.
+    pub joining: bool,
+    /// The state before the letters being typed now is already kept in `before`.
+    pub burst: bool,
+    /// Buffers before each burst of typing, for going back while the text cannot be read.
+    pub before: Vec<TextSnap>,
+    /// Keys go to the text.
+    pub focused: bool,
+    /// What the page was last told about that.
+    pub told: bool,
+    /// Whether the text look was on the screen a moment ago.
+    pub shown: bool,
+    pub node: u64,
+    /// How far down, in points, and how many letters to the right.
+    pub top: f32,
+    pub left: u64,
+    pub dragging: bool,
+    pub bar_held: bool,
+    /// The piece of the script last shown here.
+    pub piece: u64,
+    /// A place to go to when the text is shown next.
+    pub jump: Option<u64>,
+    /// Why the text cannot be read, and where.
+    pub wrong: Option<(u64, str)>,
+    /// The problem whose underline the pointer is on.
+    pub hover: Option<u64>,
+    pub hover_x: f32,
+    pub hover_y: f32,
+    pub call: Option<bleed_engine.suggest.CallAt>,
+    pub finding: bool,
+    pub find_focus: bool,
+    pub find: str
+}
+
+pub fn TextState.new() -> TextState {
+    TextState {
+        file: "", buffer: bleed_engine.textedit.Buffer.new(""), seen: "", pending: false, drafts: [], joining: false, burst: false, before: [], focused: false, told: false,
+        shown: false, node: 0, top: 0.0, left: 0, dragging: false, bar_held: false, piece: 0, jump: .None, wrong: .None, hover: .None, hover_x: 0.0,
+        hover_y: 0.0, call: .None, finding: false, find_focus: false, find: ""
+    }
+}
+
+pub const TEXT_LINE: f32 = 17.0
+const TEXT_SIZE: f32 = 12.0
+const TEXT_BAR: f32 = 10.0
+const TEXT_NOTICE: f32 = 26.0
+const TEXT_GROUND: u32 = 0x1D1D1D
+
+/// How wide the column of line numbers is.
+fn gutter_wide(lines: u64, letter: f32) -> f32 {
+    let digits: u64 = 1
+    let n = lines
+    while n >= 10 { n /= 10; digits += 1 }
+    (if digits < 3 { 3u64 } else { digits }).to_f32() * letter + 16.0
+}
+
+/// The height of the lines over the text: the mark of a draft and the search.
+fn App.notice_high(s: App) -> f32 {
+    let high: f32 = 0.0
+    if s.code.finding { high += TEXT_NOTICE }
+    if s.code.wrong is .Some(_) { high += TEXT_NOTICE }
+    high
+}
+
+/// The script of the board as text.
+pub fn text_area(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
+    if s.boards.len() == 0 || s.code.file != s.boards[0].file { nothing_here(mut v, width, "The text comes here."); return }
+    let mono = ui.Font.sized(TEXT_SIZE, 4u8)
+    let letter = v.measure_text("0000000000", mono) / 10.0
+    let notices = s.notice_high()
+    let high = (height - notices).max(TEXT_LINE)
+    let back = v.style(ui.Style { bg: .Some(rgb(TEXT_GROUND)), clip_children: true })
+    let style = v.style(ui.Style { clip_children: true })
+    v.col("code", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        if s.code.wrong is .Some(wrong) { draft_line(s, mut v, wrong.0, wrong.1, width) }
+        if s.code.finding { find_line(s, mut v, width) }
+        v.stack("lines", ui.Box { style: back, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+            code_lines(s, mut v, width, high, letter)
+        }
+        // It takes the pointer of the lines just closed.
+        text_hand(s, mut v, node, letter, width, high)
+    }
+}
+
+/// Says that what is typed is not yet part of the game.
+fn draft_line(s: App, mut v: ui.View<Msg>, at: u64, message: str, width: f32) {
+    let back = fill(mut v, 0x4A3A1E)
+    v.stack("draft", ui.Box { style: back, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TEXT_NOTICE } }) { mut v =>
+        let line = line_of(s.code.buffer.text, at) + 1
+        let room = width - 190.0
+        words(mut v, "Draft: the game uses the last version that could be read. Line $line: $message", 10.0, 5.0, room.max(80.0), 12.0, rgb(0xF2CF8F), .Left, false)
+        v.row("drop", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TEXT_NOTICE }, pad: ui.Insets { left: width - 170.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            header_word(mut v, "go", "Show", false, Msg.TextGo(at))
+            header_word(mut v, "discard", "Discard draft", false, Msg.TextDiscard)
+        }
+    }
+}
+
+fn find_line(s: App, mut v: ui.View<Msg>, width: f32) {
+    let back = fill(mut v, 0x2C2C2C)
+    v.stack("find", ui.Box { style: back, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TEXT_NOTICE } }) { mut v =>
+        let shown = if s.code.find.len() == 0 { "type what to find" } else { s.code.find.clone() }
+        box_mark(mut v, 44.0, 3.0, 220.0, 20.0, rgb(0x171717), 4.0)
+        words(mut v, "Find", 10.0, 5.0, 34.0, 12.0, rgb(DIM), .Left, false)
+        words(mut v, "$shown${if s.code.find_focus { "▏" } else { "" }}", 50.0, 5.0, 210.0, 12.0, rgb(if s.code.find.len() == 0 { DIM } else { INK }), .Left, false)
+        let none = s.code.find.len() > 0 && bleed_engine.textedit.find_next(s.code.buffer.text, s.code.find, 0, false) is .None
+        if none { words(mut v, "not in this file", 272.0, 5.0, 120.0, 12.0, rgb(AMBER), .Left, false) }
+        v.row("steps", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TEXT_NOTICE }, pad: ui.Insets { left: 400.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            header_word(mut v, "back", "↑", false, Msg.TextFind(true))
+            header_word(mut v, "next", "↓", false, Msg.TextFind(false))
+            header_word(mut v, "close", "Close", false, Msg.TextFindClose)
+        }
+    }
+}
+
+/// The number of the line that holds byte `at`, from 0.
+pub fn line_of(text: str, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..(if at < text.len() { at } else { text.len() }) { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// Letters between `from` and `to`.
+fn letters(text: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if (text.byte(i) & 0xC0u8) != 0x80u8 { n += 1 } }
+    n
+}
+
+/// Where the lines in sight stand.
+struct Sight {
+    starts: Vec<u64>,
+    first: u64,
+    last: u64,
+    gutter: f32,
+    letter: f32,
+    top: f32,
+    left: u64,
+    width: f32
+}
+
+fn Sight.line_end(g: Sight, text: str, line: u64) -> u64 { if line + 1 < g.starts.len() { g.starts[line + 1] - 1 } else { text.len() } }
+
+fn Sight.y(g: Sight, line: u64) -> f32 { line.to_f32() * TEXT_LINE - g.top }
+
+/// The line that holds byte `at`, among all of them.
+fn Sight.line(g: Sight, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = g.starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if g.starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn Sight.x(g: Sight, text: str, at: u64) -> f32 {
+    let column = letters(text, g.starts[g.line(at)], at)
+    g.gutter + (column.to_f32() - g.left.to_f32()) * g.letter
+}
+
+/// Calls `what` with the part of `from..to` on every line in sight: (x, y, width).
+fn Sight.pieces(g: Sight, text: str, from: u64, to: u64) -> Vec<(f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32)> = []
+    for line in g.first..g.last {
+        let start = g.starts[line]
+        let end = g.line_end(text, line)
+        if to <= start || from > end { continue }
+        let a = if from > start { from } else { start }
+        let b = if to < end { to } else { end }
+        let x = g.x(text, a)
+        // A selected end of line shows as half a letter.
+        let tail = if to > end { g.letter * 0.5 } else { 0.0 }
+        let right = x + letters(text, a, b).to_f32() * g.letter + tail
+        let x = x.max(g.gutter)
+        if right > x { out.push((x, g.y(line), right.min(g.width) - x)) }
+    }
+    out
+}
+
+fn code_lines(s: App, mut v: ui.View<Msg>, width: f32, height: f32, letter: f32) {
+    let text = s.code.buffer.text.clone()
+    let starts = bleed_engine.textedit.line_starts(text)
+    let lines = starts.len()
+    let gutter = gutter_wide(lines, letter)
+    let top = s.code.top.min(most_top(lines, height)).max(0.0)
+    let first = (top / TEXT_LINE).to_u64()
+    let shown = first + (height / TEXT_LINE).to_u64() + 2
+    let g = Sight { starts, first, last: if shown < lines { shown } else { lines }, gutter, letter, top, left: s.code.left, width: width - TEXT_BAR }
+    let cursor = s.code.buffer.cursor
+    let at_line = g.line(cursor)
+    if at_line >= g.first && at_line < g.last { box_mark(mut v, gutter - 6.0, g.y(at_line), width - gutter + 6.0, TEXT_LINE, rgb(0x282828), 0.0) }
+    if s.code.finding && s.code.find.len() > 0 { found_marks(s, mut v, g, text) }
+    if s.code.buffer.has_selection() {
+        for p in g.pieces(text, s.code.buffer.from(), s.code.buffer.to()) { box_mark(mut v, p.0, p.1, p.2, TEXT_LINE, rgb(0x274A78), 0.0) }
+    }
+    if s.code.focused && bleed_engine.suggest.brackets(text, cursor) is .Some(pair) {
+        let both: [u64; 2] = [pair.0, pair.1]
+        for at in both { for p in g.pieces(text, at, at + 1) { line_mark(mut v, p.0, p.1 + 1.0, g.letter, TEXT_LINE - 2.0, ui.Color.from_rgb(0x6A8CB0, 0.3), 2.0, rgb(0x8FB0D0), 1.0) } }
+    }
+    for line in g.first..g.last {
+        words(mut v, "${line + 1}", 0.0, g.y(line) + 1.0, gutter - 10.0, 11.0, rgb(if line == at_line { INK } else { 0x666666 }), .Right, false)
+    }
+    coloured(mut v, g, text)
+    underlines(s, mut v, g, text)
+    if s.code.focused && at_line >= g.first && at_line < g.last {
+        let x = g.x(text, cursor)
+        if x >= gutter - 1.0 && x < g.width { box_mark(mut v, x - 0.5, g.y(at_line) + 1.0, 1.5, TEXT_LINE - 2.0, rgb(0xFFFFFF), 0.0) }
+    }
+    text_bar(mut v, width, height, top, lines)
+    over_text(s, mut v, g, text, at_line, width, height)
+}
+
+fn most_top(lines: u64, height: f32) -> f32 { (lines.to_f32() * TEXT_LINE - height + TEXT_LINE * 3.0).max(0.0) }
+
+fn ink_colour(ink: bleed_engine.suggest.Ink) -> u32 {
+    match ink {
+        .Keyword => 0xC792EA
+        .Name => 0xD6D6D6
+        .Call => 0x82AAFF
+        .Member => 0x9CDCD0
+        .Number => 0xF0A868
+        .Text => 0x9CCC7F
+        .Comment => 0x7A8478
+        .Sign => 0xA8A8A8
+    }
+}
+
+fn coloured(mut v: ui.View<Msg>, g: Sight, text: str) {
+    let mono = ui.Font.sized(TEXT_SIZE, 4u8)
+    let from = g.starts[g.first]
+    let to = g.line_end(text, g.last - 1)
+    let line = g.first
+    for span in bleed_engine.suggest.paint(text, from, to) {
+        while line + 1 < g.last && g.starts[line + 1] <= span.from { line += 1 }
+        // A comment or a text may go over several lines.
+        let k = line
+        while k < g.last && g.starts[k] < span.to {
+            let start = g.starts[k]
+            let end = g.line_end(text, k)
+            let a = if span.from > start { span.from } else { start }
+            let b = if span.to < end { span.to } else { end }
+            if b > a {
+                let column = letters(text, start, a)
+                // What is scrolled off to the left is cut away.
+                let cut = a
+                let skip = if g.left > column { g.left - column } else { 0u64 }
+                for _ in 0..skip { if cut >= b { break }; cut = s_after(text, cut) }
+                if b > cut {
+                    let x = g.gutter + (column + skip).to_f32() * g.letter - g.left.to_f32() * g.letter
+                    if x < g.width {
+                        let piece: str = text[cut..b].clone()
+                        let _ = v.paint_text(piece, ui.PaintText { at: ui.Rect.new(x, g.y(k) + 1.0, letters(text, cut, b).to_f32() * g.letter + 8.0, TEXT_LINE), color: rgb(ink_colour(span.ink)), font: mono })
+                    }
+                }
+            }
+            k += 1
+        }
+    }
+}
+
+fn s_after(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() && (text.byte(i) & 0xC0u8) == 0x80u8 { i += 1 }
+    i
+}
+
+fn found_marks(s: App, mut v: ui.View<Msg>, g: Sight, text: str) {
+    let at = g.starts[g.first]
+    let end = g.line_end(text, g.last - 1)
+    for _ in 0..200 {
+        let .Some(k) = bleed_engine.textedit.find_next(text, s.code.find, at, false) else { break }
+        if k < at || k > end { break }
+        for p in g.pieces(text, k, k + s.code.find.len()) { box_mark(mut v, p.0, p.1 + 1.0, p.2, TEXT_LINE - 2.0, rgb(0x66561E), 2.0) }
+        at = k + s.code.find.len()
+        if at >= end { break }
+    }
+}
+
+/// What stands under a problem: amber for a doubt, red for a mistake. A text not yet put in has only its own trouble.
+fn underlines(s: App, mut v: ui.View<Msg>, g: Sight, text: str) {
+    if s.code.wrong is .Some(wrong) {
+        let from = if wrong.0 < text.len() { wrong.0 } else if text.len() > 0 { text.len() - 1 } else { 0 }
+        let end = bleed_engine.project.name_end(text, from)
+        for p in g.pieces(text, from, if end > from { end } else { from + 1 }) { box_mark(mut v, p.0, p.1 + TEXT_LINE - 3.0, p.2.max(g.letter), 2.0, rgb(RED), 0.0) }
+        return
+    }
+    if text != s.code.seen { return }
+    for m in s.marks_in(s.code.file) {
+        for p in g.pieces(text, m.from, m.to) { box_mark(mut v, p.0, p.1 + TEXT_LINE - 3.0, p.2, 2.0, rgb(if m.doubt { AMBER } else { RED }), 0.0) }
+    }
+}
+
+fn text_bar(mut v: ui.View<Msg>, width: f32, height: f32, top: f32, lines: u64) {
+    let most = most_top(lines, height)
+    if most <= 0.0 { return }
+    let all = most + height
+    let thumb = (height * height / all).max(24.0)
+    let y = top / most * (height - thumb)
+    box_mark(mut v, width - TEXT_BAR, 0.0, TEXT_BAR, height, rgb(0x242424), 0.0)
+    box_mark(mut v, width - TEXT_BAR + 2.0, y, TEXT_BAR - 4.0, thumb, rgb(0x5A5A5A), 3.0)
+}
+
+/// The pointer: clicks place the cursor, dragging selects, the wheel moves the text.
+fn text_hand(s: App, mut v: ui.View<Msg>, node: u64, letter: f32, width: f32, height: f32) {
+    let lines = bleed_engine.textedit.line_starts(s.code.buffer.text).len()
+    let gutter = gutter_wide(lines, letter)
+    let top = s.code.top.min(most_top(lines, height)).max(0.0)
+    let left = s.code.left
+    let right = width - TEXT_BAR
+    let dragging = s.code.dragging
+    let bar_held = s.code.bar_held
+    v.on_input({ move ev =>
+        let line = ((ev.y + top).max(0.0) / TEXT_LINE).to_u64()
+        let column = ((ev.x - gutter) / letter + 0.5).max(0.0).to_u64() + left
+        let share = (ev.y / height).max(0.0).min(1.0)
+        match ev.kind {
+            .Down { button, clicks } => if button != .Left { .Pass } else if ev.x >= right { .Send(Msg.TextBarTo(node, share)) } else { .Send(Msg.TextDown(node, line, column, clicks, ev.mods.shift)) }
+            .Move => if bar_held { .Send(Msg.TextBarTo(node, share)) } else if dragging { .Send(Msg.TextDrag(line, column)) } else { .Send(Msg.TextHover(line, column, ev.x, ev.y)) }
+            .Up { button } => .Send(Msg.TextUp)
+            .Cancel => .Send(Msg.TextUp)
+            .Wheel { dx, dy, precise } => .Send(Msg.TextWheel(dx, dy))
+            _ => .Pass
+        }
+    })
+}
+
+/// What floats over the text: the list of suggestions, the parameters of the call, the message of an underline.
+fn over_text(s: App, mut v: ui.View<Msg>, g: Sight, text: str, at_line: u64, width: f32, height: f32) {
+    let line_top = g.y(at_line)
+    let visible = at_line >= g.first && at_line < g.last
+    if s.hints.open && s.hints.owner == HintsFor.Text && visible {
+        let from = if s.hints.hints.from < text.len() { s.hints.hints.from } else { text.len() }
+        hints_popup(s, mut v, g.x(text, from), line_top + TEXT_LINE, line_top, width, height)
+    }
+    if s.code.focused && visible && s.code.call is .Some(call) {
+        // Under the list when the list stands below, else above the line.
+        if !(s.hints.open && line_top < 24.0) { param_line(s, mut v, call, g.x(text, call.open), line_top, line_top + TEXT_LINE, width, height) }
+    }
+    if s.code.hover is .Some(k) && !s.hints.open { problem_tip(s, mut v, k, width, height) }
+}
+
+/// The message of a problem by the pointer, with its repair.
+fn problem_tip(s: App, mut v: ui.View<Msg>, k: u64, width: f32, height: f32) {
+    if k >= s.whole.problems.len() { return }
+    let p = s.whole.problems[k].clone()
+    let message = fitted(mut v, p.message, (width - 40.0).min(520.0))
+    let repair = if p.instead.len() > 0 { "Change to ${p.instead}" } else { "" }
+    let font = face(12.5, false)
+    let wide = v.measure_text(message, font).max(v.measure_text(repair, font) + 80.0) + 24.0
+    let high: f32 = if repair.len() > 0 { 52.0 } else { 28.0 }
+    let x = s.code.hover_x.min(width - wide - 4.0).max(4.0)
+    let y = if s.code.hover_y + 16.0 + high < height { s.code.hover_y + 14.0 } else { s.code.hover_y - high - 14.0 }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true })
+    v.col("tip", ui.Box { style: layer, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad: ui.Insets { left: x, top: y.max(0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(rgb(MENU)), border_w: 1.0, border: .Some(rgb(0x4A4F57)), radius: 5.0, blocks_input: true, clip_children: true })
+        v.stack("box", ui.Box { style, w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+            words(mut v, message, 10.0, 6.0, wide - 14.0, 12.5, rgb(INK), .Left, false)
+            if repair.len() > 0 {
+                v.row("fix", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: high }, pad: ui.Insets { left: 10.0, top: 26.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    header_word(mut v, "change", repair, true, Msg.TextRepair(k))
+                    v.spacer("gap", ui.Sizing.Fixed { pt: 8.0 }, ui.Sizing.Fixed { pt: 1.0 })
+                    let dim = ink(mut v, DIM)
+                    v.text_box("keys", "Alt+Enter", ui.Sizing.Hug, ui.Sizing.Hug, dim)
+                }
+            }
+        }
+    }
+}

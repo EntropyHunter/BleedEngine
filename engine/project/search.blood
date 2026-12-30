@@ -11,6 +11,8 @@ pub struct Hit {
     pub at: u64,
     pub line: u64,
     pub sort: Sort,
+    /// What a function takes and does; "" for anything else.
+    pub about: str,
     score: i64
 }
 
@@ -66,18 +68,38 @@ pub fn Project.search(p: Project, text: str, most: u64) -> Vec<Hit> {
     if words.len() == 0 { return out }
     for f in p.files {
         if fit(base_name(f.path), words) is .Some(s) {
-            out.push(Hit { title: f.path.clone(), group: "file", file: f.path.clone(), path: "", at: 0, line: 0, sort: Sort.Text, score: s + 30 })
+            out.push(Hit { title: f.path.clone(), group: "file", file: f.path.clone(), path: "", at: 0, line: 0, sort: Sort.Text, about: "", score: s + 30 })
         }
     }
-    p.find_names(words, mut out)
+    let whole = p.find_functions(words, mut out)
+    p.find_names(words, whole, mut out)
     if out.len() < most { p.find_texts(words, most, mut out) }
     out.sort_by { a, b => b.score.cmp(a.score) }
     out.truncate(most)
     out
 }
 
+/// A word that is the whole name of a function, or its last part, puts the function before everything else.
+const EXACT: i64 = 1000
+
+/// Functions under their whole names; says the last parts of those found, which need no hit of their own.
+fn Project.find_functions(p: Project, words: Vec<str>, mut out: Vec<Hit>) -> Map<str, bool> {
+    let found: Map<str, bool> = Map.new()
+    for k in 0..p.files.len() {
+        for f in p.files[k].functions {
+            let .Some(score) = fit(f.title, words) else { continue }
+            let parts = f.title.split(".")
+            let last = parts[parts.len() - 1].clone()
+            let exact = words.len() == 1 && (words[0] == plain(f.title) || words[0] == plain(last))
+            let _ = found.insert(last, true)
+            out.push(Hit { title: f.title.clone(), group: "function", file: p.files[k].path.clone(), path: "", at: f.at, line: line_at(p.files[k].text, f.at).0, sort: Sort.Function, about: f.about.clone(), score: score + 20 + if exact { EXACT } else { 0 } })
+        }
+    }
+    found
+}
+
 /// Each name once for its sort: where it is made, or else where it stands first.
-fn Project.find_names(p: Project, words: Vec<str>, mut out: Vec<Hit>) {
+fn Project.find_names(p: Project, words: Vec<str>, functions: Map<str, bool>, mut out: Vec<Hit>) {
     let fits: Vec<i64> = []
     let any = false
     for name in p.names { match fit(name, words) { .Some(s) => { fits.push(s); any = true }, .None => fits.push(-1000000) } }
@@ -98,7 +120,9 @@ fn Project.find_names(p: Project, words: Vec<str>, mut out: Vec<Hit>) {
         let .Some(b) = (try best.get(key)).ok() else { continue }
         let u = p.files[b.0].uses[b.1]
         let more: i64 = if u.sort == Sort.Variable || u.sort == Sort.Field { -40 } else if u.deed == Deed.Made { 20 } else { 0 }
-        out.push(p.hit(b.0, u, fits[u.name.to_u64()] + more))
+        let h = p.hit(b.0, u, fits[u.name.to_u64()] + more)
+        if u.sort == Sort.Function && functions.contains(h.title) { continue }
+        out.push(move h)
     }
     out.sort_by { a, b => b.score.cmp(a.score) }
     out.truncate(200)
@@ -113,7 +137,7 @@ fn sort_number(s: Sort) -> u64 {
 }
 
 fn Project.hit(p: Project, k: u64, u: Use, score: i64) -> Hit {
-    Hit { title: p.name_of(u), group: sort_name(u.sort), file: p.files[k].path.clone(), path: "", at: u.at.to_u64(), line: 0, sort: u.sort, score }
+    Hit { title: p.name_of(u), group: sort_name(u.sort), file: p.files[k].path.clone(), path: "", at: u.at.to_u64(), line: 0, sort: u.sort, about: "", score }
 }
 
 /// Fills in the line of a script or the path of a value.
@@ -137,7 +161,7 @@ fn Project.find_texts(p: Project, words: Vec<str>, most: u64, mut out: Vec<Hit>)
             while to < b.len() && b[to] != '\n' { to += 1 }
             let whole = f.text[from..to]
             if has_all(plain(whole), words) {
-                out.push(Hit { title: shortened(whole.trim(), 120), group: "text", file: f.path.clone(), path: "", at: from, line, sort: Sort.Text, score: -200 })
+                out.push(Hit { title: shortened(whole.trim(), 120), group: "text", file: f.path.clone(), path: "", at: from, line, sort: Sort.Text, about: "", score: -200 })
             }
             from = to + 1
             line += 1

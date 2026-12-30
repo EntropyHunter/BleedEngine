@@ -1,0 +1,173 @@
+namespace bleed_engine.project
+
+// Counts over the whole project, made once after files have been read, so that a suggestion or a check while typing
+// takes no walk through every file.
+
+/// `owner.name` somewhere in the scripts; `made` when something writes it.
+pub struct Member { pub name: str, pub count: u64, pub made: bool }
+
+pub struct Holder { pub name: str, pub members: Vec<Member>, where_member: Map<str, u64> }
+
+/// A text given at one place of a call, and how often.
+pub struct Text { pub text: str, pub count: u64 }
+
+pub struct Tally {
+    /// For every name the number of places under each sort.
+    counts: Vec<u32>,
+    /// The same, only of the places that make the name.
+    making: Vec<bool>,
+    by_sort: Vec<Vec<u32>>,
+    pub owners: Vec<Holder>,
+    where_owner: Map<str, u64>,
+    /// Members that are written somewhere, under whatever owner.
+    pub made: Map<str, bool>,
+    /// Every name of the code that is given a value.
+    pub names: Map<str, bool>,
+    /// What scripts declare: (file, which declaration of it).
+    pub declared: Vec<(u64, u64)>,
+    given: Vec<Vec<Text>>,
+    where_given: Map<str, u64>
+}
+
+const SORTS: u64 = 16
+
+/// The place of a sort in the tables.
+pub fn sort_index(s: Sort) -> u64 {
+    match s {
+        .Flag => 0, .Thing => 1, .Function => 2, .Variable => 3, .Field => 4, .Talk => 5, .Scene => 6, .Entrance => 7,
+        .Person => 8, .Place => 9, .Sound => 10, .Texture => 11, .Model => 12, .Stage => 13, .Text => 14, .Effect => 15
+    }
+}
+
+pub fn Tally.new() -> Tally {
+    Tally { counts: [], making: [], by_sort: [], owners: [], where_owner: Map.new(), made: Map.new(), names: Map.new(), declared: [], given: [], where_given: Map.new() }
+}
+
+pub fn Project.tally_up(mut p: Project) {
+    let t = Tally.new()
+    let n = p.names.len()
+    for _ in 0..n * SORTS { t.counts.push(0u32); t.making.push(false) }
+    for _ in 0..SORTS { t.by_sort.push([]) }
+    for k in 0..p.files.len() {
+        for i in 0..p.files[k].uses.len() {
+            let u = p.files[k].uses[i]
+            let sort = sort_index(u.sort)
+            let at = u.name.to_u64() * SORTS + sort
+            if t.counts[at] == 0u32 { t.by_sort[sort].push(u.name) }
+            t.counts[at] += 1u32
+            if u.deed == Deed.Made { t.making[at] = true }
+        }
+        for i in 0..p.files[k].code.pairs.len() { t.add_pair(p.files[k].code.pairs[i]) }
+        for i in 0..p.files[k].code.given.len() { t.add_given(p.files[k].code.given[i]) }
+        for i in 0..p.files[k].code.locals.len() { let _ = t.names.insert(p.files[k].code.locals[i].clone(), true) }
+        for i in 0..p.files[k].code.declared.len() { t.declared.push((k, i)) }
+    }
+    p.tally = move t
+}
+
+fn Tally.add_pair(mut t: Tally, pair: Pair) {
+    if pair.made { let _ = t.made.insert(pair.member.clone(), true) }
+    if pair.owner.len() == 0 { return }
+    let k = match (try t.where_owner.get(pair.owner)) {
+        .Ok(k) => k
+        .Err(_) => {
+            let k = t.owners.len()
+            t.owners.push(Holder { name: pair.owner.clone(), members: [], where_member: Map.new() })
+            let _ = t.where_owner.insert(pair.owner.clone(), k)
+            k
+        }
+    }
+    match (try t.owners[k].where_member.get(pair.member)) {
+        .Ok(i) => { t.owners[k].members[i].count += 1; if pair.made { t.owners[k].members[i].made = true } }
+        .Err(_) => {
+            let _ = t.owners[k].where_member.insert(pair.member.clone(), t.owners[k].members.len())
+            t.owners[k].members.push(Member { name: pair.member.clone(), count: 1, made: pair.made })
+        }
+    }
+}
+
+fn Tally.add_given(mut t: Tally, g: Given) {
+    let key = "${g.call}#${g.arg}"
+    let k = match (try t.where_given.get(key)) {
+        .Ok(k) => k
+        .Err(_) => {
+            let k = t.given.len()
+            t.given.push([])
+            let _ = t.where_given.insert(key, k)
+            k
+        }
+    }
+    for i in 0..t.given[k].len() {
+        if t.given[k][i].text == g.text { t.given[k][i].count += 1; return }
+    }
+    // A place of thousands of different texts holds no names.
+    if t.given[k].len() < 400 { t.given[k].push(Text { text: g.text.clone(), count: 1 }) }
+}
+
+/// The names of a sort with the number of places.
+pub fn Project.counted(p: Project, sort: Sort) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let s = sort_index(sort)
+    if p.tally.by_sort.len() <= s { return out }
+    for i in 0..p.tally.by_sort[s].len() {
+        let n = p.tally.by_sort[s][i].to_u64()
+        out.push((p.names[n].clone(), p.tally.counts[n * SORTS + s].to_u64()))
+    }
+    out
+}
+
+/// In how many places the name stands for this sort of thing.
+pub fn Project.count_of(p: Project, name: str, sort: Sort) -> u64 {
+    let .Some(n) = (try p.numbers.get(name)).ok() else { return 0 }
+    let at = n.to_u64() * SORTS + sort_index(sort)
+    if at < p.tally.counts.len() { p.tally.counts[at].to_u64() } else { 0 }
+}
+
+/// Whether some file makes a thing of this sort with the name.
+pub fn Project.is_made(p: Project, name: str, sort: Sort) -> bool {
+    let .Some(n) = (try p.numbers.get(name)).ok() else { return false }
+    let at = n.to_u64() * SORTS + sort_index(sort)
+    at < p.tally.making.len() && p.tally.making[at]
+}
+
+/// The members of an object as the scripts use them.
+pub fn Project.members_of(p: Project, owner: str) -> Vec<Member> {
+    match (try p.tally.where_owner.get(owner)) { .Ok(k) => p.tally.owners[k].members.clone(), .Err(_) => [] }
+}
+
+pub fn Project.member(p: Project, owner: str, name: str) -> Option<Member> {
+    let .Ok(k) = (try p.tally.where_owner.get(owner)) else { return .None }
+    match (try p.tally.owners[k].where_member.get(name)) { .Ok(i) => .Some(p.tally.owners[k].members[i].clone()), .Err(_) => .None }
+}
+
+/// The texts given at a place: argument `arg` of `call`, or `FIELD_TEXT` of a field.
+pub fn Project.given_at(p: Project, call: str, arg: u32) -> Vec<Text> {
+    match (try p.tally.where_given.get("$call#$arg")) { .Ok(k) => p.tally.given[k].clone(), .Err(_) => [] }
+}
+
+/// What a text given at this place names: the sort most of the other texts there are names of.
+pub fn Project.sort_given(p: Project, call: str, arg: u32, known: Known) -> Option<Sort> {
+    if arg == 0u32 && meaning_of_call(call) is .Some(m) { return .Some(m.0) }
+    let texts = p.given_at(call, arg)
+    // A few of them tell, and looking a name up in the lists of sounds takes a while.
+    while texts.len() > 20 { let _ = (try texts.pop()).ok() }
+    if texts.len() < 3 { return .None }
+    let sorts: [Sort; 6] = [Sort.Sound, Sort.Texture, Sort.Scene, Sort.Person, Sort.Talk, Sort.Effect]
+    for sort in sorts {
+        let hits: u64 = 0
+        for t in texts { if p.is_name_of(t.text, sort, known) { hits += 1 } }
+        if hits * 5 >= texts.len() * 4 { return .Some(sort) }
+    }
+    .None
+}
+
+/// Whether there is a thing of this sort with the name.
+pub fn Project.is_name_of(p: Project, name: str, sort: Sort, known: Known) -> bool {
+    if sort == Sort.Sound && known.sounds.contains(name) { return true }
+    if sort == Sort.Texture && known.textures.contains(name) { return true }
+    if sort == Sort.Model && known.models.contains(name) { return true }
+    p.is_made(name, sort)
+}
+
+/// A declaration of a script and its file.
+pub fn Project.declaration(p: Project, at: (u64, u64)) -> (str, Declared) { (p.files[at.0].path.clone(), p.files[at.0].code.declared[at.1].clone()) }

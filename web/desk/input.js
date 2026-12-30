@@ -28,8 +28,48 @@ function keyCode(e) {
   return e.ctrlKey || e.metaKey ? e.key.toLowerCase().codePointAt(0) : e.key.codePointAt(0);
 }
 
-/** `send(kind, mods, a, b)` passes an event on. */
-export function listen(surface, send) {
+// ---- typing into the text look of a script (desk/text_keys.blood) ----
+
+/** The window knows keys only as shortcuts, so while a text has them they reach it as messages with their letters. */
+let typing = false;
+let pause = 0;
+/** Keys with names, taken also alone; with Ctrl or Cmd only the second list, so that the browser keeps the rest. */
+const PLAIN = ['Enter', 'Tab', 'Backspace', 'Delete', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'];
+const COMMANDS = ['a', 'c', 'x', 'z', 'y', 'f', ' ', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'Home', 'End'];
+
+export function setTyping(on) {
+  typing = on;
+}
+
+/** True when the key was for the text. */
+function typed(e, say) {
+  const letter = [...e.key].length === 1;
+  // AltGr writes letters such as „ą”; on Windows it comes as Ctrl with Alt.
+  const command = (e.ctrlKey || e.metaKey) && !e.altKey;
+  let key = e.key;
+  // The paste itself comes with its own event, which carries what is in the clipboard.
+  if (command && e.code === 'KeyV') return true;
+  if (command) {
+    // By the place of the key, so that shortcuts work with any layout of letters.
+    if (/^Key[A-Z]$/.test(e.code)) key = e.shiftKey ? e.code[3] : e.code[3].toLowerCase();
+    if (!COMMANDS.includes(key === 'Z' ? 'z' : key)) return false;
+  } else if (!letter && !PLAIN.includes(key)) return false;
+  e.preventDefault();
+  e.stopPropagation();
+  say({ do: 'typed', key, ctrl: command, shift: e.shiftKey, alt: e.altKey });
+  // What was typed goes into the script once the hands rest.
+  clearTimeout(pause);
+  pause = setTimeout(() => say({ do: 'typingPause' }), 500);
+  return true;
+}
+
+/** `send(kind, mods, a, b)` passes an event on, `say(message)` a message. */
+export function listen(surface, send, say) {
+  addEventListener('paste', (e) => {
+    if (!typing || isInput(e.target)) return;
+    e.preventDefault();
+    say({ do: 'pasted', text: e.clipboardData.getData('text/plain') });
+  });
   const point = (e) => [Math.round(e.clientX * 16), Math.round(e.clientY * 16)];
   let button = -1;
 
@@ -71,6 +111,7 @@ export function listen(surface, send) {
   surface.addEventListener('dragstart', (e) => e.preventDefault());
 
   addEventListener('keydown', (e) => {
+    if (typing && !isInput(e.target) && typed(e, say)) return;
     const command = e.ctrlKey || e.metaKey;
     const always = e.key === 'F5' || (command && (e.code === 'KeyS' || e.code === 'KeyP'));
     // Up and down move through what was found.

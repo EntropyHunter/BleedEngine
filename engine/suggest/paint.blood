@@ -1,0 +1,88 @@
+namespace bleed_engine.suggest
+
+// Colours of a script and its pairs of brackets, from the tokens of the language.
+
+@derive(Copy, Eq)
+pub enum Ink { Keyword, Name, Call, Member, Number, Text, Comment, Sign }
+
+pub struct Span { pub from: u64, pub to: u64, pub ink: Ink }
+
+/// The coloured pieces of `text[from..to]`, in order. What stands before is read too, because a comment or a text may
+/// have begun there.
+pub fn paint(text: str, from: u64, to: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let src = std.bytes.of_str(text)
+    let end = if to < src.len() { to } else { src.len() }
+    // The line of `to` is read to its end, so that a text standing there is seen whole.
+    while end < src.len() && src[end] != '\n' { end += 1 }
+    let tokens = bleed_engine.project.script_tokens(src[0..end])
+    let last: u64 = 0
+    for k in 0..tokens.len() {
+        let t = tokens[k]
+        comments(src, last, t.from, from, mut out)
+        last = t.to
+        if t.to <= from { continue }
+        let ink = if t.kind == bleed_engine.vm.Tok.Str { Ink.Text }
+            else if t.kind == bleed_engine.vm.Tok.Num { Ink.Number }
+            else if k > 0 && bleed_engine.vm.is_name_start(src[t.from]) && is_dot(tokens[k - 1]) { if k + 1 < tokens.len() && is_op(tokens[k + 1], '(') { Ink.Call } else { Ink.Member } }
+            else if t.kind == bleed_engine.vm.Tok.Name { if k + 1 < tokens.len() && is_op(tokens[k + 1], '(') { Ink.Call } else { Ink.Name } }
+            else if bleed_engine.vm.is_name_start(src[t.from]) { Ink.Keyword }
+            else { Ink.Sign }
+        out.push(Span { from: t.from, to: t.to, ink })
+    }
+    comments(src, last, end, from, mut out)
+    out
+}
+
+fn is_op(t: bleed_engine.vm.Token, c: u8) -> bool { t.kind == bleed_engine.vm.Tok.Op && t.op == bleed_engine.vm.op1(c) }
+
+fn is_dot(t: bleed_engine.vm.Token) -> bool { is_op(t, '.') || t.kind == bleed_engine.vm.Tok.Op && t.op == bleed_engine.vm.op2('?', '.') }
+
+/// The comments between two tokens.
+fn comments(src: [u8], from: u64, to: u64, seen: u64, mut out: Vec<Span>) {
+    let i = from
+    while i + 1 < to {
+        if src[i] == '/' && src[i + 1] == '/' {
+            let end = i
+            while end < to && src[end] != '\n' { end += 1 }
+            if end > seen { out.push(Span { from: i, to: end, ink: Ink.Comment }) }
+            i = end
+        } else if src[i] == '/' && src[i + 1] == '*' {
+            let end = i + 2
+            while end + 1 < to && !(src[end] == '*' && src[end + 1] == '/') { end += 1 }
+            let end = if end + 1 < to { end + 2 } else { to }
+            if end > seen { out.push(Span { from: i, to: end, ink: Ink.Comment }) }
+            i = end
+        } else { i += 1 }
+    }
+}
+
+/// The bracket next to `at` (the one before it first) and its partner. Brackets in texts and comments don't count.
+pub fn brackets(text: str, at: u64) -> Option<(u64, u64)> {
+    let tokens = bleed_engine.project.script_tokens(std.bytes.of_str(text))
+    let found: Option<u64> = .None
+    for k in 0..tokens.len() {
+        let t = tokens[k]
+        if t.from > at { break }
+        if t.from + 1 != at && t.from != at || bracket_of(t) == 0 { continue }
+        found = .Some(k)
+        if t.from + 1 == at { break }
+    }
+    let .Some(k) = found else { return .None }
+    let side = bracket_of(tokens[k])
+    let depth: i64 = 0
+    let n = tokens.len()
+    let steps = if side > 0 { n - k } else { k + 1 }
+    for j in 0..steps {
+        let i = if side > 0 { k + j } else { k - j }
+        depth += bracket_of(tokens[i])
+        if depth == 0 { return .Some((tokens[k].from, tokens[i].from)) }
+    }
+    .None
+}
+
+/// 1 for an opening bracket, -1 for a closing one, 0 for anything else. All three kinds count as one, which is enough
+/// to find a partner in a text that reads.
+fn bracket_of(t: bleed_engine.vm.Token) -> i64 {
+    if is_op(t, '(') || is_op(t, '[') || is_op(t, '{') { 1 } else if is_op(t, ')') || is_op(t, ']') || is_op(t, '}') { -1 } else { 0 }
+}

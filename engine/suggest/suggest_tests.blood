@@ -1,0 +1,127 @@
+namespace bleed_engine.suggest
+
+const HALL: str = r#"const Door = {
+    opened: false,
+    /// The player presses the handle. Nothing else happens.
+    task open(how) {
+        let flags = State.flags
+        flags.doorTried = 1
+        play("bell", 0.4)
+        play("bellow")
+        self.opened = true
+        wait for Door.shut()
+    },
+    task shut() {
+        self.mode = "closed"
+        if self.mode == "open" { return }
+    },
+}
+function ringTwice(times) { play("bell") }
+function play(title, volume = 1) {}
+"#
+
+fn game() -> (bleed_engine.project.Project, bleed_engine.graph.Catalog, bleed_engine.project.Known) {
+    let p = bleed_engine.project.Project.new()
+    p.set_file("scripts/hall.bleed", HALL.clone())
+    while p.work(1000000) { }
+    let c = bleed_engine.graph.Catalog.new()
+    if (try bleed_engine.graph.Script.open(HALL)) is .Ok(s) { c.add_script("scripts/hall.bleed", s) }
+    let known = bleed_engine.project.Known.new()
+    for n in ["bell", "bellow", "bang"] { known.sounds.push(n.clone()) }
+    (p, c, known)
+}
+
+/// The titles offered where `|` stands.
+fn offered(marked: str) -> Vec<str> {
+    let (p, c, known) = game()
+    let parts = marked.split("|")
+    let text = "${parts[0]}${parts[1]}"
+    let h = hints(p, c, known, "scripts/hall.bleed", text, parts[0].len(), 8)
+    let out: Vec<str> = []
+    for x in h.list { out.push(x.title.clone()) }
+    out
+}
+
+test "letters fit the start, a word, initials and then any place" {
+    assert fit("reviveTuron", "rev") == .Some(1)
+    assert fit("reviveTuron", "tur") == .Some(2)
+    assert fit("reviveTuron", "rT") == .Some(3)
+    assert fit("reviveTuron", "viv") == .Some(4)
+    assert fit("reviveTuron", "vtn") is .None
+    assert fit("Door.open", "open") == .Some(2)
+}
+
+test "a statement starts with words and functions of the file" {
+    let list = offered("function f(x) {\n    pl|\n}\n")
+    assert list[0] == "play"
+    let called = offered("function f(x) {\n    ri|\n}\n")
+    assert called[0] == "ringTwice"
+    let dotted = offered("function f(x) {\n    op|\n}\n")
+    assert dotted[0] == "Door.open"
+}
+
+test "after a dot come the members of that object" {
+    let list = offered("function f() {\n    Door.|\n}\n")
+    assert list.contains("open") && list.contains("shut") && list.contains("opened")
+    let own = offered("const Door = {\n    task go() { self.op| }\n}\n")
+    assert own[0] == "open"
+    let flags = offered("function f() {\n    flags.|\n}\n")
+    assert flags[0] == "doorTried"
+}
+
+test "a text that names something offers those names" {
+    let list = offered("function f() {\n    play(\"be|\n}\n")
+    assert list[0] == "bell" && list.contains("bellow") && !list.contains("bang")
+    let modes = offered("function f() {\n    if self.mode == \"|\" {}\n}\n")
+    assert modes.contains("closed") && modes.contains("open")
+}
+
+test "a name without its quotes is offered with them" {
+    let (p, c, known) = game()
+    let text = "play()"
+    let h = hints(p, c, known, "scripts/hall.bleed", text, 5, 4)
+    assert h.list[0].insert == "\"bell\""
+}
+
+test "variables and parameters in reach are offered" {
+    let list = offered("function f(volume) {\n    let vast = 1\n    if true { let vent = 2 }\n    play(\"x\", v|)\n}\n")
+    assert list.contains("volume") && list.contains("vast") && !list.contains("vent")
+}
+
+test "nothing is offered in a comment" {
+    assert offered("function f() {\n    // pl|\n}\n").len() == 0
+}
+
+test "an unfinished text stops at its line" {
+    let place = place_at("play(\"be\nwait 1\n", 8)
+    assert place.in_text && !place.closed && place.typed == "be" && place.call == "play"
+    let after = place_at("play(\"be\nwai", 12)
+    assert !after.in_text && after.typed == "wai" && after.statement_start
+}
+
+test "the call around the cursor and which argument" {
+    let (p, c, known) = game()
+    let text = "Door.open(1, { a: [2, 3], b: "
+    let found = call_at(p, c, text, text.len())
+    assert found is .Some(x) && x.name == "Door.open" && x.arg == 1 && x.params.len() == 1
+}
+
+test "colours follow the language" {
+    let text = "// hi\nwait for Door.open(\"a\", 2) // end\nlet x = self.n"
+    let inks = ""
+    for s in paint(text, 0, text.len()) { inks = "$inks ${text[s.from..s.to]}:${ink_name(s.ink)}" }
+    assert inks.contains("// hi:c") && inks.contains("wait:k") && inks.contains("open:f") && inks.contains("\"a\":t")
+    assert inks.contains("2:n") && inks.contains("// end:c") && inks.contains("n:m")
+}
+
+fn ink_name(i: Ink) -> str {
+    match i { .Keyword => "k", .Name => "x", .Call => "f", .Member => "m", .Number => "n", .Text => "t", .Comment => "c", .Sign => "s" }
+}
+
+test "brackets find their partner and skip texts" {
+    let text = "f({ a: \")\" })"
+    assert brackets(text, 2) is .Some((1, 12))
+    assert brackets(text, 13) is .Some((12, 1))
+    assert brackets(text, 3) is .Some((2, 11))
+    assert brackets("abc", 1) is .None
+}

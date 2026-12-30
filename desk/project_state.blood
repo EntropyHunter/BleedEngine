@@ -187,6 +187,7 @@ fn App.go_to_script(mut s: App, file: str, at: u64, word: str) {
     let .Some(i) = number else { s.say("Script $file is not loaded.", true); return }
     let piece = function_at(s.scripts[i].text, at)
     s.open_graph(file, piece)
+    if s.look_now() == ScriptLook.Text { s.code.jump = .Some(at) }
     // The list on the left shows where one is: among the graphs.
     s.show_list(Tab.Graphs)
     if !s.graph_shown() { return }
@@ -211,11 +212,17 @@ fn App.center_node(mut s: App, i: u64) {
 }
 
 /// The smallest function of the script that holds byte `at`.
-fn function_at(text: str, at: u64) -> u64 {
+fn function_at(text: str, at: u64) -> u64 { piece_at(text, at, false) }
+
+/// The same, passing over the functions without a name: one written inside a call belongs to what calls it.
+fn named_function_at(text: str, at: u64) -> u64 { piece_at(text, at, true) }
+
+fn piece_at(text: str, at: u64, named: bool) -> u64 {
     let .Ok(script) = (try bleed_engine.graph.Script.open(text)) else { return 0 }
     let best: u64 = 0
     let size = text.len() + 1
     for k in 1..script.pieces.len() {
+        if named && script.pieces[k].title.len() == 0 { continue }
         let whole = script.whole(k)
         let parts = text.split(whole)
         if parts.len() < 2 { continue }
@@ -243,7 +250,7 @@ fn App.show_node(mut s: App, word: str, value: bleed_engine.data.Value) {
 // ---- changes of many files at once ----
 
 /// Puts a new text in a file, whatever kind it is.
-fn App.put_text(mut s: App, file: str, text: str, title: str) {
+pub fn App.put_text(mut s: App, file: str, text: str, title: str) {
     if file.ends_with(".bleed") {
         for i in 0..s.scripts.len() {
             if s.scripts[i].name != file { continue }
@@ -322,9 +329,35 @@ pub fn App.repair(mut s: App, k: u64) {
     if k >= s.whole.problems.len() { return }
     let problem = s.whole.problems[k].clone()
     if s.whole.index.repaired(problem) is .Some(change) {
-        s.put_text(change.path, change.text, "fix: ${problem.instead}")
+        if change.path.ends_with(".bleed") { s.put_script(change.path, change.text, "fix: ${problem.instead}") }
+        else { s.put_text(change.path, change.text, "fix: ${problem.instead}") }
         s.feed_index()
     }
+}
+
+/// A problem of a script at its place in the text: what to underline and what to write there instead.
+pub struct Underline {
+    pub from: u64,
+    pub to: u64,
+    pub message: str,
+    /// Empty when there is no obvious repair; `problem` is what `repair` takes.
+    pub instead: str,
+    pub problem: u64,
+    pub doubt: bool
+}
+
+/// The problems to underline in the steps or the text of a script.
+pub fn App.marks_in(s: App, file: str) -> Vec<Underline> {
+    let out: Vec<Underline> = []
+    let text = s.script_source(file)
+    for k in 0..s.whole.problems.len() {
+        if s.whole.problems[k].at == 0 || s.whole.problems[k].file != file { continue }
+        let p = s.whole.problems[k].clone()
+        let to = bleed_engine.project.name_end(text, p.at)
+        if p.at >= text.len() || to <= p.at { continue }
+        out.push(Underline { from: p.at, to, message: p.message.clone(), instead: p.instead.clone(), problem: k, doubt: p.weight == bleed_engine.project.Weight.Doubt })
+    }
+    out
 }
 
 // ---- deleting what is used ----

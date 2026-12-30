@@ -16,7 +16,7 @@ cp -r "$engine/graph" "$engine/data" "$engine/space" "$work/package/"
 rm "$work"/package/graph/*tests*.blood
 for file in ast lexer parser strings shapes value check; do cp "$engine/vm/$file.blood" "$work/package/vm/"; done
 cp "$tools/check-boards.blood" "$work/package/main.blood"
-echo 'Package { name: "bleed_engine", entry: "bleed.main" }' > "$work/package/package.blood"
+echo 'Package { name: "bleed_engine", entry: "bleed_engine.main" }' > "$work/package/package.blood"
 (cd "$work/package" && blood build . -o "$work/round" > "$work/build.log" 2>&1) || { cat "$work/build.log"; exit 1; }
 (cd "$scripts" && find . -name '*.bleed' | sort > "$work/list" && "$work/round" < "$work/list" | tee "$work/result")
 tail -1 "$work/result" | grep -q 'changed: 0$'

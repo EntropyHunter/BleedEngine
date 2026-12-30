@@ -16,6 +16,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
     }
     // A pulled texture follows the mouse: like the moves over the view, only what it lights up is drawn again.
     if msg is .TextureDrag(x, y, side) { s.texture_drag(x, y, side); return move cmds }
+    // Whatever else happens, what was typed into a script is in it first.
+    if s.code.pending && !is_of_text(msg) { s.text_flush(); s.code.joining = false }
     let said = s.message_number
     let quiet = leaves_picture(msg)
     if !quiet && !moves_only(msg) { s.others_serial += 1u64 }
@@ -41,8 +43,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .MoveStep(x) => s.studio.handles.step = x
         .TurnStep(x) => s.studio.handles.turn_step = x
         .Show(n) => s.toggle_shown(n)
-        .Undo => { if s.graph_shown() { s.graph_undo(false) } else { let file = s.edited_file(); if !s.studio.undo(file) { s.nothing_to_undo() }; s.pose_seen() } }
-        .Redo => { if s.graph_shown() { s.graph_undo(true) } else { let file = s.edited_file(); let _ = s.studio.redo(file); s.pose_seen() } }
+        .Undo => { if s.graph_shown() && s.look_now() != ScriptLook.Graph { let file = s.boards[0].file.clone(); if !s.step_in_past(file, false) { s.nothing_to_undo() } } else if s.graph_shown() { s.graph_undo(false) } else { let file = s.edited_file(); if !s.studio.undo(file) { s.nothing_to_undo() }; s.pose_seen() } }
+        .Redo => { if s.graph_shown() && s.look_now() != ScriptLook.Graph { let file = s.boards[0].file.clone(); let _ = s.step_in_past(file, true) } else if s.graph_shown() { s.graph_undo(true) } else { let file = s.edited_file(); let _ = s.studio.redo(file); s.pose_seen() } }
         .Save => s.save("")
         .Export(n) => s.export(n)
         .Play => s.play()
@@ -109,6 +111,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Palette => { if s.graph_shown() { s.open_palette(s.board_width() / 2.0 - 160.0, 40.0) } }
         .PickNode(k) => s.add_node(k)
         .Tidy => s.graph_tidy()
+        .ShowLoose => s.show_loose()
+        .DropLoose => s.drop_loose()
         .Mute => s.graph_mute()
         .FoldNodes => s.graph_fold()
         .AtMouse(menu) => s.menu_at_mouse(menu)
@@ -119,8 +123,6 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .LocalAxes(local) => { s.studio.set_local_axes(local); s.view_changed = true }
         .SnapFloor => s.studio.snap_floor = !s.studio.snap_floor
         .JoinOrShow => if !s.join_chosen() { s.fit_graph() }
-        .ToggleText => { s.canvas.show_text = !s.canvas.show_text; s.scroll[1] = 0.0 }
-        .TextScroll(dy, lines) => { let most = lines.to_f32() * 17.0 - 100.0; s.scroll[1] = (s.scroll[1] + dy).min(most).max(0.0) }
         .Copy => if s.over_field.len() > 0 { s.copy_value(s.over_field.clone()) } else { s.graph_copy() }
         .Paste => if s.over_field.len() > 0 { s.paste_value(s.over_field.clone()) } else { s.graph_paste() }
         .PickPin(name) => s.picked_pin = name
@@ -132,7 +134,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .SearchGo => { if s.menu == Menu.Search { s.go_hit(s.whole.hit) } }
         .HitMove(down) => s.move_hit(down)
         .GoHit(k) => s.go_hit(k)
-        .UsesOfHit(k) => { if k < s.whole.hits.len() { let h = s.whole.hits[k].clone(); s.whole.first = 0; s.show_uses(h.title.clone(), h.sort) } }
+        .UsesOfHit(k) => { if k < s.whole.hits.len() { let h = s.whole.hits[k].clone(); s.whole.first = 0; s.show_uses(if h.about.len() > 0 { last_part(h.title) } else { h.title.clone() }, h.sort) } }
         .Uses(name, sort) => { s.whole.first = 0; s.show_uses(name, sort) }
         .GoUse(k) => { if k < s.whole.uses.len() { let u = s.whole.uses[k].clone(); s.go_to(u.file, u.path, u.at, s.whole.name.clone()) } }
         .GoProblem(k) => { if k < s.whole.problems.len() { let p = s.whole.problems[k].clone(); s.go_to(p.file, p.path, p.at, "") } }
@@ -226,6 +228,20 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .PoseClose => s.close_poses()
         .PoseScroll(down) => s.poses.first = if down { if s.poses.first + 3 < s.pose_names().len() { s.poses.first + 3 } else { s.poses.first } } else if s.poses.first > 3 { s.poses.first - 3 } else { 0 }
         .Rehearse => s.start_trial()
+        .ScriptLook(look) => { s.script_look = look; s.canvas.pin_node = "" }
+        .TextDown(node, line, column, clicks, shift) => s.text_down(node, line, column, clicks, shift)
+        .TextDrag(line, column) => s.text_drag(line, column)
+        .TextUp => s.text_up()
+        .TextWheel(dx, dy) => s.text_wheel(dx, dy)
+        .TextBarTo(node, share) => { s.code.focused = true; s.text_bar_to(node, share) }
+        .TextHover(line, column, x, y) => s.text_hover(line, column, x, y)
+        .TextFind(back) => { s.code.focused = true; s.text_find(back) }
+        .TextFindClose => { s.code.focused = true; s.text_find_close() }
+        .TextGo(at) => { s.code.focused = true; s.code.jump = .Some(at) }
+        .TextDiscard => { s.code.focused = true; s.text_discard() }
+        .TextRepair(k) => s.text_repair(k)
+        .HintPick(k) => s.hint_picked(k)
+        .HintWheel(down) => s.hint_wheel(down)
         .TrialNext => s.trial_next()
         .TrialAnswer(k) => s.trial_answer(k)
         .TrialAgain(fresh) => s.trial_again(fresh)
@@ -314,10 +330,17 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .DropEntry(path) => { let _ = s.studio.take(s.file, [if s.is_effect_path(path) { s.whole_field(path) } else { path }]) }
         .Pick(path, x, y, menu) => { s.pick_path = path; s.menu = menu; s.menu_x = x; s.menu_y = y; s.answer = "" }
         .Choose(what) => s.picked_value(what)
-        .Answer(what) => s.answer = what
+        .Answer(what) => { s.answer = what; s.canvas.pick = 0; s.canvas.first = 0 }
+        .PaletteMove(down) => s.palette_move(down)
+        .PaletteScroll(down) => s.palette_scroll(down)
         .Accept => s.accept()
         .Message(n) => { if n == s.message_number && !s.bad { s.message = "" } }
     } }
+    // The only chosen node of a board shows all its pins.
+    if s.boards.len() > 0 {
+        let chosen = if s.canvas.chosen.len() == 1 { s.canvas.chosen[0].clone() } else { "" }
+        s.boards[0].open_up(chosen, s.catalog)
+    }
     s.path_take()
     s.line_after()
     s.tune_after()
@@ -325,6 +348,14 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
     s.refresh()
     if s.message_number != said && !s.bad { cmds.after(std.time.seconds(6), Msg.Message(s.message_number)) }
     move cmds
+}
+
+/// The pointer and the list over the text look: they leave the typed text where it is.
+fn is_of_text(msg: Msg) -> bool {
+    match msg {
+        .Noop | .Message(_) | .TextDrag(_, _) | .TextUp | .TextWheel(_, _) | .TextBarTo(_, _) | .TextHover(_, _, _, _) | .TextFind(_) | .TextFindClose | .TextGo(_) | .TextDiscard | .HintPick(_) | .HintWheel(_) => true
+        _ => false
+    }
 }
 
 fn closes_menu(msg: Msg) -> bool {
@@ -337,6 +368,8 @@ fn closes_menu(msg: Msg) -> bool {
         .Line(_) => false
         .Pick(_, _, _, _) => false
         .Answer(_) => false
+        .PaletteMove(_) => false
+        .PaletteScroll(_) => false
         .Accept => false
         .RowDown(_, _, _, _, _, _, _) => false
         .RowUp(_) => false
@@ -438,8 +471,8 @@ fn moves_only(msg: Msg) -> bool {
 
 fn leaves_picture(msg: Msg) -> bool {
     match msg {
-        .Noop | .Scroll(_, _) | .TextScroll(_, _) | .DockScroll(_) | .VersionScroll(_) | .DiffScroll(_) | .PartScroll(_) | .PlayScroll(_)
-            | .DisputeScroll(_) | .PoseScroll(_) | .TrialScroll(_) | .Menu(_) | .CloseMenu
+        .Noop | .Scroll(_, _) | .DockScroll(_) | .VersionScroll(_) | .DiffScroll(_) | .PartScroll(_) | .PlayScroll(_)
+            | .DisputeScroll(_) | .PoseScroll(_) | .TrialScroll(_) | .HintWheel(_) | .TextDrag(_, _) | .TextUp | .TextWheel(_, _) | .TextBarTo(_, _) | .TextHover(_, _, _, _) | .Menu(_) | .CloseMenu
             | .NavDown(_, _, _) | .NavMove(_, _, _) | .NavUp | .NavLeave
             | .Tip(_, _, _) | .TipOff | .AreaMenu(_, _, _, _) | .FieldOver(_) => true
         _ => false
@@ -526,6 +559,8 @@ pub fn App.save(mut s: App, then: str) {
 pub fn App.unsaved_count(s: App) -> u64 {
     let n = s.studio.changed_files().len()
     for f in s.scripts { if f.changed { n += 1 } }
+    // Typed and not yet put into its script.
+    n += s.code.drafts.len() + (if s.code.pending { 1u64 } else { 0u64 })
     n
 }
 
@@ -885,10 +920,14 @@ fn App.scroll_drag(mut s: App, side: u32, y: f32) {
 }
 
 /// Goes to what was found.
+/// `Door.open` → `open`, the name under which its uses are counted.
+fn last_part(name: str) -> str { let parts = name.split("."); parts[parts.len() - 1].clone() }
+
 pub fn App.go_hit(mut s: App, k: u64) needs { bleed_engine.gl.Gl } {
     if k >= s.whole.hits.len() { return }
     let h = s.whole.hits[k].clone()
-    let word = if h.group == "file" || h.sort == bleed_engine.project.Sort.Text { "" } else { h.title.clone() }
+    // A function with a whole name is where it is written: its board shows it, no node in it is looked for.
+    let word = if h.group == "file" || h.sort == bleed_engine.project.Sort.Text || h.about.len() > 0 { "" } else { h.title.clone() }
     s.go_to(h.file, h.path, h.at, word)
 }
 

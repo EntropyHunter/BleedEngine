@@ -37,9 +37,27 @@ pub fn graph_area(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f3
             field = pin_field(s, mut v, width, height)
             mini_map(s, mut v, width, height)
             values_layer(s, mut v, width, height)
+            loose_banner(s, mut v, width)
         }
     }
     board_input(s, mut v, field)
+}
+
+/// Says at the top of the board that some steps will not run, and offers what to do.
+fn loose_banner(s: App, mut v: ui.View<Msg>, width: f32) {
+    let count = s.boards[0].loose.len()
+    if count == 0 { return }
+    let room = (width - 16.0).min(720.0)
+    v.col("loose", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(rgb(0x3A1F1D)), border_w: 1.0, border: .Some(rgb(RED)), radius: 5.0, clip_children: true })
+        v.col("box", ui.Box { style, w: ui.Sizing.Fixed { pt: room }, h: ui.Sizing.Hug, pad: ui.Insets.xy(10.0, 6.0), gap: 4.0 }) { mut v =>
+            paragraph(mut v, "words", bleed_engine.graph.loose_words(count), room - 20.0, INK)
+            v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+                small(mut v, "show", "Show them", false, Msg.ShowLoose)
+                small(mut v, "drop", "Delete them", false, Msg.DropLoose)
+            }
+        }
+    }
 }
 
 /// What a thing of the board's toolbar does: 0 opens a piece, 1 goes to a mark, the rest are the buttons.
@@ -83,15 +101,53 @@ fn App.pin_place(s: App, eye: Eye, node: u64, name: str, is_out: bool) -> (f32, 
 
 /// A wire ready to be drawn: its ends in the view, its colour and width.
 @derive(Copy)
-struct Line { x0: f32, y0: f32, x1: f32, y1: f32, colour: u32, flow: bool, back: bool, lane: f32, lit: bool }
+struct Line { x0: f32, y0: f32, x1: f32, y1: f32, colour: u32, flow: bool, back: bool, lane: f32, lit: bool, shape: Shape }
+
+/// How a wire runs: across, from the foot of a node down into the next, or from its side across and then down.
+@derive(Copy, Eq)
+enum Shape { Across, Down, Aside }
 
 fn draw_line(mut c: ui.canvas.Ctx, l: Line, zoom: f32) {
     let pull = ((l.x1 - l.x0).abs() / 2.0).max(40.0 * zoom).min(160.0 * zoom)
     let ink = if l.lit { rgb(AMBER) } else if l.flow { rgb(0xE8EAED) } else { rgb(l.colour) }
     let width = (if l.lit { 4.0 } else if l.flow { 2.6 } else { 1.8 }) * zoom.max(0.5)
+    if l.shape != Shape.Across {
+        let points = corners(l, zoom)
+        for i in 1..points.len() { c.line(pt(points[i - 1].0, points[i - 1].1), pt(points[i].0, points[i].1), ui.canvas.StrokeStyle { width, ink }) }
+        return
+    }
     if l.back { draw_back(mut c, l, zoom, ui.canvas.StrokeStyle { width, ink }); return }
     c.cubic_bezier(ui.canvas.Pt { x: l.x0, y: l.y0 }, ui.canvas.Pt { x: l.x0 + pull, y: l.y0 }, ui.canvas.Pt { x: l.x1 - pull, y: l.y1 },
         ui.canvas.Pt { x: l.x1, y: l.y1 }, ui.canvas.StrokeStyle { width, ink })
+}
+
+/// The points of a white wire of a board that runs from the top down.
+fn corners(l: Line, zoom: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = [(l.x0, l.y0)]
+    let r = 8.0 * zoom
+    if l.shape == Shape.Aside && l.x1 > l.x0 + r && l.y1 > l.y0 + r {
+        out.push((l.x1 - r, l.y0))
+        out.push((l.x1 - r * 0.3, l.y0 + r * 0.3))
+        out.push((l.x1, l.y0 + r))
+    } else if l.shape == Shape.Down && (l.x1 - l.x0).abs() > 1.0 && l.y1 > l.y0 {
+        let mid = l.y1 - (12.0 * zoom).min((l.y1 - l.y0) / 2.0)
+        out.push((l.x0, mid))
+        out.push((l.x1, mid))
+    } else if l.shape == Shape.Down && l.y1 < l.y0 - 80.0 * zoom {
+        // Back up, past the left side of both.
+        let side = l.x0.min(l.x1) - 30.0 * zoom
+        out.push((l.x0, l.y0 + 10.0 * zoom))
+        out.push((side, l.y0 + 10.0 * zoom))
+        out.push((side, l.y1 - 10.0 * zoom))
+        out.push((l.x1, l.y1 - 10.0 * zoom))
+    }
+    out.push((l.x1, l.y1))
+    out
+}
+
+fn App.wire_shape(s: App, from: u64, out: str, flow: bool) -> Shape {
+    if !flow || !s.boards[0].looks[from].down { return Shape.Across }
+    if out == "next" { Shape.Down } else { Shape.Aside }
 }
 
 /// From `a` around the corner at `at` to `b`.
@@ -142,14 +198,17 @@ fn visible_wires(s: App, eye: Eye, width: f32, height: f32) -> Vec<Line> {
         let (x0, y0) = s.pin_place(eye, a, w.out, true)
         let (x1, y1) = s.pin_place(eye, b, w.pin, false)
         let flow = w.pin == "in"
-        let back = flow && x1 < x0 - 4.0
+        let shape = s.wire_shape(a, w.out, flow)
+        let back = flow && shape == Shape.Across && x1 < x0 - 4.0
+        // Rows that stand on one another need no wire between them.
+        if shape == Shape.Down && (x1 - x0).abs() < 1.0 && (y1 - y0).abs() < 1.0 { continue }
         let lane = if back { s.lane_of(eye, a, b) } else { y0 }
         let spread: f32 = 170.0 * eye.zoom.to_f32()
         let top = y0.min(y1).min(lane)
         if !seen(x0.min(x1) - spread, top, (x1 - x0).abs() + 2.0 * spread, y0.max(y1).max(lane) - top, width, height) { continue }
         let lit = s.trial_shown() && has_text(s.trial.play[0].trail, "${w.from}:${w.out}") || s.playing && has_text(s.play.lit_wires, "${w.from}:${w.out}")
         let colour = if flow { 0u32 } else { s.boards[0].graph.gives_colour(w.from) }
-        out.push(Line { x0, y0, x1, y1, colour, flow, back, lane, lit })
+        out.push(Line { x0, y0, x1, y1, colour, flow, back, lane, lit, shape })
     }
     out
 }
@@ -195,84 +254,119 @@ fn board_nodes(s: App, mut v: ui.View<Msg>, eye: Eye, width: f32, height: f32) {
     let z = eye.zoom.to_f32()
     let problems: Map<str, str> = Map.new()
     for p in s.boards[0].problems { let _ = problems.insert(p.node.clone(), p.message.clone()) }
-    for i in 0..s.boards[0].graph.nodes.len() {
-        let (x, y) = eye.to_view(s.boards[0].graph.nodes[i].x, s.boards[0].graph.nodes[i].y)
-        let w = s.boards[0].looks[i].wide.to_f32() * z
-        let h = s.boards[0].looks[i].high.to_f32() * z
-        if !seen(x, y - 50.0 * z, w.max(300.0 * z), h + 50.0 * z, width, height) { continue }
-        let id = s.boards[0].graph.nodes[i].id.clone()
-        let problem = (try problems.get(id)).ok()
-        let chosen = has_text(s.canvas.chosen, id)
-        // The node that speaks in a tried talk.
-        let speaks = s.trial_shown() && s.trial.play[0].heard.len() > 0 && s.trial.play[0].heard[s.trial.play[0].heard.len() - 1].node == id
-        let border = if problem is .Some(_) { rgb(RED) } else if chosen { rgb(AMBER) } else { rgb(0x3A4048) }
-        // In a running game: nodes that ran, and the node of the step looked at.
-        let ran = s.playing && has_text(s.play.lit, id)
-        let looked = s.playing && s.play.caught && s.step_node() == id
-        if speaks || looked { box_mark(mut v, x - 5.0, y - 5.0, w + 10.0, h + 10.0, rgb(AMBER), 9.0 * z) }
-        else if ran { box_mark(mut v, x - 3.0, y - 3.0, w + 6.0, h + 6.0, rgb(0x8A6A20), 8.0 * z) }
-        line_mark(mut v, x, y, w, h, rgb(NODE_BACK), 6.0 * z, border, if chosen || problem is .Some(_) { 2.0 } else { 1.0 })
-        let head = s.boards[0].looks[i].top().to_f32() * z
-        box_mark(mut v, x + 1.0, y + 1.0, w - 2.0, head - 2.0, rgb(s.boards[0].looks[i].colour), 5.0 * z)
-        if s.playing && !s.boards[0].is_talk() { box_mark(mut v, x - 7.0 * z, y - 7.0 * z, 14.0 * z, 14.0 * z, rgb(if s.has_stop(id) { RED } else { 0x55393B }), 7.0 * z) }
-        let note = s.boards[0].graph.nodes[i].note.clone()
-        if note.len() > 0 && z > 0.45 {
-            let line = note.split("\n")[0].clone()
-            words(mut v, line, x, y - 17.0 * z, (w * 2.0).max(360.0 * z), 11.5 * z, rgb(0x9FB39A), .Left, false)
-        }
-        if problem is .Some(message) { words(mut v, message, x, y + h + 2.0, 420.0 * z, 11.5 * z, rgb(RED), .Left, false) }
-        if z < 0.35 { continue }
-        let folded = s.boards[0].looks[i].folded
-        words(mut v, if folded { "▸" } else { "▾" }, x + 5.0 * z, y + 5.0 * z, 12.0 * z, 11.0 * z, rgb(0xFFFFFF), .Left, false)
-        words(mut v, s.boards[0].looks[i].title, x + 18.0 * z, y + 5.0 * z, w - 22.0 * z, 12.5 * z, rgb(0xFFFFFF), .Left, true)
-        if s.boards[0].looks[i].subtitle.len() > 0 {
-            words(mut v, s.boards[0].looks[i].subtitle, x + 8.0 * z, y + 22.0 * z, w - 12.0 * z, 10.5 * z, ui.Color.from_rgb(0xFFFFFF, 0.75), .Left, false)
-        }
-        if folded { folded_pins(s, mut v, i, x, y + head / 2.0, w, z) } else { node_pins(s, mut v, eye, i, x, y, w, z) }
-        if s.boards[0].graph.nodes[i].fields.has("muted") {
-            box_mark(mut v, x, y, w, h, ui.Color.from_rgb(0x15171B, 0.65), 6.0 * z)
-            words(mut v, "muted", x, y + h - 14.0 * z, w - 6.0 * z, 10.5 * z, rgb(AMBER), .Right, false)
-        }
+    // Also on a board opened again, before anything was changed on it.
+    for id in s.boards[0].loose { let _ = problems.insert(id.clone(), "Not joined: it will not run.") }
+    // The only chosen node shows all its pins and may cover what stands under it: it is drawn in a layer of its own,
+    // so that the words of the nodes below don't show through.
+    let count = s.boards[0].graph.nodes.len()
+    let raised = if s.canvas.chosen.len() == 1 && !s.boards[0].is_talk() { s.boards[0].graph.number_of(s.canvas.chosen[0]) ?? count } else { count }
+    for i in 0..count { if i != raised { board_node(s, mut v, eye, i, problems, width, height) } }
+    if raised < count {
+        let style = v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true })
+        v.stack("raised", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => board_node(s, mut v, eye, raised, problems, width, height) }
     }
 }
 
-/// What a pin shows of its value; the whole text is seen while typing and in the right panel.
-pub fn shown_text(p: bleed_engine.graph.Pin) -> str { if p.opens is .Some(_) { "function ›" } else { bleed_engine.graph.cut_text(p.text) } }
+fn board_node(s: App, mut v: ui.View<Msg>, eye: Eye, i: u64, problems: Map<str, str>, width: f32, height: f32) {
+    let z = eye.zoom.to_f32()
+    let (x, y) = eye.to_view(s.boards[0].graph.nodes[i].x, s.boards[0].graph.nodes[i].y)
+    let w = s.boards[0].looks[i].wide.to_f32() * z
+    let h = s.boards[0].looks[i].high.to_f32() * z
+    if !seen(x, y - 50.0 * z, w.max(300.0 * z), h + 50.0 * z, width, height) { return }
+    let id = s.boards[0].graph.nodes[i].id.clone()
+    let problem = (try problems.get(id)).ok()
+    let chosen = has_text(s.canvas.chosen, id)
+    // The node that speaks in a tried talk.
+    let speaks = s.trial_shown() && s.trial.play[0].heard.len() > 0 && s.trial.play[0].heard[s.trial.play[0].heard.len() - 1].node == id
+    let border = if problem is .Some(_) { rgb(RED) } else if chosen { rgb(AMBER) } else { rgb(0x3A4048) }
+    // In a running game: nodes that ran, and the node of the step looked at.
+    let ran = s.playing && has_text(s.play.lit, id)
+    let looked = s.playing && s.play.caught && s.step_node() == id
+    if speaks || looked { box_mark(mut v, x - 5.0, y - 5.0, w + 10.0, h + 10.0, rgb(AMBER), 9.0 * z) }
+    else if ran { box_mark(mut v, x - 3.0, y - 3.0, w + 6.0, h + 6.0, rgb(0x8A6A20), 8.0 * z) }
+    line_mark(mut v, x, y, w, h, rgb(NODE_BACK), 6.0 * z, border, if chosen || problem is .Some(_) { 2.0 } else { 1.0 })
+    let head = s.boards[0].looks[i].top().to_f32() * z
+    let one_row = s.boards[0].looks[i].row
+    // A one-row node has a bar of its colour at the side instead of a title bar.
+    if one_row { box_mark(mut v, x + 1.0, y + 2.0, 4.0 * z, h - 4.0, rgb(s.boards[0].looks[i].colour), 2.0) }
+    else { box_mark(mut v, x + 1.0, y + 1.0, w - 2.0, head - 2.0, rgb(s.boards[0].looks[i].colour), 5.0 * z) }
+    if s.playing && !s.boards[0].is_talk() { box_mark(mut v, x - 7.0 * z, y - 7.0 * z, 14.0 * z, 14.0 * z, rgb(if s.has_stop(id) { RED } else { 0x55393B }), 7.0 * z) }
+    let note = s.boards[0].graph.nodes[i].note.clone()
+    if note.len() > 0 && z > 0.45 {
+        let line = note.split("\n")[0].clone()
+        words(mut v, line, x, y - 17.0 * z, (w * 2.0).max(360.0 * z), 11.5 * z, rgb(0x9FB39A), .Left, false)
+    }
+    if problem is .Some(message) { words(mut v, message, x, y + h + 2.0, 420.0 * z, 11.5 * z, rgb(RED), .Left, false) }
+    if z < 0.35 { return }
+    let folded = s.boards[0].looks[i].folded
+    if one_row { words(mut v, s.boards[0].looks[i].title, x + 11.0 * z, y + h / 2.0 - 8.0 * z, 40.0 * z, 12.0 * z, rgb(0x6FC7C4), .Left, true) }
+    else {
+        words(mut v, if folded { "▸" } else { "▾" }, x + 5.0 * z, y + 5.0 * z, 12.0 * z, 11.0 * z, rgb(0xFFFFFF), .Left, false)
+        words(mut v, s.boards[0].looks[i].title, x + 18.0 * z, y + 5.0 * z, w - 22.0 * z, 12.5 * z, rgb(0xFFFFFF), .Left, true)
+    }
+    if s.boards[0].looks[i].subtitle.len() > 0 {
+        words(mut v, s.boards[0].looks[i].subtitle, x + 8.0 * z, y + 22.0 * z, w - 12.0 * z, 10.5 * z, ui.Color.from_rgb(0xFFFFFF, 0.75), .Left, false)
+    }
+    if folded { folded_pins(s, mut v, i, x, y + head / 2.0, w, z) } else { node_pins(s, mut v, eye, i, x, y, w, z) }
+    if s.boards[0].graph.nodes[i].fields.has("muted") {
+        box_mark(mut v, x, y, w, h, ui.Color.from_rgb(0x15171B, 0.65), 6.0 * z)
+        words(mut v, "muted", x, y + h - 14.0 * z, w - 6.0 * z, 10.5 * z, rgb(AMBER), .Right, false)
+    }
+}
 
 fn node_pins(s: App, mut v: ui.View<Msg>, eye: Eye, i: u64, x: f32, y: f32, w: f32, z: f32) {
-    let top = y + s.boards[0].looks[i].top().to_f32() * z
-    let row = bleed_engine.graph.ROW_HIGH.to_f32() * z
+    let look = s.boards[0].looks[i].clone()
+    let id = s.boards[0].graph.nodes[i].id.clone()
     let size = 12.0 * z
-    for k in 0..s.boards[0].looks[i].ins.len() {
-        let p = s.boards[0].looks[i].ins[k].clone()
-        let middle = top + (k.to_f32() + 0.5) * row
+    for k in 0..look.ins.len() {
+        let p = look.ins[k].clone()
+        if p.hidden { continue }
+        if p.on_edge(look.down) {
+            if !p.wired { words(mut v, "▽", x + (bleed_engine.graph.FLOW_X - 6.0).to_f32() * z, y - 6.0 * z, 14.0 * z, 9.0 * z, rgb(0xFFFFFF), .Left, false) }
+            continue
+        }
+        let (label_at, box_at, mid) = look.in_place(k)
+        let middle = y + mid.to_f32() * z
         match p.use_as {
             .Flow => words(mut v, if p.wired { "▶" } else { "▷" }, x + 3.0 * z, middle - 8.0 * z, 14.0 * z, 11.0 * z, rgb(0xFFFFFF), .Left, false)
-            .Value => dot(mut v, x, middle, p.wired, s.boards[0].graph.takes_colour(s.boards[0].graph.nodes[i].id, p.name, p.text), z)
+            .Value => if !look.row || p.wired { dot(mut v, x, middle, p.wired, s.boards[0].graph.takes_colour(id, p.name, p.text), z) }
             _ => ()
         }
         if p.use_as == bleed_engine.graph.Use.More {
             words(mut v, "+ add", x + 12.0 * z, middle - 8.0 * z, 60.0 * z, size, rgb(DIM), .Left, false)
             continue
         }
-        words(mut v, p.label, x + 14.0 * z, middle - 8.0 * z, value_left(p.label).to_f32() * z, size, rgb(0xC3C9D0), .Left, false)
+        words(mut v, p.label, x + label_at.to_f32() * z, middle - 8.0 * z, (box_at - label_at).to_f32() * z, size, rgb(0xC3C9D0), .Left, false)
         if p.use_as == bleed_engine.graph.Use.Field || p.use_as == bleed_engine.graph.Use.Value && !p.wired {
-            let left = x + value_left(p.label).to_f32() * z
-            let long = value_wide(shown_text(p)).to_f32() * z
+            let left = x + box_at.to_f32() * z
+            let shown = look.shown(p)
+            let long = bleed_engine.graph.value_wide(shown).to_f32() * z
             line_mark(mut v, left, middle - 9.0 * z, long, 18.0 * z, rgb(FIELD), 3.0 * z, rgb(if p.opens is .Some(_) { AMBER } else { 0x3A4048 }), 1.0)
-            let shown = shown_text(p)
             words(mut v, shown, left + 4.0 * z, middle - 8.0 * z, long - 6.0 * z, size, rgb(if p.opens is .Some(_) { AMBER } else { INK }), .Left, false)
         }
     }
-    for k in 0..s.boards[0].looks[i].outs.len() {
-        let p = s.boards[0].looks[i].outs[k].clone()
-        let middle = top + (k.to_f32() + 0.5) * row
+    for p in look.outs {
+        let .Some(at) = look.pin_at(p.name, true) else { continue }
+        let px = x + at.0.to_f32() * z
+        let middle = y + at.1.to_f32() * z
+        if p.on_edge(look.down) {
+            if !p.wired { words(mut v, "▼", px - 6.0 * z, middle - 7.0 * z, 14.0 * z, 9.0 * z, rgb(DIM), .Left, false) }
+            continue
+        }
         if p.use_as == bleed_engine.graph.Use.Flow {
-            words(mut v, if p.wired { "▶" } else { "▷" }, x + w - 12.0 * z, middle - 8.0 * z, 14.0 * z, 11.0 * z, rgb(0xFFFFFF), .Left, false)
+            words(mut v, if p.wired { "▶" } else { "▷" }, px - 12.0 * z, middle - 8.0 * z, 14.0 * z, 11.0 * z, rgb(0xFFFFFF), .Left, false)
         } else {
-            dot(mut v, x + w, middle, p.wired, s.boards[0].graph.gives_colour(s.boards[0].graph.nodes[i].id), z)
+            dot(mut v, px, middle, p.wired, s.boards[0].graph.gives_colour(id), z)
         }
         if p.label.len() > 0 { words(mut v, p.label, x + w - 154.0 * z, middle - 8.0 * z, 140.0 * z, size, rgb(0xC3C9D0), .Right, false) }
+    }
+    if look.inside.len() > 0 {
+        let top = y + look.inside_top().to_f32() * z
+        let high = (look.inside.len().to_f64() * bleed_engine.graph.INSIDE_HIGH + 6.0).to_f32() * z
+        line_mark(mut v, x + 10.0 * z, top, w - 20.0 * z, high, rgb(BOARD_BACK), 4.0 * z, rgb(0x6B5A2A), 1.0)
+        for k in 0..look.inside.len() {
+            words(mut v, look.inside[k], x + 16.0 * z, top + (3.0 + k.to_f32() * bleed_engine.graph.INSIDE_HIGH.to_f32()) * z, w - 30.0 * z, 11.0 * z, rgb(0xC3C9D0), .Left, false)
+        }
     }
 }
 
@@ -314,7 +408,8 @@ fn board_hand(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     let .Some(n) = s.boards[0].graph.number_of(s.canvas.wire.node) else { return }
     let (px, py) = s.pin_place(s.eye(), n, s.canvas.wire.pin, s.canvas.wire.is_out)
     let flow = s.canvas.wire.pin == "in" || pin_is_flow(s, n, s.canvas.wire.pin, s.canvas.wire.is_out)
-    let line = if s.canvas.wire.is_out { Line { x0: px, y0: py, x1, y1, colour: bleed_engine.graph.ANY_VALUE, flow, back: false, lane: 0.0, lit: false } } else { Line { x0: x1, y0: y1, x1: px, y1: py, colour: bleed_engine.graph.ANY_VALUE, flow, back: false, lane: 0.0, lit: false } }
+    let shape = s.wire_shape(n, s.canvas.wire.pin, flow && s.canvas.wire.is_out)
+    let line = if s.canvas.wire.is_out { Line { x0: px, y0: py, x1, y1, colour: bleed_engine.graph.ANY_VALUE, flow, back: false, lane: 0.0, lit: false, shape } } else { Line { x0: x1, y0: y1, x1: px, y1: py, colour: bleed_engine.graph.ANY_VALUE, flow, back: false, lane: 0.0, lit: false, shape } }
     let zoom = s.canvas.zoom.to_f32()
     v.canvas("hand", ui.Size.new(width, height)) { mut c, t => draw_line(mut c, line, zoom) }
 }
@@ -336,10 +431,11 @@ fn pin_field(s: App, mut v: ui.View<Msg>, width: f32, height: f32) -> ui.Id {
         let ins = s.boards[0].looks[n].ins.clone()
         for k in 0..ins.len() {
             if ins[k].name != s.canvas.pin_name { continue }
-            let (vx, vy) = s.to_view(s.boards[0].graph.nodes[n].x + value_left(ins[k].label), s.boards[0].graph.nodes[n].y + s.boards[0].looks[n].top() + k.to_f64() * bleed_engine.graph.ROW_HIGH)
+            let (_, left, mid) = s.boards[0].looks[n].in_place(k)
+            let (vx, vy) = s.to_view(s.boards[0].graph.nodes[n].x + left, s.boards[0].graph.nodes[n].y + mid - bleed_engine.graph.ROW_HIGH / 2.0)
             x = vx.min(width - 200.0).max(0.0)
             y = vy.min(height - 24.0).max(0.0)
-            long = (value_wide(s.canvas.pin_text).to_f32() + 30.0).max(160.0)
+            long = (bleed_engine.graph.value_wide(s.canvas.pin_text).to_f32() + 30.0).max(160.0)
             typing = true
         }
     }
@@ -369,34 +465,6 @@ fn board_input(s: App, mut v: ui.View<Msg>, field: ui.Id) {
             .Move => .Send(Msg.BoardMove(ev.x, ev.y))
             .Up { button } => .Send(Msg.BoardUp(match button { .Left => 0u32, .Middle => 1u32, .Right => 2u32 }, ev.x, ev.y))
             .Wheel { dx, dy, precise } => .Send(Msg.BoardWheel(ev.x, ev.y, dy))
-            _ => .Pass
-        }
-    })
-}
-
-/// The script as text, read only.
-pub fn script_text(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
-    let text = ""
-    for f in s.scripts { if f.name == s.boards[0].file { text = f.text.clone() } }
-    let lines = text.split("\n")
-    let row: f32 = 17.0
-    let first = (s.scroll[1] / row).to_u64()
-    let style = v.style(ui.Style { pad: ui.Insets.xy(6.0, 4.0), clip_children: true })
-    v.col("script", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
-        let written = v.style(ui.Style { color: .Some(rgb(INK)), font: ui.Font.sized(11.5, 4u8), clip_children: true })
-        let count = (height / row).to_u64()
-        for i in 0..count {
-            let k = first + i
-            if k >= lines.len() { break }
-            v.row_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: width - 12.0 }, h: ui.Sizing.Fixed { pt: row } }) { mut v =>
-                v.text_box("line", lines[k], ui.Sizing.Fixed { pt: 900.0 }, ui.Sizing.Hug, written)
-            }
-        }
-    }
-    let lines_count = lines.len()
-    v.on_input({ move ev =>
-        match ev.kind {
-            .Wheel { dx, dy, precise } => .Send(Msg.TextScroll(dy, lines_count))
             _ => .Pass
         }
     })

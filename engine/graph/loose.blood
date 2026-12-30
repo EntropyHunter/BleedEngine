@@ -1,0 +1,114 @@
+namespace bleed_engine.graph
+
+// Statements that no white wire leads to will not run, so nothing may make them so without saying it: the script keeps
+// its last version while there are any. A step put into a used pin goes between, and what followed stays behind it.
+
+/// The statements that no white wire leads to from the beginning.
+fn Board.find_loose(b: Board) -> Vec<str> {
+    let reached = b.reached()
+    let out: Vec<str> = []
+    for i in 0..b.graph.nodes.len() {
+        if i < b.looks.len() && has_flow_in(b.looks[i]) && !reached.contains(b.graph.nodes[i].id) { out.push(b.graph.nodes[i].id.clone()) }
+    }
+    out
+}
+
+/// Everything the white wires lead to from the beginning.
+fn Board.reached(b: Board) -> Map<str, bool> {
+    let after: Map<str, Vec<str>> = Map.new()
+    for w in b.graph.wires {
+        if w.pin != "in" { continue }
+        let all = (try after.get(w.from)).ok().unwrap_or([])
+        all.push(w.to.clone())
+        let _ = after.insert(w.from.clone(), all)
+    }
+    let seen: Map<str, bool> = Map.new()
+    let queue: Vec<str> = [n.id.clone() for n in b.graph.nodes if n.kind == "start"]
+    let i: u64 = 0
+    while i < queue.len() {
+        let at = queue[i].clone()
+        i += 1
+        if seen.contains(at) { continue }
+        let _ = seen.insert(at.clone(), true)
+        if (try after.get(at)).ok() is .Some(next) { for n in next { queue.push(n.clone()) } }
+    }
+    seen
+}
+
+/// What is said while there are loose statements.
+pub fn loose_words(count: u64) -> str {
+    let what = if count == 1 { "1 step is not joined and will not run" } else { "$count steps are not joined and will not run" }
+    "$what. The script keeps its last version until ${if count == 1 { "it is" } else { "they are" }} joined or deleted."
+}
+
+/// Takes the loose statements off the board, with the values that only they ask for.
+pub fn Board.drop_loose(mut b: Board, c: Catalog) {
+    if b.loose.len() == 0 { return }
+    b.begin("delete loose steps")
+    let gone = b.loose.clone()
+    for id in gone { b.drop_values(id) }
+    b.graph.wires = [w.clone() for w in b.graph.wires if !gone.contains(w.from) && !gone.contains(w.to)]
+    for id in gone { if b.place(id) is .Some(i) { let _ = (try b.graph.nodes.remove(i)).ok() } }
+    b.look_again(c)
+}
+
+/// The node at the end of a white pin, "" when it leads nowhere.
+fn Board.follows(b: Board, id: str, out: str) -> str {
+    for w in b.graph.wires { if w.from == id && w.out == out && w.pin == "in" { return w.to.clone() } }
+    ""
+}
+
+/// Joins a white pin to a step. When the pin already led on and the new step is one that nothing leads to, the old way
+/// goes behind it. "" when done, otherwise why not.
+fn Board.link_flow(mut b: Board, from: str, out: str, to: str) -> str {
+    let old = b.follows(from, out)
+    let carry = old.len() > 0 && old != to && !b.reached().contains(to)
+    let tail = to.clone()
+    if carry {
+        let passed: Vec<str> = [to.clone()]
+        loop {
+            let next = b.follows(tail, "next")
+            if next.len() == 0 || passed.contains(next) { break }
+            passed.push(next.clone())
+            tail = next
+        }
+        // The old way is a part of what comes in already: nothing to carry over.
+        carry = !passed.contains(old) && !passed.contains(from)
+    }
+    if carry && !b.leads_on(tail) { return "`${b.title_of(tail)}` has no way out, so what follows would never run. It was not put between; cut the wire first to end the function there." }
+    b.graph.wires = [w.clone() for w in b.graph.wires if !(w.from == from && w.out == out)]
+    b.graph.wires.push(Wire { from: from.clone(), out: out.clone(), to: to.clone(), pin: "in" })
+    if carry { b.graph.wires.push(Wire { from: tail, out: "next", to: old, pin: "in" }) }
+    ""
+}
+
+/// Whether something can be put after the node.
+pub fn Board.leads_on(b: Board, id: str) -> bool {
+    let .Some(i) = b.place(id) else { return false }
+    for o in b.looks[i].outs { if o.use_as == Use.Flow && o.name == "next" { return true } }
+    false
+}
+
+fn Board.title_of(b: Board, id: str) -> str { if b.place(id) is .Some(i) { b.looks[i].title.clone() } else { "" } }
+
+/// Joins the node that was just added to the wire that waited for it, as a part of the same change. `taken` is the
+/// white input that the wire was pulled off, if it was: the new node goes before it. "" or what was not done.
+pub fn Board.join_new(mut b: Board, id: str, node: str, pin: str, is_out: bool, taken: str, c: Catalog) -> str {
+    let flow = if is_out { b.is_flow(node, pin) } else { pin == "in" }
+    let .Some(i) = b.place(id) else { return "" }
+    let kind = if flow { Use.Flow } else { Use.Value }
+    let list = if is_out { b.looks[i].ins.clone() } else { b.looks[i].outs.clone() }
+    let own = ""
+    for p in list { if own.len() == 0 && p.use_as == kind { own = p.name.clone() } }
+    if own.len() == 0 {
+        if flow && !is_out { return "`${b.title_of(id)}` has no way out, so nothing can follow it. It was not joined." }
+        return "`${b.title_of(id)}` has no pin for this wire. It was not joined."
+    }
+    let wrong = if is_out { b.link(node, pin, id, own) } else { b.link(id, own, node, pin) }
+    if wrong.len() > 0 || !flow || taken.len() == 0 || !is_out { b.look_again(c); return wrong }
+    b.look_again(c)
+    if !b.leads_on(id) { return "`${b.title_of(id)}` has no way out, so the steps behind it are left loose." }
+    let wrong = b.link(id, "next", taken, "in")
+    b.look_again(c)
+    wrong
+}

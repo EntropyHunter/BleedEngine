@@ -1,0 +1,147 @@
+namespace bleed_engine.project
+
+// Names in scripts that lead nowhere: a sound or a texture that doesn't exist, a member of a game object that nothing
+// ever writes, an object that was never made. Only what can be told for sure is said: names put together while the game
+// runs are left alone.
+
+/// Words every value has, whatever the project makes.
+const OF_VALUES: [str; 30] = [
+    "length", "push", "pop", "shift", "unshift", "slice", "splice", "indexOf", "includes", "join", "split", "map",
+    "filter", "forEach", "find", "findIndex", "some", "every", "reduce", "sort", "reverse", "concat", "keys", "call",
+    "apply", "bind", "toString", "toFixed", "name", "constructor"
+]
+
+/// The functions of the parts of the engine, as `Part.function`: they are written nowhere in the project.
+pub fn Known.add_part(mut k: Known, part: str, name: str) {
+    let _ = k.members.insert(part.clone(), true)
+    let _ = k.members.insert("$part.$name", true)
+    let _ = k.members.insert(".$name", true)
+}
+
+fn Project.script_names(p: Project, known: Known, made: Vec<Vec<bool>>, sounds: Map<str, bool>, textures: Map<str, bool>, f: File, mut out: Vec<Problem>) {
+    for u in f.uses {
+        let n = u.name.to_u64()
+        let name = p.names[n].clone()
+        let message = match u.sort {
+            .Sound => if known.sounds.len() > 0 && !has(sounds, name) && !p.glued(made, n) && !made[2][n] { "There is no sound “$name”." } else { "" }
+            .Texture => if known.textures.len() > 0 && !has(textures, name) && !p.glued(made, n) && !made[2][n] { "There is no texture “$name”." } else { "" }
+            .Effect => if u.deed == Deed.Read && !made[5][n] && !p.glued(made, n) && !made[2][n] { "There is no effect of particles “$name”." } else { "" }
+            .Scene => if u.deed == Deed.Read && !made[3][n] && !p.glued(made, n) && !made[2][n] { "There is no scene “$name”." } else { "" }
+            _ => ""
+        }
+        if message == "" || added_to(f.text, u.at.to_u64()) { continue }
+        out.push(written_at(f, u.at.to_u64(), message, p.nearest(name, u.sort, known), Weight.Wrong))
+    }
+    for pair in f.code.pairs {
+        if pair.made || pair.owner.len() == 0 { continue }
+        if p.lost_member(known, pair) is .Some(x) { out.push(written_at(f, pair.at, x.0, x.1, Weight.Wrong)) }
+    }
+    p.lost_owners(known, f, mut out)
+}
+
+/// `"step_" + surface`: only a beginning of the name is written there.
+fn added_to(text: str, at: u64) -> bool {
+    let b = std.bytes.of_str(text)
+    let i = name_end(text, at) + 1
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    i < b.len() && b[i] == '+'
+}
+
+fn written_at(f: File, at: u64, message: str, instead: str, weight: Weight) -> Problem {
+    Problem { weight, message: message.clone(), file: f.path.clone(), path: "", at, line: line_at(f.text, at).0, instead: instead.clone() }
+}
+
+/// Whether something of the project makes this name: a script writes it, or a file of data holds it.
+fn Project.written_somewhere(p: Project, name: str) -> bool {
+    if p.tally.made.contains(name) || p.tally.names.contains(name) { return true }
+    let sorts: [Sort; 4] = [Sort.Function, Sort.Field, Sort.Flag, Sort.Thing]
+    for sort in sorts { if p.is_made(name, sort) { return true } }
+    false
+}
+
+/// `Stat.stagee` where only `Stat.stage` is ever written: (message, the name meant). Without a name close to it
+/// nothing is said, because objects get members in many ways.
+fn Project.lost_member(p: Project, known: Known, pair: Pair) -> Option<(str, str)> {
+    let name = pair.member.clone()
+    // Only objects of the game: what a small name stands for changes from function to function.
+    if pair.owner.byte(0) < 'A' || pair.owner.byte(0) > 'Z' { return .None }
+    if known.members.contains("${pair.owner}.$name") || known.members.contains(".$name") || p.written_somewhere(name) { return .None }
+    for word in OF_VALUES { if word == name { return .None } }
+    let members = p.members_of(pair.owner)
+    let engine = known.members.contains(pair.owner)
+    let best = ""
+    let least: u64 = if name.len() < 5 { 2 } else { 3 }
+    for m in members {
+        if !m.made { continue }
+        let d = distance(name, m.name, least)
+        if d > 0 && d < least { least = d; best = m.name.clone() }
+    }
+    if engine {
+        let start = "${pair.owner}."
+        for key in known.members.keys() {
+            if !key.starts_with(start) { continue }
+            let x: str = key[start.len()..key.len()].clone()
+            let d = distance(name, x, least)
+            if d > 0 && d < least { least = d; best = x.clone() }
+        }
+    }
+    if best.len() == 0 || differs_by_number(name, best) || p.in_data(name) { return .None }
+    .Some(("Nothing makes “${pair.owner}.$name”.", best))
+}
+
+/// Whether a file of data has this as a key or a text. Read only for the few names that look wrong.
+fn Project.in_data(p: Project, name: str) -> bool {
+    let quoted = "\"$name\""
+    for f in p.files { if f.is_data() && f.text.contains(quoted) { return true } }
+    false
+}
+
+/// `door2` beside `door1`: a different thing, not a slip of the hand.
+fn differs_by_number(a: str, b: str) -> bool { without_numbers(a) == without_numbers(b) }
+
+fn without_numbers(a: str) -> str {
+    let bytes = std.bytes.of_str(a)
+    let to = bytes.len()
+    while to > 0 && bytes[to - 1] >= '0' && bytes[to - 1] <= '9' { to -= 1 }
+    a[0..to].clone()
+}
+
+/// `Sequnce.play()` where there is a `Sequence` and nothing is called `Sequnce`.
+fn Project.lost_owners(p: Project, known: Known, f: File, mut out: Vec<Problem>) {
+    for pair in f.code.pairs {
+        let owner = pair.owner.clone()
+        if owner.len() < 4 || owner.byte(0) < 'A' || owner.byte(0) > 'Z' || known.members.contains(owner) || p.written_somewhere(owner) { continue }
+        // Where the object is written, before the dot.
+        let .Some(at) = owner_start(f.text, pair.at, owner) else { continue }
+        let best = ""
+        let least: u64 = if owner.len() < 5 { 2 } else { 3 }
+        for o in p.tally.owners {
+            if o.name.byte(0) != owner.byte(0) || !(known.members.contains(o.name) || p.written_somewhere(o.name)) { continue }
+            let d = distance(owner, o.name, least)
+            if d > 0 && d < least { least = d; best = o.name.clone() }
+        }
+        if best.len() == 0 || differs_by_number(owner, best) || p.in_data(owner) { continue }
+        out.push(written_at(f, at, "There is no “$owner” in the game or the engine.", best, Weight.Wrong))
+    }
+}
+
+/// Where `owner` begins when the member after it begins at `member`.
+fn owner_start(text: str, member: u64, owner: str) -> Option<u64> {
+    let b = std.bytes.of_str(text)
+    let i = member
+    while i > 0 && (b[i - 1] == '.' || b[i - 1] == '?' || b[i - 1] == ' ' || b[i - 1] == '\n') { i -= 1 }
+    if i < owner.len() || text[i - owner.len()..i] != owner { return .None }
+    .Some(i - owner.len())
+}
+
+/// The last byte after the name written at `at` of a script: to the quote around it, or to where the word ends.
+pub fn name_end(text: str, at: u64) -> u64 {
+    let b = std.bytes.of_str(text)
+    let i = at
+    if at > 0 && at <= b.len() && (b[at - 1] == '"' || b[at - 1] == '\'') {
+        while i < b.len() && b[i] != b[at - 1] && b[i] != '\n' { i += 1 }
+    } else {
+        while i < b.len() && bleed_engine.vm.is_name_char(b[i]) { i += 1 }
+    }
+    i
+}

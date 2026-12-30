@@ -7,7 +7,9 @@ struct Comment { from: u64, to: u64, own_line: bool }
 
 struct Builder { src: Vec<u8>, ast: bleed_engine.vm.Ast, st: bleed_engine.vm.Strings, graph: Graph, comments: Vec<Comment>, next_comment: u64, count: u64, sleep: u32,
     /// Where each statement starts in the source and the node it became.
-    places: Vec<(u64, str)>
+    places: Vec<(u64, str)>,
+    /// Every sign becomes a node, as when a formula is taken apart.
+    apart: bool
 }
 
 /// Where a white wire begins.
@@ -50,6 +52,7 @@ fn build(p: Piece) -> (Graph, Vec<(u64, str)>) fails { Wrong } {
 pub fn spread_out(text: str, first_id: u64) -> (Graph, str) fails { Wrong } {
     let b = open_builder("($text)")?
     b.count = first_id
+    b.apart = true
     let s = b.ast.item(b.ast.at(b.ast.funcs[0].body).a, 0)
     let e = b.ast.at(s).a
     let got = b.whole_nodes(e)
@@ -64,7 +67,7 @@ fn open_builder(text: str) -> Builder fails { Wrong } {
     let ast = read(src, mut st)?
     let sleep = st.word(SLEEP)
     let comments = comments_of(src)
-    Builder { src, ast, st, graph: Graph.new(), comments, next_comment: 0, count: 0, sleep, places: [] }
+    Builder { src, ast, st, graph: Graph.new(), comments, next_comment: 0, count: 0, sleep, places: [], apart: false }
 }
 
 fn comments_of(src: [u8]) -> Vec<Comment> {
@@ -509,35 +512,38 @@ fn Builder.all_plain(b: Builder, list: u32) -> bool {
     true
 }
 
-/// Signs in a calculation made only of names, numbers and `Math`; none when something else is inside.
-fn Builder.signs(b: Builder, n: u32) -> Option<u64> {
-    let x = b.ast.at(n)
-    match x.k {
-        .Num => .Some(0)
-        .Unary => if x.op == bleed_engine.vm.op1('!') { .None } else { .Some(b.signs(x.a)? + 1) }
-        .Binary => {
-            if x.op == bleed_engine.vm.op2('i', 's') || x.op == bleed_engine.vm.op2('=', '=') || x.op == bleed_engine.vm.op2('!', '=') { return .None }
-            let c = (x.op & 255).to_u8()
-            if (c == '<' || c == '>') && (x.op >> 8 == 0 || x.op >> 8 == 61) { return .None }
-            .Some(b.signs(x.a)? + b.signs(x.b)? + 1)
-        }
-        .Call => {
-            if !b.slice(x.a).starts_with("Math.") || x.flag != 0 { return .None }
-            let sum: u64 = 1
-            for i in b.children(x.b) { sum += b.signs(i)? }
-            .Some(sum)
-        }
-        _ => if b.is_path(n) { .Some(0) } else { .None }
-    }
-}
+/// A longer calculation or condition is a node of its own with the line in it, not typed into a pin.
+const LONGEST_TYPED: u64 = 220
 
-/// A calculation with more signs than this is one node with its formula.
-const LONG_FORMULA: u64 = 3
-
+/// What is worked out from other things is typed as one line into its pin; lists, fields and calls of functions that
+/// hold other functions are nodes.
 fn Builder.value(mut b: Builder, n: u32) -> Got {
     if b.is_plain(n) || b.is_fields_only(n) { return .Text(b.whole_text(n)) }
-    if (b.signs(n) ?? 0) >= LONG_FORMULA { return .Node(b.formula(n)) }
+    let x = b.ast.at(n)
+    // Lists, fields and functions are data of their own; anything else reads as a line.
+    let line_sort = match x.k { .Object | .Array | .Func => false, _ => true }
+    if !b.apart && line_sort {
+        let text = b.slice(n)
+        if !text.contains("ƒ") {
+            if on_one_line(text) is .Some(line) { if line.len() <= LONGEST_TYPED { let _ = b.whole_text(n); return .Text(line) } }
+            if !b.is_call(n) { return .Node(b.formula(n)) }
+        }
+    }
     b.whole_nodes(n)
+}
+
+/// An expression written over several lines, as one; none when a comment or a text over lines would be harmed.
+fn on_one_line(text: str) -> Option<str> {
+    if !text.contains("\n") { return .Some(text.clone()) }
+    if text.contains("//") || text.contains("`") || text.contains("r#") { return .None }
+    let out = ""
+    for part in text.split("\n") {
+        let line = part.trim()
+        if line.len() == 0 { continue }
+        let tight = out.len() == 0 || out.ends_with("(") || out.ends_with("[") || line.starts_with(")") || line.starts_with("]") || line.starts_with(".")
+        out = if tight { "$out$line" } else { "$out $line" }
+    }
+    .Some(out)
 }
 
 /// `{ x, y }` with nothing but names.

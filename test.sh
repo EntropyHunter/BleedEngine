@@ -7,7 +7,7 @@ cd "$here/engine"
 export PATH="$HOME/.blood/bin:$PATH"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-for part in "${@:-space data gl draw geo people motion physics particles world weather ride shade sound pack editor picture graph project timeline importing}"; do
+for part in "${@:-space data gl draw geo people motion physics particles world weather ride shade sound pack editor picture graph project steps suggest textedit timeline importing}"; do
   for folder in $part; do
     [ -d "$folder" ] && cp -r "$folder" "$out/"
     # A recipe for a sound is data.
@@ -15,7 +15,8 @@ for part in "${@:-space data gl draw geo people motion physics particles world w
     [ "$folder" = particles ] && cp -r data space "$out/"
     [ "$folder" = importing ] && cp -r data space "$out/"
     # The nodes need only the part of the language that reads scripts.
-    if [ "$folder" = graph ] || [ "$folder" = project ]; then
+    if [ "$folder" = project ] || [ "$folder" = steps ] || [ "$folder" = suggest ]; then cp -r space data graph project steps suggest "$out/"; fi
+    if [ "$folder" = graph ] || [ "$folder" = project ] || [ "$folder" = steps ] || [ "$folder" = suggest ]; then
       mkdir -p "$out/vm"
       for file in ast lexer parser strings shapes value check; do cp "vm/$file.blood" "$out/vm/"; done
     fi

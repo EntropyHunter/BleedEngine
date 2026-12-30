@@ -1,0 +1,231 @@
+namespace desk
+
+// The list of suggestions under the cursor, for the text and the steps, and the line that explains the parameters of the
+// call around. It only shows and remembers; who opened it puts the chosen one into the script.
+
+/// Who the list was opened for.
+@derive(Copy, Eq)
+pub enum HintsFor { Text, Steps }
+
+pub struct HintsBox {
+    pub open: bool,
+    pub owner: HintsFor,
+    pub hints: bleed_engine.suggest.Hints,
+    pub row: u64,
+    /// The first row in sight.
+    pub first: u64
+}
+
+pub fn HintsBox.new() -> HintsBox { HintsBox { open: false, owner: HintsFor.Text, hints: bleed_engine.suggest.Hints { from: 0, to: 0, list: [] }, row: 0, first: 0 } }
+
+const HINT_ROWS: u64 = 9
+const HINT_ROW: f32 = 22.0
+const HINT_NOTE: f32 = 40.0
+const HINT_WIDE: f32 = 540.0
+const HINTS_MOST: u64 = 60
+
+/// Looks for what can stand at byte `at`. Without `forced` the list opens only where something has been begun: a few
+/// letters, a dot or the quote of a name.
+pub fn App.ask_hints(mut s: App, owner: HintsFor, file: str, text: str, at: u64, forced: bool) {
+    s.close_hints()
+    let place = bleed_engine.suggest.place_at(text, at)
+    if !forced {
+        if place.in_comment || place.typed.len() == 0 && !place.after_dot && !place.in_text { return }
+        // A number needs no help.
+        if place.typed.len() > 0 && !place.in_text && bleed_engine.vm.is_digit(place.typed.byte(0)) { return }
+    }
+    let found = bleed_engine.suggest.hints(s.whole.index, s.catalog, s.whole.known, file, text, at, HINTS_MOST)
+    if found.list.len() == 0 { return }
+    // What is already written in full needs no list: Enter has to make a new line then.
+    if !forced && found.list[0].title == place.typed { return }
+    s.hints = HintsBox { open: true, owner, hints: found, row: 0, first: 0 }
+}
+
+pub fn App.close_hints(mut s: App) { s.hints.open = false }
+
+/// Moves the chosen row, round the ends.
+pub fn App.hint_step(mut s: App, down: bool) {
+    let n = s.hints.hints.list.len()
+    if n == 0 { return }
+    s.hints.row = (s.hints.row + if down { 1 } else { n - 1 }) % n
+    if s.hints.row < s.hints.first { s.hints.first = s.hints.row }
+    if s.hints.row >= s.hints.first + HINT_ROWS { s.hints.first = s.hints.row + 1 - HINT_ROWS }
+}
+
+pub fn App.hint_wheel(mut s: App, down: bool) {
+    let n = s.hints.hints.list.len()
+    if down && s.hints.first + HINT_ROWS < n { s.hints.first += 1 }
+    else if !down && s.hints.first > 0 { s.hints.first -= 1 }
+}
+
+/// The chosen hint: the piece of the text it replaces and what is typed there, `|` marking the cursor.
+pub fn App.chosen_hint(s: App) -> Option<(u64, u64, str)> {
+    if !s.hints.open || s.hints.row >= s.hints.hints.list.len() { return .None }
+    .Some((s.hints.hints.from, s.hints.hints.to, s.hints.hints.list[s.hints.row].insert.clone()))
+}
+
+/// A row was clicked.
+pub fn App.hint_picked(mut s: App, k: u64) {
+    if !s.hints.open || k >= s.hints.hints.list.len() { return }
+    s.hints.row = k
+    match s.hints.owner {
+        .Text => s.text_take_hint()
+        // The steps put it into the value that is being typed.
+        .Steps => s.close_hints()
+    }
+}
+
+/// How high the list is with its note.
+fn App.hints_high(s: App) -> f32 {
+    let n = s.hints.hints.list.len()
+    let rows = if n < HINT_ROWS { n } else { HINT_ROWS }
+    rows.to_f32() * HINT_ROW + HINT_NOTE + 8.0
+}
+
+/// Shows the list in an area of `width` by `height`: under the line whose bottom is at `y`, or above its top `over`
+/// when there is no room below. `x` is where the word being typed begins.
+pub fn hints_popup(s: App, mut v: ui.View<Msg>, x: f32, y: f32, over: f32, width: f32, height: f32) {
+    if !s.hints.open { return }
+    let wide = HINT_WIDE.min(width - 8.0)
+    let high = s.hints_high()
+    let left = (x - 30.0).min(width - wide - 4.0).max(4.0)
+    let top = if y + high <= height || over < high { y + 2.0 } else { over - high - 2.0 }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true })
+    v.col("hints", ui.Box { style: layer, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad: ui.Insets { left, top: top.max(0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(rgb(MENU)), border_w: 1.0, border: .Some(rgb(0x4A4F57)), radius: 6.0, blocks_input: true, clip_children: true })
+        v.stack("list", ui.Box { style, w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: high.min(height) } }) { mut v =>
+            let n = s.hints.hints.list.len()
+            for i in 0..HINT_ROWS {
+                let k = s.hints.first + i
+                if k >= n { break }
+                suggest_row(s, mut v, k, 4.0 + i.to_f32() * HINT_ROW, wide)
+            }
+            suggest_note(s, mut v, high - HINT_NOTE - 2.0, wide)
+        }
+        let rows_high = high - HINT_NOTE - 8.0
+        v.on_input({ move ev =>
+            let k = ((ev.y - 4.0).max(0.0) / HINT_ROW).to_u64()
+            match ev.kind {
+                .Down { button, clicks } => if ev.y >= 4.0 && ev.y < 4.0 + rows_high { .Send(Msg.HintPick(k)) } else { .Send(Msg.Noop) }
+                .Wheel { dx, dy, precise } => .Send(Msg.HintWheel(dy > 0.0))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+fn suggest_row(s: App, mut v: ui.View<Msg>, k: u64, y: f32, across: f32) {
+    let hint = s.hints.hints.list[k].clone()
+    let chosen = k == s.hints.row
+    if chosen { box_mark(mut v, 3.0, y, across - 6.0, HINT_ROW, rgb(CHOSEN), 4.0) }
+    suggest_icon(mut v, hint, 16.0, y + HINT_ROW / 2.0)
+    let room = across - 36.0
+    let title_wide = wide(hint.title).min(room)
+    words(mut v, hint.title, 30.0, y + 3.0, title_wide + 2.0, 12.5, rgb(if chosen { CHOSEN_INK } else { INK }), .Left, false)
+    let x = 30.0 + title_wide + 8.0
+    let said = if hint.params.len() > 0 { "(${hint.params})" } else { "" }
+    let note = if hint.note.len() > 0 { hint.note.clone() } else if hint.kind == bleed_engine.suggest.HintKind.Word { "" } else { short_name(hint.file) }
+    if said.len() > 0 && x < across - 30.0 {
+        let fit = fitted(mut v, said, (across - x - 8.0).min(220.0))
+        words(mut v, fit, x, y + 3.0, across - x - 6.0, 12.0, rgb(DIM), .Left, false)
+        x += wide(fit) * 0.93 + 10.0
+    }
+    if note.len() > 0 && x < across - 80.0 {
+        let fit = fitted(mut v, note, across - x - 12.0)
+        words(mut v, fit, x, y + 4.0, across - x - 8.0, 11.0, rgb(0x7F8A80), .Right, false)
+    }
+}
+
+/// The kind of a hint: a small sign in the colour of its sort. Drawn with bars and letters only, because a view laid
+/// into the list would take over what is painted after it.
+fn suggest_icon(mut v: ui.View<Msg>, hint: bleed_engine.suggest.Hint, x: f32, y: f32) {
+    let (sign, colour) = suggest_sign(hint)
+    if sign.len() > 0 { words(mut v, sign, x - 9.0, y - 8.0, 18.0, 12.0, rgb(colour), .Center, true); return }
+    if hint.kind == bleed_engine.suggest.HintKind.Task {
+        // An hourglass: it takes time.
+        for i in 0..5 {
+            let half = 5.0 - i.to_f32() * 1.0
+            box_mark(mut v, x - half, y - 6.0 + i.to_f32() * 1.3, half * 2.0, 1.3, rgb(colour), 0.0)
+            box_mark(mut v, x - half, y + 4.7 - i.to_f32() * 1.3, half * 2.0, 1.3, rgb(colour), 0.0)
+        }
+        return
+    }
+    // A loudspeaker and its sound.
+    box_mark(mut v, x - 6.0, y - 2.5, 3.0, 5.0, rgb(colour), 0.0)
+    box_mark(mut v, x - 3.0, y - 4.0, 2.0, 8.0, rgb(colour), 0.0)
+    box_mark(mut v, x - 1.0, y - 6.0, 2.0, 12.0, rgb(colour), 0.0)
+    box_mark(mut v, x + 3.0, y - 3.0, 1.5, 6.0, rgb(colour), 0.7)
+    box_mark(mut v, x + 6.0, y - 5.0, 1.5, 10.0, rgb(colour), 0.7)
+}
+
+/// The letter shown for a hint and its colour; empty when the sign is drawn.
+fn suggest_sign(hint: bleed_engine.suggest.Hint) -> (str, u32) {
+    match hint.kind {
+        .Word => ("k", 0xC792EA)
+        .Function => ("ƒ", 0x82AAFF)
+        .Task => ("", 0xE5A84B)
+        .Variable => ("x", 0x6FD3C7)
+        .Field => (".", 0x6FD3C7)
+        .Named => match hint.sort {
+            .Some(.Sound) => ("", 0x8BD17C)
+            .Some(.Texture) => ("▦", 0x8BD17C)
+            .Some(.Person) => ("@", 0xC792EA)
+            .Some(.Scene) => ("⌂", 0x8BD17C)
+            .Some(.Talk) => ("“", 0xC792EA)
+            _ => ("\"", 0x8BD17C)
+        }
+    }
+}
+
+/// The note of the chosen hint and where it comes from.
+fn suggest_note(s: App, mut v: ui.View<Msg>, y: f32, wide: f32) {
+    box_mark(mut v, 1.0, y, wide - 2.0, 1.0, rgb(0x3D3D3D), 0.0)
+    if s.hints.row >= s.hints.hints.list.len() { return }
+    let hint = s.hints.hints.list[s.hints.row].clone()
+    let signature = if hint.params.len() > 0 || hint.kind == bleed_engine.suggest.HintKind.Function || hint.kind == bleed_engine.suggest.HintKind.Task { "${hint.title} (${hint.params})" } else { hint.title.clone() }
+    let note = if hint.note.len() > 0 { hint.note.clone() } else { signature }
+    let first = fitted(mut v, note, wide - 20.0)
+    words(mut v, first, 10.0, y + 4.0, wide - 16.0, 12.0, rgb(0xB9C4B6), .Left, false)
+    let from = if hint.file.len() > 0 { hint.file.clone() } else if hint.kind == bleed_engine.suggest.HintKind.Function || hint.kind == bleed_engine.suggest.HintKind.Task { "the engine" } else { "" }
+    let keys = "Enter or Tab takes it · Esc leaves"
+    words(mut v, from, 10.0, y + 21.0, wide * 0.55, 11.0, rgb(DIM), .Left, false)
+    words(mut v, keys, wide * 0.5, y + 21.0, wide * 0.5 - 10.0, 11.0, rgb(DIM), .Right, false)
+}
+
+/// One line that shows the parameters of the call at byte `at`, the one being written in amber. Its bottom is at `y`
+/// when there is room, else it stands under `under`.
+pub fn param_line(s: App, mut v: ui.View<Msg>, call: bleed_engine.suggest.CallAt, x: f32, y: f32, under: f32, width: f32, height: f32) {
+    let head = "${call.name} ("
+    let shown: Vec<str> = []
+    for i in 0..call.params.len() { shown.push(if i + 1 < call.params.len() { "${call.params[i]}, " } else { call.params[i].clone() }) }
+    let mono = ui.Font.sized(12.0, 4u8)
+    let letter = v.measure_text("0000000000", mono) / 10.0
+    let code = letters_in(head) + 1
+    for w in shown { code += letters_in(w) }
+    let noted = if call.note.len() > 0 { (wide(call.note) * 0.9 + 16.0).min(420.0) } else { 0.0 }
+    let long = (code.to_f32() * letter + noted + 16.0).min(width - 8.0)
+    let top = if y >= 24.0 { y - 24.0 } else { under + 2.0 }
+    let left = x.min(width - long - 4.0).max(4.0)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true })
+    v.col("params", ui.Box { style: layer, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(rgb(MENU)), border_w: 1.0, border: .Some(rgb(0x3D3D3D)), radius: 4.0, clip_children: true })
+        v.stack("line", ui.Box { style, w: ui.Sizing.Fixed { pt: long }, h: ui.Sizing.Fixed { pt: 22.0 } }) { mut v =>
+            let at: f32 = 8.0
+            let n = shown.len()
+            for i in 0..n + 2 {
+                let piece = if i == 0 { head.clone() } else if i <= n { shown[i - 1].clone() } else { ")" }
+                let colour = if i == 0 || i > n { INK } else if i - 1 == call.arg { AMBER } else { DIM }
+                let span = letters_in(piece).to_f32() * letter
+                let _ = v.paint_text(piece, ui.PaintText { at: ui.Rect.new(at, 3.0, span + 4.0, 17.0), color: rgb(colour), font: mono })
+                at += span
+            }
+            if noted > 0.0 { words(mut v, call.note, at + 14.0, 3.0, (long - at - 18.0).max(1.0), 11.5, rgb(0x9FB39A), .Left, false) }
+        }
+    }
+}
+
+fn letters_in(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if (text.byte(i) & 0xC0u8) != 0x80u8 { n += 1 } }
+    n
+}

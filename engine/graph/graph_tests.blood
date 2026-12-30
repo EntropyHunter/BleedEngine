@@ -33,7 +33,7 @@ fn opened(title: str) -> (Board, Catalog) {
 }
 
 fn nothing_open() -> Board {
-    Board { file: "", script: Script { pieces: [] }, piece: 0, talks: [], data: bleed_engine.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 0, undone: [], done: [], next_id: 0, folded: [] }
+    Board { file: "", script: Script { pieces: [] }, piece: 0, talks: [], data: bleed_engine.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 0, undone: [], done: [], next_id: 0, folded: [], loose: [], open: "" }
 }
 
 /// The node with this title.
@@ -139,6 +139,7 @@ test "a function in a pin has its own graph" {
 test "arms of an if that meet again are written once" {
     let (b, c) = opened("Door.close")
     let start = "n0"
+    b.remove([titled(b, "return")], c)
     let branch = b.add(c.search("if", 1)[0].node, 0.0, 0.0, c)
     let one = b.add(c.search("wait", 1)[0].node, 0.0, 0.0, c)
     let last = b.add(c.search("return", 1)[0].node, 0.0, 0.0, c)
@@ -171,6 +172,11 @@ test "copied nodes keep their wires" {
     let count = b.graph.nodes.len()
     let made = b.paste(text, 5000.0, 0.0, c)
     assert made.len() == count - 1
+    // Nothing leads to the pasted statements yet.
+    assert b.loose.len() > 0
+    let _ = b.write()
+    assert b.problems.len() == b.loose.len() + 1
+    b.drop_loose(c)
     let _ = b.write()
     assert b.problems.len() == 0
 }
@@ -279,4 +285,64 @@ test "a node dropped on a white wire stands between its ends, and a cut wire is 
     let before = b.graph.wires.len()
     b.cut([0u64], c)
     assert b.graph.wires.len() == before - 1
+}
+
+test "a step put into the white wire stands under the one before and the rest moves down" {
+    let (b, c) = opened("Door.close")
+    let start = "n0"
+    let back = titled(b, "return")
+    let id = b.add(c.search("wait", 1)[0].node, 500.0, 500.0, c)
+    let _ = b.join_new(id, start, "next", true, "", c)
+    b.settle(id, c)
+    let s = b.graph.number_of(start) ?? 0
+    let i = b.graph.number_of(id) ?? 0
+    let r = b.graph.number_of(back) ?? 0
+    assert b.graph.nodes[i].x == b.graph.nodes[s].x
+    assert b.graph.nodes[i].y > b.graph.nodes[s].y && b.graph.nodes[r].y >= b.graph.nodes[i].y + b.looks[i].high
+}
+
+test "a function stands top down, a condition is one line and settings that follow share a box" {
+    let text = "task go() {\n    if a != b and not c { return }\n    let x = 1\n    let y = a * 2 + 1\n    wait 1\n}\n"
+    let s = Script.open(text) catch { e => return }
+    let c = Catalog.new()
+    let b = Board.open("x.bleed", text, 1, bleed_engine.data.record(), c) catch { e => return }
+    // start, if, return, two settings, wait: no node for a sign.
+    assert b.graph.nodes.len() == 6
+    let rows: Vec<u64> = []
+    for i in 0..b.looks.len() { if b.looks[i].row { rows.push(i) } }
+    assert rows.len() == 2
+    let (one, two) = (rows[0], rows[1])
+    assert b.graph.nodes[two].y == b.graph.nodes[one].y + b.looks[one].high && b.graph.nodes[two].x == b.graph.nodes[one].x
+    assert b.looks[one].wide == b.looks[two].wide
+    // Nothing covers anything.
+    for i in 0..b.looks.len() {
+        for j in 0..i {
+            let (p, q) = (b.graph.nodes[i].clone(), b.graph.nodes[j].clone())
+            assert p.x >= q.x + b.looks[j].wide || q.x >= p.x + b.looks[i].wide || p.y >= q.y + b.looks[j].high || q.y >= p.y + b.looks[i].high
+        }
+    }
+}
+
+test "a long name keeps its end" {
+    assert cut_to("Talks.turon.carolersRehearsal.herodStarts", 24).ends_with("herodStarts")
+    assert cut_to("\"a long text of a line that goes on\"", 10) == "\"a long te…"
+}
+
+test "a wire opens a list of what fits it" {
+    let (b, c) = opened("Door.open")
+    let sets = titled(b, "set")
+    assert b.wanted(sets, "next", true) == Want.Step
+    assert b.wanted(sets, "in", false) == Want.StepBefore
+    assert b.wanted(sets, "value", false) == Want.Value
+    assert c.search_for("formula", 5, Want.Step).len() == 0 && c.search_for("return", 5, Want.StepBefore).len() == 0
+    assert c.search_for("formula", 5, Want.Value)[0].title == "formula"
+    assert c.search_for("if", 1, Want.Step)[0].title == "if"
+}
+
+test "a pin is offered the names given to it before" {
+    let scripts: Vec<str> = ["play(\"door\", 1)\nplay(\"bell\")\nplay(\"bell\", f(x, y))", "say(Talks.door.first, loud)"]
+    let found = given_before(scripts, "play", 0)
+    assert found.len() == 2 && found[0].title == "\"bell\""
+    assert given_before(scripts, "say", 0)[0].title == "Talks.door.first"
+    assert given_before(scripts, "say", 1).len() == 0
 }

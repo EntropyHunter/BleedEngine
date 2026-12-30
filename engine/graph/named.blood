@@ -1,0 +1,86 @@
+namespace bleed_engine.graph
+
+// Every function of a script that another one can call by its name: also the short ones without braces, which have no
+// board of their own, and other names given to functions, like `const distance = Math.hypot`.
+
+pub struct Named {
+    /// `Door.open` – as it is called.
+    pub name: str,
+    pub params: Vec<str>,
+    pub note: str,
+    pub is_task: bool,
+    /// The function it is another name of, "" for a function written here.
+    pub same_as: str
+}
+
+struct Naming { src: Vec<u8>, ast: bleed_engine.vm.Ast, st: bleed_engine.vm.Strings, found: Vec<Named> }
+
+/// The functions that the statements of the file give names to.
+pub fn named_in(text: str) -> Vec<Named> fails { Wrong } {
+    let st = bleed_engine.vm.Strings.new()
+    let src = std.bytes.of_str(text)
+    let ast = read(src, mut st)?
+    let n = Naming { src, ast, st, found: [] }
+    let body = n.ast.at(n.ast.funcs[0].body)
+    for i in 0..n.ast.count(body.a) { n.statement(n.ast.item(body.a, i)) }
+    let Naming { found, .. } = move n
+    found
+}
+
+fn Naming.statement(mut n: Naming, id: u32) {
+    let x = n.ast.at(id)
+    match x.k {
+        .Let => { for i in 0..n.ast.count(x.a) { n.statement(n.ast.item(x.a, i)) } }
+        .Decl => { if n.ast.at(x.a).k == bleed_engine.vm.Nk.Ident { n.value(n.slice(x.a), x.b, x.from.to_u64(), true) } }
+        .Expr => {
+            let e = n.ast.at(x.a)
+            if e.k == bleed_engine.vm.Nk.Assign && e.op == 0 { n.value(n.slice(e.a), e.b, x.from.to_u64(), false) }
+        }
+        .FuncDecl => {
+            let f = x.a.to_u64()
+            n.function(word(n.st, n.ast.funcs[f].name), f, x.from.to_u64())
+        }
+        .ClassDecl => {
+            let c = x.a.to_u64()
+            let owner = word(n.st, n.ast.classes[c].name)
+            let members = n.ast.classes[c].members.clone()
+            for m in members {
+                if m.flag != bleed_engine.vm.PROP_VALUE { continue }
+                let f = m.func.to_u64()
+                n.function("$owner.${word(n.st, m.key)}", f, n.ast.funcs[f].start.to_u64())
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What is kept under `name`: a function, an object with more of them, or another name of one.
+fn Naming.value(mut n: Naming, name: str, id: u32, from: u64, may_alias: bool) {
+    if id == 0 { return }
+    let x = n.ast.at(id)
+    match x.k {
+        .Func => n.function(name, x.a.to_u64(), from)
+        .Object => {
+            for i in 0..n.ast.count(x.a) {
+                let p = n.ast.at(n.ast.item(x.a, i))
+                if p.k != bleed_engine.vm.Nk.Prop || p.flag != bleed_engine.vm.PROP_VALUE { continue }
+                n.value("$name.${word(n.st, p.a)}", p.b, p.pos.to_u64(), false)
+            }
+        }
+        .Member => {
+            if !may_alias { return }
+            n.found.push(Named { name: name.clone(), params: [], note: without_dash(note_above(n.src.view_of(), from)), is_task: false, same_as: n.slice(id) })
+        }
+        _ => {}
+    }
+}
+
+fn Naming.function(mut n: Naming, name: str, f: u64, from: u64) {
+    let params = [n.slice(e) for e in n.ast.funcs[f].params.clone()]
+    n.found.push(Named { name: name.clone(), params, note: without_dash(note_above(n.src.view_of(), from)), is_task: n.ast.funcs[f].is_task, same_as: "" })
+}
+
+fn Naming.slice(n: Naming, id: u32) -> str {
+    let x = n.ast.at(id)
+    std.text.from_utf8_lossy(n.src.view_of()[x.from.to_u64()..x.to.to_u64()])
+}

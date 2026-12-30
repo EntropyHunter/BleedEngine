@@ -21,6 +21,18 @@ pub fn crosses(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> bo
 
 /// Points along the curve a wire is drawn as.
 fn along(l: Line, zoom: f32) -> Vec<(f32, f32)> {
+    if l.shape != Shape.Across {
+        // Points along the straight pieces, close enough for a box to catch one.
+        let bends = corners(l, zoom)
+        let dense: Vec<(f32, f32)> = []
+        for i in 1..bends.len() {
+            for j in 0..SAMPLES + 1 {
+                let t = j.to_f32() / SAMPLES.to_f32()
+                dense.push((bends[i - 1].0 + (bends[i].0 - bends[i - 1].0) * t, bends[i - 1].1 + (bends[i].1 - bends[i - 1].1) * t))
+            }
+        }
+        return dense
+    }
     let out: Vec<(f32, f32)> = []
     if l.back {
         let (left, right) = (l.x1 - 24.0 * zoom, l.x0 + 20.0 * zoom)
@@ -45,9 +57,10 @@ fn App.wire_points(s: App, number: u64) -> Vec<(f32, f32)> {
     let .Some(b) = s.boards[0].graph.number_of(w.to) else { return [] }
     let (x0, y0) = s.pin_place(eye, a, w.out, true)
     let (x1, y1) = s.pin_place(eye, b, w.pin, false)
-    let back = w.pin == "in" && x1 < x0 - 4.0
+    let shape = s.wire_shape(a, w.out, w.pin == "in")
+    let back = w.pin == "in" && shape == Shape.Across && x1 < x0 - 4.0
     let lane = if back { s.lane_of(eye, a, b) } else { y0 }
-    along(Line { colour: 0u32, x0, y0, x1, y1, flow: true, back, lane, lit: false }, eye.zoom.to_f32())
+    along(Line { colour: 0u32, x0, y0, x1, y1, flow: true, back, lane, lit: false, shape }, eye.zoom.to_f32())
 }
 
 /// Cuts every wire that the stroke from where the button went down to `x`, `y` went across.
@@ -89,19 +102,23 @@ pub fn App.drop_on_wire(mut s: App) {
             let points = s.wire_points(k)
             for p in 1..points.len() {
                 if !runs_through(points[p - 1], points[p], low, high) { continue }
-                if s.boards[0].insert_on(id, k, s.catalog) { s.graph_changed() }
+                if s.boards[0].insert_on(id, k, s.catalog) { s.boards[0].settle(id, s.catalog); s.graph_changed() }
+                else if white && !s.boards[0].leads_on(id) { s.say("`${s.boards[0].looks[i].title}` has no way out, so it cannot stand between two steps.", true) }
                 return
             }
         }
     }
 }
 
-/// Joins the two chosen nodes along the white wire, the one to the left first. False with any other choice.
+/// Joins the two chosen nodes along the white wire, the upper one first; in a talk the one to the left. False with any other choice.
 pub fn App.join_chosen(mut s: App) -> bool {
     if s.canvas.chosen.len() != 2 { return false }
     let .Some(a) = s.boards[0].graph.number_of(s.canvas.chosen[0]) else { return false }
     let .Some(b) = s.boards[0].graph.number_of(s.canvas.chosen[1]) else { return false }
-    let (first, second) = if s.boards[0].graph.nodes[a].x <= s.boards[0].graph.nodes[b].x { (a, b) } else { (b, a) }
+    let down = !s.boards[0].is_talk()
+    let (na, nb) = (s.boards[0].graph.nodes[a].clone(), s.boards[0].graph.nodes[b].clone())
+    let before = if s.boards[0].is_talk() { na.x <= nb.x } else { na.y < nb.y || na.y == nb.y && na.x <= nb.x }
+    let (first, second) = if before { (a, b) } else { (b, a) }
     let from = s.boards[0].graph.nodes[first].id.clone()
     let to = s.boards[0].graph.nodes[second].id.clone()
     let wrong = s.boards[0].connect(from, "next", to, "in", s.catalog)

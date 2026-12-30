@@ -1,0 +1,480 @@
+namespace desk
+
+// What typing and clicking do to the text look: keeping it in step with the script, putting what was typed into the
+// script, keeping a text that cannot be read, and the messages of the page.
+
+/// Whether the text look is what the graph area shows.
+pub fn App.text_shown(s: App) -> bool { s.graph_shown() && s.boards.len() > 0 && s.look_now() == ScriptLook.Text }
+
+/// Where a script cannot be read and why.
+fn unreadable(text: str) -> Option<(u64, str)> {
+    match (try bleed_engine.graph.Script.open(text)) { .Ok(_) => .None, .Err(e) => .Some((e.at, e.message.clone())) }
+}
+
+fn App.draft_of(s: App, file: str) -> Option<str> {
+    for d in s.code.drafts { if d.file == file { return .Some(d.text.clone()) } }
+    .None
+}
+
+fn App.keep_draft(mut s: App, file: str, text: str) {
+    for i in 0..s.code.drafts.len() { if s.code.drafts[i].file == file { s.code.drafts[i].text = text.clone(); return } }
+    s.code.drafts.push(Draft { file: file.clone(), text: text.clone() })
+}
+
+fn App.drop_draft(mut s: App, file: str) {
+    for i in 0..s.code.drafts.len() { if s.code.drafts[i].file == file { let _ = (try s.code.drafts.remove(i)).ok(); return } }
+}
+
+/// Puts what was typed into the script, when it can be read; otherwise keeps it aside.
+pub fn App.text_flush(mut s: App) {
+    if !s.code.pending { return }
+    s.code.pending = false
+    let file = s.code.file.clone()
+    let text = s.code.buffer.text.clone()
+    s.code.wrong = unreadable(text)
+    if s.code.wrong is .Some(_) { s.keep_draft(file, text); return }
+    s.drop_draft(file)
+    s.code.seen = text.clone()
+    s.put_script(file, text, "typing")
+    s.code.joining = true
+}
+
+/// Keeps the text look in step with the board and the script; called after every change.
+pub fn App.sync_text(mut s: App) {
+    let shown = s.text_shown()
+    if !shown {
+        if s.code.shown { s.text_left() }
+    } else {
+        s.text_load()
+    }
+    s.code.shown = shown
+    let typing = shown && s.code.focused && s.menu == Menu.Closed && !s.preview && s.editing.len() == 0
+    if typing != s.code.told {
+        s.code.told = typing
+        s.order(deed("typing").with("on", bleed_engine.data.truth(typing)))
+    }
+}
+
+fn App.text_load(mut s: App) {
+    let file = s.boards[0].file.clone()
+    let script = s.script_source(file)
+    let entering = !s.code.shown || file != s.code.file
+    if file != s.code.file {
+        s.text_flush()
+        let draft = s.draft_of(file)
+        let text = draft ?? script.clone()
+        s.code.file = file.clone()
+        s.code.buffer = bleed_engine.textedit.Buffer.new(text)
+        s.code.seen = script.clone()
+        s.code.wrong = unreadable(s.code.buffer.text)
+        s.code.before = []
+        s.code.joining = false
+        s.code.top = 0.0
+        s.code.left = 0
+        s.code.piece = 1000000
+        s.code.hover = .None
+        s.code.call = .None
+        s.close_hints()
+    } else if !s.code.pending && script != s.code.seen {
+        // Changed from elsewhere: undone, renamed, repaired. A draft stays; only what it came from moved on.
+        s.code.seen = script.clone()
+        s.code.joining = false
+        if s.draft_of(file) is .None {
+            let at = common_start(s.code.buffer.text, script)
+            let cursor = s.code.buffer.cursor
+            s.code.buffer = bleed_engine.textedit.Buffer.new(script)
+            s.code.buffer.go(if entering { cursor } else { at }, false)
+            s.code.wrong = .None
+            s.close_hints()
+            if !entering { s.reveal_cursor() }
+        }
+    }
+    if entering {
+        s.code.focused = true
+        s.code.node = s.main_area
+        s.open_at_piece()
+    }
+    if s.code.jump is .Some(at) {
+        s.code.jump = .None
+        s.code.buffer.go(at, false)
+        s.reveal_middle()
+    }
+}
+
+/// The function shown in the other looks is where the text opens.
+fn App.open_at_piece(mut s: App) {
+    let piece = s.boards[0].piece
+    let text = s.code.buffer.text.clone()
+    if s.code.piece == piece || piece == function_at(text, s.code.buffer.cursor) { s.code.piece = piece; return }
+    s.code.piece = piece
+    let (from, to) = s.boards[0].range()
+    if piece == 0 || from >= text.len() { return }
+    s.code.buffer.go(from, false)
+    let line = line_of(text, from)
+    s.code.top = (line.to_f32() * TEXT_LINE - TEXT_LINE * 2.0).max(0.0)
+}
+
+/// Leaving the text look: what was typed goes in, and the other looks show the function with the cursor.
+fn App.text_left(mut s: App) {
+    s.text_flush()
+    s.close_hints()
+    s.code.dragging = false
+    s.code.focused = false
+    if s.boards.len() == 0 || s.boards[0].file != s.code.file || s.boards[0].is_talk() { return }
+    let piece = named_function_at(s.script_source(s.code.file), s.code.buffer.cursor)
+    s.code.piece = piece
+    if piece != s.boards[0].piece { s.open_graph(s.code.file, piece) }
+}
+
+fn common_start(a: str, b: str) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n && a.byte(i) == b.byte(i) { i += 1 }
+    i
+}
+
+/// Size of the lines in sight: how many, and how many letters across.
+fn App.text_room(s: App) -> (u64, u64) {
+    let p = s.place_of(s.code.node)
+    let high = p.h - s.head_high(s.code.node, p.w) - s.notice_high()
+    let lines = (high.max(TEXT_LINE) / TEXT_LINE).to_u64()
+    let across = ((p.w - 70.0).max(80.0) / 7.2).to_u64()
+    (lines, across)
+}
+
+/// Scrolls so that the cursor is in sight.
+pub fn App.reveal_cursor(mut s: App) {
+    let (lines, across) = s.text_room()
+    let line = line_of(s.code.buffer.text, s.code.buffer.cursor).to_f32() * TEXT_LINE
+    let high = lines.to_f32() * TEXT_LINE
+    if line < s.code.top { s.code.top = line }
+    if line + TEXT_LINE > s.code.top + high { s.code.top = (line + TEXT_LINE - high).max(0.0) }
+    let column = s.code.buffer.column_of(s.code.buffer.cursor)
+    if column < s.code.left + 4 { s.code.left = if column > 4 { column - 4 } else { 0 } }
+    if column + 4 > s.code.left + across { s.code.left = column + 4 - across }
+}
+
+fn App.reveal_middle(mut s: App) {
+    let (lines, _) = s.text_room()
+    let line = line_of(s.code.buffer.text, s.code.buffer.cursor)
+    s.code.top = ((if line > lines / 3 { line - lines / 3 } else { 0u64 }).to_f32()) * TEXT_LINE
+    s.reveal_cursor()
+}
+
+/// What changes with the place of the cursor.
+fn App.look_around(mut s: App) {
+    s.code.call = if s.code.buffer.has_selection() { .None } else { bleed_engine.suggest.call_at(s.whole.index, s.catalog, s.code.buffer.text, s.code.buffer.cursor) }
+    s.code.hover = .None
+}
+
+/// Before the text changes: a state to come back to while it cannot be read.
+fn App.remember_text(mut s: App) {
+    if s.code.burst && s.code.before.len() > 0 { return }
+    s.code.burst = true
+    s.code.before.push(TextSnap { text: s.code.buffer.text.clone(), cursor: s.code.buffer.cursor })
+    if s.code.before.len() > 40 { let _ = (try s.code.before.remove(0)).ok() }
+}
+
+/// After the text changed.
+fn App.typed_on(mut s: App) {
+    s.code.pending = true
+    s.reveal_cursor()
+    s.look_around()
+}
+
+/// Ends the burst of typing: the next letters are their own step of undo.
+fn App.break_typing(mut s: App) {
+    s.text_flush()
+    s.code.joining = false
+    s.code.burst = false
+}
+
+fn App.text_undo(mut s: App, forward: bool) {
+    s.text_flush()
+    s.close_hints()
+    if s.draft_of(s.code.file) is .Some(_) {
+        // Only in the draft: the script has not changed since it began.
+        let .Some(snap) = (try s.code.before.pop()).ok() else { s.say("Nothing to undo in this draft.", false); return }
+        s.code.buffer = bleed_engine.textedit.Buffer.new(snap.text)
+        s.code.buffer.go(snap.cursor, false)
+        s.code.joining = false
+        s.typed_on()
+        s.text_flush()
+        s.code.joining = false
+        s.code.burst = false
+        return
+    }
+    if !s.step_in_past(s.code.file, forward) { s.nothing_to_undo(); return }
+    s.code.joining = false
+}
+
+pub fn App.text_discard(mut s: App) {
+    s.code.pending = false
+    s.drop_draft(s.code.file)
+    let script = s.script_source(s.code.file)
+    let cursor = s.code.buffer.cursor
+    s.code.buffer = bleed_engine.textedit.Buffer.new(script)
+    s.code.buffer.go(cursor, false)
+    s.code.seen = script
+    s.code.wrong = .None
+    s.code.before = []
+    s.reveal_cursor()
+}
+
+/// Takes the chosen suggestion.
+pub fn App.text_take_hint(mut s: App) {
+    let .Some(hint) = s.chosen_hint() else { s.close_hints(); return }
+    s.remember_text()
+    s.code.buffer.take(hint.0, hint.1, hint.2)
+    s.close_hints()
+    s.code.focused = true
+    s.typed_on()
+    // Inside of new quotes the names are offered at once.
+    if hint.2.contains("\"|\"") { s.ask_text_hints(true) }
+}
+
+fn App.ask_text_hints(mut s: App, forced: bool) {
+    s.ask_hints(HintsFor.Text, s.code.file, s.code.buffer.text, s.code.buffer.cursor, forced)
+}
+
+/// A key while the text has them: `key` as the browser names it.
+pub fn App.text_key(mut s: App, key: str, command: bool, shift: bool, alt: bool) {
+    if !s.text_shown() || !s.code.focused { return }
+    if s.code.find_focus && s.find_key(key, command, shift) { return }
+    if command { s.text_command(key, shift); return }
+    if s.hints.open && s.hints.owner == HintsFor.Text && !shift {
+        match key {
+            "ArrowDown" => { s.hint_step(true); return }
+            "ArrowUp" => { s.hint_step(false); return }
+            "Enter" | "Tab" => { s.text_take_hint(); return }
+            "Escape" => { s.close_hints(); return }
+            _ => ()
+        }
+    }
+    if motion_of(key, false) is .Some(motion) { s.text_move(motion, shift); return }
+    match key {
+        "Escape" => { if s.code.finding { s.text_find_close() } else { s.code.call = .None }; return }
+        "Enter" if alt => { s.text_repair_here(); return }
+        _ => ()
+    }
+    s.remember_text()
+    let again = s.hints.open
+    match key {
+        "Enter" => { s.close_hints(); s.code.buffer.enter(); s.typed_on(); s.break_typing() }
+        "Tab" => { s.close_hints(); s.code.buffer.tab(shift); s.typed_on() }
+        "Backspace" => { s.code.buffer.backspace(false); s.typed_on(); s.close_hints(); if again { s.ask_text_hints(false) } }
+        "Delete" => { s.code.buffer.delete(false); s.typed_on(); s.close_hints() }
+        _ => {
+            // Only single letters; the names of other keys are words.
+            if key.len() == 0 || s_after(key, 0) != key.len() { return }
+            s.code.buffer.letter(key)
+            s.typed_on()
+            s.close_hints()
+            let c = key.byte(0)
+            if bleed_engine.vm.is_name_char(c) || c >= 0x80u8 || c == '.' || c == '"' || c == '(' && again || c == ',' && again || again && c == '_' { s.ask_text_hints(false) }
+        }
+    }
+}
+
+fn motion_of(key: str, command: bool) -> Option<bleed_engine.textedit.Motion> {
+    match key {
+        "ArrowLeft" => .Some(if command { bleed_engine.textedit.Motion.WordLeft } else { bleed_engine.textedit.Motion.Left })
+        "ArrowRight" => .Some(if command { bleed_engine.textedit.Motion.WordRight } else { bleed_engine.textedit.Motion.Right })
+        "ArrowUp" => .Some(bleed_engine.textedit.Motion.Up)
+        "ArrowDown" => .Some(bleed_engine.textedit.Motion.Down)
+        "Home" => .Some(if command { bleed_engine.textedit.Motion.Start } else { bleed_engine.textedit.Motion.Home })
+        "End" => .Some(if command { bleed_engine.textedit.Motion.Finish } else { bleed_engine.textedit.Motion.End })
+        "PageUp" => .Some(bleed_engine.textedit.Motion.PageUp)
+        "PageDown" => .Some(bleed_engine.textedit.Motion.PageDown)
+        _ => .None
+    }
+}
+
+fn App.text_move(mut s: App, motion: bleed_engine.textedit.Motion, extend: bool) {
+    s.break_typing()
+    s.close_hints()
+    let (lines, _) = s.text_room()
+    s.code.buffer.step(motion, extend, if lines > 2 { lines - 2 } else { 1 })
+    s.reveal_cursor()
+    s.look_around()
+}
+
+/// A key with Ctrl or Cmd.
+fn App.text_command(mut s: App, key: str, shift: bool) {
+    if motion_of(key, true) is .Some(motion) { s.text_move(motion, shift); return }
+    match key {
+        "a" => { s.break_typing(); s.close_hints(); s.code.buffer.select_all() }
+        "c" => s.text_copy(false)
+        "x" => s.text_copy(true)
+        "z" => s.text_undo(shift)
+        "Z" => s.text_undo(true)
+        "y" => s.text_undo(false)
+        "f" => s.text_find_open()
+        " " => s.ask_text_hints(true)
+        "Backspace" => { s.remember_text(); s.code.buffer.backspace(true); s.typed_on(); s.close_hints() }
+        "Delete" => { s.remember_text(); s.code.buffer.delete(true); s.typed_on(); s.close_hints() }
+        _ => ()
+    }
+}
+
+/// Copies the selection, or the whole line when nothing is selected.
+fn App.text_copy(mut s: App, cut: bool) {
+    let whole = !s.code.buffer.has_selection()
+    if whole { s.code.buffer.select_line(s.code.buffer.cursor) }
+    let what = s.code.buffer.selected()
+    s.order(deed("clipboard").with("text", bleed_engine.data.text(what)))
+    if cut {
+        s.break_typing()
+        s.remember_text()
+        s.code.buffer.insert("")
+        s.typed_on()
+        s.break_typing()
+    } else if whole { s.code.buffer.go(s.code.buffer.cursor, false) }
+}
+
+pub fn App.text_paste(mut s: App, what: str) {
+    if !s.text_shown() || !s.code.focused { return }
+    let plain = what.replace("\r", "")
+    if s.code.find_focus { s.code.find = "${s.code.find}${plain}"; s.text_find(false); return }
+    s.break_typing()
+    s.close_hints()
+    s.remember_text()
+    s.code.buffer.insert(plain)
+    s.typed_on()
+    s.break_typing()
+}
+
+fn App.text_find_open(mut s: App) {
+    s.close_hints()
+    if s.code.buffer.has_selection() {
+        let picked = s.code.buffer.selected()
+        if !picked.contains("\n") { s.code.find = picked }
+    }
+    s.code.finding = true
+    s.code.find_focus = true
+}
+
+pub fn App.text_find_close(mut s: App) { s.code.finding = false; s.code.find_focus = false }
+
+/// Selects the next place of the words searched for.
+pub fn App.text_find(mut s: App, back: bool) {
+    s.break_typing()
+    let from = if back { if s.code.buffer.from() > 0 { s.code.buffer.from() - 1 } else { s.code.buffer.text.len() } } else { s.code.buffer.to() }
+    let .Some(at) = bleed_engine.textedit.find_next(s.code.buffer.text, s.code.find, from, back) else { return }
+    s.code.buffer.go(at, false)
+    s.code.buffer.go(at + s.code.find.len(), true)
+    s.reveal_cursor()
+}
+
+/// A key while the search field has them; false when the key is for the text.
+fn App.find_key(mut s: App, key: str, command: bool, shift: bool) -> bool {
+    if command { return false }
+    match key {
+        "Escape" => s.text_find_close()
+        "Enter" => s.text_find(shift)
+        "Backspace" => {
+            let n = s.code.find.len()
+            if n > 0 {
+                let to = n - 1
+                while to > 0 && (s.code.find.byte(to) & 0xC0u8) == 0x80u8 { to -= 1 }
+                s.code.find = s.code.find[0..to].clone()
+            }
+        }
+        _ => {
+            if key.len() == 0 || s_after(key, 0) != key.len() { return false }
+            s.code.find = "${s.code.find}${key}"
+            // The search follows the letters from where the cursor is.
+            if bleed_engine.textedit.find_next(s.code.buffer.text, s.code.find, s.code.buffer.from(), false) is .Some(at) {
+                s.code.buffer.go(at, false)
+                s.code.buffer.go(at + s.code.find.len(), true)
+                s.reveal_cursor()
+            }
+        }
+    }
+    true
+}
+
+// ---- the pointer ----
+
+fn App.spot_at(s: App, line: u64, column: u64) -> u64 {
+    let starts = bleed_engine.textedit.line_starts(s.code.buffer.text)
+    let k = if line < starts.len() { line } else { starts.len() - 1 }
+    s.code.buffer.at_column(starts[k], column)
+}
+
+pub fn App.text_down(mut s: App, node: u64, line: u64, column: u64, clicks: u32, shift: bool) {
+    s.break_typing()
+    s.close_hints()
+    s.code.focused = true
+    s.code.find_focus = false
+    s.code.node = node
+    s.code.dragging = clicks < 2u32
+    let at = s.spot_at(line, column)
+    if clicks == 2u32 { s.code.buffer.select_word(at) }
+    else if clicks > 2u32 { s.code.buffer.select_line(at) }
+    else { s.code.buffer.go(at, shift) }
+    s.look_around()
+}
+
+pub fn App.text_drag(mut s: App, line: u64, column: u64) {
+    if !s.code.dragging { return }
+    s.code.buffer.go(s.spot_at(line, column), true)
+    s.reveal_cursor()
+    s.code.call = .None
+}
+
+pub fn App.text_up(mut s: App) { s.code.dragging = false; s.code.bar_held = false }
+
+pub fn App.text_wheel(mut s: App, dx: f32, dy: f32) {
+    let lines = bleed_engine.textedit.line_starts(s.code.buffer.text).len()
+    let (room, _) = s.text_room()
+    let most = (lines.to_f32() - room.to_f32() + 3.0).max(0.0) * TEXT_LINE
+    s.code.top = (s.code.top + dy).min(most).max(0.0)
+    let across: f32 = dx / 8.0
+    if across >= 1.0 { s.code.left += across.to_u64() }
+    if across <= -1.0 { let k = (-across).to_u64(); s.code.left = if s.code.left > k { s.code.left - k } else { 0 } }
+    s.code.hover = .None
+}
+
+/// The scrollbar was pressed or dragged: `share` of its height.
+pub fn App.text_bar_to(mut s: App, node: u64, share: f32) {
+    s.code.node = node
+    s.code.bar_held = true
+    let lines = bleed_engine.textedit.line_starts(s.code.buffer.text).len()
+    let (room, _) = s.text_room()
+    s.code.top = share * (lines.to_f32() - room.to_f32() + 3.0).max(0.0) * TEXT_LINE
+}
+
+/// Which underline the pointer is on.
+pub fn App.text_hover(mut s: App, line: u64, column: u64, x: f32, y: f32) {
+    if s.code.buffer.text != s.code.seen { s.code.hover = .None; return }
+    let at = s.spot_at(line, column)
+    let found: Option<u64> = .None
+    for m in s.marks_in(s.code.file) { if at >= m.from && at <= m.to { found = .Some(m.problem) } }
+    // The message stays where it opened, so that the pointer can reach its button.
+    if found is .Some(k) {
+        if s.code.hover is .Some(old) && old == k { return }
+        s.code.hover = .Some(k)
+        s.code.hover_x = x
+        s.code.hover_y = y
+    } else if s.code.hover is .Some(_) && (y - s.code.hover_y > 70.0 || s.code.hover_y - y > 24.0 || x - s.code.hover_x > 260.0 || s.code.hover_x - x > 60.0) {
+        s.code.hover = .None
+    }
+}
+
+/// Alt+Enter: the repair of the problem at the cursor.
+fn App.text_repair_here(mut s: App) {
+    s.text_flush()
+    let at = s.code.buffer.cursor
+    for m in s.marks_in(s.code.file) {
+        if at >= m.from && at <= m.to && m.instead.len() > 0 { s.text_repair(m.problem); return }
+    }
+    s.say("No repair at the cursor.", false)
+}
+
+pub fn App.text_repair(mut s: App, k: u64) {
+    s.code.hover = .None
+    s.code.joining = false
+    s.repair(k)
+    s.code.focused = true
+}

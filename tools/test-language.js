@@ -589,6 +589,22 @@ function run(module, code) {
     return logged;
 }
 
+/** What the editor is told about a variable when the game stands at a stop. */
+function seenAtStop(module) {
+    const machine = new BleedEngine.Machine(module);
+    const code = `function look() {
+    let at = { x: 6.1, gone: 1, z: 5.2, name: "door" }
+    delete at.gone
+    let after = 1
+}
+`;
+    machine.trace({ on: true });
+    machine.run('stop.bleed', code);
+    machine.trace({ stops: [{ file: 'stop.bleed', at: code.indexOf('let after') }] });
+    machine.run('call.bleed', 'look()');
+    return machine.trace({ steps: true }).steps[0].values.at;
+}
+
 async function main() {
     const wasm = process.argv[2] || path.join(__dirname, '../web/bleed-engine.wasm');
     const module = await WebAssembly.compile(fs.readFileSync(wasm));
@@ -601,7 +617,13 @@ async function main() {
             console.log(`FAILED: ${name}\n${error.message}`);
         }
     }
-    console.log(`Language tests: ${Object.keys(TESTS).length - failed} of ${Object.keys(TESTS).length}.`);
+    try {
+        assert.deepStrictEqual(seenAtStop(module), '{x: 6.1, z: 5.2, name: "door"}');
+    } catch (error) {
+        failed += 1;
+        console.log(`FAILED: the values seen at a stop are those of their own fields\n${error.message}`);
+    }
+    console.log(`Language tests: ${Object.keys(TESTS).length + 1 - failed} of ${Object.keys(TESTS).length + 1}.`);
     process.exit(failed ? 1 : 0);
 }
 

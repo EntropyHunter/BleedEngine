@@ -4,7 +4,7 @@ import { openWindow } from '../ui/window.js';
 import { renderer } from '../ui/render.js';
 import { semantics, ensureOverlayCanvases, ensureHostStyle } from '../ui/host.js';
 import { Editor } from './wasm.js';
-import { listen } from './input.js';
+import { listen, setTyping } from './input.js';
 import { Files, inGame } from './files.js';
 import { Places } from './places.js';
 import { TimelineAudio } from './timeline.js';
@@ -358,6 +358,10 @@ async function start() {
       field?.select();
     } else if (name === 'dirty') {
       unsaved = order.on;
+    } else if (name === 'typing') {
+      setTyping(order.on);
+    } else if (name === 'clipboard') {
+      await navigator.clipboard.writeText(order.text);
     }
   }
 
@@ -387,7 +391,7 @@ async function start() {
     step(EV.resize, 0, width * 16, height * 16);
   }
 
-  listen(surface, send);
+  listen(surface, send, hear);
   addEventListener('resize', resize);
   addEventListener('beforeunload', (e) => {
     if (unsaved) e.preventDefault();

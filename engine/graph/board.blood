@@ -23,6 +23,10 @@ pub struct Board {
     pub version: u64,
     /// Nodes shrunk to their titles; how they are looked at, not part of the file.
     pub folded: Vec<str>,
+    /// Statements that no white wire leads to.
+    pub loose: Vec<str>,
+    /// The chosen node, which shows all its pins.
+    open: str,
     undone: Vec<Step>,
     done: Vec<Step>,
     next_id: u64
@@ -32,7 +36,7 @@ pub struct Board {
 pub fn Board.open(file: str, text: str, piece: u64, kept: bleed_engine.data.Value, c: Catalog) -> Board fails { Wrong } {
     let script = Script.open(text)?
     let b = Board {
-        file: file.clone(), script: move script, piece, talks: [], data: bleed_engine.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0, folded: []
+        file: file.clone(), script: move script, piece, talks: [], data: bleed_engine.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0, folded: [], loose: [], open: ""
     }
     b.show(piece, kept, c)?
     b
@@ -43,7 +47,7 @@ pub fn Board.open_talk(file: str, move data: bleed_engine.data.Value, talk: u64,
     let talks = talks_in(data)
     if talk >= talks.len() { fail Wrong { message: "There is no such talk in this file.", at: 0 } }
     let b = Board {
-        file: file.clone(), script: Script { pieces: [] }, piece: talk, talks, data: move data, graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0, folded: []
+        file: file.clone(), script: Script { pieces: [] }, piece: talk, talks, data: move data, graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0, folded: [], loose: [], open: ""
     }
     b.show(talk, kept, c)?
     b
@@ -52,7 +56,7 @@ pub fn Board.open_talk(file: str, move data: bleed_engine.data.Value, talk: u64,
 pub fn Board.is_talk(b: Board) -> bool { b.talks.len() > 0 }
 
 /// What can be put on this board.
-pub fn Board.choices(b: Board, words: str, most: u64, c: Catalog) -> Vec<Choice> { if b.is_talk() { search_steps(words, most) } else { c.search(words, most) } }
+pub fn Board.choices(b: Board, words: str, most: u64, c: Catalog, want: Want) -> Vec<Choice> { if b.is_talk() { search_steps(words, most) } else { c.search_for(words, most, want) } }
 
 /// The number of a function by its title.
 pub fn Script.find(s: Script, title: str) -> Option<u64> {
@@ -71,7 +75,7 @@ pub fn Board.show(mut b: Board, piece: u64, kept: bleed_engine.data.Value, c: Ca
         .Some(g) => b.graph = move g
         .None => {
             b.graph = if b.is_talk() { graph_of_talk(b.talks[piece], b.data.find(b.talks[piece].path).unwrap_or(bleed_engine.data.nothing())) } else { graph_of(b.script.pieces[piece])? }
-            arrange(mut b.graph, looks(b.graph, c, b.owner))
+            arrange(mut b.graph, b.looks_of(b.graph, c, ""))
         }
     }
     b.next_id = 0
@@ -92,7 +96,8 @@ fn owner_of(s: Script, piece: u64) -> str {
 /// Under this name the places of nodes are kept: it depends on what the function does, so a function changed elsewhere
 /// is arranged anew.
 fn Board.kept_name(b: Board) -> str {
-    let h: u64 = 14695981039346656037
+    // The number changes when the layout does, so that places kept for another one are left behind.
+    let h: u64 = 14695981039346656039
     let text = if b.is_talk() { b.data.find(b.talks[b.piece].path).unwrap_or(bleed_engine.data.nothing()).write_short() } else { b.script.whole(b.piece) }
     for c in std.bytes.of_str(text) { if c != ' ' && c != '\n' { h = mixed(h, c) } }
     "${b.file}#$h"
@@ -104,14 +109,41 @@ fn mixed(h: u64, c: u8) -> u64 { (h ^ c.to_u64()) * 1099511628211 }
 /// Remembers where the nodes stand; loose nodes and frames too.
 pub fn Board.keep(b: Board, mut kept: bleed_engine.data.Value) { let _ = kept.put(b.kept_name(), b.graph.as_value()) }
 
+/// The boxes of a graph as this board shows them: of a function from the top down.
+fn Board.looks_of(b: Board, g: Graph, c: Catalog, open: str) -> Vec<Look> {
+    let made = looks(g, c, b.owner)
+    if b.is_talk() { return made }
+    let out: Vec<Look> = []
+    for i in 0..made.len() {
+        let inside: Vec<str> = []
+        for p in made[i].ins { if p.opens is .Some(k) { if k < b.script.pieces.len() { for line in first_lines(b.script.pieces[k].text) { inside.push(line.clone()) } } } }
+        out.push(stand_down(made[i].clone(), g.nodes[i].clone(), g.nodes[i].id == open, inside))
+    }
+    even_rows(mut out, g)
+    out
+}
+
+/// The chosen node shows all its pins; "" for none.
+pub fn Board.open_up(mut b: Board, id: str, c: Catalog) {
+    if b.open == id { return }
+    b.open = id.clone()
+    b.look_again(c)
+}
+
 fn Board.look_again(mut b: Board, c: Catalog) {
-    b.looks = looks(b.graph, c, b.owner)
+    b.looks = b.looks_of(b.graph, c, b.open)
     for i in 0..b.graph.nodes.len() { if b.folded.contains(b.graph.nodes[i].id) { b.looks[i].fold() } }
+    b.loose = b.find_loose()
     b.version += 1
 }
 
 /// The whole script or data file with the function as the graph says; the old one when the graph has problems.
 pub fn Board.write(mut b: Board) -> str {
+    if b.loose.len() > 0 {
+        b.problems = [Problem { node: "", message: loose_words(b.loose.len()) }]
+        for id in b.loose { b.problems.push(Problem { node: id.clone(), message: "Not joined: it will not run." }) }
+        return if b.is_talk() { b.data.write() } else { b.script.whole(0) }
+    }
     if b.is_talk() { b.write_talk(); return b.data.write() }
     let (text, problems) = text_of(b.graph, b.script.pieces[b.piece].indent)
     b.problems = move problems
@@ -201,6 +233,28 @@ pub fn Board.remove(mut b: Board, ids: Vec<str>, c: Catalog) {
 }
 
 /// Moves nodes; `begins` at the start of a drag, so that the whole drag is one change.
+/// A node put into the white wire of a function takes its place under the node before it, and what stood there moves
+/// down.
+pub fn Board.settle(mut b: Board, id: str, c: Catalog) {
+    if b.is_talk() { return }
+    let from = ""
+    let after = false
+    for w in b.graph.wires {
+        if w.to == id && w.pin == "in" && w.out == "next" { from = w.from.clone() }
+        if w.from == id && w.out == "next" { after = true }
+    }
+    let .Some(i) = b.place(id) else { return }
+    let .Some(k) = b.place(from) else { return }
+    if !after { return }
+    let x = b.graph.nodes[k].x
+    let y = b.graph.nodes[k].y + b.looks[k].high + DOWN_GAP
+    let room = b.looks_of(b.graph, c, "")[i].high + DOWN_GAP
+    for n in 0..b.graph.nodes.len() { if n != i && b.graph.nodes[n].y >= y - 1.0 { b.graph.nodes[n].y += room } }
+    b.graph.nodes[i].x = x
+    b.graph.nodes[i].y = y.round()
+    b.version += 1
+}
+
 pub fn Board.move_by(mut b: Board, ids: Vec<str>, dx: f64, dy: f64, begins: bool) {
     if begins { b.begin("move") }
     for id in ids { if b.place(id) is .Some(i) { b.graph.nodes[i].x += dx; b.graph.nodes[i].y += dy } }
@@ -223,18 +277,24 @@ fn Board.comes_from(b: Board, from: str, to: str, depth: u64) -> bool {
 
 /// Joins two pins; "" when done, otherwise why not.
 pub fn Board.connect(mut b: Board, from: str, out: str, to: str, pin: str, c: Catalog) -> str {
+    b.begin("connect")
+    let wrong = b.link(from, out, to, pin)
+    if wrong.len() > 0 { let _ = (try b.done.pop()).ok() } else { b.look_again(c) }
+    wrong
+}
+
+/// The wire itself, as a part of a change.
+fn Board.link(mut b: Board, from: str, out: str, to: str, pin: str) -> str {
     let flow = b.is_flow(from, out)
     if from == to { return "A node cannot lead to itself." }
     if flow != (pin == "in") { return if flow { "A white wire connects only to a white pin." } else { "A value cannot go into a white pin." } }
     let pure = b.place(from) is .Some(i) && !b.runs(i)
     if !flow && pure && b.comes_from(from, to, 0) { return "The value would be computed from itself." }
-    b.begin("connect")
-    let wires: Vec<Wire> = []
-    // One white wire leaves a pin; one value comes into a pin.
-    for w in b.graph.wires { if !(flow && w.from == from && w.out == out) && !(!flow && w.to == to && w.pin == pin) { wires.push(w.clone()) } }
+    if flow { return b.link_flow(from, out, to) }
+    // One value comes into a pin.
+    let wires: Vec<Wire> = [w.clone() for w in b.graph.wires if !(w.to == to && w.pin == pin)]
     wires.push(Wire { from: from.clone(), out: out.clone(), to: to.clone(), pin: pin.clone() })
     b.graph.wires = move wires
-    b.look_again(c)
     ""
 }
 
@@ -477,7 +537,7 @@ pub fn Board.unfold(mut b: Board, id: str, c: Catalog) -> bool {
     b.begin("expand")
     let (x, y) = (b.graph.nodes[i].x, b.graph.nodes[i].y)
     let g = made.0
-    arrange(mut g, looks(g, c, b.owner))
+    arrange(mut g, b.looks_of(g, c, ""))
     let .Some(t) = g.number_of(made.1) else { return false }
     let (dx, dy) = (x - g.nodes[t].x, y - g.nodes[t].y)
     for n in g.nodes { let m = n.clone(); m.x += dx; m.y += dy; b.graph.nodes.push(move m) }
@@ -524,7 +584,7 @@ fn Board.drop_values(mut b: Board, id: str) {
 /// Places all nodes anew.
 pub fn Board.tidy(mut b: Board, c: Catalog) {
     b.begin("arrange")
-    arrange(mut b.graph, b.looks)
+    arrange(mut b.graph, b.looks_of(b.graph, c, ""))
     b.look_again(c)
 }
 

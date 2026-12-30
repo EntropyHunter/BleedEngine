@@ -1,0 +1,107 @@
+namespace bleed_engine.graph
+
+// What the list of new nodes shows when it is opened from a wire: only what can be joined to it.
+
+/// What the other end of the wire asks for.
+@derive(Copy, Eq)
+pub enum Want {
+    /// No wire: everything.
+    Anything
+    /// A step that follows one.
+    Step
+    /// A step that leads on to one.
+    StepBefore
+    /// Something that gives a value to a pin.
+    Value
+    /// Something that takes the value in hand.
+    Taker
+}
+
+/// What a wire pulled from this pin asks for.
+pub fn Board.wanted(b: Board, id: str, pin: str, is_out: bool) -> Want {
+    let flow = pin == "in" || is_out && b.is_flow(id, pin)
+    if flow { if is_out { Want.Step } else { Want.StepBefore } } else if is_out { Want.Taker } else { Want.Value }
+}
+
+/// The group of the names that a pin has been given before.
+pub const NAMES_GROUP: str = "Given here before"
+
+fn choice_fits(x: Choice, c: Catalog, want: Want) -> bool {
+    if want == Want.Anything { return true }
+    let kind = x.node.text_or("kind", "")
+    let counts = match kind { "op" | "choose" | "list" | "record" | "field" | "item" | "formula" => true, _ => false }
+    match want {
+        .Anything => true
+        .Step => !counts
+        .StepBefore => !counts && !(kind == "return" || kind == "break" || kind == "continue" || kind == "throw")
+        .Value => counts || kind == "call" && gives_value(c, x.node.text_or("call", ""))
+        .Taker => !(kind == "break" || kind == "continue" || kind == "try" || kind == "text" || kind == "formula")
+    }
+}
+
+/// A function of the engine or one that the list doesn't know may give a value.
+fn gives_value(c: Catalog, call: str) -> bool {
+    let .Some(k) = c.find(call, "") else { return true }
+    c.all[k].gives
+}
+
+/// The body hands something back somewhere.
+pub fn hands_back(body: str) -> bool {
+    for line in body.split("\n") {
+        let l = line.trim()
+        if l.starts_with("//") { continue }
+        let parts = l.split("return ")
+        if parts.len() > 1 && !parts[1].trim().starts_with("}") { return true }
+    }
+    false
+}
+
+/// What calls in the scripts give to parameter `at` of `call`, when it is a name or a text, the most used first. These
+/// are the names that fit the pin, whatever sort of thing they name.
+pub fn given_before(scripts: Vec<str>, call: str, at: u64) -> Vec<Choice> {
+    let count: Map<str, u64> = Map.new()
+    let order: Vec<str> = []
+    let written = "$call("
+    for text in scripts {
+        if !text.contains(written) { continue }
+        let parts = text.split(written)
+        for k in 1..parts.len() {
+            let .Some(name) = argument(parts[k], at) else { continue }
+            let seen = (try count.get(name)).ok() ?? 0
+            if seen == 0 { order.push(name.clone()) }
+            let _ = count.insert(name, seen + 1)
+        }
+    }
+    order.sort_by { a, b => ((try count.get(b.clone())).ok() ?? 0).cmp((try count.get(a.clone())).ok() ?? 0) }
+    [Choice { title: name.clone(), group: NAMES_GROUP, note: "", node: sheet("name").with("text", bleed_engine.data.text(name.clone())) } for name in order]
+}
+
+/// Argument `at` of the list that starts `rest`, when it is a text or a dotted name of a thing.
+fn argument(rest: str, at: u64) -> Option<str> {
+    let b = std.bytes.of_str(rest)
+    let depth: u64 = 0
+    let place: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { i = bleed_engine.vm.skip_string(b, i); continue }
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        else if c == ')' || c == ']' || c == '}' { if depth == 0 { break }; depth -= 1 }
+        else if c == ',' && depth == 0 {
+            if place == at { break }
+            place += 1
+            from = i + 1
+        }
+        i += 1
+    }
+    if place != at { return .None }
+    let word = rest[from..if i < b.len() { i } else { b.len() }].trim()
+    if word.len() < 2 || word.len() > 80 || word.contains("\n") { return .None }
+    let w = std.bytes.of_str(word)
+    let is_text = w[0] == '"' && w[w.len() - 1] == '"' && !word.contains("$${")
+    // `Talks.door`, `Sound.bell`: names begin with a capital and hold nothing but words and dots.
+    let is_name = w[0] >= 'A' && w[0] <= 'Z' && word.contains(".")
+    if is_name { for x in w { if !(bleed_engine.vm.is_name_char(x) || x == '.') { return .None } } }
+    if is_text || is_name { .Some(word.clone()) } else { .None }
+}

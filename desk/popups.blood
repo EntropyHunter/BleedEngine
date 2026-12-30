@@ -112,7 +112,6 @@ fn menu_entries(s: App) -> Vec<Entry> {
         .GraphView => {
             out.push(entry("    Fit all", "Home", false, Msg.Focus))
             out.push(entry("    Arrange", "", false, Msg.Tidy))
-            if s.graph_shown() && !s.boards[0].is_talk() { out.push(entry(mark(s.canvas.show_text, "The script as text"), "", false, Msg.ToggleText)) }
             for key in 1..10u64 {
                 for m in s.marks.list { if m.key == key { out.push(entry("    Go to bookmark $key", "$key", false, Msg.MarkGo(key))); break } }
             }
@@ -369,7 +368,7 @@ pub fn popup(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     let dialog = s.menu == Menu.Ask || s.menu == Menu.Sure
     let entries = menu_entries(s)
     let w = menu_width(s.menu)
-    let h = if s.menu == Menu.Search { (44.0 + HITS_SHOWN.to_f32() * ROW).min(height - 70.0) } else if dialog { 118.0 } else if s.menu == Menu.Colour { 8.0 * FIELD_ROW + 16.0 } else if s.menu == Menu.PickTexture { 460.0 } else if names_list(s) { 44.0 + sequence_rows(s, height).to_f32() * ROW } else if s.menu == Menu.Palette { 40.0 + PALETTE_ROWS.to_f32() * ROW } else if s.menu == Menu.Shading { s.shading_high() } else if s.menu == Menu.Kinds { kinds_high() } else { height_of(entries) }
+    let h = if s.menu == Menu.Search { (44.0 + HITS_SHOWN.to_f32() * ROW).min(height - 70.0) } else if dialog { 118.0 } else if s.menu == Menu.Colour { 8.0 * FIELD_ROW + 16.0 } else if s.menu == Menu.PickTexture { 460.0 } else if names_list(s) { 44.0 + sequence_rows(s, height).to_f32() * ROW } else if s.menu == Menu.Palette { palette_high() } else if s.menu == Menu.Shading { s.shading_high() } else if s.menu == Menu.Kinds { kinds_high() } else { height_of(entries) }
     let middle = dialog || s.menu == Menu.Search || s.menu == Menu.Notice || names_list(s)
     let x = if middle { (width - w) / 2.0 } else { s.menu_x.min(width - w - 4.0).max(0.0) }
     let y = if s.menu == Menu.Search || s.menu == Menu.Notice || names_list(s) { 60.0 } else if dialog { (height - h) / 3.0 } else { (if s.menu_y < 0.0 { -s.menu_y - h } else { s.menu_y }).min(height - h - 4.0).max(0.0) }
@@ -386,7 +385,11 @@ pub fn popup(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
             let found = sequences_found(s)
             if found.len() > 0 { v.key(ui.KeyIn.Enter, ui.Mods {}, picked(s, found[0])) }
         }
-        if s.menu == Menu.Palette && s.answer.len() > 0 && s.boards[0].choices(s.answer, 1, s.catalog).len() > 0 { v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.PickNode(0)) }
+        if s.menu == Menu.Palette {
+            if s.palette_found().len() > s.canvas.pick { v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.PickNode(s.canvas.pick)) }
+            v.key(ui.KeyIn.Down, ui.Mods {}, Msg.PaletteMove(true))
+            v.key(ui.KeyIn.Up, ui.Mods {}, Msg.PaletteMove(false))
+        }
         if s.menu == Menu.Search {
             v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SearchGo)
             v.key(ui.KeyIn.Down, ui.Mods {}, Msg.HitMove(true))
@@ -439,20 +442,52 @@ fn entry_lines(mut v: ui.View<Msg>, entries: Vec<Entry>, width: f32) {
     }
 }
 
+/// One row of the list of new nodes: what it is, and under it what it does.
+const NODE_ROW_HIGH: f32 = 36.0
+
+fn palette_high() -> f32 { 58.0 + PALETTE_ROWS.to_f32() * NODE_ROW_HIGH }
+
 fn palette(s: App, mut v: ui.View<Msg>, width: f32) {
     v.field("search", "Search nodes", s.answer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 26.0 }, font: .Some(face(12.5, false)) }, { move t => Msg.Answer(t.clone()) })
-    let found = s.boards[0].choices(s.answer, PALETTE_ROWS, s.catalog)
-    for i in 0..found.len() {
-        let style = v.style(ui.Style { hover_bg: .Some(rgb(0x363C45)), radius: 3.0, clip_children: true })
-        v.row_ix(i, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: ROW }, align: ui.Align.Center, pad: ui.Insets.xy(8.0, 0.0), gap: 6.0 }) { mut v =>
-            v.row("name", ui.Box { w: ui.Sizing.Fixed { pt: width - 150.0 }, h: ui.Sizing.Hug, gap: 8.0 }) { mut v =>
-                let written = ink(mut v, INK)
-                v.text_box("title", found[i].title, ui.Sizing.Fill, ui.Sizing.Hug, written)
+    let found = s.palette_found()
+    for i in 0..PALETTE_ROWS {
+        let k = s.canvas.first + i
+        if k >= found.len() { break }
+        let on = k == s.canvas.pick
+        let style = v.style(ui.Style { bg: .Some(rgb(if on { CHOSEN } else { MENU })), hover_bg: .Some(rgb(if on { CHOSEN } else { 0x363C45 })), radius: 3.0, clip_children: true })
+        v.col_ix(i, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: NODE_ROW_HIGH }, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+            v.row("name", ui.Box { w: ui.Sizing.Fixed { pt: width - 16.0 }, h: ui.Sizing.Fixed { pt: 17.0 }, gap: 6.0 }) { mut v =>
+                v.row("title", ui.Box { w: ui.Sizing.Fixed { pt: width - 176.0 }, h: ui.Sizing.Hug }) { mut v =>
+                    let written = ink(mut v, if on { CHOSEN_INK } else { INK })
+                    v.text_box("text", found[k].title, ui.Sizing.Fill, ui.Sizing.Hug, written)
+                }
+                text(mut v, "group", short_name(found[k].group), DIM)
             }
-            text(mut v, "group", short_name(found[i].group), DIM)
+            v.row("note", ui.Box { w: ui.Sizing.Fixed { pt: width - 16.0 }, h: ui.Sizing.Fixed { pt: 15.0 } }) { mut v =>
+                let small_print = v.style(ui.Style { color: .Some(rgb(if on { CHOSEN_INK } else { DIM })), font: face(11.0, false), clip_children: true })
+                v.text_box("text", note_start(found[k].note), ui.Sizing.Fixed { pt: width - 16.0 }, ui.Sizing.Fixed { pt: 15.0 }, small_print)
+            }
         }
-        v.on_click(Msg.PickNode(i))
+        v.on_click(Msg.PickNode(k))
     }
+    let shown_to = if s.canvas.first + PALETTE_ROWS < found.len() { s.canvas.first + PALETTE_ROWS } else { found.len() }
+    let count = if found.len() == 0 { "Nothing fits." } else { "${s.canvas.first + 1}–${shown_to} of ${found.len()}" }
+    text(mut v, "count", count, DIM)
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Wheel { dx, dy, precise } => .Send(Msg.PaletteScroll(dy > 0.0))
+            _ => .Pass
+        }
+    })
+}
+
+/// The start of a description, as far as a row holds it.
+fn note_start(note: str) -> str {
+    let b = std.bytes.of_str(note)
+    let i: u64 = 0
+    let letters: u64 = 0
+    while i < b.len() && letters < 76 { i += 1; while i < b.len() && b[i] & 0xC0 == 0x80 { i += 1 }; letters += 1 }
+    if i == b.len() { note.clone() } else { "${note[0..i]}…" }
 }
 
 /// The first textures whose names hold what was typed.
