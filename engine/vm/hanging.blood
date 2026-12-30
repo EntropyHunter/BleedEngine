@@ -1,0 +1,257 @@
+namespace bleed.vm
+
+// The global objects `Rope` and `Hinge` of scripts: things that hang and things that turn about an axis. The maths is in
+// `engine/physics/`; here fields of script objects become its numbers and the object keeps what it was doing.
+
+@derive(Copy, Eq, Part)
+pub enum RopeFun {
+    /// step(rope, scene, dt, how): One frame of a hanging rope; fills `rope.points` (for `Draw.cord`) and gives whether it moves. how: `from` ([x, y, z]), `to` (the other held end, or none), `length`, `pieces`, `weight` (of the free end), `damping`, `stiffness`, `gravity`, `rub`, `jump`, `wind` ([x, z], m/s²), `bodies` (`x`, `y`, `z`, `radius`, `height`), `ground`, `above`, `clearance` (the floor of `scene` and its snow, as for `Ride.settle`), `restless` (how far a free end keeps swinging by itself), `axis` ([x, z] of that swing). The rope gets `turned` when a swinging end turns back; `rope.kick` ([x, y, z], m/s) is given to it once.
+    Step
+}
+
+@derive(Copy, Eq, Part)
+pub enum HingeFun {
+    /// step(thing, dt, how): One frame of a thing turning about `how.axis` ("ry", "rx" or "rz"); its pace is kept in `momentum` (`momentumX`, `momentumZ`), so adding to that pushes it. Gives the pace. how: `pull` (g / length), `spring`, `rest`, `friction`, `dry`, `keeps`, `low`, `high`, `bounce`, `fastest`, `still`, `push` (rad/s²), `brush` (radius: brushing bodies spin it) with `player`, `speedX`, `speedZ`, and `happened(thing, what, strength)` for "hit", "creak" (turns back farther than `creakBeyond`) and "stop".
+    Step
+}
+
+fn Vm.make_hanging(mut vm: Vm) {
+    vm.engine_part("Rope", RopeFun.descriptions(), [Fun.Rope { f } for f in RopeFun.functions()])
+    vm.engine_part("Hinge", HingeFun.descriptions(), [Fun.Hinge { f } for f in HingeFun.functions()])
+}
+
+fn Vm.native_rope(mut vm: Vm, f: RopeFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    match f {
+        .Step => return boolean(vm.step_rope(vm.arg(at, n, 0), vm.arg(at, n, 1), vm.num_arg(at, n, 2)?, vm.arg(at, n, 3))?)
+    }
+}
+
+fn Vm.native_hinge(mut vm: Vm, f: HingeFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    match f {
+        .Step => return num(vm.step_hinge(vm.arg(at, n, 0), vm.num_arg(at, n, 1)?, vm.arg(at, n, 2))?)
+    }
+}
+
+// ---------- ropes ----------
+
+/// Numbers kept in `rope.motion` before the points: pieces, time left, time still, wind x and z, pace of the free end.
+const HEADER: u64 = 6
+
+fn Vm.rope_of(mut vm: Vm, how: u64) -> bleed.physics.Rope needs { Page } fails { Thrown } {
+    let d = bleed.physics.Rope {}
+    bleed.physics.Rope {
+        length: vm.figure_told(how, "length", d.length)?,
+        pieces: bleed.people.clamp(vm.figure_told(how, "pieces", d.pieces.to_f64())?, 2.0, 64.0).to_u64(),
+        gravity: vm.figure_told(how, "gravity", d.gravity)?, damping: vm.figure_told(how, "damping", d.damping)?,
+        weight: vm.figure_told(how, "weight", d.weight)?, stiffness: vm.figure_told(how, "stiffness", d.stiffness)?,
+        rub: vm.figure_told(how, "rub", d.rub)?, jump: vm.figure_told(how, "jump", d.jump)?,
+    }
+}
+
+/// Where the ends are held and what blows.
+fn Vm.pull_of(mut vm: Vm, how: u64) -> bleed.physics.Pull needs { Page } fails { Thrown } {
+    let p = bleed.physics.Pull { from: vm.triple(vm.member(how, "from")?)?, restless: vm.figure_told(how, "restless", 0.0)? }
+    let to = vm.member(how, "to")?
+    if !is_nullish(to) {
+        p.to = vm.triple(to)?
+        p.held = true
+    }
+    let wind = vm.member(how, "wind")?
+    if is_obj(wind) { p.wind = [vm.batn(wind, 0)?, vm.batn(wind, 1)?] }
+    let axis = vm.member(how, "axis")?
+    if is_obj(axis) {
+        let x = vm.batn(axis, 0)?
+        let z = vm.batn(axis, 1)?
+        let long = std.f64.hypot(x, z)
+        if long > 0.0 { p.axis = [x / long, z / long] }
+    }
+    p
+}
+
+fn Vm.legs_of(mut vm: Vm, how: u64) -> Vec<bleed.physics.Legs> needs { Page } fails { Thrown } {
+    let out: Vec<bleed.physics.Legs> = []
+    let list = vm.member(how, "bodies")?
+    if !is_obj(list) { return out }
+    let d = bleed.physics.Legs {}
+    for i in 0..vm.list_length(list)? {
+        let one = vm.bat(list, i)?
+        let feet = vm.figure_told(one, "y", 0.0)?
+        out.push(bleed.physics.Legs {
+            at: [vm.bn(one, vm.bind.x)?, vm.bn(one, vm.bind.z)?], bottom: feet,
+            top: feet + vm.figure_told(one, "height", d.top)?, radius: vm.figure_told(one, "radius", d.radius)?,
+        })
+    }
+    out
+}
+
+/// How high the floor is under every point, when `how` tells the ground.
+fn Vm.floor_under_rope(mut vm: Vm, scene: u64, how: u64, s: bleed.physics.Strand) -> Vec<f64> needs { Page } fails { Thrown } {
+    let out: Vec<f64> = []
+    if is_nullish(scene) || is_nullish(vm.member(how, "ground")?) { return out }
+    let ground = vm.cord_ground_of(how)?
+    ground.scene = scene
+    for point in s.at { out.push(vm.lying_height(ground, point[0], point[2])?) }
+    out
+}
+
+fn Vm.read_strand(mut vm: Vm, motion: u64, r: bleed.physics.Rope) -> bleed.physics.Strand needs { Page } fails { Thrown } {
+    let s = bleed.physics.Strand.empty()
+    let count = r.pieces + 1
+    if !is_obj(motion) || vm.list_length(motion)? != HEADER + count * 6 { return s }
+    s.left = vm.batn(motion, 1)?
+    s.still = vm.batn(motion, 2)?
+    for i in 0..count {
+        let at = HEADER + i * 3
+        s.at.push([vm.batn(motion, at)?, vm.batn(motion, at + 1)?, vm.batn(motion, at + 2)?])
+        let before = at + count * 3
+        s.before.push([vm.batn(motion, before)?, vm.batn(motion, before + 1)?, vm.batn(motion, before + 2)?])
+    }
+    s
+}
+
+fn Vm.keep_strand(mut vm: Vm, rope: u64, s: bleed.physics.Strand, p: bleed.physics.Pull, pace: f64) needs { Page } fails { Thrown } {
+    let numbers: Vec<f64> = [(s.at.len() - 1).to_f64(), s.left, s.still, p.wind[0], p.wind[1], pace]
+    for point in s.at { for k in 0..3u64 { numbers.push(point[k]) } }
+    for point in s.before { for k in 0..3u64 { numbers.push(point[k]) } }
+    let motion = vm.member(rope, "motion")?
+    if is_obj(motion) && vm.list_length(motion)? == numbers.len() {
+        for i in 0..numbers.len() { vm.bset_at(motion, i, numbers[i])? }
+        return
+    }
+    let list: Vec<u64> = Vec.with_capacity(numbers.len())
+    for x in numbers { list.push(num(x)) }
+    let made = vm.array(move list)
+    let atom = vm.st.word("motion")
+    vm.set(rope, atom, made)?
+}
+
+/// A rope that has long been still, whose ends and wind haven't changed and that nothing touches, costs nothing.
+fn Vm.rope_sleeps(mut vm: Vm, rope: u64, r: bleed.physics.Rope, p: bleed.physics.Pull, bodies: Vec<bleed.physics.Legs>) -> bool needs { Page } fails { Thrown } {
+    let motion = vm.member(rope, "motion")?
+    let count = r.pieces + 1
+    if !is_obj(motion) || vm.list_length(motion)? != HEADER + count * 6 { return false }
+    if vm.batn(motion, 2)? < bleed.physics.ASLEEP_AFTER || p.restless > 0.0 { return false }
+    if vm.batn(motion, 3)? != p.wind[0] || vm.batn(motion, 4)? != p.wind[1] { return false }
+    for k in 0..3u64 {
+        if (vm.batn(motion, HEADER + k)? - p.from[k]).abs() > 0.0001 { return false }
+        if p.held && (vm.batn(motion, HEADER + r.pieces * 3 + k)? - p.to[k]).abs() > 0.0001 { return false }
+    }
+    for body in bodies {
+        let near = std.f64.hypot(body.at[0] - p.from[0], body.at[1] - p.from[2])
+        if near < r.length + body.radius { return false }
+    }
+    true
+}
+
+fn Vm.step_rope(mut vm: Vm, rope: u64, scene: u64, dt: f64, how: u64) -> bool needs { Page } fails { Thrown } {
+    let r = vm.rope_of(how)?
+    let p = vm.pull_of(how)?
+    let bodies = vm.legs_of(how)?
+    let kick = vm.member(rope, "kick")?
+    if !is_obj(kick) && vm.rope_sleeps(rope, r, p, bodies)? { return false }
+    let motion = vm.member(rope, "motion")?
+    let s = vm.read_strand(motion, r)?
+    let pace_before = if s.at.len() > 0 { vm.batn(motion, 5)? } else { 0.0 }
+    if s.lost(r, p) {
+        // Laid twice: the floor is asked for under the points it is to hold up.
+        s.lay(r, p, [])
+        let floor = vm.floor_under_rope(scene, how, s)?
+        s.lay(r, p, floor)
+    }
+    let floor = vm.floor_under_rope(scene, how, s)?
+    if is_obj(kick) {
+        s.kick(r, p, vm.triple(kick)?)
+        let atom = vm.st.word("kick")
+        vm.set(rope, atom, UNDEF)?
+    }
+    s.advance(r, p, floor, bodies, dt)
+    let (aside, pace) = s.swung(r, p)
+    let turned = !p.held && pace * pace_before < 0.0 && aside.abs() > 0.25
+    let atom = vm.st.word("turned")
+    vm.set(rope, atom, boolean(turned))?
+    vm.keep_strand(rope, s, p, pace)?
+    // The ends are drawn where they are held now, also in a frame too short for a step.
+    let track: Vec<[f64; 3]> = Vec.with_capacity(s.at.len())
+    for point in s.at { track.push(point) }
+    track[0] = p.from
+    if p.held { track[r.pieces] = p.to }
+    vm.write_points(rope, track)?
+    true
+}
+
+/// How a leash hangs: a short heavy cord, quick to calm down.
+const LEASH_PIECES: u64 = 9
+
+/// A leash from a hand (or a hook) to a collar, over a flat ground at `floor`. The leash object keeps its rope and the
+/// moment it was last moved.
+fn Vm.leash_points(mut vm: Vm, leash: u64, held: [f64; 3], collar: [f64; 3], length: f64, floor: f64, moment: f64) -> Vec<[f64; 3]> needs { Page } fails { Thrown } {
+    let r = bleed.physics.Rope { length, pieces: LEASH_PIECES, damping: 5.0 }
+    let p = bleed.physics.Pull { from: held, to: collar, held: true }
+    let motion = vm.member(leash, "motion")?
+    let s = vm.read_strand(motion, r)?
+    let atom = vm.st.word("moment")
+    let before = vm.told(leash, atom, moment)?
+    vm.bset(leash, atom, moment)?
+    s.advance(r, p, Vec.filled(LEASH_PIECES + 1, floor), [], moment - before)
+    vm.keep_strand(leash, s, p, 0.0)?
+    let track: Vec<[f64; 3]> = Vec.with_capacity(s.at.len())
+    for point in s.at { track.push(point) }
+    track[0] = held
+    track[LEASH_PIECES] = collar
+    track
+}
+
+// ---------- hinges ----------
+
+fn Vm.hinge_of(mut vm: Vm, how: u64) -> bleed.physics.Hinge needs { Page } fails { Thrown } {
+    let d = bleed.physics.Hinge {}
+    bleed.physics.Hinge {
+        pull: vm.figure_told(how, "pull", d.pull)?, spring: vm.figure_told(how, "spring", d.spring)?,
+        rest: vm.figure_told(how, "rest", d.rest)?, friction: vm.figure_told(how, "friction", d.friction)?,
+        dry: vm.figure_told(how, "dry", d.dry)?, keeps: vm.figure_told(how, "keeps", d.keeps)?,
+        low: vm.figure_told(how, "low", d.low)?, high: vm.figure_told(how, "high", d.high)?,
+        bounce: vm.figure_told(how, "bounce", d.bounce)?, fastest: vm.figure_told(how, "fastest", d.fastest)?,
+        still: vm.figure_told(how, "still", d.still)?,
+    }
+}
+
+/// The fields of the angle and of the pace for the axis of a hinge.
+fn Vm.hinge_fields(mut vm: Vm, how: u64) -> (u32, u32) needs { Page } fails { Thrown } {
+    let axis = vm.member(how, "axis")?
+    if vm.same(axis, vm.word_value("rx")) { return (vm.looped.rx, vm.st.word("momentumX")) }
+    if vm.same(axis, vm.word_value("rz")) { return (vm.st.word("rz"), vm.st.word("momentumZ")) }
+    (vm.looped.ry, vm.swing_names.momentum)
+}
+
+/// The pace after a body has brushed against a hinge that turns when brushed; none when it doesn't.
+fn Vm.brushed(mut vm: Vm, thing: u64, how: u64, speed: f64, dt: f64) -> Option<f64> needs { Page } fails { Thrown } {
+    let radius = vm.figure_told(how, "brush", 0.0)?
+    if radius <= 0.0 { return .None }
+    let player = vm.member(how, "player")?
+    if !is_obj(player) { return .None }
+    let at = [vm.bn(player, vm.bind.x)? - vm.bn(thing, vm.bind.x)?, vm.bn(player, vm.bind.z)? - vm.bn(thing, vm.bind.z)?]
+    let pace = [vm.figure_told(how, "speedX", 0.0)?, vm.figure_told(how, "speedZ", 0.0)?]
+    bleed.world.spun_by_body(speed, radius, at, pace, dt)
+}
+
+fn Vm.step_hinge(mut vm: Vm, thing: u64, dt: f64, how: u64) -> f64 needs { Page } fails { Thrown } {
+    let h = vm.hinge_of(how)?
+    let (angle, pace) = vm.hinge_fields(how)?
+    let t = bleed.physics.Turning { angle: vm.told(thing, angle, 0.0)?, speed: vm.told(thing, pace, 0.0)? }
+    if !(dt > 0.0) { return t.speed }
+    let push = vm.figure_told(how, "push", 0.0)?
+    let brush = vm.brushed(thing, how, t.speed, dt)?
+    if brush is .Some(faster) { t.speed = faster }
+    if brush is .None && t.asleep(h, push) { return 0.0 }
+    let done = t.step(h, push, bleed.people.smaller(dt, 0.05))
+    vm.bset(thing, angle, t.angle)?
+    vm.bset(thing, pace, t.speed)?
+    let happened = vm.member(how, "happened")?
+    if !vm.callable(happened) { return t.speed }
+    if done.hit > 0.15 { let _ = vm.call(happened, UNDEF, [thing, vm.word_value("hit"), num(done.hit)])? }
+    if done.back && (t.angle - h.rest).abs() > vm.figure_told(how, "creakBeyond", 0.2)? {
+        let _ = vm.call(happened, UNDEF, [thing, vm.word_value("creak"), num((t.angle - h.rest).abs())])?
+    }
+    if done.stopped { let _ = vm.call(happened, UNDEF, [thing, vm.word_value("stop"), num(0.0)])? }
+    t.speed
+}

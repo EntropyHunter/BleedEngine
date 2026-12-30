@@ -17,11 +17,14 @@ const NAMED = {
     sequences: { folder: 'data/sequences', list: 'sequence_data' },
     cues: { folder: 'data/cues', list: 'cue_data' },
 };
+/** The kinds of tracks of a sequence; a track of any other kind would silently move nothing. */
+const TRACKS = ['camera', 'actor', 'person', 'body', 'lamp', 'fade', 'property', 'sound', 'voice', 'music', 'subtitle', 'events', 'held'];
 /** Where a script names one: the text that goes before the name, and which kind the name may be. */
 const USES = [
     { before: /(?:\.|\b)(?:animation|work)\s*(?:=(?!=)|:)/g, kinds: ['sequences'] },
     { before: /\bSequences\.shot\(/g, kinds: ['sequences'] },
     { before: /\bSequence\.play\(/g, kinds: ['sequences', 'cues'] },
+    { before: /\bSequence\.pose\(/g, kinds: ['sequences'] },
     { before: /\bSequence\.cue\(/g, kinds: ['cues'] },
 ];
 /** A name alone, or the names a condition chooses between: `busy ? "a" : "b"`. */
@@ -57,6 +60,10 @@ function nameProblems(game, files) {
         const read = new Set(files.includes(`${list}.bleed`) ? [...source(`${list}.bleed`).matchAll(/"([\w-]+)"/g)].map((found) => found[1]) : []);
         known[kind] = new Set(there.filter((name) => read.has(name)));
         for (const name of there) if (!read.has(name)) problems.push(`Plik ${folder}/${name}.json nie jest na żadnej liście (${list}.bleed)`);
+    }
+    for (const name of known.sequences) {
+        const { tracks = [] } = JSON.parse(fs.readFileSync(path.join(game, NAMED.sequences.folder, `${name}.json`), 'utf8'));
+        for (const { kind } of tracks) if (!TRACKS.includes(kind)) problems.push(`sequences/${name}.json: nieznany rodzaj ścieżki "${kind}"`);
     }
     for (const file of files) {
         const text = source(file).replace(/^\s*\/\/.*$/gm, '');

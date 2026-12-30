@@ -463,6 +463,45 @@ const TESTS = {
             log([round.ry == 0.1, round.momentum < 1])`,
         expect: [[true, true, true], [1, true, true, true], [true, true]],
     },
+    'a rope hangs, is kicked, rests and is laid anew when its end is taken away': {
+        code: `let round = (x) => Math.round(x * 100) / 100
+            let rope = {}
+            let how = { from: [0, 3, 0], length: 2, pieces: 8, damping: 3 }
+            Rope.step(rope, none, 1 / 60, how)
+            log([rope.points.length, round(rope.points[8][1])])
+            rope.kick = [3, 0, 0]
+            for i in 0..20 { Rope.step(rope, none, 1 / 60, how) }
+            log([rope.points[8][0] > 0.2, rope.kick == none])
+            for i in 0..900 { Rope.step(rope, none, 1 / 60, how) }
+            log([Math.abs(rope.points[8][0]) < 0.02, Rope.step(rope, none, 1 / 60, how)])
+            how.from = [10, 3, 0]
+            log([Rope.step(rope, none, 1 / 60, how), round(rope.points[8][0])])
+            let line = {}
+            let held = { from: [0, 1, 0], to: [2, 1, 0], length: 3, pieces: 8, ground: 0, above: 0.6, clearance: 0.02,
+                bodies: [{ x: 1, y: 0, z: 0, radius: 0.3 }] }
+            let scene = { floorY: () => none }
+            for i in 0..300 { Rope.step(line, scene, 1 / 60, held) }
+            let middle = line.points[4]
+            log([line.points.every((point) => point[1] >= 0.019), Math.hypot(middle[0] - 1, middle[2]) >= 0.29])`,
+        expect: [[9, 1], [true, true], [true, false], [true, 10], [true, true]],
+    },
+    'a hinge is pulled back, stops at the end of its way and is spun by a brushing body': {
+        code: `let events = []
+            let bell = { x: 0, z: 0, momentumX: 2.45 }
+            let ring = { axis: "rx", pull: 49, friction: 1.8, happened: (thing, what) => events.push(what) }
+            for i in 0..30 { Hinge.step(bell, 1 / 60, ring) }
+            log([Math.abs(bell.rx) > 0.05, events.includes("creak")])
+            let seat = { x: 0, z: 0, rx: 0 }
+            let folding = { axis: "rx", low: -1.4, high: 0, bounce: 0.3, push: -40, happened: (thing, what) => events.push(what) }
+            events.length = 0
+            for i in 0..200 { Hinge.step(seat, 1 / 60, folding) }
+            log([seat.rx, seat.momentumX, events[0]])
+            let stand = { x: 0, z: 0, ry: 0 }
+            let brushed = { keeps: 0.5, brush: 0.9, player: { x: 0.8, z: -0.5 }, speedX: 0, speedZ: 1.5, still: 0.02 }
+            for i in 0..10 { Hinge.step(stand, 1 / 60, brushed) }
+            log([Math.abs(stand.ry) > 0.05, stand.momentum != 0])`,
+        expect: [[true, true], [-1.4, 0, 'hit'], [true, true]],
+    },
     'a lamp blinks by its rhythm or by the function of a script': {
         code: `let round = (x) => Math.round(x * 1000) / 1000
             let scene = { flickeringLamps: [

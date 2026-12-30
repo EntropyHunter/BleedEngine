@@ -1,0 +1,80 @@
+namespace bleed.physics
+
+// A thing that turns about one axis: a gate, a stand, a bell, a swing, a merry-go-round. It has its own momentum, loses it
+// to friction, may be pulled back by its weight or by a spring, and stops or bounces at the ends of its way.
+
+/// What a hinge is like. Paces are in radians a second.
+@derive(Copy)
+pub struct Hinge {
+    /// Its weight pulls it back to `rest` as a pendulum (g / length); a spring pulls it evenly.
+    pull: f64 = 0.0
+    spring: f64 = 0.0
+    rest: f64 = 0.0
+    /// Friction: in proportion to the pace, even, and as the part of the pace left after a second.
+    friction: f64 = 0.0
+    dry: f64 = 0.0
+    keeps: f64 = 1.0
+    /// The ends of its way and what part of the pace comes back from them.
+    low: f64 = -1.0e9
+    high: f64 = 1.0e9
+    bounce: f64 = 0.0
+    /// The fastest it moves (the momentum itself is not lost), and the pace below which it stops.
+    fastest: f64 = 1.0e9
+    still: f64 = 0.0
+}
+
+/// Where a hinge is and how fast it goes.
+@derive(Copy)
+pub struct Turning {
+    angle: f64 = 0.0
+    speed: f64 = 0.0
+}
+
+/// What happened in a step.
+@derive(Copy)
+pub struct Turned {
+    /// How fast it ran into the end of its way; 0 when it didn't.
+    hit: f64 = 0.0
+    /// It has turned back; it has come to a stop.
+    back: bool = false
+    stopped: bool = false
+}
+
+/// One step. `push` is what turns it from outside, in radians a second squared.
+pub fn Turning.step(mut t: Turning, h: Hinge, push: f64, dt: f64) -> Turned {
+    let before = t.speed
+    let away = t.angle - h.rest
+    let gained = (push - h.pull * std.f64.sin(away) - h.spring * away - h.friction * t.speed) * dt
+    t.speed += gained
+    if h.dry > 0.0 {
+        let lost = h.dry * dt
+        t.speed = if t.speed.abs() <= lost { 0.0 } else if t.speed > 0.0 { t.speed - lost } else { t.speed + lost }
+    }
+    t.angle += clamp(t.speed, -h.fastest, h.fastest) * dt
+    let done = Turned {}
+    if t.angle > h.high || t.angle < h.low {
+        let end = if t.angle > h.high { h.high } else { h.low }
+        let into = if t.angle > h.high { t.speed } else { -t.speed }
+        t.angle = end
+        if into > 0.0 {
+            done.hit = into
+            t.speed = -t.speed * h.bounce
+            // A bounce too small to be seen, or no more than a step's fall back into the end, ends there.
+            if t.speed.abs() < 0.08 || t.speed.abs() < gained.abs() { t.speed = 0.0 }
+        }
+    }
+    if h.keeps != 1.0 { t.speed *= std.f64.pow(h.keeps, dt) }
+    if t.speed.abs() < h.still { t.speed = 0.0 }
+    done.back = before * t.speed < 0.0 && done.hit == 0.0
+    done.stopped = before != 0.0 && t.speed == 0.0
+    done
+}
+
+/// Whether nothing moves it: it stands, at rest or held by its friction, and nothing pushes.
+pub fn Turning.asleep(t: Turning, h: Hinge, push: f64) -> bool {
+    if t.speed != 0.0 { return false }
+    let away = t.angle - h.rest
+    let force = push - h.pull * std.f64.sin(away) - h.spring * away
+    if force == 0.0 { return true }
+    force.abs() <= h.dry || (t.angle >= h.high && force > 0.0) || (t.angle <= h.low && force < 0.0)
+}

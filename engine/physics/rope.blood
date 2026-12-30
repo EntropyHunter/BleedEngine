@@ -1,0 +1,293 @@
+namespace bleed.physics
+
+// Ropes, cords and leashes: a chain of points with weight, moved by Verlet steps of a fixed length, so that it behaves the
+// same at every frame rate. One end or both are held where the caller says; the floor and bodies keep it out of themselves.
+
+/// What a rope is like.
+@derive(Copy)
+pub struct Rope {
+    /// Its length in metres and the number of equal pieces it is made of.
+    length: f64 = 1.0
+    pieces: u64 = 12
+    gravity: f64 = 9.8
+    /// How fast it loses its pace against that of its held ends, a second.
+    damping: f64 = 1.5
+    /// How heavy the free end is, in points of the rope.
+    weight: f64 = 1.0
+    /// How much it keeps itself straight, 0–1.
+    stiffness: f64 = 0.0
+    /// What part of its pace along the floor it loses in one step there.
+    rub: f64 = 0.12
+    /// An end moved farther than this at once has been taken elsewhere: the rope is laid anew.
+    jump: f64 = 1.5
+}
+
+/// What acts on a rope in one frame.
+@derive(Copy)
+pub struct Pull {
+    /// Where the first end is held, and the other one if it is held too.
+    from: [f64; 3] = [0.0, 0.0, 0.0]
+    to: [f64; 3] = [0.0, 0.0, 0.0]
+    held: bool = false
+    /// Pushes it sideways, in metres a second squared.
+    wind: [f64; 2] = [0.0, 0.0]
+    /// A free end that never stops: how far aside it keeps swinging, and which way (of length 1).
+    restless: f64 = 0.0
+    axis: [f64; 2] = [1.0, 0.0]
+}
+
+/// A body that pushes the rope aside: an upright cylinder.
+@derive(Copy)
+pub struct Legs {
+    at: [f64; 2] = [0.0, 0.0]
+    bottom: f64 = 0.0
+    top: f64 = 1.7
+    radius: f64 = 0.28
+}
+
+/// How a rope moves now.
+pub struct Strand {
+    at: Vec<[f64; 3]>
+    before: Vec<[f64; 3]>
+    /// Time not yet stepped, and for how long nothing has moved.
+    left: f64 = 0.0
+    still: f64 = 0.0
+}
+
+/// The length of one inner step, and the most of them in a frame: after a longer pause time is let go.
+const STEP: f64 = 0.008333333333333333
+const MOST_STEPS: u64 = 8
+const TURNS: u64 = 12
+/// Below this movement in a step a rope is still; after so long it sleeps.
+const STILL: f64 = 0.00004
+pub const ASLEEP_AFTER: f64 = 1.0
+/// The pace a restless end gains, in metres a second squared.
+const DRIVE: f64 = 0.45
+
+fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let x = a[0] - b[0]
+    let y = a[1] - b[1]
+    let z = a[2] - b[2]
+    (x * x + y * y + z * z).sqrt()
+}
+
+pub fn Strand.empty() -> Strand { Strand { at: [], before: [] } }
+
+/// The length of a piece now: held ends farther apart than the rope is long stretch it evenly.
+fn Rope.rest(r: Rope, p: Pull) -> f64 {
+    let n = r.pieces.to_f64()
+    let rest = r.length / n
+    if !p.held { return rest }
+    let taut = apart(p.from, p.to) / n
+    if taut > rest { taut } else { rest }
+}
+
+/// How high the floor is under a point; `floor` may be shorter than the rope or empty: then there is none.
+fn floor_under_point(floor: Vec<f64>, i: u64) -> f64 { if i < floor.len() { floor[i] } else { -1.0e9 } }
+
+/// Lays the rope as it would hang at rest: sagging between two held ends, or straight down from one (leaning out as far
+/// as a restless one swings), and nowhere under the floor.
+pub fn Strand.lay(mut s: Strand, r: Rope, p: Pull, floor: Vec<f64>) {
+    s.at.clear()
+    s.before.clear()
+    s.left = 0.0
+    s.still = 0.0
+    let span = if p.held { apart(p.from, p.to) } else { 0.0 }
+    let sag = if p.held && r.length > span { (0.375 * span * (r.length - span)).sqrt() } else { 0.0 }
+    let lean = if p.held { 0.0 } else { clamp(p.restless / r.length, -0.9, 0.9) }
+    let n = r.pieces
+    for i in 0..n + 1 {
+        let t = i.to_f64() / n.to_f64()
+        let point = p.from
+        if p.held {
+            for k in 0..3u64 { point[k] = p.from[k] + (p.to[k] - p.from[k]) * t }
+            point[1] -= 4.0 * sag * t * (1.0 - t)
+        } else {
+            let far = r.length * t
+            point[0] += p.axis[0] * lean * far
+            point[2] += p.axis[1] * lean * far
+            point[1] -= (1.0 - lean * lean).sqrt() * far
+        }
+        let ground = floor_under_point(floor, i)
+        if point[1] < ground {
+            // What doesn't fit above the floor lies on it.
+            if !p.held { point[0] += ground - point[1] }
+            point[1] = ground
+        }
+        s.at.push(point)
+        s.before.push(point)
+    }
+}
+
+/// Whether the rope has to be laid anew before it can move on: new, of other pieces, its end taken away, or gone wrong.
+pub fn Strand.lost(s: Strand, r: Rope, p: Pull) -> bool {
+    let n = r.pieces
+    if s.at.len() != n + 1 || s.before.len() != n + 1 { return true }
+    if apart(s.at[0], p.from) > r.jump || (p.held && apart(s.at[n], p.to) > r.jump) { return true }
+    for point in s.at { for k in 0..3u64 { if point[k] - point[k] != 0.0 { return true } } }
+    false
+}
+
+/// Moves the rope on by `dt` seconds. The held ends go evenly from where they were to where they are told.
+pub fn Strand.advance(mut s: Strand, r: Rope, p: Pull, floor: Vec<f64>, bodies: Vec<Legs>, dt: f64) {
+    if s.lost(r, p) { s.lay(r, p, floor) }
+    if !(dt > 0.0) { return }
+    s.left += if dt > STEP * MOST_STEPS.to_f64() { STEP * MOST_STEPS.to_f64() } else { dt }
+    let steps = (s.left / STEP).floor().to_u64()
+    if steps == 0 { return }
+    s.left -= STEP * steps.to_f64()
+    let n = r.pieces
+    let first = s.at[0]
+    let last = s.at[n]
+    for step in 0..steps {
+        let share = (step + 1).to_f64() / steps.to_f64()
+        let from = p.from
+        let to = p.to
+        for k in 0..3u64 {
+            from[k] = first[k] + (p.from[k] - first[k]) * share
+            to[k] = last[k] + (p.to[k] - last[k]) * share
+        }
+        let moved = s.step(r, p, from, to, floor, bodies)
+        s.still = if moved < STILL { s.still + STEP } else { 0.0 }
+    }
+}
+
+/// One inner step; gives back the farthest any point has moved.
+fn Strand.step(mut s: Strand, r: Rope, p: Pull, from: [f64; 3], to: [f64; 3], floor: Vec<f64>, bodies: Vec<Legs>) -> f64 {
+    let n = r.pieces
+    let carried: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0..3u64 {
+        carried[k] = from[k] - s.at[0][k]
+        if p.held { carried[k] = (carried[k] + to[k] - s.at[n][k]) * 0.5 }
+    }
+    let keeps = std.f64.exp(-r.damping * STEP)
+    let drive = s.drive(r, p)
+    let moved = 0.0
+    let last = if p.held { n } else { n + 1 }
+    for i in 1..last {
+        let point = s.at[i]
+        let next = point
+        for k in 0..3u64 { next[k] += carried[k] + (point[k] - s.before[i][k] - carried[k]) * keeps }
+        next[0] += (p.wind[0] + p.axis[0] * drive * (i.to_f64() / n.to_f64())) * STEP * STEP
+        next[2] += (p.wind[1] + p.axis[1] * drive * (i.to_f64() / n.to_f64())) * STEP * STEP
+        next[1] -= r.gravity * STEP * STEP
+        s.before[i] = point
+        s.at[i] = next
+    }
+    let ends_moved = apart(s.at[0], from)
+    s.before[0] = s.at[0]
+    s.at[0] = from
+    if p.held {
+        ends_moved += apart(s.at[n], to)
+        s.before[n] = s.at[n]
+        s.at[n] = to
+    }
+    let rest = r.rest(p)
+    for _ in 0..TURNS { s.tighten(r, p, rest) }
+    s.keep_out(r, p, floor, bodies)
+    for i in 0..n + 1 {
+        let way = apart(s.at[i], s.before[i])
+        if way > moved { moved = way }
+    }
+    if ends_moved > moved { ends_moved } else { moved }
+}
+
+/// The push that keeps a restless free end swinging: along its way, as long as it swings less than told.
+fn Strand.drive(s: Strand, r: Rope, p: Pull) -> f64 {
+    if p.held || p.restless <= 0.0 { return 0.0 }
+    let (aside, pace) = s.swung(r, p)
+    let swing = (aside * aside + pace * pace * r.length / r.gravity).sqrt()
+    if swing >= p.restless { return 0.0 }
+    if pace < 0.0 { -DRIVE } else { DRIVE }
+}
+
+/// How far aside of the held end the free one is along the axis, and how fast it goes that way.
+pub fn Strand.swung(s: Strand, r: Rope, p: Pull) -> (f64, f64) {
+    let n = r.pieces
+    let aside = (s.at[n][0] - s.at[0][0]) * p.axis[0] + (s.at[n][2] - s.at[0][2]) * p.axis[1]
+    let pace = ((s.at[n][0] - s.before[n][0]) * p.axis[0] + (s.at[n][2] - s.before[n][2]) * p.axis[1]) / STEP
+    (aside, pace)
+}
+
+/// How much of a correction a point takes: a held one none, a heavy one little.
+fn Rope.yields(r: Rope, p: Pull, i: u64) -> f64 {
+    if i == 0 || (p.held && i == r.pieces) { return 0.0 }
+    if i == r.pieces { 1.0 / r.weight } else { 1.0 }
+}
+
+/// Brings two points to `rest` of each other, by `part` of what is wrong.
+fn Strand.join(mut s: Strand, r: Rope, p: Pull, i: u64, j: u64, rest: f64, part: f64) {
+    let a = s.at[i]
+    let b = s.at[j]
+    let away = apart(a, b)
+    if away < 1.0e-9 { return }
+    let one = r.yields(p, i)
+    let other = r.yields(p, j)
+    if one + other <= 0.0 { return }
+    let by = (away - rest) / away * part / (one + other)
+    for k in 0..3u64 {
+        s.at[i][k] = a[k] + (b[k] - a[k]) * by * one
+        s.at[j][k] = b[k] - (b[k] - a[k]) * by * other
+    }
+}
+
+/// One turn over the pieces. A point is also never farther from a held end than the rope between them, so that a heavy
+/// end doesn't stretch it.
+fn Strand.tighten(mut s: Strand, r: Rope, p: Pull, rest: f64) {
+    let n = r.pieces
+    for i in 0..n { s.join(r, p, i, i + 1, rest, 1.0) }
+    if r.stiffness > 0.0 { for i in 0..n - 1 { s.join(r, p, i, i + 2, rest * 2.0, r.stiffness * 0.3) } }
+    for i in 1..n + 1 {
+        if p.held && i == n { break }
+        s.tether(i, 0, rest * i.to_f64())
+        if p.held { s.tether(i, n, rest * (n - i).to_f64()) }
+    }
+}
+
+fn Strand.tether(mut s: Strand, i: u64, end: u64, most: f64) {
+    let a = s.at[end]
+    let b = s.at[i]
+    let away = apart(a, b)
+    if away <= most { return }
+    for k in 0..3u64 { s.at[i][k] = a[k] + (b[k] - a[k]) * (most / away) }
+}
+
+/// The floor holds it up and slows it, bodies push it aside.
+fn Strand.keep_out(mut s: Strand, r: Rope, p: Pull, floor: Vec<f64>, bodies: Vec<Legs>) {
+    let n = r.pieces
+    let last = if p.held { n } else { n + 1 }
+    for i in 1..last {
+        for body in bodies {
+            let point = s.at[i]
+            if point[1] < body.bottom || point[1] > body.top { continue }
+            let x = point[0] - body.at[0]
+            let z = point[2] - body.at[1]
+            let away = (x * x + z * z).sqrt()
+            if away >= body.radius { continue }
+            let out: [f64; 2] = if away > 1.0e-6 { [x / away, z / away] } else { [1.0, 0.0] }
+            s.at[i][0] = body.at[0] + out[0] * body.radius
+            s.at[i][2] = body.at[1] + out[1] * body.radius
+        }
+        let ground = floor_under_point(floor, i)
+        if s.at[i][1] <= ground {
+            s.at[i][1] = ground
+            s.before[i][1] = ground
+            s.before[i][0] += (s.at[i][0] - s.before[i][0]) * r.rub
+            s.before[i][2] += (s.at[i][2] - s.before[i][2]) * r.rub
+        }
+    }
+}
+
+/// Gives a pace to the free end, or to the middle of a rope held at both.
+pub fn Strand.kick(mut s: Strand, r: Rope, p: Pull, pace: [f64; 3]) {
+    let n = r.pieces
+    if s.at.len() != n + 1 { return }
+    let first = if p.held { 1 } else { n / 2 }
+    let last = if p.held { n } else { n + 1 }
+    for i in first..last {
+        let t = i.to_f64() / n.to_f64()
+        let share = if p.held { 4.0 * t * (1.0 - t) } else { t }
+        for k in 0..3u64 { s.before[i][k] -= pace[k] * share * STEP }
+    }
+    s.still = 0.0
+}

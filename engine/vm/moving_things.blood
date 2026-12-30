@@ -12,11 +12,14 @@ struct MovingThing {
     strengths: Vec<u32>
     /// Whether any motion has such a field.
     varies: bool = false
+    /// For each motion how far a spin of changing strength has turned, and when that was counted.
+    spun: Vec<f64>
+    counted: f64 = 0.0
     /// Where the thing stands when it doesn't move.
-    home: [f64; 9]
+    home: [f64; 10]
     /// What the engine wrote last time; anything else there means that a script moved the thing.
-    written: [f64; 9]
-    moves: [bool; 9]
+    written: [f64; 10]
+    moves: [bool; 10]
 }
 
 /// Names of the fields read and written here.
@@ -43,7 +46,7 @@ struct MovingNames {
     electric: u32 = 0
     around_tint: u32 = 0
     packed: u32 = 0
-    places: [u32; 9] = [0; 9]
+    places: [u32; 10] = [0; 10]
 }
 
 fn Vm.make_moving(mut vm: Vm) {
@@ -53,23 +56,26 @@ fn Vm.make_moving(mut vm: Vm) {
         above: vm.st.word("above"), every: vm.st.word("every"), lasts: vm.st.word("lasts"), strength: vm.st.word("strength"), rhythm: vm.st.word("rhythm"), follows: vm.st.word("follows"), base: vm.st.word("base"), tint: vm.st.word("tint"), power: vm.st.word("power"),
         which: vm.st.word("number"), electric: vm.st.word("mainsPowered"), around_tint: vm.st.word("surroundTint"), packed: vm.st.word("lampBrightnesses"),
     }
-    let names = ["x", "y", "z", "rx", "ry", "rz", "scaling", "sx", "sy"]
+    let names = ["x", "y", "z", "rx", "ry", "rz", "scaling", "sx", "sy", "transparency"]
     for k in 0..bleed.world.FIELDS { n.places[k] = vm.st.word(names[k]) }
     vm.moving_names = n
 }
 
 /// Moves a thing that has `motion` to where it is at this moment.
-fn Vm.move_thing(mut vm: Vm, thing: u64, moment: f64) needs { Page } fails { Thrown } {
+fn Vm.move_thing(mut vm: Vm, thing: u64, moment: u64) needs { Page } fails { Thrown } {
     let n = vm.moving_names
     let list = vm.bf(thing, n.motion)?
     if !is_obj(list) || vm.kind_of(list) != Kind.Array { return }
     let kept = vm.bf(thing, n.number)?
-    let number = if is_num(kept) { as_num(kept).to_u64() } else { vm.learn_motions(thing, list)? }
+    let number = if is_num(kept) { as_num(kept).to_u64() } else { vm.learn_motions(thing, list, moment)? }
     let strengths: Vec<f64> = []
     if vm.moving[number].varies {
         for i in 0..vm.moving[number].strengths.len() { strengths.push(vm.strength_of(thing, vm.moving[number].strengths[i])?) }
     }
-    let by = bleed.world.moved(vm.moving[number].motions, strengths, moment)
+    let now_seconds = vm.number_of(moment)?
+    let turns = vm.moving[number].turn(mut strengths, now_seconds)
+    let by = bleed.world.moved(vm.moving[number].motions, strengths, now_seconds)
+    for k in 0..bleed.world.FIELDS { by[k] += turns[k] }
     for k in 0..bleed.world.FIELDS {
         if !vm.moving[number].moves[k] { continue }
         let now = vm.bor(thing, n.places[k], rest_of(k))?
@@ -80,6 +86,23 @@ fn Vm.move_thing(mut vm: Vm, thing: u64, moment: f64) needs { Page } fails { Thr
     }
 }
 
+/// Turns the spins whose strength changes by the time that has passed and takes them out of `strengths`, so that they are
+/// not counted a second time from the moment of the game. Gives back what they add to each field.
+fn MovingThing.turn(mut t: MovingThing, mut strengths: Vec<f64>, moment: f64) -> [f64; 10] {
+    let out: [f64; 10] = [0.0; 10]
+    if !t.varies { return out }
+    let passed = std.f64.max(moment - t.counted, 0.0)
+    t.counted = moment
+    for i in 0..t.motions.len() {
+        if t.strengths[i] == NO_FIELD { continue }
+        if !(t.motions[i].kind is .Spin) { continue }
+        t.spun[i] = t.motions[i].spun(t.spun[i], passed, strengths[i])
+        out[t.motions[i].field.place()] += t.spun[i] + t.motions[i].phase * strengths[i]
+        strengths[i] = 0.0
+    }
+    out
+}
+
 /// The number in a field of the thing, or what the function there gives; full strength when nothing is there.
 fn Vm.strength_of(mut vm: Vm, thing: u64, atom: u32) -> f64 needs { Page } fails { Thrown } {
     if atom == NO_FIELD { return 1.0 }
@@ -88,18 +111,20 @@ fn Vm.strength_of(mut vm: Vm, thing: u64, atom: u32) -> f64 needs { Page } fails
     vm.number_of(if vm.callable(v) { vm.call(v, thing, [])? } else { v })?
 }
 
-/// The value of a field nobody has set: things are as big as their models.
-fn rest_of(field: u64) -> f64 { if field >= bleed.world.Field.Size.place() { 1.0 } else { 0.0 } }
+/// The value of a field nobody has set: things are as big as their models, and one seen through is mostly there.
+fn rest_of(field: u64) -> f64 {
+    if field == bleed.world.Field.Transparency.place() { 0.8 } else if field >= bleed.world.Field.Size.place() { 1.0 } else { 0.0 }
+}
 
-fn Vm.learn_motions(mut vm: Vm, thing: u64, list: u64) -> u64 needs { Page } fails { Thrown } {
+fn Vm.learn_motions(mut vm: Vm, thing: u64, list: u64, moment: u64) -> u64 needs { Page } fails { Thrown } {
     let n = vm.moving_names
-    let made = MovingThing { motions: [], strengths: [], home: [0.0; 9], written: [0.0; 9], moves: [false; 9] }
+    let made = MovingThing { motions: [], strengths: [], spun: [], home: [0.0; 10], written: [0.0; 10], moves: [false; 10] }
     for i in 0..vm.list_length(list)? {
         let one = vm.bat(list, i)?
         let kind = vm.motion_kind(vm.bf(one, n.kind)?)?
         let field = vm.motion_field(vm.bf(one, n.field)?)?
         made.motions.push(bleed.world.Motion {
-            kind, field, by: vm.bor(one, n.by, 0.0)?, speed: vm.bor(one, n.speed, 1.0)?, phase: vm.bor(one, n.phase, 0.0)?,
+            kind, field, by: vm.bor(one, n.by, 0.0)?, speed: vm.told(one, n.speed, 1.0)?, phase: vm.bor(one, n.phase, 0.0)?,
             calm_speed: vm.bor(one, n.calm_speed, 0.7)?, above: vm.bor(one, n.above, 0.93)?,
             every: vm.bor(one, n.every, 6.0)?, lasts: vm.bor(one, n.lasts, 0.7)?,
         })
@@ -107,7 +132,9 @@ fn Vm.learn_motions(mut vm: Vm, thing: u64, list: u64) -> u64 needs { Page } fai
         if vm.truthy(strength) { made.varies = true }
         made.strengths.push(if vm.truthy(strength) { vm.st.word(vm.name_of(strength)) } else { NO_FIELD })
         made.moves[field.place()] = true
+        made.spun.push(0.0)
     }
+    made.counted = vm.number_of(moment)?
     for k in 0..bleed.world.FIELDS {
         made.home[k] = vm.bor(thing, n.places[k], rest_of(k))?
         made.written[k] = made.home[k]
@@ -144,7 +171,8 @@ fn Vm.motion_field(mut vm: Vm, v: u64) -> bleed.world.Field needs { Page } fails
         "size" => bleed.world.Field.Size
         "width" => bleed.world.Field.Width
         "height" => bleed.world.Field.Height
-        _ => fail vm.error("A motion cannot change the field “${name}”. Allowed: x, y, z, turnX, turnY, turnZ, size, width, height")
+        "transparency" => bleed.world.Field.Transparency
+        _ => fail vm.error("A motion cannot change the field “${name}”. Allowed: x, y, z, turnX, turnY, turnZ, size, width, height, transparency")
     }
 }
 
