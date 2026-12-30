@@ -1,3 +1,5 @@
+<img src="docs/icon.svg" alt="" width="96" align="right">
+
 # BleedEngine
 
 **A small 3D game engine for the browser, with a real editor inside.** Open one page and you have the scene, the
@@ -13,6 +15,8 @@ compiled to WebAssembly. The engine is 3 MB, the editor 7 MB, and neither uses a
 |---|---|
 | ![The example running inside the editor](docs/pictures/play.png) | ![A script as a board of nodes](docs/pictures/nodes.png) |
 | Play inside the editor. This example is five short scripts and one scene file | Every function is also a board of nodes |
+| ![Fire in the editor of particles](docs/pictures/particles.png) | ![Imported and ready models in a scene](docs/pictures/models.png) |
+| Particles change while you drag their numbers | Models: ready basics, your own from the editor, or glTF and OBJ files |
 
 ## Why you might like it
 
@@ -36,10 +40,12 @@ compiled to WebAssembly. The engine is 3 MB, the editor 7 MB, and neither uses a
 
 **Picture.** Light baked into the geometry with soft shadows and dark corners; lamps that flicker by rhythms written as
 data; moving shadows from every lamp in reach; a torch; fog, glows and light shafts; a low-resolution picture
-stretched pixel by pixel; particles and wavering air counted on the graphics card.
+stretched pixel by pixel; wavering air. Particles live on the graphics card and take any model as their shape: smoke and
+sparks, but also leaves, debris or a flock of birds. The picture is clean by default; an old television is a shader in
+`library/` that you may add.
 
 **World.** Boxes, tubes, lathes and models built from data; walking, stairs and obstacles; bodies with weight, ice and
-friction; ropes, hinges and sledges; wind, falling and lying snow with footprints in it; flocks of birds.
+friction; ropes, hinges and sledges; wind, falling and lying snow with footprints in it.
 
 **People.** Jointed figures that walk, sit, hold things, turn their heads and move their mouths, with poses you can edit.
 
@@ -50,6 +56,8 @@ same timeline; hearing that knows about walls and distance.
 - a 3D view with move, rotate and scale handles, areas you can split and join, and workspaces
 - outliner, properties, undo history and search across the whole project
 - scripts as nodes, with breakpoints, glowing wires and values on the pins while the game runs
+- an editor of particles with a live preview and ready smoke, fire, sparks, dust, drops, debris, fireflies and birds
+- import of glTF and OBJ models, pictures and sounds by dropping them on the window, and a set of basics to start from
 - talks as boards, a timeline with curves, a sound editor with filters, a texture painter
 - a list of problems that takes you to each one
 - Play from the entrance or from the camera, with pause, single steps, slow motion, a free camera and a profiler
@@ -59,7 +67,9 @@ recordings is a handful of files.
 
 ## Try it
 
-You need [node](https://nodejs.org) and any web server. The engine is already built.
+You need [node](https://nodejs.org) and any web server. The engine is already built: clone the repository, or take a zip
+from [Releases](https://github.com/EntropyHunter/BleedEngine/releases). The zip with the example is packed, so unzip it
+and serve the folder.
 
 ```sh
 git clone https://github.com/EntropyHunter/BleedEngine.git
@@ -87,7 +97,8 @@ command packs it into static files that you can put on any host, GitHub Pages in
 | [Architecture](docs/ARCHITECTURE.md) | how the engine works inside |
 | [Play mode](docs/PLAY.md) | how the editor talks to a running game |
 
-`library/` holds things to copy: walking somewhere, lights on a time switch, ready lamp rhythms, an old television.
+`library/` holds things to copy: basic models, textures and sounds, ready particles and lamp rhythms, walking somewhere,
+lights on a time switch, an old television.
 
 ## Build the engine
 
@@ -106,8 +117,8 @@ other. Before you build on it, know that:
 
 - it draws on one thread, and people, bodies and ropes are simple by design;
 - the format of data and the names of script functions may still change between versions;
-- there is no import of glTF or other 3D formats; solids are built from data or in the editor;
-- there are no terrain, material or particle editors, and no shared editing by many people at once;
+- imported models come as still shapes with colour pictures: no skins, animations or other material maps;
+- there are no terrain or material editors, and no shared editing by many people at once;
 - it is tested in Chromium most of all.
 
 Reports and pull requests are welcome.
