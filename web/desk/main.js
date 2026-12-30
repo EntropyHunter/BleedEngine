@@ -10,6 +10,8 @@ import { Places } from './places.js';
 import { TimelineAudio } from './timeline.js';
 import { Tuner } from './tune.js';
 import { Importer } from './importing.js';
+import { Pace } from './pace.js';
+import { Painted } from './painted.js';
 
 const byId = (id) => document.getElementById(id);
 const query = new URLSearchParams(location.search);
@@ -58,15 +60,49 @@ async function start() {
   let last = 0;
   let unsaved = false;
   let syncControls = null;
-  const stats = { steps: 0, step: 0, views: 0, view: 0 };
+  const pace = new Pace(() => {
+    fit();
+    look();
+  });
+  const painted = new Painted();
+  /** When the window was last painted, how long that took, and the wait for a painting that was put off. */
+  let paintedAt = 0;
+  let painting = 0;
+  let putOff = 0;
+  const stats = { steps: 0, step: 0, views: 0, view: 0, paints: 0, pace };
+
+  const resizeView = (w, h) => editor.wasm.desk_view(editor.handle, w, h);
+  function fit() {
+    places.ease = pace.scale;
+    places.fit(resizeView);
+  }
+
+  /** Paints the window when it looks different. While the 3D picture is turned, a slow painting may skip a frame. */
+  function paint(frame) {
+    const from = performance.now();
+    if (painting > 5 && pace.watching && from - paintedAt < 30) {
+      putOff ||= setTimeout(() => {
+        putOff = 0;
+        step();
+      }, 30);
+      return;
+    }
+    clearTimeout(putOff);
+    putOff = 0;
+    if (painted.same(frame, `${width}x${height}x${devicePixelRatio}`)) return;
+    draw(frame, width, height, devicePixelRatio, inks);
+    stats.paints++;
+    paintedAt = performance.now();
+    painting = paintedAt - from;
+  }
 
   function step(kind = 0, mods = 0, a = 0, b = 0) {
     const from = performance.now();
     const frame = ui.step(from, kind, mods, a, b);
     frame.pointerFocus = true;
-    draw(frame, width, height, devicePixelRatio, inks);
+    paint(frame);
     syncControls(frame, kind === EV.down);
-    places.put(frame.surfaces, (w, h) => editor.wasm.desk_view(editor.handle, w, h));
+    places.put(frame.surfaces, resizeView);
     stats.steps++;
     stats.step = performance.now() - from;
     clearTimeout(timer);
@@ -75,6 +111,7 @@ async function start() {
     else if (frame.wakeup.kind === 'at') timer = setTimeout(step, Math.max(0, frame.wakeup.deadline - performance.now()));
     obey();
     look();
+    pace.worked(performance.now() - from);
     return frame;
   }
 
@@ -87,12 +124,15 @@ async function start() {
       let pictured = 0;
       for (let slot; pictured < 4 && (slot = editor.wasm.desk_portrait(editor.handle)); pictured++) places.portrait(slot);
       places.drawViews(editor);
+      fit();
       const passed = last ? Math.min((now - last) / 1000, 0.1) : 0.016;
       const from = performance.now();
       const state = editor.wasm.desk_frame(editor.handle, passed);
-      if (state) {
+      if (state & 4) {
         stats.views++;
         stats.view = performance.now() - from;
+        pace.worked(stats.view);
+        pace.drew((state & 8) !== 0);
       }
       last = state & 1 ? now : 0;
       if (state & 2) step();
@@ -319,7 +359,12 @@ async function start() {
     }
   }
 
-  const send = (kind, mods, a, b) => step(kind, mods, a, b);
+  const send = (kind, mods, a, b) => {
+    if (kind === EV.down) pace.hold(true);
+    else if (kind === EV.up || kind === EV.blur) pace.hold(false);
+    else if (kind === EV.scroll) pace.wheel();
+    step(kind, mods, a, b);
+  };
   syncControls = semantics(access, accessOverlay, send, (id, op, anchor, caret, text, basis) => {
     const done = ui.edit(performance.now(), id, op, anchor, caret, text, basis);
     step();
@@ -335,6 +380,8 @@ async function start() {
       canvas.width = Math.round(width * devicePixelRatio);
       canvas.height = Math.round(height * devicePixelRatio);
     }
+    // New canvases are empty.
+    painted.words = '';
     step(EV.resize, 0, width * 16, height * 16);
   }
 

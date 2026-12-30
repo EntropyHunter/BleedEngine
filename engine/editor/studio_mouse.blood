@@ -44,37 +44,64 @@ pub fn Studio.press(mut s: Studio, button: u32, x: f64, y: f64, keys: Keys) {
     else { s.hold = Hold.Click }
 }
 
-pub fn Studio.move_mouse(mut s: Studio, x: f64, y: f64, keys: Keys) {
+/// What the mouse makes light up in the picture.
+@derive(Copy, Eq)
+struct Lit { handle: Grip, eye: Grip, look: Grip, pose: Option<bleed_engine.people.Handle> }
+
+fn Studio.lit_up(s: Studio) -> Lit { Lit { handle: s.handles.hover, eye: s.path.eye.hover, look: s.path.look.hover, pose: s.posing.hover } }
+
+/// Gives whether the picture has to be drawn again.
+pub fn Studio.move_mouse(mut s: Studio, x: f64, y: f64, keys: Keys) -> bool {
     let shape = s.renderer.width.to_f64() / s.renderer.height.to_f64()
     let dx = (x - s.mouse[0]) * shape
     let dy = y - s.mouse[1]
     s.mouse = [x, y]
     s.moved += dx.abs() + dy.abs()
-    let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
     match s.hold {
         .Look => s.viewer.look(dx, dy)
         .Circle => s.viewer.circle(dx, dy)
         .Slide => s.viewer.slide(dx, dy)
         .Handle => {
+            let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
             let pull = s.handles.pull(view, s.ray(x, y), keys.control)
             if s.drag is .Some(d) { s.drag = .Some(Drag { nodes: d.nodes.clone(), last: pull, copied: d.copied }) }
             s.tell("pull", describe(pull))
         }
-        .Path => s.drag_path(view, s.ray(x, y), keys.control, false)
+        .Path => s.drag_path(s.viewer.lens().view(s.renderer.width, s.renderer.height), s.ray(x, y), keys.control, false)
         .Pose => s.drag_pose(x, y)
-        .Nothing => {
-            if s.effects.name.len() > 0 { return }
-            if s.posing.open { s.posing.hover = s.handle_under(x, y); return }
-            s.handles.hover = s.handles.find(view, s.ray(x, y))
-            s.hover_mark = s.mark_under(s.ray(x, y))
-            s.path.eye.hover = s.path.eye.find(view, s.ray(x, y))
-            s.path.look.hover = s.path.look.find(view, s.ray(x, y))
-            if s.handles.tool == Tool.Walls { let _ = s.find_wall(x, y) } else { s.wall = .None }
-        }
+        .Nothing => return s.light_up(x, y)
         .Wall => s.pull_wall(x, y, keys.control)
-        .Click => { if s.moved > 0.02 { s.hold = if s.handles.tool == Tool.Choose { Hold.Box } else { Hold.Look } } }
-        .Box => {}
+        .Click => {
+            if s.moved > 0.02 { s.hold = if s.handles.tool == Tool.Choose { Hold.Box } else { Hold.Look } }
+            return false
+        }
+        // The box is drawn by the window.
+        .Box => return false
     }
+    true
+}
+
+/// Lights up what is under the free mouse; whether that changed.
+fn Studio.light_up(mut s: Studio, x: f64, y: f64) -> bool {
+    if s.effects.name.len() > 0 { return false }
+    let before = s.lit_up()
+    if s.posing.open { s.posing.hover = s.handle_under(x, y); return s.lit_up() != before }
+    let view = s.viewer.lens().view(s.renderer.width, s.renderer.height)
+    let ray = s.ray(x, y)
+    let mark = s.mark_under(ray)
+    let marked = mark != s.hover_mark
+    if marked { s.hover_mark = mark }
+    s.handles.hover = s.handles.find(view, ray)
+    s.path.eye.hover = s.path.eye.find(view, ray)
+    s.path.look.hover = s.path.look.find(view, ray)
+    let walls = s.handles.tool == Tool.Walls || s.wall is .Some(_)
+    if s.handles.tool == Tool.Walls { let _ = s.find_wall(x, y) } else { s.wall = .None }
+    marked || walls || s.lit_up() != before
+}
+
+/// Whether the mouse only looks around or is free: nothing of the scene changes with it.
+pub fn Studio.only_looks(s: Studio) -> bool {
+    s.hold == Hold.Nothing || s.hold == Hold.Look || s.hold == Hold.Circle || s.hold == Hold.Slide || s.hold == Hold.Click || s.hold == Hold.Box
 }
 
 /// The button went up. `double`: it was the second click in a row.

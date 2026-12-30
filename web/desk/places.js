@@ -18,6 +18,10 @@ export class Places {
     this.portraits = new Map();
     /** Sharpness of the 3D picture: 1, or less for big points as in the game. */
     this.sharp = 1;
+    /** Less than 1 while a slow graphics card moves the picture. */
+    this.ease = 1;
+    this.wide = 0;
+    this.high = 0;
     this.size = '';
     /** The pictures of the 3D views that are not live, by their slot. */
     this.views = new Map();
@@ -61,15 +65,8 @@ export class Places {
       } else if (s.slotId === 1) {
         view = true;
         this.box(this.view3d, s);
-        const scale = devicePixelRatio * this.sharp;
-        const width = Math.max(1, Math.round(s.rect[2] * scale));
-        const height = Math.max(1, Math.round(s.rect[3] * scale));
-        if (this.size !== `${width}x${height}`) {
-          this.size = `${width}x${height}`;
-          this.view3d.width = width;
-          this.view3d.height = height;
-          resize(width, height);
-        }
+        [, , this.wide, this.high] = s.rect;
+        this.fit(resize);
       } else if (s.slotId >= 5 && s.slotId <= 8) {
         // The painter's two pictures; 7 and 8: under a menu, so out of sight.
         const canvas = s.slotId === 5 || s.slotId === 7 ? this.big : this.tiled;
@@ -102,6 +99,19 @@ export class Places {
       canvas.remove();
       this.pictures.delete(id);
     }
+  }
+
+  /** Gives the 3D picture the points it should have now. */
+  fit(resize) {
+    if (!this.wide) return;
+    const scale = devicePixelRatio * this.sharp * this.ease;
+    const width = Math.max(1, Math.round(this.wide * scale));
+    const height = Math.max(1, Math.round(this.high * scale));
+    if (this.size === `${width}x${height}`) return;
+    this.size = `${width}x${height}`;
+    this.view3d.width = width;
+    this.view3d.height = height;
+    resize(width, height);
   }
 
   /** A canvas under the window, beside the live picture, for a view that only keeps what it was last shown. */

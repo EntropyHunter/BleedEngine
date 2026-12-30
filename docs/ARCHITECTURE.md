@@ -256,7 +256,8 @@ light again all happen in Blood.
 - `engine/editor/`: the open files, the scene being edited, choosing and placing, handles, snapping, relighting.
 - `desk/`: the window and its panels (outliner, properties, timeline, sounds, painting, play), drawn with the `ui`
   package.
-- `web/desk/`: the page only loads files, passes on the mouse and keys and keeps changes in the browser.
+- `web/desk/`: the page only loads files, passes on the mouse and keys and keeps changes in the browser. `painted.js`
+  leaves out painting a window that looks the same, and `pace.js` keeps the 3D view flowing on slow graphics cards.
 - `engine/project/`: every script and data file and every name used in them: problems, search, renaming, history.
 - Play mode: the game runs in a frame of the editor ([PLAY.md](PLAY.md)).
 

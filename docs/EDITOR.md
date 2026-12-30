@@ -100,6 +100,8 @@ Double-click a name to rename it, **Shift**+click a triangle to open everything 
   **W A S D Q E**.
 - Number pad: **1**, **3**, **7** front, right, top (with **Ctrl** the opposite side), **5** perspective, **0** eyes,
   **.** frame the selection. **F** frames the selection and **Home** everything.
+- When the graphics card can't keep up, the picture is less sharp while it moves, and sharp again a moment after it
+  stops. Baking of light waits while the view is moved.
 
 ### Header
 
