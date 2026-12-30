@@ -5,6 +5,8 @@
 **A small 3D game engine for the browser, with a real editor inside.** Open one page and you have the scene, the
 scripts, the timeline and a Play button. No account, no server, nothing to install, and no network once it has loaded.
 
+**[▶ Open the editor](https://entropyhunter.github.io/BleedEngine/editor.html)** · [play the example](https://entropyhunter.github.io/BleedEngine/) · [see a whole game made with it](https://entropyhunter.github.io/an-unexpected-guest/)
+
 ![The editor with a cellar scene](docs/pictures/editor.png)
 
 BleedEngine is made for moody, low-resolution first-person games: brick, lamplight and long shadows, in the spirit of the
