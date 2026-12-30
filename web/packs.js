@@ -166,8 +166,14 @@ function plainValues(entry) {
   return Object.keys(entry).sort().map((key) => [key, entry[key]]);
 }
 
+/**
+ * The name of something kept in the browser, for this folder alone: games that stand side by side on one site share
+ * the browser's storage, and the changes made to one must not get into another.
+ */
+const placeOf = (name) => `${name} ${new URL('.', globalThis.document?.baseURI ?? 'file:///').pathname}`;
+
 const Packs = (() => {
-  const DATABASE = 'bleed-engine-packs';
+  const DATABASE = placeOf('bleed-engine-packs');
 
   let desk = null;
   let base = '';

@@ -163,7 +163,7 @@ export class Files {
 
   async store(mode) {
     this.base ??= await new Promise((done, fail) => {
-      const open = indexedDB.open('bleed-engine-editor', 1);
+      const open = indexedDB.open(placeOf('bleed-engine-editor'), 1);
       open.onupgradeneeded = () => open.result.createObjectStore('texts');
       open.onsuccess = () => done(open.result);
       open.onerror = () => fail(open.error);

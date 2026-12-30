@@ -67,9 +67,12 @@ recordings is a handful of files.
 
 ## Try it
 
-You need [node](https://nodejs.org) and any web server. The engine is already built: clone the repository, or take a zip
-from [Releases](https://github.com/EntropyHunter/BleedEngine/releases). The zip with the example is packed, so unzip it
-and serve the folder.
+In the browser, with nothing to install: [the editor](https://entropyhunter.github.io/BleedEngine/editor.html) with a small
+example, or [the example alone](https://entropyhunter.github.io/BleedEngine/). Your changes stay in your browser.
+
+On your own computer you need [node](https://nodejs.org) and any web server. The engine is already built: clone the
+repository, or take a zip from [Releases](https://github.com/EntropyHunter/BleedEngine/releases). The zip with the
+example is packed, so unzip it and serve the folder.
 
 ```sh
 git clone https://github.com/EntropyHunter/BleedEngine.git

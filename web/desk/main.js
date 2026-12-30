@@ -110,7 +110,7 @@ async function start() {
       if (what === 'load') await Packs.importProject(file);
       else await Packs.importChanges(file);
       // Conflicts that a file brought are worded differently from those a new version of the game brought.
-      localStorage.setItem('bleed-engine-editor-conflicts', what === 'load' ? 'game' : 'file');
+      localStorage.setItem(placeOf('bleed-engine-editor-conflicts'), what === 'load' ? 'game' : 'file');
       location.reload();
     }
   }
@@ -124,13 +124,13 @@ async function start() {
       return bytes ? new TextDecoder().decode(bytes) : '';
     };
     for (const { name } of Packs.conflicts()) list.push({ name, mine: await text(name, 'mine'), theirs: await text(name, 'theirs') });
-    if (list.length || Packs.problem) hear({ do: 'disputes', list, problem: Packs.problem ?? '', fromFile: localStorage.getItem('bleed-engine-editor-conflicts') === 'file' });
+    if (list.length || Packs.problem) hear({ do: 'disputes', list, problem: Packs.problem ?? '', fromFile: localStorage.getItem(placeOf('bleed-engine-editor-conflicts')) === 'file' });
   }
 
   /** The places of boards remembered on this computer. */
   function remembered() {
     try {
-      return JSON.parse(localStorage.getItem('bleed-engine-editor-marks')) ?? [];
+      return JSON.parse(localStorage.getItem(placeOf('bleed-engine-editor-marks'))) ?? [];
     } catch {
       return [];
     }
@@ -259,7 +259,7 @@ async function start() {
       await Packs.resolve(order.name, order.side);
       location.reload();
     } else if (name === 'marks') {
-      localStorage.setItem('bleed-engine-editor-marks', JSON.stringify(order.list));
+      localStorage.setItem(placeOf('bleed-engine-editor-marks'), JSON.stringify(order.list));
     } else if (name === 'layout') {
       localStorage.setItem('bleed-engine-editor-layout', order.text);
     } else if (name === 'sound') {
