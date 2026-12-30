@@ -1,0 +1,49 @@
+namespace bleed.space
+
+// Boxes of a scene for asking which of them something comes near. Four are compared by one instruction of the processor (SIMD),
+// and they lie in memory in the order it takes them. The answer is only a first sieve: numbers are rounded so that no box
+// is ever missed, and whoever asks looks closer at the few that are left.
+
+/// Four boxes; an empty place holds one that nothing touches.
+@align(16)
+@derive(Copy)
+pub struct FourBoxes { low: [[f32; 4]; 3], high: [[f32; 4]; 3] }
+
+pub struct BoxTable { pub fours: Vec<FourBoxes> = [], pub count: u64 = 0 }
+
+const FAR_OFF: f32 = 1.0e30
+
+/// [x0, y0, z0, x1, y1, z1]
+pub fn BoxTable.add(mut t: BoxTable, box: [f64; 6]) {
+    let lane = t.count % 4
+    if lane == 0 { t.fours.push(FourBoxes { low: [[FAR_OFF; 4]; 3], high: [[-FAR_OFF; 4]; 3] }) }
+    let last = t.fours.len() - 1
+    for k in 0..3 {
+        t.fours[last].low[k][lane] = under(box[k])
+        t.fours[last].high[k][lane] = over(box[k + 3])
+    }
+    t.count += 1
+}
+
+/// A little less and a little more, so rounding to 32 bits loses nothing.
+fn under(x: f64) -> f32 { (x - 0.001 - x.abs() * 0.000_001).to_f32() }
+fn over(x: f64) -> f32 { (x + 0.001 + x.abs() * 0.000_001).to_f32() }
+
+/// What is asked about: the box around a way or a point, every number four times.
+@derive(Copy)
+pub struct Probe { low: [simd<f32, 4>; 3], high: [simd<f32, 4>; 3] }
+
+pub fn probe_of(a: [f64; 3], b: [f64; 3]) -> Probe {
+    let low = [std.simd.f32x4.splat(under(a[0].min(b[0]))), std.simd.f32x4.splat(under(a[1].min(b[1]))), std.simd.f32x4.splat(under(a[2].min(b[2])))]
+    let high = [std.simd.f32x4.splat(over(a[0].max(b[0]))), std.simd.f32x4.splat(over(a[1].max(b[1]))), std.simd.f32x4.splat(over(a[2].max(b[2])))]
+    Probe { low, high }
+}
+
+/// Which of the four the probe touches, one bit for each.
+@inline
+pub fn FourBoxes.touched(f: FourBoxes, probe: Probe) -> u32 {
+    let x = (std.simd.f32x4.from_array(f.low[0]) <= probe.high[0]) & (std.simd.f32x4.from_array(f.high[0]) >= probe.low[0])
+    let y = (std.simd.f32x4.from_array(f.low[1]) <= probe.high[1]) & (std.simd.f32x4.from_array(f.high[1]) >= probe.low[1])
+    let z = (std.simd.f32x4.from_array(f.low[2]) <= probe.high[2]) & (std.simd.f32x4.from_array(f.high[2]) >= probe.low[2])
+    (x & y & z).bitmask()
+}

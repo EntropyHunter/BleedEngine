@@ -3,45 +3,79 @@ namespace bleed.vm
 // The light at one point of a scene, for people and things whose light can't be baked in advance. Asked for hundreds of
 // times in a frame, so it reads the lamps itself instead of leaving that to a script.
 
-/// `scene.lightAtPoint(x, y, z, daylight, lampLight)`: red, green and blue.
-fn Vm.light_at_point(mut vm: Vm, scene: u64, at: [f64; 3], daylight: [f64; 3], lamp_light: [f64; 3]) -> [f64; 3] needs { Page } fails { Thrown } {
+/// Light of a scene that comes from no lamp, read once in a frame.
+struct AirTable {
+    scene: u64 = 0
+    frame: u64 = 0
+    /// From all around.
+    light: [f64; 3] = [0.0; 3]
+    sun: bool = false
+    way: [f64; 3] = [0.0; 3]
+    tint: [f64; 3] = [0.0; 3]
+    voxels: u64 = UNDEF
+}
+
+/// Makes `tables.air` true for this frame.
+fn Vm.see_air(mut vm: Vm, scene: u64) needs { Page } fails { Thrown } {
+    if vm.tables.air.scene == scene && vm.tables.air.frame == vm.tables.frame { return }
     let around = vm.bf(scene, vm.bind.ambient_light)?
     let strength_value = vm.bf(scene, vm.bind.ambient_strength)?
     let strength = if is_nullish(strength_value) { 0.72 } else { vm.number_of(strength_value)? * 1.2 }
-    let below_value = vm.bf(around, vm.bind.light_from_below)?
-    let below = vm.triple(below_value)?
-    let above_value = vm.bf(around, vm.bind.light_from_above)?
-    let above = vm.triple(above_value)?
-    let light: [f64; 3] = [0.0; 3]
-    for k in 0..3 { light[k] = (below[k] + (above[k] - below[k]) * 0.62) * daylight[k] * strength }
-    vm.see_walls(scene)?
+    let below = vm.triple(vm.bf(around, vm.bind.light_from_below)?)?
+    let above = vm.triple(vm.bf(around, vm.bind.light_from_above)?)?
+    let air = AirTable { scene, frame: vm.tables.frame, voxels: vm.bf(scene, vm.geo.voxels)? }
+    for k in 0..3 { air.light[k] = (below[k] + (above[k] - below[k]) * 0.62) * strength }
     let sun = vm.bf(around, vm.geo.sun)?
     if vm.truthy(sun) {
-        let way_value = vm.bf(sun, vm.geo.way)?
-        let way = vm.triple(way_value)?
+        air.sun = true
+        air.way = vm.triple(vm.bf(sun, vm.geo.way)?)?
+        air.tint = vm.triple(vm.bf(sun, vm.geo.sun_color)?)?
+    }
+    vm.tables.air = move air
+}
+
+/// `scene.lightAtPoint(x, y, z, daylight, lampLight)`: red, green and blue.
+fn Vm.light_at_point(mut vm: Vm, scene: u64, at: [f64; 3], daylight: [f64; 3], lamp_light: [f64; 3]) -> [f64; 3] needs { Page } fails { Thrown } {
+    vm.see_air(scene)?
+    vm.see_walls(scene)?
+    vm.see_lights(scene)?
+    let light = vm.tables.air.light
+    for k in 0..3 { light[k] = light[k] * daylight[k] }
+    if vm.tables.air.sun {
+        let way = vm.tables.air.way
         if !vm.tables.walls.cross(at, [at[0] + way[0] * 90.0, at[1] + way[1] * 90.0, at[2] + way[2] * 90.0]) {
-            let tint_value = vm.bf(sun, vm.geo.sun_color)?
-            let tint = vm.triple(tint_value)?
+            let tint = vm.tables.air.tint
             for k in 0..3 { light[k] += tint[k] * 0.55 * daylight[k] }
         }
     }
-    let voxels = vm.bf(scene, vm.geo.voxels)?
+    let voxels = vm.tables.air.voxels
     let any_voxels = vm.truthy(voxels)
-    vm.see_lights(scene)?
-    for i in 0..vm.tables.lights.rows.len() {
-        let source = vm.tables.lights.rows[i].at
-        let range = vm.tables.lights.rows[i].range
-        let distance = bleed.geo.length3(source[0] - at[0], source[1] - at[1], source[2] - at[2])
-        if distance >= range { continue }
-        if vm.tables.walls.cross(source, at) { continue }
-        let lamp = vm.tables.lights.rows[i]
-        let part = distance / range
-        let left = 1.0 - part
-        let open: f64 = 1.0
-        if any_voxels && distance > 0.6 { open = 0.25 + 0.75 * vm.way_through(voxels, at, source, 0.45, 0.5)? }
-        let power = left * left * 0.8 * lamp.power * (0.62 + 0.95 * std.f64.exp(-3.4 * part)) * open
-        let factor = if lamp.mains { lamp_light } else { daylight }
-        for k in 0..3 { light[k] += lamp.colour[k] * power * factor[k] }
+    let filled: Option<Filled> = .None
+    let probe = bleed.space.probe_of(at, at)
+    for four in 0..vm.tables.lights.reach.fours.len() {
+        let near = vm.tables.lights.reach.fours[four].touched(probe)
+        while near != 0 {
+            let i = four * 4 + near.trailing_zeros().to_u64()
+            near = near & (near - 1)
+            let source = vm.tables.lights.rows[i].at
+            let range = vm.tables.lights.rows[i].range
+            let (dx, dy, dz) = (source[0] - at[0], source[1] - at[1], source[2] - at[2])
+            let square = dx * dx + dy * dy + dz * dz
+            if !(range > 0.0) || square >= range * range { continue }
+            if vm.tables.walls.cross(source, at) { continue }
+            let distance = std.f64.sqrt(square)
+            let lamp = vm.tables.lights.rows[i]
+            let part = distance / range
+            let left = 1.0 - part
+            let open: f64 = 1.0
+            if any_voxels && distance > 0.6 {
+                if filled is .None { filled = .Some(vm.filled_space(voxels)?) }
+                if filled is .Some(space) { open = 0.25 + 0.75 * vm.way_in(space, at, source, 0.45, 0.5) }
+            }
+            let power = left * left * 0.8 * lamp.power * (0.62 + 0.95 * std.f64.exp(-3.4 * part)) * open
+            let factor = if lamp.mains { lamp_light } else { daylight }
+            for k in 0..3 { light[k] += lamp.colour[k] * power * factor[k] }
+        }
     }
     light
 }

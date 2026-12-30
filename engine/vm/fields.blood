@@ -14,7 +14,7 @@ pub fn Vm.put_flagged(mut vm: Vm, o: u32, atom: u32, v: u64, flags: u32) {
     let at = vm.shapes.find(shape, atom)
     if at != 0 {
         let slot = (at & SLOT_MASK) - 1
-        vm.objs[i].slots[slot.to_u64()] = v
+        vm.put_value(i, slot.to_u64(), v)
         if (at & (SLOT_ACCESSOR | SLOT_HIDDEN)) != flags {
             if vm.objs[i].relied_on { vm.age += 1 }
             let alone = vm.shapes.alone(shape)
@@ -26,7 +26,61 @@ pub fn Vm.put_flagged(mut vm: Vm, o: u32, atom: u32, v: u64, flags: u32) {
     }
     if vm.objs[i].relied_on { vm.age += 1 }
     vm.objs[i].shape = vm.shapes.with_field(shape, atom, flags)
-    vm.objs[i].slots.push(v)
+    vm.add_value(i, v)
+}
+
+const LINE: u64 = 8
+
+/// The value of a field: object, slot.
+@inline
+fn Vm.value_in(vm: Vm, o: u64, slot: u64) -> u64 {
+    let at = vm.objs[o].at.to_u64() + slot
+    vm.values[at / LINE].values[at % LINE]
+}
+
+@inline
+fn Vm.put_value(mut vm: Vm, o: u64, slot: u64, v: u64) {
+    let at = vm.objs[o].at.to_u64() + slot
+    vm.values[at / LINE].values[at % LINE] = v
+}
+
+/// The value of one more field of an object. Objects have their values side by side in one table, small ones in one line of the cache.
+fn Vm.add_value(mut vm: Vm, i: u64, v: u64) {
+    let held = vm.objs[i].held
+    if vm.objs[i].room == 0 || held == (2u32 << vm.objs[i].room.to_u32()) { vm.widen(i) }
+    vm.put_value(i, held.to_u64(), v)
+    vm.objs[i].held = held + 1
+}
+
+/// Moves the values of an object to a place twice as big.
+@cold
+fn Vm.widen(mut vm: Vm, i: u64) {
+    let room = vm.objs[i].room.to_u64() + 1
+    while vm.free_values.len() <= room { vm.free_values.push([]) }
+    let size: u64 = 2 << room
+    let from = vm.objs[i].at.to_u64()
+    let to = vm.values.len() * LINE
+    if vm.free_values[room].try_pop() is .Some(free) {
+        to = free.to_u64()
+    } else {
+        for _ in 0..(size + LINE - 1) / LINE { vm.values.push(FieldLine { values: [UNDEF; 8] }) }
+        // The other half of the line is for another small object.
+        if size < LINE { vm.free_values[room].push((to + size).to_u32()) }
+    }
+    for k in 0..vm.objs[i].held.to_u64() {
+        let v = vm.values[(from + k) / LINE].values[(from + k) % LINE]
+        vm.values[(to + k) / LINE].values[(to + k) % LINE] = v
+    }
+    vm.give_values_back(i)
+    vm.objs[i].at = to.to_u32()
+    vm.objs[i].room = room.to_u8()
+}
+
+/// Lets others have the place of the object's values.
+fn Vm.give_values_back(mut vm: Vm, i: u64) {
+    let room = vm.objs[i].room.to_u64()
+    if room != 0 { vm.free_values[room].push(vm.objs[i].at) }
+    vm.objs[i].room = 0
 }
 
 pub fn Vm.put_word(mut vm: Vm, o: u32, name: str, v: u64) {
@@ -38,7 +92,7 @@ pub fn Vm.put_word(mut vm: Vm, o: u32, name: str, v: u64) {
 pub fn Vm.peek(mut vm: Vm, o: u32, atom: u32) -> u64 {
     let at = vm.own(o, atom)
     if at == 0 { return HOLE }
-    vm.objs[o.to_u64()].slots[((at & SLOT_MASK) - 1).to_u64()]
+    vm.value_in(o.to_u64(), ((at & SLOT_MASK) - 1).to_u64())
 }
 
 /// Prototype with the methods of a value that is not an object.
@@ -63,7 +117,7 @@ pub fn Vm.get(mut vm: Vm, v: u64, atom: u32) -> u64 needs { Page } fails { Throw
                     let answer = vm.shapes.seen[at].answer
                     if answer != 0 {
                         if (answer & SLOT_ACCESSOR) != 0 { return vm.get_slowly(v, atom)? }
-                        return vm.objs[i].slots[((answer & SLOT_MASK) - 1).to_u64()]
+                        return vm.value_in(i, ((answer & SLOT_MASK) - 1).to_u64())
                     }
                 }
                 i = vm.objs[i].proto.to_u64()
@@ -94,7 +148,7 @@ fn Vm.get_slowly(mut vm: Vm, v: u64, atom: u32) -> u64 needs { Page } fails { Th
     while o != 0 {
         let at = vm.own(o, atom)
         if at != 0 {
-            let x = vm.objs[o.to_u64()].slots[((at & SLOT_MASK) - 1).to_u64()]
+            let x = vm.value_in(o.to_u64(), ((at & SLOT_MASK) - 1).to_u64())
             if (at & SLOT_ACCESSOR) == 0 { return x }
             let f = vm.objs[id_of(x).to_u64()].list[0]
             if f == UNDEF { return UNDEF }
@@ -247,7 +301,7 @@ pub fn Vm.set(mut vm: Vm, v: u64, atom: u32, x: u64) needs { Page } fails { Thro
     }
     let at = vm.own(o, atom)
     if at != 0 && (at & SLOT_ACCESSOR) == 0 {
-        vm.objs[i].slots[((at & SLOT_MASK) - 1).to_u64()] = x
+        vm.put_value(i, ((at & SLOT_MASK) - 1).to_u64(), x)
         return
     }
     let p = o
@@ -255,7 +309,7 @@ pub fn Vm.set(mut vm: Vm, v: u64, atom: u32, x: u64) needs { Page } fails { Thro
         let found = vm.own(p, atom)
         if found != 0 {
             if (found & SLOT_ACCESSOR) != 0 {
-                let pair = vm.objs[p.to_u64()].slots[((found & SLOT_MASK) - 1).to_u64()]
+                let pair = vm.value_in(p.to_u64(), ((found & SLOT_MASK) - 1).to_u64())
                 let f = vm.objs[id_of(pair).to_u64()].list[1]
                 if f == UNDEF { fail vm.error("Field `${vm.atom_text(atom)}` is read-only") }
                 let _ = vm.call(f, v, [x])?
@@ -322,7 +376,7 @@ pub fn Vm.delete(mut vm: Vm, v: u64, atom: u32) -> bool needs { Page } fails { T
     vm.objs[i].shape = own
     let slot = (at & SLOT_MASK) - 1
     vm.shapes.remove(own, atom, slot)
-    vm.objs[i].slots[slot.to_u64()] = UNDEF
+    vm.put_value(i, slot.to_u64(), UNDEF)
     true
 }
 
@@ -398,7 +452,7 @@ pub fn Vm.keys(mut vm: Vm, v: u64) -> Vec<u32> needs { Page } fails { Thrown } {
 pub fn Vm.put_accessor(mut vm: Vm, o: u32, atom: u32, f: u64, setter: bool, flags: u32) {
     let at = vm.own(o, atom)
     if at != 0 && (at & SLOT_ACCESSOR) != 0 {
-        let pair = vm.objs[o.to_u64()].slots[((at & SLOT_MASK) - 1).to_u64()]
+        let pair = vm.value_in(o.to_u64(), ((at & SLOT_MASK) - 1).to_u64())
         vm.objs[id_of(pair).to_u64()].list[if setter { 1 } else { 0 }] = f
         return
     }

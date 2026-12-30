@@ -17,13 +17,13 @@ pub enum SequenceFun {
     /// cue(name, options): Plays a sound cue at once, everything left to chance picked anew; gives how long it lasts in
     /// seconds. The options go to the stage: volume, speed, place, output and the like.
     Cue,
-    /// pose(name, time, options): Where the things of a sequence stand `time` seconds into it, as { target: { channel: value } } with angles in radians; nothing plays and nothing is moved, the script keeps the time and does the moving. Options: points (what a key {of: a name, add} means, without it the key's "shown" stays), lasting (the whole sequence squeezed or stretched into this many seconds), since (events after that moment, up to `time`, are called).
+    /// pose(name, time, options): Where the things of a sequence stand `time` seconds into it, as { target: { channel: value } } with angles in radians, and a camera track as camera: { x, y, z, yaw, pitch, roll, fov }; a sequence with a loop goes round in it; nothing plays and nothing is moved, the script keeps the time and does the moving. Options: points (what a key {of: a name, add} means, without it the key's "shown" stays), lasting (the whole sequence squeezed or stretched into this many seconds), since (events after that moment, up to `time`, are called).
     Pose,
     /// update(): Moves everything that plays on by the time of the stage; call it every frame.
     Update,
     /// skip(): Jumps to the end of what plays and can be skipped.
     Skip,
-    /// stop(name): Ends a sequence or cue at once.
+    /// stop(name): Ends a sequence or cue at once. Without a name ends everything that plays, and whoever waits for it never goes on.
     Stop
 }
 
@@ -229,11 +229,20 @@ fn Vm.pose_of(mut vm: Vm, name_value: u64, time_value: u64, options: u64) -> u64
     let lasting = vm.field(options, "lasting")?
     let length = vm.shelf.posed[i].sequence.length
     let pace = if is_num(lasting) && as_num(lasting) > 0.0 { length / as_num(lasting) } else { 1.0 }
-    let time = vm.number_of(time_value)? * pace
+    let passed = vm.number_of(time_value)? * pace
+    let time = bleed.timeline.gone_round(vm.shelf.posed[i].sequence, passed)
     let result = vm.plain()
     for t in 0..vm.shelf.posed[i].sequence.tracks.len() {
         let count = vm.shelf.posed[i].sequence.tracks[t].channels.len()
         if count == 0 || !bleed.timeline.track_plays(vm.shelf.posed[i].sequence, t) { continue }
+        if vm.shelf.posed[i].sequence.tracks[t].kind == "camera" {
+            let track = vm.shelf.posed[i].sequence.tracks[t].clone()
+            for c in 0..count { track.channels[c].keys = vm.keys_at(i, t, c, points)? }
+            let .Some(view) = bleed.timeline.camera_at(track, time) else { continue }
+            let seen = vm.view_value(view)
+            vm.give(result, "camera", seen)
+            continue
+        }
         let o = vm.plain()
         let target = vm.st.word(vm.shelf.posed[i].sequence.tracks[t].target)
         vm.put_own(result, target, obj_value(o))
@@ -594,19 +603,24 @@ fn Vm.camera_out(mut vm: Vm, view: bleed.timeline.View) needs { Page } fails { T
         let fz = vm.number_of(z)?
         bleed.timeline.clear_of_face(mut seen, fx, fy, fz)
     }
-    let o = vm.plain()
-    vm.give(o, "x", num(seen.x))
-    vm.give(o, "y", num(seen.y))
-    vm.give(o, "z", num(seen.z))
-    vm.give(o, "yaw", num(seen.yaw))
-    vm.give(o, "pitch", num(seen.pitch))
-    vm.give(o, "roll", num(seen.roll))
-    if seen.fov > 0.0 { vm.give(o, "fov", num(seen.fov)) }
-    let _ = vm.on_stage("camera", [obj_value(o)])?
+    let shown = vm.view_value(seen)
+    let _ = vm.on_stage("camera", [shown])?
 }
 
-/// Takes the playback off, tells the stage and wakes whoever waits.
-fn Vm.end_playback(mut vm: Vm, handle: u64, skipped: bool) needs { Page } fails { Thrown } {
+fn Vm.view_value(mut vm: Vm, view: bleed.timeline.View) -> u64 {
+    let o = vm.plain()
+    vm.give(o, "x", num(view.x))
+    vm.give(o, "y", num(view.y))
+    vm.give(o, "z", num(view.z))
+    vm.give(o, "yaw", num(view.yaw))
+    vm.give(o, "pitch", num(view.pitch))
+    vm.give(o, "roll", num(view.roll))
+    if view.fov > 0.0 { vm.give(o, "fov", num(view.fov)) }
+    obj_value(o)
+}
+
+/// Takes the playback off, tells the stage and wakes whoever waits, unless it is `forgotten`.
+fn Vm.end_playback(mut vm: Vm, handle: u64, skipped: bool, forgotten: bool = false) needs { Page } fails { Thrown } {
     let .Some(i) = vm.place_of(handle) else { return }
     let name = vm.shelf.playing[i].name.clone()
     let camera = vm.shelf.playing[i].camera
@@ -619,7 +633,7 @@ fn Vm.end_playback(mut vm: Vm, handle: u64, skipped: bool) needs { Page } fails 
     vm.give(about, "skipped", boolean(skipped))
     let name_value = vm.text(name)
     let _ = vm.on_stage("ended", [name_value, obj_value(about)])?
-    if vm.kind_of(promise) == Kind.Promise { vm.settle(id_of(promise), true, boolean(!skipped)) }
+    if !forgotten && vm.kind_of(promise) == Kind.Promise { vm.settle(id_of(promise), true, boolean(!skipped)) }
     if vm.shelf.playing.len() == 0 { let _ = vm.on_stage("duck", [num(1.0)])? }
 }
 
@@ -650,12 +664,13 @@ fn Vm.jump(mut vm: Vm, handle: u64) needs { Page } fails { Thrown } {
 }
 
 fn Vm.stop_playbacks(mut vm: Vm, name_value: u64) needs { Page } fails { Thrown } {
+    let everything = name_value == UNDEF
     let name = vm.name_of(name_value)
     for handle in vm.handles() {
         let .Some(i) = vm.place_of(handle) else { continue }
-        if vm.shelf.playing[i].name != name { continue }
+        if !everything && vm.shelf.playing[i].name != name { continue }
         let _ = vm.on_stage("silence", [num(handle.to_f64()), num(0.1)])?
-        vm.end_playback(handle, true)?
+        vm.end_playback(handle, true, everything)?
     }
 }
 

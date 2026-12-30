@@ -30,6 +30,8 @@ struct Tile { x: u32, y: u32, side: u32, pair: u32 = 0, used: f64 = -1.0 }
 pub struct Shadow {
     /// The number of the pair, never 0.
     pub pair: u32
+    /// The number of the painting in the tile; another one whenever it was painted anew.
+    pub painting: u64
     pub tile: u32
     /// From the world to the view of the lamp.
     pub matrix: bleed.space.Matrix
@@ -71,6 +73,10 @@ pub struct Light {
     pub reach: f64
 }
 
+/// A described pair: which one, of which painting and in which tile.
+@derive(Copy)
+struct Row { pair: u32 = 0, painting: u64 = 0, tile: u32 = 0 }
+
 pub struct Shadows {
     tiles: Vec<Tile>
     /// How many tiles of the first two kinds there are; they come first.
@@ -82,6 +88,10 @@ pub struct Shadows {
     depth: CasterProgram = CasterProgram {}
     darken: Dark = Dark {}
     data: Vec<f32> = []
+    /// What the rows of `data` tell about, and those that changed since the card got them.
+    rows: Vec<Row> = []
+    changed_from: u64 = 0
+    changed_to: u64 = 0
     /// The numbers of the fields, laid out for the graphics card.
     field_data: Vec<f32> = []
 }
@@ -224,10 +234,41 @@ fn Shadows.put_four(mut s: Shadows, row: u64, four: u64, x: [f64; 4]) {
     for i in 0..4 { s.data[at + i] = x[i].to_f32() }
 }
 
+fn Shadows.note_row(mut s: Shadows, row: u64) {
+    if s.changed_from == s.changed_to {
+        s.changed_from = row
+        s.changed_to = row + 1
+        return
+    }
+    if row < s.changed_from { s.changed_from = row }
+    if row >= s.changed_to { s.changed_to = row + 1 }
+}
+
+/// Changes only how strong a shadow is and the light around it, when the row tells about this very painting already.
+/// Gives back false when it does not, so that it has to be described whole.
+pub fn Shadows.relight(mut s: Shadows, row: u64, pair: u32, painting: u64, tile: u32, strength: f64, light: [f64; 2]) -> bool {
+    if row >= s.rows.len() { return false }
+    let known = s.rows[row]
+    if known.pair != pair || known.painting != painting || known.tile != tile { return false }
+    let at = row * FOURS * 4
+    let a = strength.to_f32()
+    let b = light[0].to_f32()
+    let c = light[1].to_f32()
+    if s.data[at + 19] == a && s.data[at + 36] == b && s.data[at + 37] == c { return true }
+    s.data[at + 19] = a
+    s.data[at + 36] = b
+    s.data[at + 37] = c
+    s.note_row(row)
+    true
+}
+
 /// Lays the numbers of one shadow out for the graphics card. `in_the_way` are the walls in the way of the light, six
 /// numbers each.
 pub fn Shadows.describe(mut s: Shadows, row: u64, h: Shadow, in_the_way: Vec<[f64; 6]>) {
     while s.data.len() < (row + 1) * FOURS * 4 { s.data.push(0.0) }
+    while s.rows.len() <= row { s.rows.push(Row {}) }
+    s.rows[row] = Row { pair: h.pair, painting: h.painting, tile: h.tile }
+    s.note_row(row)
     for i in 0..16 { s.data[row * FOURS * 4 + i] = h.matrix.m[i].to_f32() }
     let t = s.tiles[h.tile.to_u64() - 1]
     let side = SHEET.to_f64()
@@ -245,8 +286,8 @@ pub fn Shadows.describe(mut s: Shadows, row: u64, h: Shadow, in_the_way: Vec<[f6
     }
 }
 
-/// Lays one field and the numbers of the shadows that may reach it out for the graphics card.
-pub fn Shadows.describe_field(mut s: Shadows, r: Renderer, which: u64, field: Field, shadows: Vec<u64>) {
+/// Lays one field and the numbers of the shadows that may reach it, a bit for each, out for the graphics card.
+pub fn Shadows.describe_field(mut s: Shadows, r: Renderer, which: u64, field: Field, shadows: [u64; 4]) {
     if which >= MOST_FIELDS { return }
     let row = FIELD_FOURS * 4
     let at = which * row
@@ -257,9 +298,16 @@ pub fn Shadows.describe_field(mut s: Shadows, r: Renderer, which: u64, field: Fi
     s.field_data[at + 1] = (field.y.to_f64() * up - 1.0).to_f32()
     s.field_data[at + 2] = ((field.x + field.width).to_f64() * across - 1.0).to_f32()
     s.field_data[at + 3] = ((field.y + field.height).to_f64() * up - 1.0).to_f32()
-    let inside = if shadows.len() > MOST_IN_FIELD { MOST_IN_FIELD } else { shadows.len() }
+    let inside: u64 = 0
+    for part in 0..4 {
+        let left = shadows[part]
+        while left != 0 && inside < MOST_IN_FIELD {
+            s.field_data[at + 8 + inside] = (part * 64 + left.trailing_zeros()).to_f64().to_f32()
+            inside += 1
+            left = left & (left - 1)
+        }
+    }
     s.field_data[at + 4] = inside.to_f64().to_f32()
-    for k in 0..inside { s.field_data[at + 8 + k] = shadows[k].to_f64().to_f32() }
 }
 
 /// Ends painting of tiles and darkens the picture of the renderer with so many described shadows, all described fields in
@@ -267,7 +315,12 @@ pub fn Shadows.describe_field(mut s: Shadows, r: Renderer, which: u64, field: Fi
 pub fn Shadows.darken_picture(mut s: Shadows, r: Renderer, shadows: u64, light: Light, fields: u64) needs { bleed.gl.Gl } {
     bleed.gl.Gl.scissor(0, 0, 0, 0)
     if !r.look.has_shadows() { r.back_to_scene(); return }
-    if shadows > 0 { bleed.gl.Gl.fill_map(s.pairs_map, shadows.to_u32(), s.data[0..shadows * FOURS * 4]) }
+    let until = if s.changed_to > MOST_PAIRS { MOST_PAIRS } else { s.changed_to }
+    if s.changed_from < until {
+        bleed.gl.Gl.fill_rows(s.pairs_map, s.changed_from.to_u32(), (until - s.changed_from).to_u32(), s.data[s.changed_from * FOURS * 4..until * FOURS * 4])
+    }
+    s.changed_from = 0
+    s.changed_to = 0
     let count = if fields > MOST_FIELDS { MOST_FIELDS } else { fields }
     if count == 0 { r.back_to_scene(); return }
     bleed.gl.Gl.fill_map(s.fields_map, count.to_u32(), s.field_data[0..count * FIELD_FOURS * 4])

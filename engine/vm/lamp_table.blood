@@ -25,19 +25,24 @@ struct LampRow {
     size: f64 = 0.0
 }
 
-struct LampTable { list: u64 = 0, frame: u64 = 0, rows: Vec<LampRow> = [] }
+/// `reach`: the boxes their light fills.
+struct LampTable { list: u64 = 0, frame: u64 = 0, rows: Vec<LampRow> = [], reach: bleed.space.BoxTable = bleed.space.BoxTable {} }
 
 /// Things that never move, only where they are: enough to pass over those far away.
-struct PlaceTable { list: u64 = 0, places: Vec<[f64; 2]> = [] }
+struct PlaceTable { list: u64 = 0, places: bleed.space.BoxTable = bleed.space.BoxTable {} }
 
-struct WallTable { list: u64 = 0, frame: u64 = 0, boxes: Vec<[f64; 6]> = [] }
+struct WallTable { list: u64 = 0, frame: u64 = 0, boxes: Vec<[f64; 6]> = [], table: bleed.space.BoxTable = bleed.space.BoxTable {} }
 
 struct SceneTables {
     /// Counts pictures; tables of an earlier one are read anew.
     frame: u64 = 1
     lights: LampTable = LampTable {}
     shadow_lamps: LampTable = LampTable {}
+    /// The same lamps when they last changed, and the pass of shadows in which each did.
+    noted: Vec<LampRow> = []
+    since: Vec<u64> = []
     still: PlaceTable = PlaceTable {}
+    air: AirTable = AirTable {}
     /// Boxes of the scene that light does not go through.
     walls: WallTable = WallTable {}
 }
@@ -47,6 +52,7 @@ fn SceneTables.forget(mut t: SceneTables) {
     t.lights.list = 0
     t.shadow_lamps.list = 0
     t.still.list = 0
+    t.air.scene = 0
     t.walls.list = 0
 }
 
@@ -91,7 +97,11 @@ fn Vm.see_lights(mut vm: Vm, scene: u64) needs { Page } fails { Thrown } {
     let t = vm.tables.lights
     if t.list == list && t.frame == vm.tables.frame && t.rows.len() == vm.list_length(list)? { return }
     let rows = vm.read_lamps(scene, list)?
-    vm.tables.lights = LampTable { list, frame: vm.tables.frame, rows: move rows }
+    let reach = bleed.space.BoxTable {}
+    for row in rows {
+        reach.add([row.at[0] - row.range, row.at[1] - row.range, row.at[2] - row.range, row.at[0] + row.range, row.at[1] + row.range, row.at[2] + row.range])
+    }
+    vm.tables.lights = LampTable { list, frame: vm.tables.frame, rows: move rows, reach: move reach }
 }
 
 /// Makes `tables.shadow_lamps` true for this frame.
@@ -99,6 +109,7 @@ fn Vm.see_shadow_lamps(mut vm: Vm, scene: u64, list: u64) needs { Page } fails {
     let rows = vm.read_lamps(scene, list)?
     // Every lamp knows its place in the table; plain objects have no other use for the number.
     for i in 0..rows.len() { vm.objs[id_of(rows[i].lamp).to_u64()].x = i.to_u32() }
+    vm.tables.note_changes(rows, vm.casting.pass + 1)
     vm.tables.shadow_lamps = LampTable { list, frame: vm.tables.frame, rows: move rows }
 }
 
@@ -111,6 +122,28 @@ fn Vm.lamp_row(mut vm: Vm, scene: u64, lamp: u64) -> LampRow needs { Page } fail
     vm.read_lamp(scene, lamp)?
 }
 
+/// Remembers in which pass every lamp last changed. Changes too small to see add up until they are seen.
+fn SceneTables.note_changes(mut t: SceneTables, rows: Vec<LampRow>, pass: u64) {
+    if t.noted.len() != rows.len() {
+        t.noted = rows.clone()
+        t.since = Vec.filled(rows.len(), pass)
+        return
+    }
+    for i in 0..rows.len() {
+        if rows[i].is_like(t.noted[i]) { continue }
+        t.noted[i] = rows[i]
+        t.since[i] = pass
+    }
+}
+
+/// Whether a lamp shines as it did, as far as the eye can tell.
+fn LampRow.is_like(a: LampRow, b: LampRow) -> bool {
+    a.lamp == b.lamp && are_near(a.at, b.at, 0.001) && a.range == b.range && (a.power - b.power).abs() <= b.power.abs() * 0.004 &&
+        are_near(a.colour, b.colour, 0.002) && a.mains == b.mains && a.blinks == b.blinks
+}
+
+fn are_near(a: [f64; 3], b: [f64; 3], most: f64) -> bool { (a[0] - b[0]).abs() <= most && (a[1] - b[1]).abs() <= most && (a[2] - b[2]).abs() <= most }
+
 /// How bright a lamp is now in the light of the scene, without the fading with distance.
 fn LampRow.brightness(r: LampRow, lit: Lit) -> f64 {
     (r.power / 3.0) * bleed.people.dot(r.colour, if r.mains { lit.lamp_colour } else { lit.around_colour })
@@ -119,11 +152,12 @@ fn LampRow.brightness(r: LampRow, lit: Lit) -> f64 {
 /// Makes `tables.still` the places of these things.
 fn Vm.see_still(mut vm: Vm, things: u64) needs { Page } fails { Thrown } {
     let count = vm.list_length(things)?
-    if vm.tables.still.list == things && vm.tables.still.places.len() == count { return }
-    let places: Vec<[f64; 2]> = Vec.with_capacity(count)
+    if vm.tables.still.list == things && vm.tables.still.places.count == count { return }
+    let places = bleed.space.BoxTable {}
     for i in 0..count {
         let thing = vm.bat(things, i)?
-        places.push([vm.bn(thing, vm.bind.x)?, vm.bn(thing, vm.bind.z)?])
+        let (x, z) = (vm.bn(thing, vm.bind.x)?, vm.bn(thing, vm.bind.z)?)
+        places.add([x, 0.0, z, x, 0.0, z])
     }
     vm.tables.still = PlaceTable { list: things, places: move places }
 }
@@ -138,13 +172,26 @@ fn Vm.see_walls(mut vm: Vm, scene: u64) needs { Page } fails { Thrown } {
         let box = vm.bat(list, i)?
         boxes.push(vm.box_of(box)?)
     }
-    vm.tables.walls = WallTable { list, frame: vm.tables.frame, boxes: move boxes }
+    vm.tables.walls.list = list
+    vm.tables.walls.frame = vm.tables.frame
+    // Walls stand still in most of the pictures.
+    if vm.tables.walls.boxes == boxes { return }
+    let table = bleed.space.BoxTable {}
+    for box in boxes { table.add(box) }
+    vm.tables.walls.table = move table
+    vm.tables.walls.boxes = move boxes
 }
 
 /// Does a wall stand on the way? A wall that holds the lamp itself (a shade, the case of a neon sign) does not count.
 fn WallTable.hide(t: WallTable, from: [f64; 3], to: [f64; 3], lamp_inside: bool) -> bool {
-    for box in t.boxes {
-        if bleed.shade.blocks(box, from, to) && !(lamp_inside && bleed.shade.holds(box, from, 0.05)) { return true }
+    let probe = bleed.space.probe_of(from, to)
+    for k in 0..t.table.fours.len() {
+        let left = t.table.fours[k].touched(probe)
+        while left != 0 {
+            let box = t.boxes[k * 4 + left.trailing_zeros().to_u64()]
+            left = left & (left - 1)
+            if bleed.shade.blocks(box, from, to) && !(lamp_inside && bleed.shade.holds(box, from, 0.05)) { return true }
+        }
     }
     false
 }
@@ -152,6 +199,13 @@ fn WallTable.hide(t: WallTable, from: [f64; 3], to: [f64; 3], lamp_inside: bool)
 /// The same as the lights baked into walls count it.
 fn WallTable.cross(t: WallTable, from: [f64; 3], to: [f64; 3]) -> bool {
     let way = [to[0] - from[0], to[1] - from[1], to[2] - from[2]]
-    for box in t.boxes { if bleed.geo.crosses(from, way, box) { return true } }
+    let probe = bleed.space.probe_of(from, to)
+    for k in 0..t.table.fours.len() {
+        let left = t.table.fours[k].touched(probe)
+        while left != 0 {
+            if bleed.geo.crosses(from, way, t.boxes[k * 4 + left.trailing_zeros().to_u64()]) { return true }
+            left = left & (left - 1)
+        }
+    }
     false
 }

@@ -307,6 +307,11 @@ function glForEngine(gl, machine, pictures) {
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, gl.RGBA, gl.FLOAT, numbers(at, n));
     },
+    gl_fill_rows(map, first, rows, at, n) {
+      const { texture, width } = things[map];
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, first, width, rows, gl.RGBA, gl.FLOAT, numbers(at, n));
+    },
     gl_drop_texture(texture) {
       if (!texture) return;
       forgetTexture(things[texture].texture);
