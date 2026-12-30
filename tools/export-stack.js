@@ -1,5 +1,5 @@
 // Adds the stack pointer to the exports of a wasm file, so the page can give the machine a bigger stack.
-// node export-stack.js bleed.wasm
+// node export-stack.js bleed-engine.wasm
 const fs = require('fs');
 
 function readNumber(b, at) {

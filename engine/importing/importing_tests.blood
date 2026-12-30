@@ -1,0 +1,62 @@
+namespace bleed_engine.importing
+
+fn given(file: str, name: str, text: str) -> Given { Given { file: file.clone(), name: name.clone(), bytes: std.bytes.of_str(text) } }
+
+fn nothing_there() -> There { There { textures: Map.new(), models: Map.new() } }
+
+const PYRAMID_OBJ: str = "mtllib p.mtl\nv -1 0 -1\nv 1 0 -1\nv 0 2 0\nv 1 0 1\nvt 0 0\nvt 1 0\nvt 0.5 1\nusemtl stone\nf 1/1 3/3 2/2\nf 2/1 3/3 4/2\nusemtl red\nf -4 -1 -2 -3\n"
+const PYRAMID_MTL: str = "newmtl stone\nKd 0.8 0.8 0.8\nmap_Kd -s 1 1 1 my stone.png\nnewmtl red\nKd 1 0 0\n"
+
+test "an obj with materials becomes a model standing on the ground" {
+    let files = [given("p.obj", "p", PYRAMID_OBJ), given("p.mtl", "p", PYRAMID_MTL), given("My Stone.png", "my_stone", "x")]
+    let plan = plan_models(files, nothing_there())
+    assert plan.models.len() == 1
+    assert plan.textures.len() == 2
+    assert plan.textures[0].name == "my_stone"
+    assert plan.textures[1].name == "plain_white"
+    let mesh = plan.models[0].value.find("parts/0/mesh") ?? bleed_engine.data.nothing()
+    // v/vt pairs are shared; the fan of the last face makes two triangles.
+    assert (mesh.find("groups/0/triangles") ?? bleed_engine.data.nothing()).size() == 6
+    assert (mesh.find("groups/1/triangles") ?? bleed_engine.data.nothing()).size() == 6
+    assert (mesh.find("groups/1/tint/1") ?? bleed_engine.data.nothing()).x == 0.0
+    // The first point: lower left of the picture is v = 1 here.
+    assert (mesh.find("uv/1") ?? bleed_engine.data.nothing()).x == 1.0
+}
+
+test "a model of the wrong unit is scaled and an import of the same file takes its name again" {
+    let big = "v 0 100 0\nv 200 100 0\nv 0 200 0\nf 1 2 3\n"
+    let there = nothing_there()
+    there.models.insert("t", "t.obj")
+    let plan = plan_models([given("t.obj", "t", big)], move there)
+    assert plan.models[0].name == "t"
+    assert plan.notes[0].contains("replaces")
+    assert plan.notes[0].contains("200 m")
+    assert (plan.models[0].value.find("parts/0/mesh/points/0") ?? bleed_engine.data.nothing()).x == -0.5
+    assert (plan.models[0].value.find("parts/0/mesh/points/1") ?? bleed_engine.data.nothing()).x == 0.0
+    let other = nothing_there()
+    other.models.insert("t", "")
+    assert plan_models([given("t.obj", "t", big)], move other).models[0].name == "t_2"
+}
+
+test "a gltf with data in its address" {
+    // Three points (0,0,0) (1,0,0) (0,1,0) as floats and the indices 0 1 2 as bytes, under a node turned half round
+    // about y and mirrored in x.
+    let data = "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAEC"
+    let text = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"scale\":[-1,1,1],\"translation\":[0,5,0]}],"
+    let rest = "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5121,\"count\":3,\"type\":\"SCALAR\"}],"
+    let views = "\"bufferViews\":[{\"buffer\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":3}],\"buffers\":[{\"uri\":\"$data\",\"byteLength\":39}]}"
+    let plan = plan_models([given("a.gltf", "a", "$text$rest$views")], nothing_there())
+    assert plan.models.len() == 1
+    let mesh = plan.models[0].value.find("parts/0/mesh") ?? bleed_engine.data.nothing()
+    assert (mesh.find("points/3") ?? bleed_engine.data.nothing()).x == -0.5
+    assert (mesh.find("points/1") ?? bleed_engine.data.nothing()).x == 0.0
+    // Mirrored, so the corners come in the other order.
+    assert (mesh.find("groups/0/triangles/1") ?? bleed_engine.data.nothing()).x == 2.0
+}
+
+test "bad files are told about" {
+    let plan = plan_models([given("a.glb", "a", "nonsense"), given("b.obj", "b", "v 0 0 0\n"), given("c.gltf", "c", "{}")], nothing_there())
+    assert plan.models.len() == 0
+    assert plan.notes.len() == 3
+    assert plan.notes[1] == "“b.obj” was not imported: there are no triangles in it."
+}

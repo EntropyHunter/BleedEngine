@@ -11,7 +11,8 @@ const NEEDED = /\.(html|js|css|json|wasm|wgsl|pak|woff2|txt|png|jpg|svg|ico)$/;
 function filesOf(folder, inside = '') {
   return fs.readdirSync(path.join(folder, inside), { withFileTypes: true }).flatMap((entry) => {
     const name = inside + entry.name;
-    if (entry.isDirectory()) return filesOf(folder, `${name}/`);
+    // The ready basics are for the editor's author, not for the player.
+    if (entry.isDirectory()) return name === 'basics' ? [] : filesOf(folder, `${name}/`);
     return NEEDED.test(name) && name !== 'offline.json' && name !== 'offline-worker.js' ? [name] : [];
   });
 }

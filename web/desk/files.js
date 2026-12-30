@@ -163,7 +163,7 @@ export class Files {
 
   async store(mode) {
     this.base ??= await new Promise((done, fail) => {
-      const open = indexedDB.open('bleed-editor', 1);
+      const open = indexedDB.open('bleed-engine-editor', 1);
       open.onupgradeneeded = () => open.result.createObjectStore('texts');
       open.onsuccess = () => done(open.result);
       open.onerror = () => fail(open.error);
@@ -186,28 +186,46 @@ export class Files {
     return source.buffer.duration;
   }
 
-  /** Asks for a picture and puts it into the packs as a texture; says its name, or nothing. */
-  async importPicture() {
-    const file = await new Promise((done) => {
-      const input = document.createElement('input');
-      input.type = 'file';
-      input.accept = 'image/*';
-      input.onchange = () => done(input.files[0]);
-      input.oncancel = () => done(undefined);
-      input.click();
+  /** The textures of the packs with what says where they came from. */
+  known() {
+    return Packs.list('textures/').map((at) => {
+      const info = Packs.info(at);
+      return { at, name: info.texture ?? at.slice(9, -4), layer: info.layer, from: info.origin ?? '' };
     });
-    if (!file) return undefined;
-    const name = file.name.replace(/\.[^.]*$/, '').replace(/[^\p{L}\p{N}_-]+/gu, '_');
-    const known = Packs.list('textures/').map((at) => ({ at, ...Packs.info(at) }));
-    const old = known.find((t) => (t.texture ?? t.at.slice(9, -4)) === name);
+  }
+
+  /**
+   * Puts a picture (a Blob) into the packs as a texture of the side of the game's textures, under a new layer or that
+   * of the texture of the same name; the caller saves. `from` says which model or basic it came with. Says whether a
+   * texture was replaced.
+   */
+  async putTexture(name, picture, from = '') {
+    const bitmap = picture instanceof HTMLCanvasElement ? picture : await createImageBitmap(picture);
+    const known = this.known();
+    const old = known.find((t) => t.name === name);
     const layer = old?.layer ?? known.reduce((most, t) => Math.max(most, t.layer + 1), 0);
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = this.side;
-    canvas.getContext('2d').drawImage(await createImageBitmap(file), 0, 0, this.side, this.side);
+    const ink = canvas.getContext('2d');
+    // A small picture made larger by a whole number of times keeps its sharp points.
+    ink.imageSmoothingEnabled = this.side % bitmap.width !== 0;
+    ink.drawImage(bitmap, 0, 0, this.side, this.side);
     const png = await new Promise((done) => canvas.toBlob(done, 'image/png'));
-    Packs.put(old?.at ?? `textures/${name}.png`, new Uint8Array(await png.arrayBuffer()), { texture: name, layer, coverage: 1 });
-    await Packs.save();
-    return name;
+    Packs.put(old?.at ?? `textures/${name}.png`, new Uint8Array(await png.arrayBuffer()), { texture: name, layer, coverage: 1, ...(from && { origin: from }) });
+    return Boolean(old);
+  }
+
+  /** Asks for files; an empty list when the person gives up. */
+  pickAll(accept) {
+    return new Promise((done) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = accept;
+      input.multiple = true;
+      input.onchange = () => done([...input.files]);
+      input.oncancel = () => done([]);
+      input.click();
+    });
   }
 }
 

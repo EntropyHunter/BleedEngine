@@ -1,0 +1,90 @@
+namespace bleed_engine.geo
+
+// The shape `mesh`: triangles given as plain numbers, the way models of 3D programs come in.
+
+/// A triangle is never cut into more pieces along one side.
+const MOST_CUTS: f64 = 16.0
+
+/// A corner of a triangle: its place in the scene and its place on the picture.
+@derive(Copy)
+struct Corner { at: [f64; 3], uv: [f64; 2] }
+
+fn between(a: Corner, b: Corner, c: Corner, u: f64, v: f64) -> Corner {
+    let w = 1.0 - u - v
+    Corner {
+        at: [a.at[0] * w + b.at[0] * u + c.at[0] * v, a.at[1] * w + b.at[1] * u + c.at[1] * v, a.at[2] * w + b.at[2] * u + c.at[2] * v],
+        uv: [a.uv[0] * w + b.uv[0] * u + c.uv[0] * v, a.uv[1] * w + b.uv[1] * u + c.uv[1] * v]
+    }
+}
+
+fn push(mut out: Vec<f64>, c: Corner, normal: [f64; 3], s: Surface) {
+    for k in 0..3 { out.push(c.at[k]) }
+    out.push(c.uv[0])
+    out.push(c.uv[1])
+    out.push(s.layer)
+    for k in 0..3 { out.push(s.tint[k]) }
+    for k in 0..3 { out.push(normal[k]) }
+    out.push(s.glow)
+}
+
+fn side_length(a: Corner, b: Corner) -> f64 { length3(a.at[0] - b.at[0], a.at[1] - b.at[1], a.at[2] - b.at[2]) }
+
+/// Appends a flat triangle, its front seen with the corners counter-clockwise. Like a wall it is cut into pieces no
+/// longer than `piece`, because light is baked only at vertices.
+fn emit_triangle(mut out: Vec<f64>, a: Corner, b: Corner, c: Corner, facing: f64, piece: f64, s: Surface) {
+    let n = cross([b.at[0] - a.at[0], b.at[1] - a.at[1], b.at[2] - a.at[2]], [c.at[0] - a.at[0], c.at[1] - a.at[1], c.at[2] - a.at[2]])
+    let long = length3(n[0], n[1], n[2])
+    // A triangle without an area shows nothing.
+    if !(long > 1.0e-12) { return }
+    let normal = [n[0] / long * facing, n[1] / long * facing, n[2] / long * facing]
+    let longest = higher(side_length(a, b), higher(side_length(b, c), side_length(c, a)))
+    let cuts = clamp((longest / piece).ceil(), 1.0, MOST_CUTS)
+    let count = cuts.to_u64()
+    for i in 0..count {
+        for j in 0..count - i {
+            let u = i.to_f64() / cuts
+            let v = j.to_f64() / cuts
+            let step = 1.0 / cuts
+            push(mut out, between(a, b, c, u, v), normal, s)
+            push(mut out, between(a, b, c, u + step, v), normal, s)
+            push(mut out, between(a, b, c, u, v + step), normal, s)
+            if i + j + 1 < count {
+                push(mut out, between(a, b, c, u + step, v), normal, s)
+                push(mut out, between(a, b, c, u + step, v + step), normal, s)
+                push(mut out, between(a, b, c, u, v + step), normal, s)
+            }
+        }
+    }
+}
+
+/// Triangles in local coordinates: three numbers of `points` and two of `uv` for every point, three numbers of
+/// `corners` for every triangle. The caller has checked that they are all there.
+pub fn Mesh.triangles(mut m: Mesh, points: [f64], uv: [f64], corners: [u64], layer: f64, o: Options) {
+    let piece = (if o.piece == 0.0 { m.detail } else { o.piece }) * m.detail_factor
+    let surface = Surface { layer, tint: o.tint, glow: o.glow }
+    let facing = if o.flip { -1.0 } else { 1.0 }
+    for t in 0..corners.len() / 3 {
+        if m.vertices.len() + m.glass.len() > MOST_MESH_NUMBERS { return }
+        let found: [Corner; 3] = [Corner { at: [0.0, 0.0, 0.0], uv: [0.0, 0.0] }, Corner { at: [0.0, 0.0, 0.0], uv: [0.0, 0.0] }, Corner { at: [0.0, 0.0, 0.0], uv: [0.0, 0.0] }]
+        for k in 0..3 {
+            let n = corners[t * 3 + k]
+            let at = m.place.apply([points[n * 3], points[n * 3 + 1], points[n * 3 + 2]])
+            let on: [f64; 2] = if n * 2 + 1 < uv.len() { [uv[n * 2], uv[n * 2 + 1]] } else { [0.0, 0.0] }
+            found[k] = Corner { at, uv: on }
+        }
+        if o.glass { emit_triangle(mut m.glass, found[0], found[1], found[2], facing, piece, surface) }
+        else { emit_triangle(mut m.vertices, found[0], found[1], found[2], facing, piece, surface) }
+    }
+}
+
+/// The numbers of the list under the name, or nothing when one of them is not a number a scene can have.
+fn plain_numbers(v: bleed_engine.data.Value, name: str, limit: f64) -> Option<Vec<f64>> {
+    let .Some(i) = v.where_is(name) else { return .None }
+    let out: Vec<f64> = Vec.with_capacity(v.items[i].items.len())
+    for k in 0..v.items[i].items.len() {
+        let x = v.items[i].items[k].x
+        if v.items[i].items[k].kind != bleed_engine.data.Kind.Number || !(x >= -limit && x <= limit) { return .None }
+        out.push(x)
+    }
+    .Some(move out)
+}

@@ -65,7 +65,7 @@ const Play = (() => {
   const seenErrors = new Map();
 
   function report(error) {
-    const stack = String(error?.bleed ?? error?.stack ?? error?.message ?? error);
+    const stack = String(error?.trace ?? error?.stack ?? error?.message ?? error);
     const place = /\(([^()\n]+\.(?:bleed|json)):(\d+)\)/.exec(stack);
     const message = {
       type: 'error',
@@ -372,7 +372,7 @@ const Play = (() => {
   }
 
   function prepare(files) {
-    machine = new Bleed.Machine(module, { parts: glForEngine.parts });
+    machine = new BleedEngine.Machine(module, { parts: glForEngine.parts });
     machine.globals.openDrawing = glForEngine.openDrawing(machine);
     Game.machine = machine;
     Game.sources.clear();
@@ -564,7 +564,7 @@ const Play = (() => {
   }
 
   async function open(engine) {
-    module = await Bleed.load(engine);
+    module = await BleedEngine.load(engine);
     await Packs.open(Game.packs, { engine: module });
     const list = await Game.fetch('scripts.json');
     extras = (list.ok && (await list.json()).play) || {};

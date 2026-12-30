@@ -1,0 +1,108 @@
+namespace bleed_engine.importing
+
+// What a file of a 3D program holds, however it was written, and the model file it becomes.
+
+/// A model may not have more triangles than this.
+pub const MOST_TRIANGLES: u64 = 65_536
+/// Smaller or larger than this is taken for a mistake of units (metres).
+const SMALLEST: f64 = 0.05
+const LARGEST: f64 = 50.0
+
+/// What is wrong with a file, as a sentence for the person.
+pub struct BadModel { pub message: str }
+
+pub fn bad(move message: str) -> BadModel { BadModel { message: move message } }
+
+/// A file that the person chose: its name, the name it is given in the game, and its bytes.
+pub struct Given { pub file: str, pub name: str, pub bytes: Vec<u8> }
+
+/// Where the picture of a material lies: in a chosen file, or in an address of the kind `data:`. A size of 0 is all of it.
+pub struct Picture { pub from: str, pub at: u64, pub size: u64, pub kind: str }
+
+pub struct Material { pub tint: [f64; 3], pub glass: bool, pub picture: Option<Picture>, pub triangles: Vec<u64> }
+
+pub fn plain_material() -> Material { Material { tint: [1.0, 1.0, 1.0], glass: false, picture: .None, triangles: [] } }
+
+/// Triangles of a model: three numbers of `points` and two of `uv` for every point.
+pub struct Shape { pub points: Vec<f64>, pub uv: Vec<f64>, pub materials: Vec<Material>, pub notes: Vec<str> }
+
+pub fn Shape.new() -> Shape { Shape { points: [], uv: [], materials: [], notes: [] } }
+
+/// Adds a point; gives its number.
+pub fn Shape.point(mut s: Shape, at: [f64; 3], uv: [f64; 2]) -> u64 {
+    for k in 0..3 { s.points.push(at[k]) }
+    for k in 0..2 { s.uv.push(uv[k]) }
+    s.uv.len() / 2 - 1
+}
+
+pub fn Shape.triangles(s: Shape) -> u64 {
+    let n: u64 = 0
+    for m in s.materials { n += m.triangles.len() / 3 }
+    n
+}
+
+/// The file the person chose that goes by this name; folders and capitals are not looked at.
+pub fn find_file(files: [Given], wanted: str) -> Option<u64> {
+    let base = std.text.ascii_lower_str(base_name(wanted))
+    for i in 0..files.len() { if std.text.ascii_lower_str(files[i].file) == base { return .Some(i) } }
+    .None
+}
+
+pub fn base_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1 } }
+    path[from..path.len()].clone()
+}
+
+/// Puts the middle of the model at x = z = 0 and its bottom at y = 0, and brings a size of the wrong unit to 1 m.
+pub fn Shape.settle(mut s: Shape) fails { BadModel } {
+    if s.triangles() == 0 { fail bad("there are no triangles in it") }
+    if s.triangles() > MOST_TRIANGLES { fail bad("it has more than $MOST_TRIANGLES triangles; make it simpler") }
+    let low: [f64; 3] = [1.0e300, 1.0e300, 1.0e300]
+    let high: [f64; 3] = [-1.0e300, -1.0e300, -1.0e300]
+    for i in 0..s.points.len() {
+        let k = i % 3
+        let x = s.points[i]
+        if !(x > -1.0e12 && x < 1.0e12) { fail bad("it has numbers that are not places") }
+        low[k] = low[k].min(x)
+        high[k] = high[k].max(x)
+    }
+    let largest = (high[0] - low[0]).max(high[1] - low[1]).max(high[2] - low[2])
+    if largest <= 0.0 { fail bad("it has no size") }
+    let factor: f64 = 1.0
+    if largest > LARGEST || largest < SMALLEST {
+        factor = 1.0 / largest
+        s.notes.push("it was ${metres(largest)} m large and is scaled to 1 m")
+    }
+    let middle = [(low[0] + high[0]) / 2.0, low[1], (low[2] + high[2]) / 2.0]
+    for i in 0..s.points.len() { s.points[i] = tidy((s.points[i] - middle[i % 3]) * factor) }
+    for i in 0..s.uv.len() { s.uv[i] = tidy(s.uv[i]) }
+}
+
+fn tidy(x: f64) -> f64 { (x * 100000.0).round() / 100000.0 }
+
+fn metres(x: f64) -> str { bleed_engine.data.number_text((x * 1000.0).round() / 1000.0) }
+
+fn numbers(list: [f64]) -> bleed_engine.data.Value {
+    let out: Vec<bleed_engine.data.Value> = Vec.with_capacity(list.len())
+    for x in list { out.push(bleed_engine.data.number(x)) }
+    bleed_engine.data.list(move out)
+}
+
+/// The model file. `textures` names the texture of every material; `from` is the file it came from.
+pub fn Shape.model(s: Shape, name: str, from: str, textures: [str]) -> bleed_engine.data.Value {
+    let groups: Vec<bleed_engine.data.Value> = []
+    for k in 0..s.materials.len() {
+        if s.materials[k].triangles.len() == 0 { continue }
+        let g = bleed_engine.data.record().with("texture", bleed_engine.data.text(textures[k].clone()))
+        let t = s.materials[k].tint
+        if t[0] != 1.0 || t[1] != 1.0 || t[2] != 1.0 { g = (move g).with("tint", numbers([tidy(t[0]), tidy(t[1]), tidy(t[2])])) }
+        if s.materials[k].glass { g = (move g).with("glass", bleed_engine.data.number(1.0)) }
+        let indices: Vec<f64> = Vec.with_capacity(s.materials[k].triangles.len())
+        for i in s.materials[k].triangles { indices.push(i.to_f64()) }
+        groups.push((move g).with("triangles", numbers(indices)))
+    }
+    let mesh = bleed_engine.data.record().with("points", numbers(s.points)).with("uv", numbers(s.uv)).with("groups", bleed_engine.data.list(move groups))
+    let part = bleed_engine.data.record().with("name", bleed_engine.data.text(name.clone())).with("mesh", mesh)
+    bleed_engine.data.record().with("imported", bleed_engine.data.text(from.clone())).with("parts", bleed_engine.data.list([part]))
+}

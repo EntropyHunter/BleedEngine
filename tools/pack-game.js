@@ -90,6 +90,34 @@ function withSources(game, groups) {
   return groups;
 }
 
+/** The textures that a model of the library wears. */
+function texturesOf(value, found = new Set()) {
+  if (!value || typeof value !== 'object') return found;
+  for (const [key, inner] of Object.entries(value)) {
+    if (key === 'texture' && typeof inner === 'string') found.add(inner);
+    else texturesOf(inner, found);
+  }
+  return found;
+}
+
+/**
+ * Puts the ready basics of the editor's "Add basics…" beside it, with their list. They are not on the list of what
+ * the page keeps for work without network (make-offline.js), so a player never downloads them.
+ */
+function copyBasics(page) {
+  const library = path.join(__dirname, '../library');
+  const list = [];
+  for (const [kind, folder] of [['model', 'models'], ['texture', 'textures'], ['sound', 'sounds']]) {
+    fs.cpSync(path.join(library, folder), path.join(page, 'basics', folder), { recursive: true });
+    for (const file of fs.readdirSync(path.join(library, folder)).sort(order)) {
+      const line = { kind, name: file.replace(/\.[^.]*$/, ''), file: `${folder}/${file}` };
+      if (kind === 'model') line.textures = [...texturesOf(JSON.parse(fs.readFileSync(path.join(library, folder, file), 'utf8')))];
+      list.push(line);
+    }
+  }
+  fs.writeFileSync(path.join(page, 'basics', 'index.json'), JSON.stringify(list));
+}
+
 async function unpack(groups, to, everything) {
   const desk = await engine();
   let count = 0;
@@ -128,6 +156,7 @@ async function main(args) {
   fs.renameSync(fresh, path.join(page, 'packs'));
   const count = manifest.packs.reduce((sum, line) => sum + line.entries.length, 0);
   console.log(`Containers: ${manifest.packs.length}, files: ${count}`);
+  copyBasics(page);
   execFileSync(process.execPath, [path.join(__dirname, 'make-offline.js'), page], { stdio: 'inherit' });
 }
 

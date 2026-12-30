@@ -24,6 +24,24 @@ game's sources, see [Bring changes back to the sources](#bring-changes-back-to-t
 The **History** area keeps versions: one on every save, and one every minute while something changes. **Restore this
 version** brings one back.
 
+## Import and basics
+
+**File → Import…** takes one or many files at once. You can also drop files on the editor. A list then says what was
+done with each file.
+
+- **3D**: `.obj` (choose its `.mtl` and pictures with it) and glTF 2.0: `.glb`, or `.gltf` (choose its `.bin` with it).
+  The result is a model in the **Models** list. Skins and animation are left out. The model stands on `y` 0 around its
+  own middle. A model wider than 50 m or smaller than 5 cm is scaled to 1 m. More than 65,536 triangles are refused.
+- **Textures**: png, jpg and webp, resized to the size of the game's textures.
+- **Sounds**: mp3, ogg and wav, stored as mono recordings.
+
+Importing the same file again replaces what it made before. A picture replaces the texture of the same name. A sound
+replaces only a sound that you imported under that name.
+A model that the game got another way is kept, and the new one gets a number after its name.
+
+**File → Add basics…** copies a ready model, texture or sound into the game: simple solids, furniture, stairs, an arch,
+walls and floors, clicks and loops. They come from [library/](../library), under the MIT licence.
+
 ## The window
 
 The window is a tree of areas. The first button in an area's header chooses what it shows:

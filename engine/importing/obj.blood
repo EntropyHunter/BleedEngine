@@ -1,0 +1,148 @@
+namespace bleed_engine.importing
+
+// Wavefront OBJ with its MTL: faces of any number of corners, textures and colours of materials.
+
+struct ObjReader {
+    positions: Vec<f64>,
+    places: Vec<f64>,
+    /// "vertex and texture place" → number of the point.
+    made: Map<u64, u64>,
+    /// Name of a material → its number.
+    names: Map<str, u64>,
+    library: Map<str, Material>,
+    current: str,
+    shape: Shape
+}
+
+/// The words of a line; tabs and runs of spaces count as one space.
+fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.replace("\t", " ").replace("\r", "").split(" ") { if w.len() > 0 { out.push(w.clone()) } }
+    out
+}
+
+fn number(w: [str], i: u64) -> f64 {
+    if i >= w.len() { return 0.0 }
+    (try std.num.parse_f64(w[i])).ok() ?? 0.0
+}
+
+/// Index of OBJ: from 1, or from the end when negative. `count` is how many there are so far.
+fn index(text: str, count: u64) -> Option<u64> {
+    let n = (try std.num.parse_i64(text)).ok() ?? 0
+    let at = if n < 0 { count.to_i64() + n } else { n - 1 }
+    if at < 0 || at >= count.to_i64() { .None } else { .Some(at.to_u64()) }
+}
+
+/// Reads an OBJ file; the MTL files and pictures are looked for among `files`.
+pub fn read_obj(source: [u8], files: [Given]) -> Shape fails { BadModel } {
+    let text = std.text.from_utf8_lossy(source)
+    let r = ObjReader { positions: [], places: [], made: Map.new(), names: Map.new(), library: Map.new(), current: "", shape: Shape.new() }
+    for line in text.lines() {
+        let w = words(line)
+        if w.len() == 0 { continue }
+        match w[0] {
+            "v" => for k in 1..4u64 { r.positions.push(number(w, k)) }
+            "vt" => for k in 1..3u64 { r.places.push(number(w, k)) }
+            "f" => r.face(w)?
+            "usemtl" => r.current = if w.len() > 1 { w[1].clone() } else { "" }
+            "mtllib" => r.load_library(line.trim()[6..line.trim().len()].trim(), files)
+            _ => ()
+        }
+    }
+    let ObjReader { shape, .. } = move r
+    shape
+}
+
+fn ObjReader.material(mut r: ObjReader) -> u64 {
+    if r.names.lookup(r.current) is .Some(n) { return n }
+    let m = if r.library.get_cloned(r.current) is .Some(known) { known } else { plain_material() }
+    r.shape.materials.push(move m)
+    let n = r.shape.materials.len() - 1
+    r.names.insert(r.current.clone(), n)
+    n
+}
+
+/// A corner "v", "v/vt", "v//vn" or "v/vt/vn" as the number of a point.
+fn ObjReader.corner(mut r: ObjReader, text: str) -> u64 fails { BadModel } {
+    let parts = text.split("/")
+    let .Some(v) = index(parts[0], r.positions.len() / 3) else { fail bad("a face names a point that is not there") }
+    let t: Option<u64> = if parts.len() > 1 { index(parts[1], r.places.len() / 2) } else { .None }
+    let key = v * 4294967296 + (if t is .Some(i) { i + 1 } else { 0 })
+    if r.made.lookup(key) is .Some(n) { return n }
+    // OBJ counts the height of a picture from below.
+    let uv: [f64; 2] = if t is .Some(i) { [r.places[i * 2], 1.0 - r.places[i * 2 + 1]] } else { [0.0, 0.0] }
+    let n = r.shape.point([r.positions[v * 3], r.positions[v * 3 + 1], r.positions[v * 3 + 2]], uv)
+    r.made.insert(key, n)
+    n
+}
+
+/// A face of many corners is cut into a fan of triangles.
+fn ObjReader.face(mut r: ObjReader, w: [str]) fails { BadModel } {
+    if w.len() < 4 { return }
+    let m = r.material()
+    let first = r.corner(w[1])?
+    let last = r.corner(w[2])?
+    for i in 3..w.len() {
+        let next = r.corner(w[i])?
+        for n in [first, last, next] { r.shape.materials[m].triangles.push(n) }
+        last = next
+    }
+    if r.shape.triangles() > MOST_TRIANGLES { fail bad("it has more than $MOST_TRIANGLES triangles; make it simpler") }
+}
+
+fn ObjReader.load_library(mut r: ObjReader, name: str, files: [Given]) {
+    let at = find_file(files, name)
+    // With one library chosen and one asked for, another name does not matter.
+    if at is .None {
+        let only: Vec<u64> = []
+        for i in 0..files.len() { if std.text.ascii_lower_str(files[i].file).ends_with(".mtl") { only.push(i) } }
+        if only.len() == 1 { at = .Some(only[0]) }
+    }
+    let .Some(i) = at else {
+        r.shape.notes.push("“${base_name(name)}” was not chosen, so it has no materials")
+        return
+    }
+    read_library(std.text.from_utf8_lossy(files[i].bytes), files, mut r.library, mut r.shape.notes)
+}
+
+/// The materials of an MTL file.
+fn read_library(text: str, files: [Given], mut out: Map<str, Material>, mut notes: Vec<str>) {
+    let name = ""
+    let m = plain_material()
+    for line in text.lines() {
+        let w = words(line)
+        if w.len() < 2 { continue }
+        match w[0] {
+            "newmtl" => {
+                if name.len() > 0 { out.insert(name.clone(), m.clone()) }
+                name = w[1].clone()
+                m = plain_material()
+            }
+            // With a picture the colour is left white: programs write a grey one that the picture is not meant to take.
+            "Kd" => if m.picture is .None { m.tint = [number(w, 1), number(w, 2), number(w, 3)] }
+            "d" => m.glass = number(w, 1) < 0.99
+            "map_Kd" => {
+                let file = picture_name(w)
+                if find_file(files, file) is .Some(i) {
+                    m.picture = .Some(Picture { from: files[i].file.clone(), at: 0, size: 0, kind: "" })
+                    m.tint = [1.0, 1.0, 1.0]
+                } else { notes.push("picture “${base_name(file)}” was not chosen") }
+            }
+            _ => ()
+        }
+    }
+    if name.len() > 0 { out.insert(move name, move m) }
+}
+
+/// The file of `map_Kd`: after its options, and it may have spaces in its name.
+fn picture_name(w: [str]) -> str {
+    let i: u64 = 1
+    while i + 1 < w.len() && w[i].starts_with("-") {
+        // -s, -o and -t take up to three numbers, the others one value.
+        i += 2
+        while i + 1 < w.len() && (try std.num.parse_f64(w[i])) is .Ok(_) { i += 1 }
+    }
+    let name = w[i].clone()
+    for k in i + 1..w.len() { name = "$name ${w[k]}" }
+    name
+}

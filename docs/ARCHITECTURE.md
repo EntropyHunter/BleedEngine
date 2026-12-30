@@ -1,6 +1,6 @@
 # Architecture
 
-Bleed is a small 3D game engine with its own editor. The engine is written in the Blood language and compiled to
+BleedEngine is a small 3D game engine with its own editor. The engine is written in the Blood language and compiled to
 WebAssembly. Games are data files and short scripts in the Bleed language ([LANGUAGE.md](LANGUAGE.md)). Once a page
 has loaded, everything runs in the browser: the game, the editor and the compiling of scripts.
 
@@ -17,9 +17,9 @@ has loaded, everything runs in the browser: the game, the editor and the compili
 |---|---|
 | `engine/` | the engine, in Blood |
 | `desk/` | the editor's window, in Blood (package `ui`) |
-| `web/` | the page: `host.js` (bridge to the machine), `gl.js`, `packs.js`, `sounds.js`, `game.js`, `play.js`, `offline.js`, the editor's page, and the built `bleed.wasm` and `editor.wasm` |
+| `web/` | the page: `host.js` (bridge to the machine), `gl.js`, `packs.js`, `sounds.js`, `game.js`, `play.js`, `offline.js`, the editor's page, and the built `bleed-engine.wasm` and `editor.wasm` |
 | `tools/` | node tools for packing and checking |
-| `library/` | script blocks and data that games can take: walking to a place, lights on a time switch, lamp rhythms |
+| `library/` | script blocks and data that games can take, and the editor's basic models, textures and sounds |
 | `examples/` | example games; `examples/cellar` is one small room |
 | `docs/` | documentation |
 
@@ -35,6 +35,7 @@ Inside `engine/`:
 | `shade/`, `draw/`, `gl/` | light of lamps, the picture, the way to the graphics card |
 | `sound/`, `timeline/` | work on samples and hearing, sequences and cues |
 | `data/`, `pack/`, `space/` | data files, containers, vectors and boxes |
+| `importing/` | OBJ and glTF files read into model files |
 | `graph/`, `editor/`, `project/`, `picture/` | nodes, scene editing, the whole game as the editor knows it, the texture painter |
 
 The layers, from the top:
@@ -61,7 +62,7 @@ A game is a folder of its own:
 ## How a page starts
 
 The page of a game loads `offline.js`, `gl.js`, `host.js`, `packs.js` and `game.js`, then calls
-`Game.start('bleed.wasm')`:
+`Game.start('bleed-engine.wasm')`:
 
 1. the engine is compiled and `packs.json` read;
 2. a machine is made, with the functions for the graphics card;
@@ -277,13 +278,13 @@ Using the editor is described in [EDITOR.md](EDITOR.md), the commands it sends t
 
 ## Building, tests and tools
 
-`./build.sh` builds `web/bleed.wasm` and `./build-editor.sh` builds `web/editor.wasm`. They need Blood 0.0.28
+`./build.sh` builds `web/bleed-engine.wasm` and `./build-editor.sh` builds `web/editor.wasm`. They need Blood 0.0.28
 (<https://github.com/anomalyco/blood>) and node.
 
 | Command | What it does |
 |---|---|
 | `./test.sh [parts]` | tests of the pure parts of the engine; without arguments also the two node tests below, on the built engine |
-| `node tools/test-language.js` | what scripts may rely on, run in `bleed.wasm` without a browser |
+| `node tools/test-language.js` | what scripts may rely on, run in `bleed-engine.wasm` without a browser |
 | `node tools/test-data-binary.js` | the compact form of data agrees with `JSON.parse` |
 | `node tools/test-packs.js` | containers, projects and carrying changes to a new version |
 | `tools/check-boards.sh <scripts>` | every function goes to a board and back without changing |

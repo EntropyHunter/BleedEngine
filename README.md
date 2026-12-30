@@ -1,11 +1,11 @@
-# Bleed
+# BleedEngine
 
 **A small 3D game engine for the browser, with a real editor inside.** Open one page and you have the scene, the
 scripts, the timeline and a Play button. No account, no server, nothing to install, and no network once it has loaded.
 
 ![The editor with a cellar scene](docs/pictures/editor.png)
 
-Bleed is made for moody, low-resolution first-person games: brick, lamplight and long shadows, in the spirit of the
+BleedEngine is made for moody, low-resolution first-person games: brick, lamplight and long shadows, in the spirit of the
 first PlayStation. The engine and the editor are both written in [Blood](https://github.com/anomalyco/blood) and
 compiled to WebAssembly. The engine is 3 MB, the editor 7 MB, and neither uses a JavaScript framework or any npm package.
 
@@ -94,14 +94,14 @@ command packs it into static files that you can put on any host, GitHub Pages in
 Only if you change the engine itself. You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and node.
 
 ```sh
-./build.sh          # engine/ → web/bleed.wasm, about a minute
+./build.sh          # engine/ → web/bleed-engine.wasm, about a minute
 ./build-editor.sh   # desk/   → web/editor.wasm
 ./test.sh           # tests of the engine, the language and the data files
 ```
 
 ## Where it stands
 
-Bleed grew out of one long game and was then taken out of it, so it is proven in that kind of game and young in every
+BleedEngine grew out of one long game and was then taken out of it, so it is proven in that kind of game and young in every
 other. Before you build on it, know that:
 
 - it draws on one thread, and people, bodies and ropes are simple by design;

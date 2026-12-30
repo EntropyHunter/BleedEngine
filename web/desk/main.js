@@ -1,4 +1,4 @@
-/* The editor's page: only what a browser must do. What is shown and what happens is decided in Blood (bleed/desk). */
+/* The editor's page: only what a browser must do. What is shown and what happens is decided in Blood (desk/). */
 import { EV } from '../ui/abi.js';
 import { openWindow } from '../ui/window.js';
 import { renderer } from '../ui/render.js';
@@ -9,6 +9,7 @@ import { Files, inGame } from './files.js';
 import { Places } from './places.js';
 import { TimelineAudio } from './timeline.js';
 import { Tuner } from './tune.js';
+import { Importer } from './importing.js';
 
 const byId = (id) => document.getElementById(id);
 const query = new URLSearchParams(location.search);
@@ -109,7 +110,7 @@ async function start() {
       if (what === 'load') await Packs.importProject(file);
       else await Packs.importChanges(file);
       // Conflicts that a file brought are worded differently from those a new version of the game brought.
-      localStorage.setItem('bleed-editor-conflicts', what === 'load' ? 'game' : 'file');
+      localStorage.setItem('bleed-engine-editor-conflicts', what === 'load' ? 'game' : 'file');
       location.reload();
     }
   }
@@ -123,13 +124,13 @@ async function start() {
       return bytes ? new TextDecoder().decode(bytes) : '';
     };
     for (const { name } of Packs.conflicts()) list.push({ name, mine: await text(name, 'mine'), theirs: await text(name, 'theirs') });
-    if (list.length || Packs.problem) hear({ do: 'disputes', list, problem: Packs.problem ?? '', fromFile: localStorage.getItem('bleed-editor-conflicts') === 'file' });
+    if (list.length || Packs.problem) hear({ do: 'disputes', list, problem: Packs.problem ?? '', fromFile: localStorage.getItem('bleed-engine-editor-conflicts') === 'file' });
   }
 
   /** The places of boards remembered on this computer. */
   function remembered() {
     try {
-      return JSON.parse(localStorage.getItem('bleed-editor-marks')) ?? [];
+      return JSON.parse(localStorage.getItem('bleed-engine-editor-marks')) ?? [];
     } catch {
       return [];
     }
@@ -138,6 +139,16 @@ async function start() {
   // ---- the running game (see docs/PLAY.md) ----
 
   const tuner = new Tuner(files, editor, (what) => hear(what), () => step());
+
+  const importer = new Importer(files, editor, (what) => hear(what));
+  /** Files dropped on the window are imported like those of "File › Import…". */
+  const carriesFiles = (event) => event.dataTransfer?.types.includes('Files');
+  addEventListener('dragover', (event) => carriesFiles(event) && event.preventDefault());
+  addEventListener('drop', (event) => {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    importer.run([...event.dataTransfer.files]);
+  });
 
   /** The order to start, waiting until the game's page is ready for it. */
   let starting = null;
@@ -248,9 +259,9 @@ async function start() {
       await Packs.resolve(order.name, order.side);
       location.reload();
     } else if (name === 'marks') {
-      localStorage.setItem('bleed-editor-marks', JSON.stringify(order.list));
+      localStorage.setItem('bleed-engine-editor-marks', JSON.stringify(order.list));
     } else if (name === 'layout') {
-      localStorage.setItem('bleed-editor-layout', order.text);
+      localStorage.setItem('bleed-engine-editor-layout', order.text);
     } else if (name === 'sound') {
       const seconds = await files.play(file);
       if (!order.quiet) tell(`${file} – ${seconds.toFixed(1)} s`);
@@ -276,11 +287,12 @@ async function start() {
       // the file dialog may stay open for long
       tuner.import().catch((error) => tell(error.message, true));
     } else if (name === 'import') {
-      const texture = await files.importPicture();
-      if (texture) {
-        hear({ do: 'textures', textures: await files.readTextures(), side: files.side });
-        tell(`Texture “${texture}” is in the pack.`);
-      }
+      // not awaited: the file dialog may stay open for long
+      importer.pick(order.pictures).catch((error) => tell(error.message, true));
+    } else if (name === 'imported') {
+      importer.imported(order);
+    } else if (name === 'basic') {
+      importer.basic(order.kind, order.name).catch((error) => tell(error.message, true));
     } else if (name === 'play') {
       starting = order;
       byId('game').src = `index.html?play&packs=${encodeURIComponent(PACKS)}&start=${Date.now()}`;
@@ -334,7 +346,7 @@ async function start() {
   resize();
   const list = await fetch('scripts.json').then((answer) => answer.json()).catch(() => ({}));
   const extras = list.play ?? {};
-  hear({ do: 'start', files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? extras.scene ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered(), layout: localStorage.getItem('bleed-editor-layout') ?? '' });
+  hear({ do: 'start', basics: await importer.loadBasics(), files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? extras.scene ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered(), layout: localStorage.getItem('bleed-engine-editor-layout') ?? '' });
   byId('start').hidden = true;
   await disputes();
   surface.focus();

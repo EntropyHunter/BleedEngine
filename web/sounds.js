@@ -1,10 +1,10 @@
 /*
  * Changed sounds (see "Changed sounds" in docs/ARCHITECTURE.md). A recording is never overwritten: data/soundEdits.json keeps,
  * for a name in the packs, the steps done to it, and for a variant also the name of the recording it is made from. The
- * work on samples is done by the engine (bleed.wasm, engine/sound/); this file only moves bytes, so that the game and
+ * work on samples is done by the engine (bleed-engine.wasm, engine/sound/); this file only moves bytes, so that the game and
  * the preview of the editor get the very same samples.
  *
- *   await SoundEdits.open(module)        the compiled bleed.wasm
+ *   await SoundEdits.open(module)        the compiled bleed-engine.wasm
  *   SoundEdits.read(text)                the content of data/soundEdits.json
  *   SoundEdits.list(folder), .info(name)  what the game sees: new names, new lengths
  *   await SoundEdits.bytes(name)         a WAV of the changed sound, or the file of the packs when nothing changes it
@@ -20,13 +20,13 @@ class SoundDesk {
     this.wasm = new WebAssembly.Instance(module, { env: stubs }).exports;
     const stack = 1 << 20;
     this.wasm.stack.value = ((this.wasm.blood_alloc(stack, 16) + stack) & ~15) >>> 0;
-    this.desk = this.wasm.bleed_sound_new();
+    this.desk = this.wasm.bleed_engine_sound_new();
   }
 
   room(recipe, samples) {
     const text = new TextEncoder().encode(JSON.stringify(recipe));
     const from = Math.ceil(text.length / 2) * 2;
-    const at = this.wasm.bleed_sound_room(this.desk, from + (samples ? samples.length * 2 : 0)) >>> 0;
+    const at = this.wasm.bleed_engine_sound_room(this.desk, from + (samples ? samples.length * 2 : 0)) >>> 0;
     new Uint8Array(this.wasm.memory.buffer).set(text, at);
     if (samples) new Uint8Array(this.wasm.memory.buffer).set(new Uint8Array(samples.buffer, samples.byteOffset, samples.length * 2), at + from);
     return text.length;
@@ -35,16 +35,16 @@ class SoundDesk {
   /** How many samples the steps make of `frames` samples. */
   length(steps, rate, frames) {
     const length = this.room(steps);
-    return this.wasm.bleed_sound_length(this.desk, length, rate, frames) >>> 0;
+    return this.wasm.bleed_engine_sound_length(this.desk, length, rate, frames) >>> 0;
   }
 
   /** One channel after the steps: { samples: Int16Array, peak } (a peak above 1 was clipped). */
   render(steps, rate, samples) {
     const length = this.room(steps, samples);
-    const count = this.wasm.bleed_sound_render(this.desk, length, rate, samples.length) >>> 0;
-    const at = this.wasm.bleed_sound_answer(this.desk) >>> 0;
+    const count = this.wasm.bleed_engine_sound_render(this.desk, length, rate, samples.length) >>> 0;
+    const at = this.wasm.bleed_engine_sound_answer(this.desk) >>> 0;
     const out = new Int16Array(this.wasm.memory.buffer.slice(at, at + count * 2));
-    return { samples: out, peak: this.wasm.bleed_sound_peak(this.desk) };
+    return { samples: out, peak: this.wasm.bleed_engine_sound_peak(this.desk) };
   }
 }
 

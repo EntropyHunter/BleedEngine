@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const CACHE = 'bleed-offline';
+const CACHE = 'bleed-engine-offline';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));

@@ -10,7 +10,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const Bleed = require('../web/host.js');
+const BleedEngine = require('../web/host.js');
 
 /** The kinds of named files: where they lie, and the script that lists those the game reads. */
 const NAMED = {
@@ -85,8 +85,8 @@ function nameProblems(game, files, helpers) {
 
 /** What is wrong with the scripts of a game folder: refused or missing ones and bad names, as lines of text. */
 async function problemsOf(game) {
-    const module = await WebAssembly.compile(fs.readFileSync(path.join(__dirname, '../web/bleed.wasm')));
-    const machine = new Bleed.Machine(module);
+    const module = await WebAssembly.compile(fs.readFileSync(path.join(__dirname, '../web/bleed-engine.wasm')));
+    const machine = new BleedEngine.Machine(module);
     const folder = path.join(game, 'scripts');
     const files = fs.readdirSync(folder, { recursive: true }).filter((file) => file.endsWith('.bleed')).sort();
     const { codeList: listed, sequenceHelpers = [] } = JSON.parse(fs.readFileSync(path.join(game, 'scripts.json'), 'utf8'));

@@ -85,6 +85,7 @@ cannot be stood on.
 | `lathe` | `rings` (`y`, `r` or `rx` and `rz`, `v`, `dx`, `dz`), `sides` (8), `texture` |
 | `tube` | `from`, `to`, `r` (0.05), `sides` (4), `texture` |
 | `cross` | `at`, `width`, `height`, `sides` (2), `turn`, `texture`: crossed flat faces, for bushes |
+| `mesh` | `points`, `uv`, `groups`: any triangles, see [meshes](#meshes) |
 | `solid` | `from`, `to`: an obstacle |
 | `limit` | `from`, `to`: the edge of the world |
 | `cover` | `from`, `to`: a light blocker |
@@ -95,6 +96,22 @@ cannot be stood on.
                               "solid": 1, "cover": 1, "tile": 2, "piece": 0.5}}
 {"name": "walkable", "floor": {"x0": 0, "z0": 0, "x1": 9, "z1": 7, "y": 0, "ground": "concrete"}}
 ```
+
+### Meshes
+
+A `mesh` is a list of triangles. Imported 3D files become meshes.
+
+```json
+{"name": "body", "mesh": {"points": [0, 0, 0,  1, 0, 0,  0, 1, 0],
+                          "uv": [0, 1,  1, 1,  0, 0],
+                          "groups": [{"texture": "planks", "tint": [1, 1, 1], "triangles": [0, 1, 2]}]}}
+```
+
+`points` holds three numbers for each point. `uv` holds two for each point: the place in the picture, with `v` 0 at the
+top. Each group has one texture and three point numbers for each triangle. A triangle shows its front to the side from
+which its corners run anticlockwise. A group may also have the [settings of surfaces](#settings-of-surfaces), which
+override those of the mesh. `flip`, `tile`, `repeat` and `uv` as a setting have no use here. `solid` and `cover` make
+the box around the whole mesh an obstacle or a light blocker.
 
 ### Settings of surfaces
 

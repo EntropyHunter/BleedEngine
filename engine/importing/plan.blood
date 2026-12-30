@@ -1,0 +1,116 @@
+namespace bleed_engine.importing
+
+// What becomes of the chosen 3D files: the model files to write, the textures they need and what to tell the person.
+// The page stores the textures: it alone can read pictures.
+
+/// A texture that the page has to make.
+pub struct Wanted {
+    pub name: str,
+    pub picture: Picture,
+    /// The model it is for: a later import of the same model takes the name again.
+    pub owner: str
+}
+
+pub struct Model { pub name: str, pub value: bleed_engine.data.Value }
+
+pub struct Plan { pub models: Vec<Model>, pub textures: Vec<Wanted>, pub notes: Vec<str> }
+
+/// The texture of parts without a picture: the colour of their material tints it.
+pub const PLAIN: str = "plain_white"
+
+/// What the game already has: of every texture and model, which model or file it was imported from ("" for none).
+pub struct There { pub textures: Map<str, str>, pub models: Map<str, str> }
+
+pub fn is_model_file(file: str) -> bool {
+    let lower = std.text.ascii_lower_str(file)
+    lower.ends_with(".obj") || lower.ends_with(".gltf") || lower.ends_with(".glb")
+}
+
+/// `name`, or `name_2`, `name_3`… : the first that is free or was imported from the same place.
+pub fn free_name(there: Map<str, str>, name: str, owner: str) -> str {
+    let out = name.clone()
+    let n: u64 = 2
+    loop {
+        if there.get_cloned(out) is .Some(from) && from != owner { out = "${name}_$n"; n += 1; continue }
+        return out
+    }
+}
+
+fn read_model(file: Given, files: [Given]) -> Shape fails { BadModel } {
+    let shape = if std.text.ascii_lower_str(file.file).ends_with(".obj") { read_obj(file.bytes, files)? } else { read_gltf(file.file, file.bytes, files)? }
+    shape.settle()?
+    shape
+}
+
+fn same(a: Picture, b: Picture) -> bool { a.from == b.from && a.at == b.at && a.size == b.size }
+
+/// The name under which a picture is kept: that of its own file, else that of the model.
+fn texture_base(p: Picture, files: [Given], model: str) -> str {
+    if !p.from.starts_with("data:") && p.size == 0 {
+        if find_file(files, p.from) is .Some(i) { return files[i].name.clone() }
+    }
+    model.clone()
+}
+
+/// Gives every material the name of its texture and notes the textures to be made.
+fn textures_of(shape: Shape, model: str, files: [Given], mut there: There, mut plan: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in shape.materials {
+        let name = PLAIN.clone()
+        if m.picture is .Some(p) && m.triangles.len() > 0 {
+            let known: Option<str> = .None
+            for t in plan.textures { if same(t.picture, p) { known = .Some(t.name.clone()) } }
+            if known is .Some(n) { name = n }
+            else {
+                name = free_name(there.textures, texture_base(p, files, model), model)
+                // Two pictures of one model do not share a name.
+                let n: u64 = 2
+                let base = name.clone()
+                while named(plan.textures, name) { name = free_name(there.textures, "${base}_$n", model); n += 1 }
+                plan.textures.push(Wanted { name: name.clone(), picture: p.clone(), owner: model.clone() })
+            }
+        } else if m.triangles.len() > 0 && !there.textures.contains(PLAIN) && !named(plan.textures, PLAIN) {
+            plan.textures.push(Wanted { name: PLAIN.clone(), picture: Picture { from: "", at: 0, size: 0, kind: "" }, owner: "" })
+        }
+        out.push(move name)
+    }
+    out
+}
+
+fn named(list: [Wanted], name: str) -> bool {
+    for t in list { if t.name == name { return true } }
+    false
+}
+
+/// Reads every 3D file among `files`; a bad one is told about and the others go on.
+pub fn plan_models(files: [Given], move there: There) -> Plan {
+    let plan = Plan { models: [], textures: [], notes: [] }
+    for i in 0..files.len() {
+        if !is_model_file(files[i].file) { continue }
+        let shape = match try read_model(files[i], files) {
+            .Ok(s) => s
+            .Err(e) => { plan.notes.push("“${files[i].file}” was not imported: ${e.message}."); continue }
+        }
+        let name = free_name(there.models, files[i].name, files[i].file)
+        let replaced = there.models.contains(name)
+        let textures = textures_of(shape, name, files, mut there, mut plan)
+        there.models.insert(name.clone(), files[i].file.clone())
+        let said = "Model “$name”: ${shape.triangles()} triangles"
+        if replaced { said = "$said, replaces the earlier import" }
+        for note in shape.notes { said = "$said, $note" }
+        plan.notes.push("$said.")
+        plan.models.push(Model { value: shape.model(name, files[i].file, textures), name: move name })
+    }
+    plan
+}
+
+/// The textures of the plan as the page reads them.
+pub fn wanted_list(plan: Plan) -> bleed_engine.data.Value {
+    let out: Vec<bleed_engine.data.Value> = []
+    for t in plan.textures {
+        out.push(bleed_engine.data.record().with("name", bleed_engine.data.text(t.name.clone())).with("owner", bleed_engine.data.text(t.owner.clone()))
+            .with("from", bleed_engine.data.text(t.picture.from.clone())).with("at", bleed_engine.data.number(t.picture.at.to_f64()))
+            .with("size", bleed_engine.data.number(t.picture.size.to_f64())).with("kind", bleed_engine.data.text(t.picture.kind.clone())))
+    }
+    bleed_engine.data.list(move out)
+}

@@ -50,6 +50,7 @@ const Game = {
   /** Like fetch, but takes what stands in for a file, then what the packs have, and only then asks the server. */
   async fetch(address, options) {
     const name = String(address).replace(/^\.?\//, '').split('?')[0];
+    if (name === 'scripts.json') return Game.lists(address, options);
     const given = Game.files[name];
     if (given !== undefined) return new Response(given);
     if (Packs.info(name)) {
@@ -57,6 +58,22 @@ const Game = {
       return new Response(await Packs.bytes(name));
     }
     return fetch(address, options);
+  },
+
+  /**
+   * scripts.json with every model file of the game on its list of models, so that a model made or imported in the
+   * editor is there when the game reads the list.
+   */
+  async lists(address, options) {
+    const given = Game.files['scripts.json'];
+    const answer = given === undefined ? await fetch(address, options) : new Response(given);
+    if (!answer.ok) return answer;
+    const lists = await answer.json();
+    if (Array.isArray(lists.models)) {
+      const files = [...Packs.list('data/models/'), ...Object.keys(Game.files)].filter((file) => file.startsWith('data/models/') && file.endsWith('.json'));
+      lists.models = [...new Set([...lists.models, ...files.map((file) => file.slice('data/models/'.length, -'.json'.length))])];
+    }
+    return new Response(JSON.stringify(lists));
   },
 
   /** Reads scripts at once, but runs them in the order of the list. */
@@ -148,9 +165,9 @@ const Game = {
 
   async start(engine) {
     if (new URLSearchParams(location.search).has('play')) return Game.startPlay(engine);
-    const module = await Bleed.load(engine);
+    const module = await BleedEngine.load(engine);
     await Packs.open(Game.packs, { engine: module });
-    const machine = new Bleed.Machine(module, { parts: glForEngine.parts });
+    const machine = new BleedEngine.Machine(module, { parts: glForEngine.parts });
     machine.globals.openDrawing = glForEngine.openDrawing(machine);
     Game.machine = machine;
     machine.globals.runScripts = Game.runScripts;

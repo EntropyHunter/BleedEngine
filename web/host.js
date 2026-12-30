@@ -1,10 +1,10 @@
 /*
- * The page's side of the engine: loads bleed.wasm and lets scripts use the browser.
+ * The page's side of the engine: loads bleed-engine.wasm and lets scripts use the browser.
  * Values travel as lists of 64-bit words, described at the top of engine/vm/host.blood.
  */
 'use strict';
 
-const Bleed = (() => {
+const BleedEngine = (() => {
   // Upper halves of words that are not ordinary numbers.
   const SPECIAL = 0xfff90000;
   const ATOM = 0xfffa0000;
@@ -44,7 +44,7 @@ const Bleed = (() => {
   }
 
   /**
-   * One machine with its scripts. `module` is the compiled bleed.wasm; `parts(machine)` gives more functions to the
+   * One machine with its scripts. `module` is the compiled bleed-engine.wasm; `parts(machine)` gives more functions to the
    * engine, for example `glForEngine`.
    */
   class Machine {
@@ -93,7 +93,7 @@ const Bleed = (() => {
       this.wasm = new WebAssembly.Instance(module, { env: complete(module, { ...env, ...parts?.(this) }) }).exports;
       this.wasm.stack.value = ((this.wasm.blood_alloc(STACK, 16) + STACK) & ~15) >>> 0;
       this.refresh();
-      this.vm = this.wasm.bleed_new(seed);
+      this.vm = this.wasm.bleed_engine_new(seed);
     }
 
     /** Views of the memory have to be made again whenever it grows. */
@@ -161,7 +161,7 @@ const Bleed = (() => {
     unpin(id) {
       if (this.functions.get(id)?.deref()) return;
       this.functions.delete(id);
-      this.enter(() => this.wasm.bleed_unpin(this.vm, id));
+      this.enter(() => this.wasm.bleed_engine_unpin(this.vm, id));
     }
 
     // ---- words from the machine ----
@@ -489,7 +489,7 @@ const Bleed = (() => {
           this.n = 0;
           this.write(value);
           this.toInbox();
-          this.wasm.bleed_settle(this.vm, id, ok);
+          this.wasm.bleed_engine_settle(this.vm, id, ok);
         });
       promise.then(settle(1), settle(0));
     }
@@ -504,7 +504,7 @@ const Bleed = (() => {
     }
 
     toInbox() {
-      const at = this.wasm.bleed_room(this.vm, this.n * 8);
+      const at = this.wasm.bleed_engine_room(this.vm, this.n * 8);
       this.refresh();
       this.U32.set(this.w.subarray(0, this.n * 2), at >> 2);
       const n = this.n;
@@ -539,7 +539,7 @@ const Bleed = (() => {
         this.write(me);
         for (const x of args) this.write(x);
         const n = this.toInbox();
-        const words = this.wasm.bleed_call(this.vm, id, n);
+        const words = this.wasm.bleed_engine_call(this.vm, id, n);
         const answer = this.answer;
         this.answer = undefined;
         if (words < 0) this.fail(answer);
@@ -555,10 +555,10 @@ const Bleed = (() => {
     run(name, source) {
       return this.enter(() => {
         const code = this.compile(name, source);
-        const words = this.wasm.bleed_run(this.vm, code);
+        const words = this.wasm.bleed_engine_run(this.vm, code);
         const answer = this.answer;
         this.answer = undefined;
-        if (words < 0) throw Object.assign(new Error(answer?.message ?? String(answer)), { bleed: answer?.stack ?? String(answer) });
+        if (words < 0) throw Object.assign(new Error(answer?.message ?? String(answer)), { trace: answer?.stack ?? String(answer) });
         return answer;
       });
     }
@@ -566,11 +566,11 @@ const Bleed = (() => {
     compile(name, source) {
       const a = utf8.encode(name);
       const b = typeof source === 'string' ? utf8.encode(source) : source;
-      const at = this.wasm.bleed_room(this.vm, a.length + b.length + 8);
+      const at = this.wasm.bleed_engine_room(this.vm, a.length + b.length + 8);
       this.refresh();
       this.U8.set(a, at);
       this.U8.set(b, at + a.length);
-      const code = this.wasm.bleed_compile(this.vm, a.length, b.length);
+      const code = this.wasm.bleed_engine_compile(this.vm, a.length, b.length);
       if (code < 0) {
         const e = this.answer;
         const error = new Error(`${e.file}, line ${e.line}: ${e.message}`);
@@ -582,23 +582,23 @@ const Bleed = (() => {
     /** Watching scripts for the editor; what can be asked for is written down in engine/vm/trace.blood. */
     trace(order) {
       const text = utf8.encode(JSON.stringify(order));
-      const at = this.wasm.bleed_room(this.vm, text.length + 8);
+      const at = this.wasm.bleed_engine_room(this.vm, text.length + 8);
       this.refresh();
       this.U8.set(text, at);
-      this.wasm.bleed_trace(this.vm, text.length);
+      this.wasm.bleed_engine_trace(this.vm, text.length);
       return JSON.parse(this.answer);
     }
 
     /** Functions that ran the most since the last question: [place, thousands of jumps and calls]. */
     heat() {
-      this.wasm.bleed_heat(this.vm);
+      this.wasm.bleed_engine_heat(this.vm);
       const list = this.answer;
       this.answer = undefined;
       return list.sort((a, b) => b[1] - a[1]);
     }
 
     count(what) {
-      return this.wasm.bleed_count(this.vm, what);
+      return this.wasm.bleed_engine_count(this.vm, what);
     }
 
     /** Names that scripts see before those of the page. */
@@ -608,4 +608,4 @@ const Bleed = (() => {
   return { Machine, load: async (url) => WebAssembly.compileStreaming(fetch(url)) };
 })();
 
-if (typeof module !== 'undefined') module.exports = Bleed;
+if (typeof module !== 'undefined') module.exports = BleedEngine;

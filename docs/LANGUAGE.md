@@ -1,6 +1,6 @@
 # Bleed: the script language (`.bleed` files)
 
-Bleed is a small language with plain English words, used to write what happens in a game. The engine runs the scripts
+Bleed is the script language of BleedEngine: a small language with plain English words, used to write what happens in a game. The engine runs the scripts
 itself, so a change made in the editor works at once: no server, no build and nothing to install.
 
 A game keeps its scripts in `scripts/` and its data (JSON) in `data/`. In the editor every function is a board of nodes,

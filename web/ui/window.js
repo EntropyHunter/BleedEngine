@@ -37,7 +37,7 @@ function toBasisU64(basis, fallback) {
 // The control names, ordering, values and clipped positions all come from Blood.
 // Every plane buffer grows lazily on demand via `blood_alloc` / `blood_free` so no
 // fixed item cap exists and unused planes allocate nothing.
-// Changed for Bleed: takes the exports of an already made instance, because the engine in it needs imports.
+// Changed for BleedEngine: takes the exports of an already made instance, because the engine in it needs imports.
 export async function openWindow(e, width, height, reduced) {
   let dead = false
   let lastFocus = 0n

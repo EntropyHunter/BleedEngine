@@ -1,6 +1,6 @@
 /*
  * The page's store of packs: the containers with textures, sounds and other files (see "The .pak container" in docs/ARCHITECTURE.md).
- * Everything about the format is done by the engine (bleed.wasm, engine/pack/); this file only moves bytes.
+ * Everything about the format is done by the engine (bleed-engine.wasm, engine/pack/); this file only moves bytes.
  *
  *   await Packs.open('packs/packs.json');            the list of what lies where
  *   Packs.info(name), Packs.list(folder)             known without loading any pack
@@ -23,23 +23,23 @@
 
 /** Calls the pack functions of the engine. */
 class PackDesk {
-  /** `module` is the compiled bleed.wasm. */
+  /** `module` is the compiled bleed-engine.wasm. */
   constructor(module) {
     this.module = module;
     const stubs = new Proxy({}, { get: (_, name) => (name.startsWith('js_address') ? (at) => at : () => 0) });
     this.wasm = new WebAssembly.Instance(module, { env: stubs }).exports;
     const stack = 1 << 20;
     this.wasm.stack.value = ((this.wasm.blood_alloc(stack, 16) + stack) & ~15) >>> 0;
-    this.desk = this.wasm.bleed_pack_new();
+    this.desk = this.wasm.bleed_engine_pack_new();
   }
 
   /** Writes a request, calls, and gives a copy of the answer; a refusal is thrown with the engine's message. */
   call(name, request, ...args) {
-    const at = this.wasm.bleed_pack_room(this.desk, request.length) >>> 0;
+    const at = this.wasm.bleed_engine_pack_room(this.desk, request.length) >>> 0;
     new Uint8Array(this.wasm.memory.buffer).set(request, at);
     const result = this.wasm[name](this.desk, ...args);
     const length = result >= 0 ? result : -1 - result;
-    const from = this.wasm.bleed_pack_answer(this.desk) >>> 0;
+    const from = this.wasm.bleed_engine_pack_answer(this.desk) >>> 0;
     const answer = new Uint8Array(this.wasm.memory.buffer).slice(from, from + length);
     if (result < 0) throw new Error(new TextDecoder().decode(answer));
     return answer;
@@ -52,12 +52,12 @@ class PackDesk {
 
   /** The compact form of a data file given as JSON text (bytes); a broken file is refused with what is wrong. */
   compact(text) {
-    return this.call('bleed_pack_binary', text);
+    return this.call('bleed_engine_pack_binary', text);
   }
 
   /** The JSON text (bytes) of a data file in the compact form. */
   expand(compact) {
-    return this.call('bleed_pack_text', compact);
+    return this.call('bleed_engine_pack_text', compact);
   }
 
   /** Where the data of a container starts, from its first 12 bytes. */
@@ -67,7 +67,7 @@ class PackDesk {
   }
 
   /** The index of a whole container: [{ name, start, size, …extra }]. */
-  index(pack, call = 'bleed_pack_index') {
+  index(pack, call = 'bleed_engine_pack_index') {
     const head = pack.length < 12 ? pack : pack.subarray(0, Math.min(pack.length, PackDesk.dataStart(pack)));
     const answer = this.call(call, head, pack.length);
     return JSON.parse(new TextDecoder().decode(answer));
@@ -75,19 +75,19 @@ class PackDesk {
 
   /** Splits entries [{ name, size, …extra }] into containers: lists of their numbers. */
   split(entries) {
-    return this.json('bleed_pack_split', entries);
+    return this.json('bleed_engine_pack_split', entries);
   }
 
   /** Applies ['put', entry], ['remove', name] and ['rename', old, new] to entries [{ name, size, from, …extra }]. */
   change(entries, changes) {
-    return this.json('bleed_pack_change', [entries, changes]);
+    return this.json('bleed_engine_pack_change', [entries, changes]);
   }
 
   /**
    * The parts of one container, in order. `entries` are [{ name, size, …extra }] and `data` gives the bytes of an
    * entry. `new Blob(parts)` or `Buffer.concat(parts)` is the file.
    */
-  build(entries, data, header = 'bleed_pack_header') {
+  build(entries, data, header = 'bleed_engine_pack_header') {
     const request = new TextEncoder().encode(JSON.stringify(entries));
     const parts = [this.call(header, request)];
     let written = 0;
@@ -167,7 +167,7 @@ function plainValues(entry) {
 }
 
 const Packs = (() => {
-  const DATABASE = 'bleed-packs';
+  const DATABASE = 'bleed-engine-packs';
 
   let desk = null;
   let base = '';
@@ -392,8 +392,8 @@ const Packs = (() => {
     return WebAssembly.compile(await answer.arrayBuffer());
   }
 
-  /** Reads packs.json. `engine` is bleed.wasm: its address or the compiled module. */
-  async function open(address, { engine = 'bleed.wasm' } = {}) {
+  /** Reads packs.json. `engine` is bleed-engine.wasm: its address or the compiled module. */
+  async function open(address, { engine = 'bleed-engine.wasm' } = {}) {
     url = new URL(address, document.baseURI).href;
     base = url.slice(0, url.lastIndexOf('/') + 1);
     const [module, answer] = await Promise.all([engineModule(engine), fetch(url)]);
@@ -671,7 +671,7 @@ const Packs = (() => {
     const about = new TextEncoder().encode(JSON.stringify({ ...header, sums }));
     const contents = [['project.json', about], ...files];
     const list = contents.map(([name, bytes]) => ({ name, size: bytes.length }));
-    return new Blob(desk.build(list, (_, i) => contents[i][1], 'bleed_pack_project_header'));
+    return new Blob(desk.build(list, (_, i) => contents[i][1], 'bleed_engine_pack_project_header'));
   }
 
   /** Opens a project file of one kind and checks that nothing in it is damaged: { about, files: name → bytes }. */
@@ -680,7 +680,7 @@ const Packs = (() => {
     const files = new Map();
     let inside;
     try {
-      inside = desk.index(bytes, 'bleed_pack_project_index');
+      inside = desk.index(bytes, 'bleed_engine_pack_project_index');
     } catch (error) {
       throw new Error(`Cannot read the project file. ${error.message}`);
     }
@@ -692,7 +692,7 @@ const Packs = (() => {
       throw new Error('This is not a project file: it has no project.json');
     }
     if (about?.format !== format) {
-      const wanted = format === 'bleed-project' ? 'a whole project' : 'changes of a project';
+      const wanted = format === 'bleed-engine-project' ? 'a whole project' : 'changes of a project';
       throw new Error(`This is not a file with ${wanted}`);
     }
     if (about.version !== 2) throw new Error('This file was made by another version of the editor and cannot be read');
@@ -757,7 +757,7 @@ const Packs = (() => {
       contents.push([`packs/${line.file}`, new Uint8Array(await container.arrayBuffer())]);
     }
     const notes = await notesInto(contents);
-    return box({ format: 'bleed-project', version: 2, from: signature, manifest: { packs }, ...notes }, contents);
+    return box({ format: 'bleed-engine-project', version: 2, from: signature, manifest: { packs }, ...notes }, contents);
   }
 
   /**
@@ -765,7 +765,7 @@ const Packs = (() => {
    * version of the game brings only its own changes, laid on this one.
    */
   async function importProject(file) {
-    const { about, files } = await unbox(file, 'bleed-project');
+    const { about, files } = await unbox(file, 'bleed-engine-project');
     const containers = new Map();
     for (const line of about.manifest.packs) {
       const bytes = files.get(`packs/${line.file}`);
@@ -808,7 +808,7 @@ const Packs = (() => {
     }
     const described = describeVersions('files', mine, contents);
     const bases = describeVersions('base', await basesOfChanges(), contents);
-    return box({ format: 'bleed-changes', version: 2, from: signature, files: described, changed: bases }, contents);
+    return box({ format: 'bleed-engine-changes', version: 2, from: signature, files: described, changed: bases }, contents);
   }
 
   /**
@@ -816,7 +816,7 @@ const Packs = (() => {
    * noted as a conflict. Gives { put, removed, conflicts, otherGame }.
    */
   async function importChanges(file) {
-    const { about, files } = await unbox(file, 'bleed-changes');
+    const { about, files } = await unbox(file, 'bleed-engine-changes');
     const mine = readVersions('files', about.files, files);
     const bases = readVersions('base', about.changed, files);
     const puts = [...mine].filter(([, version]) => version);

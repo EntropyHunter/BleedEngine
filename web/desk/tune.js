@@ -150,24 +150,37 @@ export class Tuner {
   async import() {
     const file = await this.files.pick('audio/*,.mp3,.ogg,.wav');
     if (!file) return;
-    const decoder = new OfflineAudioContext(1, 1, SoundEdits.RATE);
-    const decoded = await decoder.decodeAudioData(await file.arrayBuffer()).catch(() => null);
-    if (!decoded) throw new Error('Cannot read this sound file.');
-    const mono = new Float32Array(decoded.length);
-    for (let c = 0; c < decoded.numberOfChannels; c++) {
-      const channel = decoded.getChannelData(c);
-      for (let i = 0; i < mono.length; i++) mono[i] += channel[i] / decoded.numberOfChannels;
-    }
-    const plain = file.name.replace(/\.[^.]*$/, '').toLowerCase().replaceAll('ł', 'l').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    const base = plain.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'recording';
-    const taken = new Set(SoundEdits.list('sounds/').map((name) => SoundEdits.info(name)?.sound));
-    let title = base;
-    for (let n = 2; taken.has(title) || Packs.info(`sounds/effects/own/${title}.wav`); n++) title = `${base}_${n}`;
-    const name = `sounds/effects/own/${title}.wav`;
-    // One silent sample that the game skips, so that it does not trim the start (see sounds.js).
-    const bytes = new Uint8Array(waveFile([shortsOf(mono)], SoundEdits.RATE, 1));
-    Packs.put(name, bytes, { sound: title, variant: 0, samples: mono.length, skip: 1, gain: 1 });
+    const added = await addRecording(file);
     await Packs.save();
-    this.hear({ do: 'tuneImported', file: name, size: bytes.length });
+    this.hear({ do: 'tuneImported', file: added.name, size: added.size });
   }
+}
+
+/**
+ * Puts a sound file into the packs as a recording of the game, mono like the rest; the caller saves them. A file that
+ * was imported before under this name is replaced; another sound of this name is left alone. `File › Import…`,
+ * "Add basics…" and "Load your own file…" all come here.
+ */
+export async function addRecording(file) {
+  const decoder = new OfflineAudioContext(1, 1, SoundEdits.RATE);
+  const decoded = await decoder.decodeAudioData(await file.arrayBuffer()).catch(() => null);
+  if (!decoded) throw new Error('Cannot read this sound file.');
+  const mono = new Float32Array(decoded.length);
+  for (let c = 0; c < decoded.numberOfChannels; c++) {
+    const channel = decoded.getChannelData(c);
+    for (let i = 0; i < mono.length; i++) mono[i] += channel[i] / decoded.numberOfChannels;
+  }
+  const plain = file.name.replace(/\.[^.]*$/, '').toLowerCase().replaceAll('ł', 'l').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const base = plain.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'recording';
+  const own = (title) => `sounds/effects/own/${title}.wav`;
+  const replaced = Boolean(Packs.info(own(base)));
+  let title = base;
+  if (!replaced) {
+    const taken = new Set(SoundEdits.list('sounds/').map((name) => SoundEdits.info(name)?.sound));
+    for (let n = 2; taken.has(title) || Packs.info(own(title)); n++) title = `${base}_${n}`;
+  }
+  // One silent sample that the game skips, so that it does not trim the start (see sounds.js).
+  const bytes = new Uint8Array(waveFile([shortsOf(mono)], SoundEdits.RATE, 1));
+  Packs.put(own(title), bytes, { sound: title, variant: 0, samples: mono.length, skip: 1, gain: 1 });
+  return { name: own(title), size: bytes.length, title, replaced };
 }

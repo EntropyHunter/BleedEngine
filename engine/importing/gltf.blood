@@ -1,0 +1,353 @@
+namespace bleed_engine.importing
+
+// glTF 2.0, as `.glb` or `.gltf`: the meshes of its scene with their places, and the base colour of materials.
+// Skins and animations are left out.
+
+/// How deep nodes may stand in one another.
+const DEEPEST_NODE: u64 = 64
+const GLB_JSON: u32 = 0x4E4F534A
+const GLB_BIN: u32 = 0x004E4942
+
+/// An affine transform, row by row: three rows of four numbers.
+@derive(Copy)
+struct Frame { m: [f64; 12] }
+
+fn standing_still() -> Frame { Frame { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] } }
+
+fn Frame.apply(f: Frame, p: [f64; 3]) -> [f64; 3] {
+    let m = f.m
+    [m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3], m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7], m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11]]
+}
+
+/// `inner` standing inside `outer`.
+fn Frame.holds(outer: Frame, inner: Frame) -> Frame {
+    let out = standing_still()
+    for r in 0..3u64 {
+        for c in 0..4u64 {
+            let sum = if c == 3 { outer.m[r * 4 + 3] } else { 0.0 }
+            for k in 0..3u64 { sum += outer.m[r * 4 + k] * inner.m[k * 4 + c] }
+            out.m[r * 4 + c] = sum
+        }
+    }
+    out
+}
+
+/// A mirrored frame turns faces inside out.
+fn Frame.mirrors(f: Frame) -> bool {
+    let m = f.m
+    m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]) < 0.0
+}
+
+/// The place a node says it has: a `matrix`, or `translation`, `rotation` (a quaternion) and `scale`.
+fn frame_of(node: bleed_engine.data.Value) -> Frame {
+    let out = standing_still()
+    if node.find("matrix") is .Some(m) && m.items.len() == 16 {
+        for r in 0..3u64 { for c in 0..4u64 { out.m[r * 4 + c] = m.items[c * 4 + r].x } }
+        return out
+    }
+    let t = four(node, "translation", [0.0, 0.0, 0.0, 0.0])
+    let q = four(node, "rotation", [0.0, 0.0, 0.0, 1.0])
+    let s = four(node, "scale", [1.0, 1.0, 1.0, 0.0])
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    out.m = [
+        (1.0 - 2.0 * (y * y + z * z)) * s[0], 2.0 * (x * y - z * w) * s[1], 2.0 * (x * z + y * w) * s[2], t[0],
+        2.0 * (x * y + z * w) * s[0], (1.0 - 2.0 * (x * x + z * z)) * s[1], 2.0 * (y * z - x * w) * s[2], t[1],
+        2.0 * (x * z - y * w) * s[0], 2.0 * (y * z + x * w) * s[1], (1.0 - 2.0 * (x * x + y * y)) * s[2], t[2]
+    ]
+    out
+}
+
+fn four(node: bleed_engine.data.Value, name: str, otherwise: [f64; 4]) -> [f64; 4] {
+    let out = otherwise
+    if node.find(name) is .Some(v) { for k in 0..v.items.len() { if k < 4 { out[k] = v.items[k].x } } }
+    out
+}
+
+/// Where the bytes of a buffer are: in a chosen file from `at` on, or in a `data:` address.
+struct Buffer { bytes: Vec<u8>, from: str, at: u64 }
+
+struct Gltf {
+    root: bleed_engine.data.Value,
+    buffers: Vec<Buffer>,
+    /// Number of a material of the file → number in the shape.
+    used: Map<u64, u64>,
+    shape: Shape
+}
+
+fn item(v: bleed_engine.data.Value, list: str, i: u64) -> Option<bleed_engine.data.Value> { v.find("$list/$i") }
+
+/// A whole number under the name, or nothing.
+fn number_of(v: bleed_engine.data.Value, name: str) -> Option<u64> {
+    let .Some(x) = v.find(name) else { return .None }
+    if x.kind != bleed_engine.data.Kind.Number || x.x < 0.0 || x.x > 4.0e9 { return .None }
+    .Some(x.x.to_u64())
+}
+
+/// The words of a `glb` file: the JSON and the binary chunk (start and length).
+fn glb_chunks(source: [u8]) -> (u64, u64, u64, u64) fails { BadModel } {
+    if source.len() < 20 || std.bytes.load_u32_le(source, 4) != 2u32 { fail bad("it is not a glTF 2.0 binary file") }
+    let at: u64 = 12
+    let json: (u64, u64) = (0, 0)
+    let bin: (u64, u64) = (0, 0)
+    while at + 8 <= source.len() {
+        let size = std.bytes.load_u32_le(source, at).to_u64()
+        let kind = std.bytes.load_u32_le(source, at + 4)
+        if at + 8 + size > source.len() { fail bad("the file is cut off") }
+        if kind == GLB_JSON { json = (at + 8, size) }
+        if kind == GLB_BIN { bin = (at + 8, size) }
+        at += 8 + size
+    }
+    if json.1 == 0 { fail bad("the file has no description of its parts") }
+    (json.0, json.1, bin.0, bin.1)
+}
+
+pub fn read_gltf(file: str, source: [u8], files: [Given]) -> Shape fails { BadModel } {
+    let binary = source.len() >= 4 && source[0] == 'g' && source[1] == 'l' && source[2] == 'T' && source[3] == 'F'
+    if !binary && std.text.ascii_lower_str(file).ends_with(".glb") { fail bad("it is not a glTF 2.0 binary file") }
+    let text = source
+    let chunk: Option<(u64, u64)> = .None
+    if binary {
+        let (at, size, bin_at, bin_size) = glb_chunks(source)?
+        text = source[at..at + size]
+        if bin_size > 0 { chunk = .Some((bin_at, bin_size)) }
+    }
+    let root = match try bleed_engine.data.parse(text) {
+        .Ok(v) => v
+        .Err(e) => fail bad("it cannot be read: ${e.message}")
+    }
+    if !(root.find("asset/version") ?? bleed_engine.data.nothing()).s.starts_with("2") { fail bad("it is not glTF 2.0") }
+    for x in (root.find("extensionsRequired") ?? bleed_engine.data.nothing()).items {
+        if !x.s.starts_with("KHR_materials_") && x.s != "KHR_texture_transform" { fail bad("it needs “${x.s}”, which is not supported; export it without compression") }
+    }
+    let g = Gltf { root: move root, buffers: [], used: Map.new(), shape: Shape.new() }
+    g.load_buffers(file, source, chunk, files)?
+    g.load_scene()?
+    if g.root.has("skins") || g.root.has("animations") { g.shape.notes.push("skins and animation were left out") }
+    let Gltf { shape, .. } = move g
+    let out = move shape
+    g_pictures_exist(mut out, files)
+    out
+}
+
+/// A picture that was not chosen is told about and dropped.
+fn g_pictures_exist(mut s: Shape, files: [Given]) {
+    for k in 0..s.materials.len() {
+        if s.materials[k].picture is .Some(p) && !p.from.starts_with("data:") {
+            if find_file(files, p.from) is .Some(i) { s.materials[k].picture = .Some(Picture { from: files[i].file.clone(), at: p.at, size: p.size, kind: p.kind.clone() }) }
+            else { s.notes.push("picture “${p.from}” was not chosen"); s.materials[k].picture = .None }
+        }
+    }
+}
+
+fn Gltf.load_buffers(mut g: Gltf, file: str, source: [u8], chunk: Option<(u64, u64)>, files: [Given]) fails { BadModel } {
+    let list = g.root.find("buffers") ?? bleed_engine.data.nothing()
+    for i in 0..list.items.len() {
+        let uri = list.items[i].text_or("uri", "")
+        if uri.len() == 0 {
+            let .Some((at, size)) = chunk else { fail bad("its binary part is missing") }
+            g.buffers.push(Buffer { bytes: source[at..at + size].to_vec(), from: file.clone(), at })
+        } else if uri.starts_with("data:") {
+            g.buffers.push(Buffer { bytes: from_data_address(uri)?, from: move uri, at: 0 })
+        } else {
+            let name = base_name(unescaped(uri))
+            let .Some(f) = find_file(files, name) else { fail bad("choose “$name” together with it") }
+            g.buffers.push(Buffer { bytes: files[f].bytes.clone(), from: files[f].file.clone(), at: 0 })
+        }
+    }
+}
+
+/// `%20` and the like of an address.
+fn unescaped(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && hex(b[i + 1]) is .Some(high) && hex(b[i + 2]) is .Some(low) {
+            out.push((high * 16u8 + low))
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+fn sextet(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u32()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u32() + 26u32) }
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32() + 52u32) }
+    if c == '+' || c == '-' { return .Some(62u32) }
+    if c == '/' || c == '_' { return .Some(63u32) }
+    .None
+}
+
+/// The bytes of `data:…;base64,…`.
+pub fn from_data_address(uri: str) -> Vec<u8> fails { BadModel } {
+    let b = std.bytes.of_str(uri)
+    let at: u64 = 0
+    while at < b.len() && b[at] != ',' { at += 1 }
+    if at >= b.len() || !uri[0..at].clone().ends_with(";base64") { fail bad("it holds data in a way that is not supported") }
+    let out: Vec<u8> = Vec.with_capacity((b.len() - at) / 4 * 3)
+    let bits: u32 = 0
+    let have: u32 = 0
+    for i in at + 1..b.len() {
+        let .Some(six) = sextet(b[i]) else { continue }
+        bits = ((bits << 6u32) | six) & 0xffffffu32
+        have += 6u32
+        if have >= 8u32 {
+            have -= 8u32
+            out.push(((bits >> have) & 0xffu32).to_u8())
+        }
+    }
+    out
+}
+
+/// The numbers of an accessor, `wide` for each of its items.
+fn Gltf.numbers(g: Gltf, number: u64, wide: u64) -> Vec<f64> fails { BadModel } {
+    let .Some(a) = item(g.root, "accessors", number) else { fail bad("it names data that is not there") }
+    if a.has("sparse") { fail bad("it has sparse data, which is not supported") }
+    let shape = match a.text_or("type", "") { "SCALAR" => 1u64, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, _ => 0 }
+    if shape != wide { fail bad("it has data of an unexpected kind") }
+    let kind = number_of(a, "componentType") ?? 0
+    let size: u64 = match kind { 5120 => 1, 5121 => 1, 5122 => 2, 5123 => 2, 5125 => 4, 5126 => 4, _ => 0 }
+    if size == 0 { fail bad("it has numbers of an unknown kind") }
+    let count = number_of(a, "count") ?? 0
+    if count > 3 * 3 * MOST_TRIANGLES { fail bad("it has more than $MOST_TRIANGLES triangles; make it simpler") }
+    let .Some(view) = item(g.root, "bufferViews", number_of(a, "bufferView") ?? 4000000000) else { fail bad("it names data that is not there") }
+    let b = number_of(view, "buffer") ?? 0
+    if b >= g.buffers.len() { fail bad("it names data that is not there") }
+    let stride = number_of(view, "byteStride") ?? (size * wide)
+    let start = (number_of(view, "byteOffset") ?? 0) + (number_of(a, "byteOffset") ?? 0)
+    if count > 0 && start + (count - 1) * stride + size * wide > g.buffers[b].bytes.len() { fail bad("the file is cut off") }
+    let scale: f64 = if !a.truth_or("normalized", false) { 1.0 } else { match kind { 5120 => 1.0 / 127.0, 5121 => 1.0 / 255.0, 5122 => 1.0 / 32767.0, 5123 => 1.0 / 65535.0, _ => 1.0 } }
+    let out: Vec<f64> = Vec.with_capacity(count * wide)
+    for i in 0..count {
+        for k in 0..wide {
+            let at = start + i * stride + k * size
+            out.push(read_number(g.buffers[b].bytes, at, kind) * scale)
+        }
+    }
+    out
+}
+
+fn read_number(b: [u8], at: u64, kind: u64) -> f64 {
+    let low = b[at].to_u32()
+    if kind == 5121 { return low.to_f64() }
+    if kind == 5120 { return if low > 127u32 { low.to_f64() - 256.0 } else { low.to_f64() } }
+    let two = low | (b[at + 1].to_u32() << 8u32)
+    if kind == 5123 { return two.to_f64() }
+    if kind == 5122 { return if two > 32767u32 { two.to_f64() - 65536.0 } else { two.to_f64() } }
+    let four = std.bytes.load_u32_le(b, at)
+    if kind == 5125 { return four.to_f64() }
+    std.f32.from_bits(four).to_f64()
+}
+
+/// Goes through the nodes of the shown scene; without scenes, through the nodes nobody holds.
+fn Gltf.load_scene(mut g: Gltf) fails { BadModel } {
+    let roots: Vec<u64> = []
+    if item(g.root, "scenes", number_of(g.root, "scene") ?? 0) is .Some(scene) {
+        for x in (scene.find("nodes") ?? bleed_engine.data.nothing()).items { roots.push(x.x.to_u64()) }
+    } else {
+        let nodes = g.root.find("nodes") ?? bleed_engine.data.nothing()
+        let held: Set<u64> = Set.new()
+        for n in nodes.items { for c in (n.find("children") ?? bleed_engine.data.nothing()).items { held.insert(c.x.to_u64()) } }
+        for i in 0..nodes.items.len() { if !held.contains(i) { roots.push(i) } }
+    }
+    let visits: u64 = 0
+    for n in roots { g.load_node(n, standing_still(), 0, mut visits)? }
+}
+
+fn Gltf.load_node(mut g: Gltf, number: u64, outer: Frame, depth: u64, mut visits: u64) fails { BadModel } {
+    visits += 1
+    if depth > DEEPEST_NODE || visits > 10_000 { fail bad("its parts are nested too deeply or too many") }
+    let .Some(node) = item(g.root, "nodes", number) else { return }
+    // The place of a skinned mesh is given by its bones, which are left out.
+    let here = outer.holds(frame_of(node))
+    if number_of(node, "mesh") is .Some(mesh) {
+        if item(g.root, "meshes", mesh) is .Some(m) {
+            for p in (m.find("primitives") ?? bleed_engine.data.nothing()).items {
+                g.load_primitive(p, if node.has("skin") { standing_still() } else { here })?
+            }
+        }
+    }
+    for c in (node.find("children") ?? bleed_engine.data.nothing()).items { g.load_node(c.x.to_u64(), here, depth + 1, mut visits)? }
+}
+
+fn Gltf.load_primitive(mut g: Gltf, p: bleed_engine.data.Value, frame: Frame) fails { BadModel } {
+    if (number_of(p, "mode") ?? 4) != 4 {
+        g.shape.notes.push("lines, points or strips were left out")
+        return
+    }
+    let .Some(position) = number_of(p, "attributes/POSITION") else { return }
+    let points = g.numbers(position, 3)?
+    let count = points.len() / 3
+    let places: Vec<f64> = if number_of(p, "attributes/TEXCOORD_0") is .Some(a) { g.numbers(a, 2)? } else { [] }
+    let indices: Vec<f64> = if number_of(p, "indices") is .Some(a) { g.numbers(a, 1)? } else { [i.to_f64() for i in 0..count] }
+    let first = g.shape.points.len() / 3
+    for i in 0..count {
+        let uv: [f64; 2] = if i * 2 + 1 < places.len() { [places[i * 2], places[i * 2 + 1]] } else { [0.0, 0.0] }
+        let _ = g.shape.point(frame.apply([points[i * 3], points[i * 3 + 1], points[i * 3 + 2]]), uv)
+    }
+    let m = g.material(number_of(p, "material"))
+    let turn = frame.mirrors()
+    for t in 0..indices.len() / 3 {
+        let corners: [u64; 3] = [0, 0, 0]
+        for k in 0..3u64 {
+            let n = indices[t * 3 + k].to_u64()
+            if n >= count { fail bad("a face names a point that is not there") }
+            corners[k] = first + n
+        }
+        for k in (if turn { [0u64, 2, 1] } else { [0u64, 1, 2] }) { g.shape.materials[m].triangles.push(corners[k]) }
+    }
+    if g.shape.triangles() > MOST_TRIANGLES { fail bad("it has more than $MOST_TRIANGLES triangles; make it simpler") }
+}
+
+/// The colour factor is given in light; a tint multiplies the colours of the picture, as they are written.
+fn written_colour(x: f64) -> f64 { if x >= 1.0 { 1.0 } else { std.f64.pow(x.max(0.0), 1.0 / 2.2) } }
+
+fn Gltf.material(mut g: Gltf, number: Option<u64>) -> u64 {
+    let key = number ?? 4000000000
+    if g.used.lookup(key) is .Some(n) { return n }
+    let out = plain_material()
+    if number is .Some(i) && item(g.root, "materials", i) is .Some(m) {
+        if m.find("pbrMetallicRoughness/baseColorFactor") is .Some(c) && c.items.len() >= 3 {
+            out.tint = [written_colour(c.items[0].x), written_colour(c.items[1].x), written_colour(c.items[2].x)]
+            out.glass = m.text_or("alphaMode", "") == "BLEND" && c.items.len() >= 4 && c.items[3].x < 0.99
+        }
+        if number_of(m, "pbrMetallicRoughness/baseColorTexture/index") is .Some(t) { out.picture = g.picture(t) }
+    }
+    g.shape.materials.push(move out)
+    let n = g.shape.materials.len() - 1
+    g.used.insert(key, n)
+    n
+}
+
+fn Gltf.picture(mut g: Gltf, texture: u64) -> Option<Picture> {
+    let .Some(t) = item(g.root, "textures", texture) else { return .None }
+    let .Some(image) = item(g.root, "images", number_of(t, "source") ?? 4000000000) else {
+        g.shape.notes.push("a picture of an unsupported kind was left out")
+        return .None
+    }
+    let kind = image.text_or("mimeType", "")
+    let uri = image.text_or("uri", "")
+    if uri.starts_with("data:") { return .Some(Picture { from: move uri, at: 0, size: 0, kind }) }
+    if uri.len() > 0 { return .Some(Picture { from: base_name(unescaped(uri)), at: 0, size: 0, kind }) }
+    let .Some(view) = item(g.root, "bufferViews", number_of(image, "bufferView") ?? 4000000000) else { return .None }
+    let b = number_of(view, "buffer") ?? 0
+    if b >= g.buffers.len() { return .None }
+    let size = number_of(view, "byteLength") ?? 0
+    let start = number_of(view, "byteOffset") ?? 0
+    if size == 0 || start + size > g.buffers[b].bytes.len() { return .None }
+    .Some(Picture { from: g.buffers[b].from.clone(), at: g.buffers[b].at + start, size, kind })
+}

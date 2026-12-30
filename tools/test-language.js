@@ -1,14 +1,14 @@
 /*
- * Tests of what scripts may rely on: small Bleed programs run in the built engine (web/bleed.wasm), without a browser.
+ * Tests of what scripts may rely on: small programs run in the built engine (web/bleed-engine.wasm), without a browser.
  * Each one records what happens with `log(…)`, and the record is compared with what the language promises.
  *
- *   node test-language.js [bleed.wasm]
+ *   node test-language.js [bleed-engine.wasm]
  */
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
-const Bleed = require('../web/host.js');
+const BleedEngine = require('../web/host.js');
 
 /** Lights on time switches, from the script library. */
 const TIMED_LIGHTS = `const TimedLights = ${fs.readFileSync(path.join(__dirname, '../library/data/timedLights.json'), 'utf8')}
@@ -576,7 +576,7 @@ const TESTS = {
 
 /** Runs one program and gives what it logged. A fresh machine for each, so they can't disturb one another. */
 function run(module, code) {
-    const machine = new Bleed.Machine(module);
+    const machine = new BleedEngine.Machine(module);
     const logged = [];
     machine.run('test.bleed', `const __record = []\nfunction log(x) { __record.push(x) }\n${code}`);
     const say = console.log;
@@ -590,7 +590,7 @@ function run(module, code) {
 }
 
 async function main() {
-    const wasm = process.argv[2] || path.join(__dirname, '../web/bleed.wasm');
+    const wasm = process.argv[2] || path.join(__dirname, '../web/bleed-engine.wasm');
     const module = await WebAssembly.compile(fs.readFileSync(wasm));
     let failed = 0;
     for (const [name, test] of Object.entries(TESTS)) {

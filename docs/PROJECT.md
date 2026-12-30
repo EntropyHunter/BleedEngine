@@ -40,6 +40,9 @@ only when scripts depend on them.
 
 Your scripts may keep more lists there. The cellar keeps the names of its scenes and models.
 
+When the game asks for `scripts.json`, the page adds every file in `data/models/` to its `models` list. A model made or
+imported in the editor therefore needs no entry by hand.
+
 ## The page
 
 `page/index.html` needs a canvas, the engine's scripts and one call:
@@ -51,7 +54,7 @@ Your scripts may keep more lists there. The cellar keeps the names of its scenes
 <script src="host.js"></script>
 <script src="packs.js"></script>
 <script src="game.js" data-scripts="scripts/" data-packs="packs/packs.json"></script>
-<script>Game.start('bleed.wasm')</script>
+<script>Game.start('bleed-engine.wasm')</script>
 ```
 
 The player sees one text from the engine: how much is still being saved for work without a network. To put it in the
@@ -73,7 +76,8 @@ It needs only node, not Blood: the engine and the editor are built already (`web
 2. puts scripts, data, textures and sounds into `.pak` containers of at most 16 MB
    (see [The .pak container](ARCHITECTURE.md#the-pak-container));
 3. copies the page, the engine and the editor;
-4. writes the list by which the page keeps everything for work without a network.
+4. writes the list by which the page keeps everything for work without a network;
+5. copies the basics of `library/` to `dist/basics`, for the editor's **Add basics…**. Players do not download them.
 
 `dist` is a folder of static files. Any web server will do, a folder of a bigger site or GitHub Pages too. A page opened
 straight from the disk (`file://`) won't work, because browsers don't let it read WebAssembly.

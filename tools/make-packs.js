@@ -13,7 +13,7 @@ const path = require('path');
 const zlib = require('zlib');
 const { PackDesk, sumOf } = require('../web/packs.js');
 
-const ENGINE = path.join(__dirname, '../web/bleed.wasm');
+const ENGINE = path.join(__dirname, '../web/bleed-engine.wasm');
 const INFO = '.info.json';
 
 async function engine(file = ENGINE) {
