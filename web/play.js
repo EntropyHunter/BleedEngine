@@ -411,10 +411,18 @@ const Play = (() => {
     return new Promise((done, fail) => {
       const mine = machine;
       script.failure = null;
-      const since = performance.now();
+      let since = performance.now();
       let finished = false;
+      let told = since;
       const step = () => {
         if (machine !== mine) return fail(new Error('Start aborted'));
+        if (performance.now() - told > 500) {
+          told = performance.now();
+          const left = window.Offline?.waiting() ?? 0;
+          // A slow network is no reason to give up.
+          if (left) since = told;
+          send({ type: 'progress', re: order.id, part: what.includes('scripts') ? 'scripts' : 'scene', left });
+        }
         if (finished) return done();
         if (script.failure) {
           const failure = script.failure;

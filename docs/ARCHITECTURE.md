@@ -79,9 +79,10 @@ file from the packs comes in its compact form, which the engine reads directly.
 With `?play` in the address the page is the editor's play mode instead ([PLAY.md](PLAY.md)).
 
 **Without network.** `offline.js` fetches in the background every file listed in `offline.json` (made by
-`tools/make-offline.js`); the page does not wait, and a corner shows how much is left. The files also go into the
-browser's cache, and `offline-worker.js` serves them on a later visit without network. Where the browser refuses,
-for example in a sandboxed frame, the page works without this.
+`tools/make-offline.js`); the page does not wait, and a corner shows how much is left. After a new version is put on
+the server, the next visit fetches the changed scripts first and begins again, so that old scripts never meet a new
+engine. The files also go into the browser's cache, and `offline-worker.js` serves them on a later visit without
+network. Where the browser refuses, for example in a sandboxed frame, the page works without this.
 
 ## The .pak container
 

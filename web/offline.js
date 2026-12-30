@@ -4,7 +4,8 @@
  * is answered from what is kept. The page goes on without waiting and says quietly how much is still missing.
  *
  * For a next visit without network the files are also put into the browser's cache and a service worker is asked
- * for (offline-worker.js). Where the browser refuses either, for example in a sandboxed frame, the page just works
+ * for (offline-worker.js). When the list says the page is newer than on the last visit, the browser is made to fetch the
+ * changed parts anew first: it may hold them for some minutes and would run old scripts with a new engine. Where the browser refuses either, for example in a sandboxed frame, the page just works
  * without them.
  */
 'use strict';
@@ -34,8 +35,11 @@ const Offline = (() => {
   /** address → promise of the file as a Blob. */
   const kept = new Map();
   const missing = new Set();
-  /** Files the page itself is waiting for, and when it last got one. */
+  /** Files the page (or a page inside it) is waiting for, and when it last got one. */
   let asked = 0;
+  const awaited = new Map();
+  /** address → bytes of it that have come so far, while it is being fetched. */
+  const come = new Map();
   let lastAnswer = 0;
   let note = null;
   let cachePromise = null;
@@ -65,23 +69,42 @@ const Offline = (() => {
     await (await cache())?.put(address, new Response(blob, { headers })).catch(() => {});
   }
 
-  async function obtain(address) {
+  /** The bytes of an answer, counted as they come. */
+  async function counted(address, answer) {
+    if (!answer.body?.getReader) return answer.blob();
+    const reader = answer.body.getReader();
+    const pieces = [];
+    let bytes = 0;
+    try {
+      for (let piece = await reader.read(); !piece.done; piece = await reader.read()) {
+        pieces.push(piece.value);
+        bytes += piece.value.length;
+        come.set(address, bytes);
+      }
+    } finally {
+      come.delete(address);
+    }
+    return new Blob(pieces, { type: answer.headers.get('content-type') ?? '' });
+  }
+
+  async function obtain(address, priority) {
     const { sum } = listed.get(address);
     const earlier = await fromCache(address, sum);
     if (earlier) return earlier;
-    const answer = await network(address);
+    // The browser may still hold the file of an earlier version: ask the server.
+    const answer = await network(address, { priority, cache: 'no-cache' });
     if (!answer.ok) throw new Error(`There is no file ${address} (${answer.status})`);
-    const blob = await answer.blob();
+    const blob = await counted(address, answer);
     await intoCache(address, blob, sum);
     return blob;
   }
 
   /** The file, fetched once however many ask for it. */
-  function take(address) {
-    if (around?.has(address)) return around.take(address);
+  function take(address, priority = 'auto') {
+    if (around?.has(address)) return around.take(address, priority);
     let file = kept.get(address);
     if (!file) {
-      file = obtain(address);
+      file = obtain(address, priority);
       kept.set(address, file);
       file.then(
         () => {
@@ -94,13 +117,62 @@ const Offline = (() => {
     return file;
   }
 
+  /** The file for a page that waits for it; null when it can't be had. */
+  async function serve(address) {
+    if (around?.has(address)) return around.serve(address);
+    asked++;
+    awaited.set(address, (awaited.get(address) ?? 0) + 1);
+    const blob = await take(address).catch(() => null);
+    const others = awaited.get(address) - 1;
+    if (others) awaited.set(address, others);
+    else awaited.delete(address);
+    asked--;
+    lastAnswer = performance.now();
+    return blob;
+  }
+
+  /** Bytes of the awaited files that have not come yet. */
+  function waiting() {
+    if (around) return around.waiting();
+    let bytes = 0;
+    for (const address of awaited.keys()) bytes += Math.max(0, listed.get(address).size - (come.get(address) ?? 0));
+    return bytes;
+  }
+
+  const keptList = async () => (await (await cache())?.match(addressOf(LIST)))?.text();
+
+  /** Fetches the parts of the page that changed since the last visit and begins again with them; false when none did. */
+  async function begunAgain(before, now) {
+    const old = new Map(JSON.parse(before).files.map(([name, , sum]) => [name, sum]));
+    const changed = JSON.parse(now).files.filter(([name, , sum]) => /\.(html|js|css)$/.test(name) && old.get(name) !== sum);
+    if (!changed.length) return false;
+    const answers = await Promise.all(changed.map(([name]) => network(name, { cache: 'reload' })));
+    if (!answers.every((answer) => answer.ok)) return false;
+    await Promise.all(answers.map((answer) => answer.arrayBuffer()));
+    await (await cache()).put(addressOf(LIST), new Response(now));
+    // Without a kept list every visit would begin again.
+    if ((await keptList()) !== now) return false;
+    location.reload();
+    return true;
+  }
+
+  /** The text of the list, for a page inside this one. */
+  let listText = null;
+
   /** The list of files; null when the page has none. */
   const list = (async () => {
     try {
       const answer = await network(LIST, { cache: 'no-cache' }).catch(() => null);
-      const text = answer?.ok ? await answer.clone().text() : await (await cache())?.match(addressOf(LIST)).then((r) => r?.text());
+      const before = await keptList();
+      const text = answer?.ok ? await answer.text() : before;
       if (!text) return null;
-      if (answer?.ok) await (await cache())?.put(addressOf(LIST), answer).catch(() => {});
+      // The page around this one was opened before a new version came: its files are not the ones this page needs.
+      if (around && around.listText() !== text) around = null;
+      if (answer?.ok && before !== text) {
+        if (before && (await begunAgain(before, text).catch(() => false))) return new Promise(() => {});
+        await (await cache())?.put(addressOf(LIST), new Response(text)).catch(() => {});
+      }
+      listText = text;
       for (const [name, size, sum] of JSON.parse(text).files) listed.set(addressOf(name), { size, sum });
       return listed;
     } catch {
@@ -113,10 +185,7 @@ const Offline = (() => {
     if (method === 'GET' && (await list)) {
       const address = addressOf(input);
       if (listed.has(address)) {
-        asked++;
-        const blob = await take(address).catch(() => null);
-        asked--;
-        lastAnswer = performance.now();
+        const blob = await serve(address);
         if (blob) return new Response(blob, { headers: { 'content-type': blob.type } });
       }
     }
@@ -166,7 +235,9 @@ const Offline = (() => {
     if (!isForEditor(location.pathname)) queue.sort((a, b) => isForEditor(a) - isForEditor(b));
     const worker = async () => {
       for (let address = queue.shift(); address; address = queue.shift()) {
-        await take(address).catch(() => {});
+        // A page that waits for a file goes first.
+        while (asked) await new Promise((done) => setTimeout(done, 100));
+        await take(address, 'low').catch(() => {});
         show();
       }
     };
@@ -197,6 +268,9 @@ const Offline = (() => {
 
   return {
     take,
+    serve,
+    waiting,
+    listText: () => listText,
     has: (address) => listed.has(address),
     /** Settles when the background has done what it could: true when everything is here. */
     ready,

@@ -115,7 +115,7 @@ The editor sends only the field that changed. Its stage buttons step through the
 | type | fields |
 |---|---|
 | `ready` | the page waits for `start` |
-| `progress` | `part`: `scripts`, `scene` |
+| `progress` | `part`: `scripts`, `scene`; `left`: bytes of the files it waits for that have not come yet |
 | `started` | `restart`, `ms`, `stages: {loaded, placed}` |
 | `startFailed`, `refused` | `text` |
 | `status` | `held`, `speed`, `ejected`, `scene`; after changes of them |
