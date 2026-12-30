@@ -40,7 +40,7 @@ struct WarpPlaces { uRoz: u32 = 0, uFa: u32 = 0, uFh: u32 = 0, uF1: u32 = 0, uF2
 struct SkyProgram { id: u32, uR: u32, uU: u32, uF: u32, uH: u32, uZ: u32, uG: u32, uTan: u32, uSt: u32, uTm: u32, uNb: u32, uKs: u32, uKo: u32 }
 
 @derive(Copy)
-struct PictureProgram { id: u32, uS: u32, uFade: u32, uTm: u32, uNz: u32, uGr: u32, uCia: u32, uSz: u32 }
+struct LensProgram { id: u32 = 0, picture: u32 = 0, brightness: u32 = 0, time: u32 = 0, tint: u32 = 0, first: u32 = 0, second: u32 = 0 }
 
 pub struct Renderer {
     /// The program that draws the scene now: the usual one or that of the looks.
@@ -53,7 +53,9 @@ pub struct Renderer {
     /// The settings of the plain picture, `Look.Solid`.
     pub solid: SolidLook,
     sky: SkyProgram,
-    picture: PictureProgram,
+    plain_lens: LensProgram,
+    /// What the game looks through.
+    lens: LensProgram,
     stacks: Vec<u32>,
     texture_side: u32,
     /// Pictures that have changed since they were loaded, as they are now.
@@ -127,11 +129,12 @@ fn SkyProgram.make() -> SkyProgram needs { bleed.gl.Gl } {
     }
 }
 
-fn PictureProgram.make() -> PictureProgram needs { bleed.gl.Gl } {
-    let id = program_of(PICTURE_VERTEX, PICTURE_FRAGMENT, "")
-    PictureProgram {
-        id, uS: place_of(id, "uS"), uFade: place_of(id, "uFade"), uTm: place_of(id, "uTm"), uNz: place_of(id, "uNz"), uGr: place_of(id, "uGr"),
-        uCia: place_of(id, "uCia"), uSz: place_of(id, "uSz")
+fn LensProgram.make(source: str) -> LensProgram needs { bleed.gl.Gl } {
+    let id = program_of(PICTURE_VERTEX, "${LENS_HEAD}\n${source}", "")
+    if id == 0 { return LensProgram {} }
+    LensProgram {
+        id, picture: place_of(id, "uPicture"), brightness: place_of(id, "uBrightness"), time: place_of(id, "uTime"), tint: place_of(id, "uTint"),
+        first: place_of(id, "uFirst"), second: place_of(id, "uSecond")
     }
 }
 
@@ -151,7 +154,7 @@ pub fn Renderer.empty() -> Renderer {
         scene: SceneProgram.none(),
         look: .Usual, wires: false, solid: SolidLook {}, inspecting: .None, usual: SceneProgram.none(),
         sky: SkyProgram { id: 0, uR: 0, uU: 0, uF: 0, uH: 0, uZ: 0, uG: 0, uTan: 0, uSt: 0, uTm: 0, uNb: 0, uKs: 0, uKo: 0 }
-        picture: PictureProgram { id: 0, uS: 0, uFade: 0, uTm: 0, uNz: 0, uGr: 0, uCia: 0, uSz: 0 }
+        plain_lens: LensProgram {}, lens: LensProgram {}
         stacks: [], texture_side: 0, changed: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None
     }
 }
@@ -160,8 +163,9 @@ pub fn Renderer.empty() -> Renderer {
 pub fn Renderer.new() -> Renderer needs { bleed.gl.Gl } {
     let camera = Camera { at: bleed.space.Vec3.new(0.0, 1.0, 0.0) }
     let usual = SceneProgram.make(SCENE_VERTEX, SCENE_FRAGMENT)
+    let plain = LensProgram.make(PLAIN_LENS)
     Renderer {
-        scene: usual, usual, inspecting: .None, look: .Usual, wires: false, solid: SolidLook {}, sky: SkyProgram.make(), picture: PictureProgram.make(),
+        scene: usual, usual, inspecting: .None, look: .Usual, wires: false, solid: SolidLook {}, sky: SkyProgram.make(), plain_lens: plain, lens: plain,
         stacks: [], texture_side: 0, changed: [], target: 0, width: 0, height: 0, view: camera.view(1, 1), time: 0.0, placed: .None
     }
 }
@@ -291,7 +295,7 @@ fn Renderer.prepare_scene(r: Renderer, around: Surroundings) needs { bleed.gl.Gl
     r.bind_textures()
     set_matrix(p.uVP, r.view.whole)
     set_point(p.uEye, r.view.eye)
-    set_1(p.uAff, 0.3)
+    set_1(p.uAff, around.texture_bend)
     r.air(around)
     set_4(p.uDr, [0.0; 4])
     set_1(p.uOp, -1.0)
@@ -513,14 +517,26 @@ pub fn Renderer.end_corner(r: Renderer) needs { bleed.gl.Gl } {
     bleed.gl.Gl.viewport(r.width, r.height)
 }
 
-/// Ends a frame: the finished picture goes to the screen.
-pub fn Renderer.end(r: Renderer, finish: Finish) needs { bleed.gl.Gl } {
-    // Fear, frost and grain would only blur what is looked at.
-    if r.look == Look.Usual { r.show(finish) } else { r.show(Finish { brightness: finish.brightness, grain: 0.0 }) }
+/// The finished picture goes through this program of the graphics card, or as it is when the text is empty. False when
+/// the program is wrong; the old lens stays then.
+pub fn Renderer.look_through(mut r: Renderer, source: str) -> bool needs { bleed.gl.Gl } {
+    if source == "" {
+        r.lens = r.plain_lens
+        return true
+    }
+    let lens = LensProgram.make(source)
+    if lens.id == 0 { return false }
+    r.lens = lens
+    true
 }
 
-fn Renderer.show(r: Renderer, finish: Finish) needs { bleed.gl.Gl } {
-    let p = r.picture
+/// Ends a frame: the finished picture goes to the screen.
+pub fn Renderer.end(r: Renderer, finish: Finish) needs { bleed.gl.Gl } {
+    // The lens of the game would only blur what is looked at.
+    if r.look == Look.Usual { r.show(r.lens, finish) } else { r.show(r.plain_lens, Finish { brightness: finish.brightness }) }
+}
+
+fn Renderer.show(r: Renderer, p: LensProgram, finish: Finish) needs { bleed.gl.Gl } {
     bleed.gl.Gl.use_target(0)
     bleed.gl.Gl.viewport(r.width, r.height)
     bleed.gl.Gl.depth(false, false)
@@ -528,12 +544,11 @@ fn Renderer.show(r: Renderer, finish: Finish) needs { bleed.gl.Gl } {
     bleed.gl.Gl.use_program(p.id)
     bleed.gl.Gl.bind_mesh(0)
     bleed.gl.Gl.bind_texture(1, r.target)
-    bleed.gl.Gl.uniform_int(p.uS, 1)
-    set_1(p.uFade, finish.brightness)
-    set_1(p.uTm, r.time)
-    set_1(p.uNz, finish.grain)
-    set_3(p.uGr, finish.tint)
-    set_4(p.uCia, finish.body)
-    set_2(p.uSz, finish.rime)
+    bleed.gl.Gl.uniform_int(p.picture, 1)
+    set_1(p.brightness, finish.brightness)
+    set_1(p.time, r.time)
+    set_3(p.tint, finish.tint)
+    set_4(p.first, finish.first)
+    set_4(p.second, finish.second)
     bleed.gl.Gl.draw(4, 0, 3)
 }

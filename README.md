@@ -87,7 +87,7 @@ command packs it into static files that you can put on any host, GitHub Pages in
 | [Architecture](docs/ARCHITECTURE.md) | how the engine works inside |
 | [Play mode](docs/PLAY.md) | how the editor talks to a running game |
 
-`library/` holds script blocks to copy: walking somewhere, lights on a time switch, ready lamp rhythms.
+`library/` holds things to copy: walking somewhere, lights on a time switch, ready lamp rhythms, an old television.
 
 ## Build the engine
 

@@ -374,6 +374,22 @@ graphics card a picture that looks the same as the last one. Take the canvas of 
 `getContext("2d", { willReadFrequently: true })`: the engine reads its pixels, and without this the browser keeps them on
 the card and waits.
 
+### The look of the whole picture
+
+The engine shows a clean picture. A game that wants another look gives its own shader for the last step:
+
+```bleed
+Draw.lens(wait for (wait for fetch("data/crt.glsl")).text())
+Draw.end(1, tint, [0.05, 0.75, 0.12, 0.04])
+```
+
+The shader is the body of a fragment program with `void main()`. It reads the picture from `uPicture` and writes `o`. It
+also has `v` (the place in the picture, 0 to 1), `uTime`, and what `Draw.end` was given: `uBrightness`, `uTint` and two
+groups of four numbers, `uFirst` and `uSecond`, that mean what you want. `Draw.lens()` brings the clean picture back.
+The other ways of looking (`Draw.look`) never use the lens. `library/shaders/crt.glsl` is a ready one: an old console on
+an old television. Textures that bend on slanted walls, as they did there, are `textureBend` of the surroundings, from 0
+to 1.
+
 ### A flock of birds
 
 `World.flock(birds, how, dt, moment)` runs a flock. The description `how` is data (for example `data/flocks.json`): `peck`,

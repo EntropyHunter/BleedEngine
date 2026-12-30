@@ -149,7 +149,8 @@ length; other changed files keep their index entry. Without the file, `sounds.js
 Scripts do not know the graphics card. They tell the `Draw` part what to draw and how: `Draw.begin`, `draw`,
 `things`, `glows`, `blend`, `ghost`, `end` and so on. `engine/draw/` sets up the programs, light, fog and shadows,
 and reaches the browser only through `engine/gl/gl.blood` (the other side is `web/gl.js`, WebGL 2). The same code
-draws the game and the editor's view. All graphics programs are in the engine.
+draws the game and the editor's view. All graphics programs are in the engine, except the last one: the finished
+picture goes to the screen as it is, unless the game gives a [lens](LANGUAGE.md#the-look-of-the-whole-picture).
 
 The picture can be looked at in other ways (`engine/draw/look.blood`, `Draw.look`): wireframe, unlit, light only,
 shadows only, directions of walls, distance, besides the usual one (and plain shapes for the editor). `Draw.marks`
