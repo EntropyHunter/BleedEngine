@@ -1,0 +1,317 @@
+namespace bleed_engine.steps
+
+// Changes of a script by its rows: text in, text out. Only the letters that must change are touched, and a change that
+// would leave a file that can't be read is refused with the reason.
+
+/// The new text, and where the step that was touched now stands.
+pub struct Edit { pub text: str, pub at: u64 }
+
+pub struct Refused { pub message: str }
+
+const INDENT: u64 = 4
+
+fn refuse(message: str) -> Refused { Refused { message: message.clone() } }
+
+fn checked(move text: str, at: u64) -> Edit fails { Refused } {
+    if (try bleed_engine.vm.check_script(text)) is .Err(e) { fail Refused { message: "That would break the script: ${e.message}" } }
+    Edit { text, at }
+}
+
+fn spliced(text: str, from: u64, to: u64, new: str) -> str { "${text[0..from]}$new${text[to..text.len()]}" }
+
+fn line_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+/// The end of the line, before its break.
+fn line_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+fn after_blanks(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\r') { i += 1 }
+    i
+}
+
+fn before_blanks(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && (text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t') { i -= 1 }
+    i
+}
+
+fn blank(text: str, from: u64, to: u64) -> bool { after_blanks(text, from) >= to }
+
+/// The blanks the line of `at` begins with.
+pub fn indent_of(text: str, at: u64) -> str {
+    let from = line_start(text, at)
+    let to = after_blanks(text, from)
+    text[from..to].clone()
+}
+
+fn deeper(indent: str) -> str { "$indent${"        "[0..INDENT]}" }
+
+/// The lines of a text moved from one indent to another.
+pub fn reindented(block: str, from: str, to: str) -> str {
+    let out = ""
+    let first = true
+    for line in block.split("\n") {
+        let rest = if line.starts_with(from) { line[from.len()..line.len()].clone() } else { line.trim_start().clone() }
+        let one = if rest.len() == 0 { "" } else { "$to$rest" }
+        out = if first { one } else { "$out\n$one" }
+        first = false
+    }
+    out
+}
+
+/// What belongs to a row: its whole lines with the comments right above, or just its letters when the line holds more.
+struct Span {
+    from: u64,
+    to: u64,
+    lines: bool
+}
+
+fn span_of(text: str, row: Row) -> Span {
+    let (from, to) = (row.from, row.to)
+    let end = after_blanks(text, to)
+    // A separator after it goes with it.
+    if end < text.len() && (text.byte(end) == ',' || text.byte(end) == ';') { to = end + 1; end = after_blanks(text, to) }
+    let trailing = end + 1 < text.len() && text.byte(end) == '/' && text.byte(end + 1) == '/'
+    let rest_free = end >= text.len() || text.byte(end) == '\n' || trailing
+    let start = line_start(text, from)
+    if !rest_free || !blank(text, start, from) { return Span { from: row.from, to, lines: false } }
+    if row.role != Role.Remark {
+        while start > 0 {
+            let above = line_start(text, start - 1)
+            let first = after_blanks(text, above)
+            if first + 1 >= text.len() || text.byte(first) != '/' || text.byte(first + 1) != '/' || section_title(text[first + 2..line_end(text, first)]) is .Some(_) { break }
+            start = above
+        }
+    }
+    let stop = line_end(text, to)
+    Span { from: start, to: if stop < text.len() { stop + 1 } else { stop }, lines: true }
+}
+
+fn is_call_argument(row: Row) -> bool { row.kind == RowKind.Inside && row.role == Role.Member }
+
+/// Puts `new` in the place of `from..to`: a value typed anew.
+pub fn set_text(text: str, from: u64, to: u64, new: str) -> Edit fails { Refused } {
+    if to > text.len() || from > to { fail refuse("The text has changed meanwhile.") }
+    if new.len() == 0 { fail refuse("A value can't be left empty.") }
+    checked(spliced(text, from, to, new), from)?
+}
+
+pub fn delete_step(text: str, row: Row) -> Edit fails { Refused } {
+    if is_call_argument(row) { fail refuse("This function belongs to the step above: delete that one.") }
+    if row.role == Role.ElsePart || row.role == Role.CatchPart || row.role == Role.FinallyPart {
+        let from = row.from
+        while from > 0 && (text.byte(from - 1) == ' ' || text.byte(from - 1) == '\n') { from -= 1 }
+        return checked(spliced(text, from, row.to, ""), from)?
+    }
+    let s = span_of(text, row)
+    if s.lines {
+        let from = s.from
+        let to = s.to
+        // One blank line is enough where two would meet.
+        if to < text.len() && text.byte(to) == '\n' && from > 1 && text.byte(from - 1) == '\n' && text.byte(from - 2) == '\n' { to += 1 }
+        return checked(spliced(text, from, to, ""), from)?
+    }
+    let from = before_blanks(text, s.from)
+    checked(spliced(text, from, s.to, ""), from)?
+}
+
+/// The text of a step as it can be put somewhere else: without the indent of where it stands.
+pub fn copied(text: str, row: Row) -> str {
+    let s = span_of(text, row)
+    if !s.lines { return text[row.from..row.to].clone() }
+    let block = reindented(text[s.from..s.to], indent_of(text, row.from), "")
+    block.trim_end().clone()
+}
+
+/// Puts `block` (without indent) as the first thing behind the brace at `brace`.
+fn inside(text: str, brace: u64, block: str) -> Edit fails { Refused } {
+    let outer = indent_of(text, brace)
+    let inner = deeper(outer)
+    let put = reindented(block, "", inner)
+    let rest = after_blanks(text, brace + 1)
+    let trailing = rest + 1 < text.len() && text.byte(rest) == '/' && text.byte(rest + 1) == '/'
+    if rest >= text.len() || text.byte(rest) == '\n' || trailing {
+        let at = line_end(text, brace)
+        return checked(spliced(text, at, at, "\n$put"), at + 1 + inner.len())?
+    }
+    // Something follows the brace on its line: it goes to a line of its own.
+    let at = brace + 1
+    if text.byte(rest) == '}' { return checked(spliced(text, at, rest, "\n$put\n$outer"), at + 1 + inner.len())? }
+    let close = closing(text, brace)
+    let kept = text[rest..before_blanks(text, close)].clone()
+    checked(spliced(text, at, close, "\n$put\n$inner$kept\n$outer"), at + 1 + inner.len())?
+}
+
+/// The brace that closes the one at `brace`.
+fn closing(text: str, brace: u64) -> u64 {
+    let b = std.bytes.of_str(text)
+    let past = bleed_engine.vm.skip_balanced(b, brace)
+    if past > brace { past - 1 } else { brace + 1 }
+}
+
+/// Puts a new step under a row: into what it holds when it is open, else after it.
+pub fn insert_under(text: str, row: Row, block: str, open: bool) -> Edit fails { Refused } {
+    if block.trim().len() == 0 { fail refuse("Nothing was typed.") }
+    if row.inner > 0 && open { return inside(text, row.inner, block)? }
+    if row.role != Role.Step && row.role != Role.Remark && row.role != Role.Member { fail refuse("A step can't stand between the branches: open this one to put it inside.") }
+    put_after(text, row, block)?
+}
+
+fn put_after(text: str, row: Row, block: str) -> Edit fails { Refused } {
+    let indent = indent_of(text, row.from)
+    let put = reindented(block, "", indent)
+    let end = after_blanks(text, row.to)
+    let comma = end < text.len() && text.byte(end) == ','
+    let at = line_end(text, row.to)
+    let rest_free = blank(text, if comma { end + 1 } else { row.to }, at) || text[row.to..at].contains("//")
+    if rest_free {
+        if row.role == Role.Member && !comma {
+            // The next field needs a comma after this one.
+            let with = spliced(text, row.to, row.to, ",")
+            return checked(spliced(with, at + 1, at + 1, "\n$put"), at + 2 + indent.len())?
+        }
+        return checked(spliced(text, at, at, "\n$put"), at + 1 + indent.len())?
+    }
+    // Something else follows on the line.
+    checked(spliced(text, row.to, row.to, "\n$put\n$indent"), row.to + 1 + indent.len())?
+}
+
+/// Puts a step in front of a row.
+pub fn insert_before(text: str, row: Row, block: str) -> Edit fails { Refused } {
+    let s = span_of(text, row)
+    let indent = indent_of(text, row.from)
+    let put = reindented(block, "", indent)
+    if !s.lines { return checked(spliced(text, row.from, row.from, "$block\n$indent"), row.from)? }
+    checked(spliced(text, s.from, s.from, "$put\n"), s.from + indent.len())?
+}
+
+/// Puts a step at the end of a function, or of the file when `body` is 0.
+pub fn append(text: str, body: u64, block: str) -> Edit fails { Refused } {
+    if block.trim().len() == 0 { fail refuse("Nothing was typed.") }
+    if body == 0 {
+        let gap = if text.len() == 0 || text.ends_with("\n\n") { "" } else if text.ends_with("\n") { "\n" } else { "\n\n" }
+        return checked("$text$gap$block\n", text.len() + gap.len())?
+    }
+    let close = closing(text, body)
+    let start = line_start(text, close)
+    if start <= body || !blank(text, start, close) { return inside(text, body, block)? }
+    let inner = deeper(indent_of(text, close))
+    let put = reindented(block, "", inner)
+    checked(spliced(text, start, start, "$put\n"), start + inner.len())?
+}
+
+pub fn duplicate_step(text: str, row: Row) -> Edit fails { Refused } {
+    if row.role != Role.Step && row.role != Role.Remark && row.role != Role.Member { fail refuse("A branch can't be duplicated: duplicate the whole `if`.") }
+    if is_call_argument(row) { fail refuse("This function belongs to the step above: duplicate that one.") }
+    put_after(text, row, copied(text, row))?
+}
+
+/// Steps that a change of place may carry around.
+pub fn movable(row: Row) -> bool { row.role == Role.Step || row.role == Role.Remark }
+
+/// Moves a step in front of `target`, or behind it.
+pub fn move_step(text: str, row: Row, target: Row, behind: bool) -> Edit fails { Refused } {
+    if !movable(row) || !movable(target) { fail refuse("Only whole steps can be moved.") }
+    let s = span_of(text, row)
+    if !s.lines { fail refuse("This step shares its line with another one: move it in the text.") }
+    let t = span_of(text, target)
+    if target.from >= s.from && target.from < s.to { fail refuse("A step can't be put into itself.") }
+    if !t.lines { fail refuse("That place is in the middle of a line.") }
+    let block = reindented(text[s.from..s.to], indent_of(text, row.from), indent_of(text, target.from))
+    if !block.ends_with("\n") { block = "$block\n" }
+    let at = if behind { t.to } else { t.from }
+    let lead = if at > 0 && text.byte(at - 1) != '\n' { "\n" } else { "" }
+    let indent = indent_of(text, target.from).len()
+    // Taking it out first or putting it in first: the earlier place is not moved by the later change.
+    if at <= s.from {
+        let gone = spliced(text, s.from, s.to, "")
+        return checked(spliced(gone, at, at, "$lead$block"), at + lead.len() + indent)?
+    }
+    let put = spliced(text, at, at, "$lead$block")
+    checked(spliced(put, s.from, s.to, ""), at - (s.to - s.from) + lead.len() + indent)?
+}
+
+/// Whether the statement can be switched off the way the graph does it.
+fn may_mute(text: str, row: Row) -> bool {
+    if row.role != Role.Step { return false }
+    let from = after_blanks(text, row.from)
+    for word in ["let ", "const ", "return", "break", "continue", "throw", "function ", "task ", "class "] {
+        if text[from..text.len()].starts_with(word) { return false }
+    }
+    true
+}
+
+/// Switches a step off by writing it inside `if false { … }`, or on again.
+pub fn toggle_mute(text: str, row: Row) -> Edit fails { Refused } {
+    let indent = indent_of(text, row.from)
+    if row.off && text[row.from..row.to].starts_with("if false") {
+        let b = std.bytes.of_str(text)
+        let brace = row.from + 8
+        while brace < row.to && b[brace] != '{' { brace += 1 }
+        let close = closing(text, brace)
+        let body = text[brace + 1..close].clone()
+        let kept = if body.contains("\n") {
+            let lines = body.split("\n")
+            let out = ""
+            for i in 1..lines.len() - 1 {
+                out = if i == 1 { lines[i].clone() } else { "$out\n${lines[i]}" }
+            }
+            let first = indent_of(out, 0)
+            reindented(out, first, indent).trim_start().clone()
+        } else { body.trim().clone() }
+        return checked(spliced(text, row.from, row.to, kept), row.from)?
+    }
+    if row.off { fail refuse("This step is switched off together with the one around it.") }
+    if !may_mute(text, row) { fail refuse("Only a statement that names no variable can be muted.") }
+    let block = reindented(text[line_start(text, row.from)..row.to], indent, deeper(indent))
+    let wrapped = "if false {\n$block\n$indent}"
+    let out = spliced(text, row.from, row.to, wrapped)
+    // Only what is read back as switched off may be wrapped: otherwise it could not be switched on again.
+    if !reads_as_off(out, row.from) { fail refuse("This kind of statement can't be muted.") }
+    checked(move out, row.from)?
+}
+
+fn reads_as_off(text: str, at: u64) -> bool {
+    let s = Source.open(text) catch { e => return false }
+    for i in 0..s.ast.nodes.len() {
+        let x = s.ast.nodes[i]
+        if x.k == bleed_engine.vm.Nk.If && x.from.to_u64() == at && s.muted(x) != 0 { return true }
+    }
+    false
+}
+
+/// Closes the brackets and texts left open while typing.
+pub fn closed_up(typed: str) -> str {
+    let open: Vec<str> = []
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < typed.len() {
+        let c = typed.byte(i)
+        if quote != 0 {
+            if c == '\\' { i += 2; continue }
+            if c == quote { quote = 0 }
+        }
+        else if c == '"' { quote = c }
+        else if c == '(' { open.push(")") }
+        else if c == '[' { open.push("]") }
+        else if c == '{' { open.push(" }") }
+        else if c == ')' || c == ']' || c == '}' { let _ = (try open.pop()).ok() }
+        i += 1
+    }
+    let out = typed.clone()
+    if quote != 0 { out = "$out\"" }
+    while open.len() > 0 {
+        let .Ok(c) = (try open.pop()) else { break }
+        out = "$out$c"
+    }
+    out
+}

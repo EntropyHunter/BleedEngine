@@ -1,0 +1,345 @@
+namespace bleed_engine.graph
+
+// The faces of the boxes of a function: each node finds its row among the steps of the script.
+
+/// Gives every node of the function the row of its statement, as the file says now.
+pub fn Board.read_rows(mut b: Board, c: Catalog) {
+    if b.is_talk() { return b.look_again(c) }
+    let text = b.script.whole(0)
+    if (try bleed_engine.steps.Source.open(text)) is .Ok(source) {
+        b.rows = source.rows(b.piece, c, b.lore, b.owner)
+        b.row_of = Map.new()
+        b.row_said = Map.new()
+        for place in b.places() {
+            let .Some(r) = row_at(b.rows, place.at) else { continue }
+            let .Some(i) = b.graph.number_of(place.node) else { continue }
+            let _ = b.row_of.insert(place.node.clone(), r)
+            let _ = b.row_said.insert(place.node.clone(), said_by(b.graph.nodes[i]))
+        }
+    }
+    b.look_again(c)
+}
+
+/// The row of the statement that starts at `at`. `else if` and a switched off statement start a little before.
+fn row_at(rows: [bleed_engine.steps.Row], at: u64) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].from == at && rows[i].kind != bleed_engine.steps.RowKind.Note { return .Some(i) } }
+    for i in 0..rows.len() {
+        if rows[i].from <= at && at < rows[i].to && at - rows[i].from < 40 && (rows[i].off || rows[i].kind == bleed_engine.steps.RowKind.Otherwise) { return .Some(i) }
+    }
+    .None
+}
+
+fn said_by(n: Node) -> str { "${n.kind} ${n.fields.write_short()} ${n.pins.write_short()}" }
+
+/// The row of a node, unless the node was changed since the script was read.
+fn Board.row(b: Board, i: u64) -> Option<u64> {
+    let id = b.graph.nodes[i].id.clone()
+    let .Ok(r) = (try b.row_of.get(id)) else { return .None }
+    let .Ok(said) = (try b.row_said.get(id)) else { return .None }
+    if said == said_by(b.graph.nodes[i]) { .Some(r) } else { .None }
+}
+
+/// The ways to the talks that the function names, as they are written.
+pub fn Board.references(b: Board) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.is_talk() { return out }
+    let text = b.script.whole(0)
+    for row in b.rows {
+        for p in row.parts { if p.tone == bleed_engine.steps.Tone.Reference && p.to <= text.len() { out.push(text[p.from..p.to].clone()) } }
+    }
+    out
+}
+
+fn Board.said_of(b: Board, row: bleed_engine.steps.Row, text: str) -> str {
+    for p in row.parts {
+        if p.tone != bleed_engine.steps.Tone.Reference || p.to > text.len() { continue }
+        if (try b.said.get(text[p.from..p.to].clone())) is .Ok(line) { return line.clone() }
+    }
+    ""
+}
+
+fn is_structure(kind: str) -> bool { match kind { "if" | "while" | "repeat" | "each" | "count" | "for" | "match" | "try" | "block" => true, _ => false } }
+
+/// The nodes that the box of another one says: what stands in a one-line `if`, and the values read from the script.
+fn Board.tuck(mut b: Board) {
+    let count = b.graph.nodes.len()
+    b.tucked = Vec.filled(count, false)
+    for i in 0..count {
+        if b.graph.nodes[i].kind != "if" || b.unfolded.contains(b.graph.nodes[i].id) { continue }
+        if !b.is_short(i) { continue }
+        for k in b.then_of(i) { b.tucked[k] = true }
+    }
+    let changed = true
+    let rounds: u64 = 0
+    while changed && rounds < count {
+        changed = false
+        rounds += 1
+        for w in b.graph.wires {
+            if w.pin == "in" { continue }
+            let .Some(from) = b.graph.number_of(w.from) else { continue }
+            let .Some(to) = b.graph.number_of(w.to) else { continue }
+            if b.tucked[from] || b.runs(from) || b.born_later(from) { continue }
+            if b.tucked[to] || b.row(to) is .Some(_) { b.tucked[from] = true; changed = true }
+        }
+    }
+}
+
+fn Board.born_later(b: Board, i: u64) -> bool {
+    let id = b.graph.nodes[i].id.clone()
+    (bleed_engine.data.index_of(id[1..id.len()].clone()) ?? 0) >= b.born
+}
+
+/// The steps say this `if` in one row.
+fn Board.is_short(b: Board, i: u64) -> bool {
+    let .Some(r) = b.row(i) else { return false }
+    b.rows[r].holds == 0 && b.rows[r].kind != bleed_engine.steps.RowKind.Branch && b.then_of(i).len() == 1
+}
+
+/// The nodes on the `then` way of an `if`.
+fn Board.then_of(b: Board, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = b.graph.nodes[i].id.clone()
+    let pin = "then"
+    while out.len() <= b.graph.nodes.len() {
+        let next = ""
+        for w in b.graph.wires { if w.pin == "in" && w.from == at && w.out == pin { next = w.to.clone() } }
+        let .Some(k) = b.graph.number_of(next) else { break }
+        out.push(k)
+        at = next
+        pin = "next"
+    }
+    out
+}
+
+/// These nodes and what their boxes say.
+pub fn Board.with_tucked(b: Board, ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [id.clone() for id in ids]
+    for id in ids {
+        let .Some(i) = b.graph.number_of(id) else { continue }
+        if b.graph.nodes[i].kind != "if" { continue }
+        for k in b.then_of(i) { if k < b.tucked.len() && b.tucked[k] && !out.contains(b.graph.nodes[k].id) { out.push(b.graph.nodes[k].id.clone()) } }
+    }
+    out
+}
+
+/// Shows a one-line `if` as two boxes, or takes them together again; false when it has one box anyway.
+pub fn Board.switch_unfolded(mut b: Board, id: str, c: Catalog) -> bool {
+    let .Some(i) = b.graph.number_of(id) else { return false }
+    if b.graph.nodes[i].kind != "if" || !b.is_short(i) { return false }
+    let kept: Vec<str> = [u.clone() for u in b.unfolded if u != id]
+    if kept.len() == b.unfolded.len() { kept.push(id.clone()) }
+    b.unfolded = move kept
+    b.look_again(c)
+    true
+}
+
+/// How wide the column of every node is: the ways of an either-or are narrower.
+fn Board.columns(b: Board) -> Vec<f64> {
+    let count = b.graph.nodes.len()
+    let wide: Vec<f64> = Vec.filled(count, COLUMN)
+    let held = held_by(b.graph, b.tucked)
+    for i in 0..count {
+        if held[i] != Held.Sides { continue }
+        let id = b.graph.nodes[i].id.clone()
+        let ways: Vec<str> = []
+        for w in b.graph.wires { if w.pin == "in" && w.from == id && w.out != "next" && w.out != "body" && w.out != "catch" && w.out != "finally" { ways.push(w.to.clone()) } }
+        if ways.len() < 2 { continue }
+        let narrow: f64 = 360.0
+        let todo = move ways
+        let seen: u64 = 0
+        while seen < todo.len() && seen <= count {
+            let at = todo[seen].clone()
+            seen += 1
+            if b.graph.number_of(at) is .Some(k) { wide[k] = wide[k].min(narrow) }
+            for w in b.graph.wires { if w.pin == "in" && w.from == at { todo.push(w.to.clone()) } }
+        }
+    }
+    wide
+}
+
+/// The white wire leads under a header: `when it fails`, `always`, a case that stands in the column.
+fn Board.under_header(b: Board, w: Wire, held: [Held]) -> bool {
+    if w.pin != "in" { return false }
+    if w.out == "catch" || w.out == "finally" { return true }
+    w.out.starts_with("case") && b.graph.number_of(w.from) is .Some(i) && held[i] == Held.Cases
+}
+
+/// The nodes under such headers, which share their box.
+fn Board.in_sections(b: Board, held: [Held]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(b.graph.nodes.len(), false)
+    for w in b.graph.wires {
+        if !b.under_header(w, held) { continue }
+        let at = w.to.clone()
+        let steps: u64 = 0
+        while steps <= out.len() {
+            steps += 1
+            let .Some(k) = b.graph.number_of(at) else { break }
+            out[k] = true
+            let next = ""
+            for v in b.graph.wires { if v.pin == "in" && v.from == at && v.out == "next" { next = v.to.clone() } }
+            at = next
+        }
+    }
+    out
+}
+
+/// A setting of one line with nothing in it can share its box with the next one.
+fn Board.may_join(b: Board, i: u64, section: bool) -> bool {
+    if b.graph.nodes[i].note.len() > 0 { return false }
+    if section { return !is_structure(b.graph.nodes[i].kind) || b.is_short(i) && b.tucked_then(i) }
+    let .Some(r) = b.row(i) else { return false }
+    let row = b.rows[r].clone()
+    row.kind == bleed_engine.steps.RowKind.Set && row.holds == 0
+}
+
+fn Board.tucked_then(b: Board, i: u64) -> bool {
+    for k in b.then_of(i) { if b.tucked[k] { return true } }
+    false
+}
+
+/// Which nodes are drawn in one box with a neighbour on the white wire.
+fn Board.grouped(b: Board, join: [bool]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(b.graph.nodes.len(), false)
+    for w in b.graph.wires {
+        if w.pin != "in" || w.out != "next" { continue }
+        let .Some(a) = b.graph.number_of(w.from) else { continue }
+        let .Some(k) = b.graph.number_of(w.to) else { continue }
+        if join[a] && join[k] { out[a] = true; out[k] = true }
+    }
+    out
+}
+
+/// Which nodes have the same box going on above them, under a header too, and which below.
+fn Board.neighbours(b: Board, join: [bool], held: [Held]) -> (Vec<bool>, Vec<bool>) {
+    let above: Vec<bool> = Vec.filled(b.graph.nodes.len(), false)
+    let below: Vec<bool> = Vec.filled(b.graph.nodes.len(), false)
+    for w in b.graph.wires {
+        if w.pin != "in" { continue }
+        let .Some(a) = b.graph.number_of(w.from) else { continue }
+        let .Some(k) = b.graph.number_of(w.to) else { continue }
+        if b.under_header(w, held) && join[k] { above[k] = true }
+        if w.out == "next" && join[a] && join[k] { below[a] = true; above[k] = true }
+    }
+    (above, below)
+}
+
+/// Makes the faces and gives the looks their size and the places of their pins.
+fn Board.dress(mut b: Board, c: Catalog) {
+    b.tuck()
+    let count = b.graph.nodes.len()
+    let text = b.script.whole(0)
+    let columns = b.columns()
+    let held = held_by(b.graph, b.tucked)
+    let sections = b.in_sections(held)
+    let join: Vec<bool> = [b.may_join(i, sections[i]) for i in 0..count]
+    let grouped = b.grouped(join)
+    let (above, below) = b.neighbours(join, held)
+    let faces: Vec<Face> = []
+    for i in 0..count {
+        let n = b.graph.nodes[i].clone()
+        let id = n.id.clone()
+        leave_unused(mut b.looks[i], n.kind)
+        let look = b.looks[i].clone()
+        let face = if n.kind == "start" { head_face(look) } else { b.face_of(i, columns[i], text, c, grouped[i] || sections[i], SHOWN_LINES) }
+        // The chosen box says the whole of a long sentence.
+        let closed = face.high
+        if id == b.open && n.kind != "start" { face = b.face_of(i, columns[i], text, c, grouped[i] || sections[i], 1000) }
+        face.joins = join[i]
+        if sections[i] && join[i] { face.kind = bleed_engine.steps.RowKind.Always }
+        if n.fields.has("muted") { face.off = true }
+        if b.folded.contains(id) { face.fold() }
+        if join[i] && id != b.open { face.tighten(above[i], below[i]) }
+        if id == b.open && n.kind != "start" {
+            face.open_up(look)
+            face.closed = closed - (if join[i] && above[i] { 7.0 } else { 0.0 }) - (if join[i] && below[i] { 7.0 } else { 0.0 })
+        }
+        b.looks[i].place_pins(face)
+        faces.push(move face)
+    }
+    // Boxes that are one box are equally wide.
+    let changed = true
+    let rounds: u64 = 0
+    while changed && rounds < count {
+        changed = false
+        rounds += 1
+        for w in b.graph.wires {
+            if w.pin != "in" || w.out != "next" { continue }
+            let .Some(a) = b.graph.number_of(w.from) else { continue }
+            let .Some(k) = b.graph.number_of(w.to) else { continue }
+            if !join[a] || !join[k] || faces[a].wide == faces[k].wide { continue }
+            let wide = faces[a].wide.max(faces[k].wide)
+            faces[a].wide = wide
+            faces[k].wide = wide
+            b.looks[a].place_pins(faces[a])
+            b.looks[k].place_pins(faces[k])
+            changed = true
+        }
+    }
+    b.faces = move faces
+}
+
+fn Board.face_of(b: Board, i: u64, column: f64, text: str, c: Catalog, grouped: bool, lines: u64) -> Face {
+    let n = b.graph.nodes[i].clone()
+    if n.kind == "try" { return try_face(n) }
+    let .Some(r) = b.row(i) else { return pin_face(b.looks[i], n.kind, column) }
+    let row = b.rows[r].clone()
+    // An opened one-line `if` says only its condition; what it does stands in its own box.
+    if n.kind == "if" && b.unfolded.contains(n.id) && row.holds == 0 && row.kind != bleed_engine.steps.RowKind.StopIf {
+        for k in 0..row.parts.len() {
+            if row.parts[k].text != "→" { continue }
+            while row.parts.len() > k { let _ = (try row.parts.pop()).ok() }
+            row.kind = bleed_engine.steps.RowKind.Branch
+            break
+        }
+    }
+    let face = row_face(row, column, b.said_of(row, text), grouped, lines)
+    if n.kind == "if" && b.unfolded.contains(n.id) { face.pill = "" }
+    if row.holds > 0 && !is_structure(n.kind) {
+        let piece: u64 = 0
+        for p in b.looks[i].ins { if p.opens is .Some(k) { piece = k } }
+        face.hold(b.rows, r + 1, row.holds, piece)
+    }
+    face
+}
+
+fn head_face(l: Look) -> Face {
+    let f = flow(40.0, 16.0, HEAD_WIDE - 14.0, 6.0)
+    f.put(l.title, bleed_engine.steps.Tone.Word, false)
+    let params: Vec<str> = []
+    for p in l.outs { if p.use_as == Use.Value { params.push(p.label.clone()) } }
+    if params.len() > 0 {
+        let all = params[0].clone()
+        for k in 1..params.len() { all = "$all, ${params[k]}" }
+        f.put("($all)", bleed_engine.steps.Tone.Dim, false)
+    }
+    let y = f.end()
+    let Flow { chips, .. } = move f
+    Face { wide: HEAD_WIDE, high: y + 6.0, closed: y + 6.0, kind: bleed_engine.steps.RowKind.Stop, icon: "play", chips, head: true }
+}
+
+fn try_face(n: Node) -> Face {
+    let f = flow(28.0, 28.0, 100.0, 2.0)
+    f.put("try", bleed_engine.steps.Tone.Word, false)
+    let Flow { chips, .. } = move f
+    Face { wide: 62.0, high: 26.0, closed: 26.0, kind: bleed_engine.steps.RowKind.Try, icon: "safe", chips, off: n.fields.has("muted") }
+}
+
+/// Where the frames, headers and white lines are now.
+pub fn Board.between(b: Board) -> Between {
+    let x: Vec<f64> = []
+    let y: Vec<f64> = []
+    for i in 0..b.graph.nodes.len() { let at = b.at(i); x.push(at.0); y.push(at.1) }
+    between(b.graph, b.faces, b.tucked, move x, move y)
+}
+
+/// Where a node is seen: an open box pushes down what stands under it.
+pub fn Board.at(b: Board, i: u64) -> (f64, f64) {
+    let (x, y) = (b.graph.nodes[i].x, b.graph.nodes[i].y)
+    if b.is_talk() || b.open.len() == 0 { return (x, y) }
+    let .Some(o) = b.graph.number_of(b.open) else { return (x, y) }
+    if o == i || o >= b.faces.len() { return (x, y) }
+    let grown = b.faces[o].high - b.faces[o].closed
+    if y >= b.graph.nodes[o].y + b.faces[o].closed - 1.0 { (x, y + grown) } else { (x, y) }
+}
+
+pub fn Board.is_tucked(b: Board, i: u64) -> bool { i < b.tucked.len() && b.tucked[i] }

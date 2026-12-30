@@ -44,11 +44,11 @@ pub struct Look {
     pub folded: bool,
     /// The white wire runs from the top down, as on the board of a function.
     pub down: bool,
-    /// A short setting: one row, without a title bar of its own.
-    pub row: bool,
-    /// The first lines of the functions that the node holds.
-    pub inside: Vec<str>
+    /// Where its pins are then, from the corner of the box.
+    pub spots: Vec<Spot>
 }
+
+pub struct Spot { pub name: str, pub is_out: bool, pub x: f64, pub y: f64 }
 
 /// Height of the title and of one row of pins.
 pub const TITLE_HIGH: f64 = 26.0
@@ -259,7 +259,7 @@ fn Painter.paint(move p: Painter, c: Catalog, owner: str) -> Look {
     let label = p.n.fields.text_or("label", "")
     if label.len() > 0 && kind != "break" && kind != "continue" { subtitle = "name: $label" }
     let Painter { ins, outs, .. } = move p
-    measure(Look { title, subtitle, colour, wide: 0.0, high: 0.0, ins, outs, folded: false, down: false, row: false, inside: [] })
+    measure(Look { title, subtitle, colour, wide: 0.0, high: 0.0, ins, outs, folded: false, down: false, spots: [] })
 }
 
 fn insert_first(mut v: Vec<Pin>, move p: Pin) { let _ = (try v.insert(0, move p)).ok() }
@@ -355,25 +355,74 @@ fn in_width(p: Pin) -> f64 {
 /// Shrinks the node to its title.
 pub fn Look.fold(mut l: Look) {
     l.folded = true
-    l.row = false
-    l.inside = []
     l.subtitle = ""
     l.high = TITLE_HIGH
 }
 
 /// Where the rows of pins start.
-pub fn Look.top(l: Look) -> f64 { if l.row { 3.0 } else if l.subtitle.len() > 0 { TITLE_HIGH + SUBTITLE_HIGH } else { TITLE_HIGH } }
+pub fn Look.top(l: Look) -> f64 { if l.subtitle.len() > 0 { TITLE_HIGH + SUBTITLE_HIGH } else { TITLE_HIGH } }
+
+/// The pin at the top or the bottom of a box.
+pub fn Pin.on_edge(p: Pin, down: bool) -> bool { down && p.use_as == Use.Flow && (p.name == "in" || p.name == "next") }
+
+/// Pins that nothing uses are not said until the node is chosen.
+pub fn leave_unused(mut l: Look, kind: str) {
+    for k in 0..l.ins.len() {
+        let p = l.ins[k].clone()
+        let empty = p.text.len() == 0 && !p.wired
+        let named = p.use_as == Use.Field && (p.name == "result" || p.name == "error" || p.name == "label")
+        // An argument that the call does not give is an option not taken.
+        let option = p.use_as == Use.Value && (kind == "call" || kind == "return" && p.name == "value")
+        l.ins[k].hidden = p.use_as == Use.More || empty && (named || option)
+    }
+}
+
+/// Puts the pins of a box of a function: the white wire at its top and foot, values at its sides.
+pub fn Look.place_pins(mut l: Look, f: Face) {
+    l.down = true
+    l.wide = f.wide
+    l.high = f.high
+    l.spots = []
+    let row: u64 = 0
+    for p in l.ins {
+        if p.use_as == Use.Flow { l.spots.push(Spot { name: p.name.clone(), is_out: false, x: f.wide / 2.0, y: 0.0 }) }
+        else if p.use_as == Use.Value && (p.wired || !p.hidden) {
+            l.spots.push(Spot { name: p.name.clone(), is_out: false, x: 0.0, y: (10.0 + 12.0 * row.to_f64()).min(f.high - 6.0) })
+            row += 1
+        }
+    }
+    for p in l.outs {
+        if p.use_as == Use.Flow { l.spots.push(Spot { name: p.name.clone(), is_out: true, x: f.wide / 2.0, y: f.high }) }
+        else { l.spots.push(Spot { name: p.name.clone(), is_out: true, x: f.wide, y: 18.0 }) }
+    }
+}
 
 /// The middle of a pin, from the corner of the node.
 pub fn Look.pin_at(l: Look, name: str, is_out: bool) -> Option<(f64, f64)> {
+    if l.down {
+        for p in l.spots { if p.is_out == is_out && p.name == name { return .Some((p.x, p.y)) } }
+        return .None
+    }
     let list = if is_out { l.outs.clone() } else { l.ins.clone() }
     let side = if is_out { l.wide } else { 0.0 }
     for i in 0..list.len() {
-        if list[i].name != name || list[i].hidden { continue }
-        if list[i].on_edge(l.down) { return .Some((FLOW_X, if is_out { l.high } else { 0.0 })) }
+        if list[i].name != name { continue }
         if l.folded { return .Some((side, TITLE_HIGH / 2.0)) }
-        if l.row { return .Some((side, l.high / 2.0)) }
-        return .Some((side, l.top() + ((l.row_of(is_out, i) ?? 0).to_f64() + 0.5) * ROW_HIGH))
+        return .Some((side, l.top() + (i.to_f64() + 0.5) * ROW_HIGH))
     }
     if l.folded { .Some((side, TITLE_HIGH / 2.0)) } else { .None }
 }
+
+/// Where input `k` stands on a node of a talk: the left of its label, the left of its box and the middle of its row.
+pub fn Look.in_place(l: Look, k: u64) -> (f64, f64, f64) {
+    (14.0, 14.0 + letters(l.ins[k].label) * LETTER + 4.0, l.top() + (k.to_f64() + 0.5) * ROW_HIGH)
+}
+
+/// What a pin of a talk shows of its value.
+pub fn Look.shown(l: Look, p: Pin) -> str {
+    if p.opens is .Some(_) { return "function ›" }
+    cut_to(p.text, LONGEST_TEXT)
+}
+
+/// The width of the box that shows a value.
+pub fn value_wide(text: str) -> f64 { letters(text).max(3.0).min(LONGEST_TEXT.to_f64() + 1.0) * LETTER + 8.0 }

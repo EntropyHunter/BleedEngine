@@ -1,0 +1,560 @@
+namespace desk
+
+// The Steps look: the card of the function on top and under it one row for a statement. Everything is painted and only
+// what can be seen; a list of places that can be pressed goes to the handler of the mouse.
+
+/// A place that can be pressed. Later ones lie above earlier ones.
+pub struct Hot { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub msg: StepsMsg }
+
+/// Where a row stands, for dragging one.
+struct Band { y: f32, h: f32, row: u64 }
+
+/// A part of a row with the room it takes: in which line of the row and whether it has a box around it.
+struct Piece { part: u64, line: u64, boxed: bool }
+
+const ROW_LINE: f32 = 26.0
+const DEPTH: f32 = 24.0
+/// Under a row with a wrong name, for what is wrong and the repair.
+const PROBLEM_LINE: f32 = 28.0
+
+/// The grounds of the middle of the window and of the card on it.
+pub const ROWS_BACK: u32 = 0x15171A
+
+pub fn App.steps_hidden(s: App, i: u64) -> bool {
+    let depth = s.steps.rows[i].depth
+    let k = i
+    while k > 0 && depth > 0 {
+        k -= 1
+        if s.steps.rows[k].depth < depth {
+            depth = s.steps.rows[k].depth
+            if s.steps_folded(k) { return true }
+        }
+    }
+    false
+}
+
+/// A function written inside another one starts folded.
+pub fn App.steps_folded(s: App, i: u64) -> bool {
+    if s.steps.rows[i].holds == 0 { return false }
+    let row = s.steps.rows[i].clone()
+    let by_itself = row.kind == bleed_engine.steps.RowKind.Make && row.depth > 0 && s.steps.piece != 0
+    let turned = (try s.steps.turned.get("${s.steps.file}|${s.steps.piece}|${row.key}")) is .Ok(_)
+    by_itself != turned
+}
+
+pub fn App.wide_key(s: App, i: u64) -> str { "wide|${s.steps.file}|${s.steps.piece}|${s.steps.rows[i].key}" }
+
+/// A row takes two lines at most, unless it was opened or a value of it is being typed.
+fn App.row_wide(s: App, i: u64) -> bool {
+    s.steps.mode == StepsMode.Value && s.steps.chosen == i || (try s.steps.turned.get(s.wide_key(i))) is .Ok(_)
+}
+
+/// The rows that are not folded away.
+pub fn App.steps_visible(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let skip: u64 = 1000000
+    for i in 0..s.steps.rows.len() {
+        let depth = s.steps.rows[i].depth
+        if depth > skip { continue }
+        skip = 1000000
+        out.push(i)
+        if s.steps_folded(i) { skip = depth }
+    }
+    out
+}
+
+fn boxed(p: bleed_engine.steps.Part) -> bool { p.can_type || p.tone == bleed_engine.steps.Tone.Reference }
+
+/// How wide a part is painted; the same numbers give the height of a row and where its lines break.
+fn part_wide(p: bleed_engine.steps.Part) -> f32 {
+    if boxed(p) { return text_wide(p.text, 13.0, false) + (if p.tone == bleed_engine.steps.Tone.Reference { 12.0 } else { 10.0 }) }
+    match p.tone {
+        .Label => text_wide(p.text, 12.0, false) + 8.0
+        .Sign => text_wide(p.text, 13.0, false) + 4.0
+        _ => text_wide(p.text, 13.0, word_colour(p).1)
+    }
+}
+
+/// What a part takes of a line, with the space before it.
+fn part_room(p: bleed_engine.steps.Part) -> f32 { part_wide(p) + (if p.glued { 0.0 } else { 4.0 }) }
+
+fn text_left(depth: u64) -> f32 { 86.0 + depth.to_f32() * DEPTH }
+
+const MOST_LINES: u64 = 2
+
+/// Puts the parts of a row into lines; a row that is not `wide` ends after the second, the rest left out.
+fn broken(row: bleed_engine.steps.Row, width: f32, wide: bool) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let room = (width - text_left(row.depth) - 24.0).max(160.0)
+    let x: f32 = 0.0
+    let line: u64 = 0
+    for k in 0..row.parts.len() {
+        let w = part_room(row.parts[k])
+        if x > 0.0 && x + w > room && !row.parts[k].glued { line += 1; x = 18.0 }
+        // Room is kept at the end of the last line for the "…".
+        if !wide && line + 1 >= MOST_LINES && (line >= MOST_LINES || x + w > room - 24.0 && k + 1 < row.parts.len()) && out.len() > 0 { break }
+        out.push(Piece { part: k, line, boxed: boxed(row.parts[k]) })
+        x += w
+    }
+    out
+}
+
+/// The problem with a name of this row that is shown under it.
+pub fn App.step_problem(s: App, i: u64) -> Option<Underline> {
+    let row = s.steps.rows[i].clone()
+    for m in s.steps.marks {
+        if m.doubt { continue }
+        for p in row.parts { if m.from >= p.from && m.from < p.to { return .Some(m.clone()) } }
+    }
+    .None
+}
+
+/// The height of a row, without the typed line that may follow it.
+pub fn App.step_high(s: App, i: u64, width: f32) -> f32 {
+    let pieces = broken(s.steps.rows[i], width, s.row_wide(i))
+    let lines: u64 = if pieces.len() == 0 { 1 } else { pieces[pieces.len() - 1].line + 1 }
+    lines.to_f32() * ROW_LINE + (if s.step_problem(i) is .Some(_) { PROBLEM_LINE } else { 0.0 })
+}
+
+/// The lines of the description on the card.
+fn card_lines(note: str, width: f32) -> Vec<str> {
+    let lines = wrap_to(note, width - 32.0, 13.0, false)
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        if i == 2 { out[1] = "${out[1]}…"; break }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+/// Breaks a text into lines that fit, by the widths it is painted with.
+pub fn wrap_to(what: str, room: f32, size: f32, bold: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in what.split(" ") {
+        if word.len() == 0 { continue }
+        let longer = if line.len() == 0 { word.clone() } else { "$line $word" }
+        if line.len() > 0 && text_wide(longer, size, bold) > room { out.push(line); line = word.clone() }
+        else { line = longer }
+    }
+    if line.len() > 0 { out.push(line) }
+    out
+}
+
+const LINK_LINE: f32 = 20.0
+
+/// Where the links of the card stand: the word before them or a link, with x and line.
+struct CardWord { text: str, x: f32, line: u64, link: Option<bleed_engine.steps.Link>, caller: bool }
+
+/// The name of a function without the object the shown one stands in too.
+fn near_name(name: str, shown: str) -> str {
+    let b = std.bytes.of_str(shown)
+    let i = b.len()
+    while i > 0 && b[i - 1] != '.' { i -= 1 }
+    if i > 0 && name.starts_with(shown[0..i]) { name[i..name.len()].clone() } else { name.clone() }
+}
+
+fn card_words(card: bleed_engine.steps.Card, width: f32) -> Vec<CardWord> {
+    let out: Vec<CardWord> = []
+    let x: f32 = 16.0
+    let line: u64 = 0
+    for side in 0..2u64 {
+        let count = if side == 0 { card.callers.len() } else { card.calls.len() }
+        if count == 0 { continue }
+        if out.len() > 0 {
+            out.push(CardWord { text: "·", x: x + 2.0, line, link: .None, caller: false })
+            x += 14.0
+        }
+        let head = if side == 0 { "Called from:" } else { "Calls:" }
+        if x + text_wide(head, 12.0, false) + 60.0 > width { x = 16.0; line += 1 }
+        out.push(CardWord { text: head.clone(), x, line, link: .None, caller: side == 0 })
+        x += text_wide(head, 12.0, false) + 4.0
+        for i in 0..count {
+            let l = if side == 0 { card.callers[i].clone() } else { card.calls[i].clone() }
+            let name = near_name(l.name, card.title)
+            let times = if l.count > 1 { " ×${l.count}" } else { "" }
+            let tail = "$times${if i + 1 < count { "," } else { "" }}"
+            let w = text_wide(name, 12.0, false)
+            let after = if tail.len() > 0 { text_wide(tail, 12.0, false) } else { 0.0 }
+            if x + w + after > width - 16.0 { x = 30.0; line += 1 }
+            if line >= 3 { out.push(CardWord { text: "…", x, line: 2, link: .None, caller: false }); return out }
+            out.push(CardWord { text: name, x, line, link: .Some(l), caller: side == 0 })
+            x += w
+            if tail.len() > 0 { out.push(CardWord { text: tail, x, line, link: .None, caller: false }); x += after }
+            x += 5.0
+        }
+    }
+    out
+}
+
+/// How high the card on top is.
+pub fn App.card_high(s: App, width: f32) -> f32 {
+    let .Some(card) = s.steps.card else { return 0.0 }
+    let words = card_words(card, width)
+    let links: u64 = if words.len() == 0 { 0 } else { words[words.len() - 1].line + 1 }
+    16.0 + 20.0 + (card_lines(card.note, width).len() + links).to_f32() * 20.0
+}
+
+fn mono(size: f32, bold: bool) -> ui.Font { ui.Font.sized(size, if bold { 2u8 } else { 0u8 }) }
+
+pub fn paint(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, colour: u32, size: f32, bold: bool) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y, w, size + 6.0), color: rgb(colour), font: mono(size, bold) })
+}
+
+/// How wide a text is when painted.
+pub fn text_wide(text: str, size: f32, bold: bool) -> f32 { bleed_engine.graph.text_wide(text, size.to_f64(), bold).to_f32() }
+
+/// The colours of the box of a value: fill and ink.
+fn value_colours(p: bleed_engine.steps.Part) -> (u32, u32) {
+    match p.tone {
+        .Reference => (0x38304Au32, 0xD9CCF5u32)
+        .Text => (0x3D434Bu32, 0xA5DD8Au32)
+        .Truth => (0x3D434Bu32, 0xE79AA5u32)
+        _ => (0x3D434Bu32, 0xF0D9A8u32)
+    }
+}
+
+/// The colour of a word of the sentence and whether it is heavy.
+fn word_colour(p: bleed_engine.steps.Part) -> (u32, bool) {
+    match p.tone {
+        .Word => {
+            if p.text.starts_with("stop") || p.text.starts_with("leave") || p.text.starts_with("fail") || p.text == "next turn" || p.text == "next turn if" { (0xF0857Du32, true) }
+            else if p.text.starts_with("wait") { (0xF0B04Au32, true) }
+            else if p.text.starts_with("new") || p.text == "function" || p.text == "wrap" { (0x5FD0C9u32, true) }
+            else if p.text == "or" || p.text == "and" || p.text == "not" { (0xDFE2E6u32, true) }
+            else { (0xC5CCD6u32, true) }
+        }
+        .Name => (0xDFE2E6u32, false)
+        .Dim => (0x8F969Fu32, false)
+        .Sign => (0xA9B0B8u32, false)
+        .Label => (0x9AA1A9u32, false)
+        .Comment => (0x8AA08Au32, false)
+        _ => (0xDFE2E6u32, false)
+    }
+}
+
+/// One row: the number of its line, the guides of its blocks, its icon and its sentence.
+fn App.paint_row(s: App, mut v: ui.View<Msg>, i: u64, y: f32, width: f32, mut hot: Vec<Hot>, mut icons: Vec<IconMark>) {
+    let row = s.steps.rows[i].clone()
+    let high = s.step_high(i, width)
+    let x = text_left(row.depth)
+    if s.steps.chosen == i { box_mark(mut v, 0.0, y, width, high, rgb(if s.steps.mode == StepsMode.Grab { 0x4A3710 } else { 0x2B3A52 }), 0.0) }
+    let number = "${row.line}"
+    let _ = v.paint_text(number, ui.PaintText { at: ui.Rect.new((34.0 - number.len().to_f32() * 6.6).max(0.0), y + 7.0, 40.0, 15.0), color: rgb(0x565C64), font: ui.Font.sized(11.0, 4u8) })
+    for d in 0..row.depth { box_mark(mut v, 51.0 + d.to_f32() * DEPTH, y, 1.0, high, rgb(0x33383F), 0.0) }
+    hot.push(Hot { x: 0.0, y, w: width, h: high, msg: StepsMsg.Press(i) })
+    if row.holds > 0 {
+        let at = x - 39.0
+        paint(mut v, if s.steps_folded(i) { "▸" } else { "▾" }, at + 1.0, y + 6.0, 14.0, 0xB5BBC3, 11.0, false)
+        hot.push(Hot { x: at - 3.0, y, w: 17.0, h: ROW_LINE, msg: StepsMsg.Fold(i) })
+    }
+    let (icon, colour) = step_sign(row.kind)
+    if row.kind != bleed_engine.steps.RowKind.Note { icons.push(IconMark { icon, x: x - 24.0, y: y + 5.0, size: 16.0, colour: if row.off { 0x5A5F66 } else { colour } }) }
+    let problem = s.step_problem(i)
+    let pieces = broken(row, width, s.row_wide(i))
+    let at = x
+    let line: u64 = 0
+    for piece in pieces {
+        let p = row.parts[piece.part].clone()
+        if piece.line != line { line = piece.line; at = x + 18.0 }
+        else if !p.glued && piece.part > 0 { at += 4.0 }
+        let top = y + line.to_f32() * ROW_LINE
+        let (colour, bold) = word_colour(p)
+        let room = width - at - 8.0
+        let w = part_wide(p).min(room)
+        if piece.boxed {
+            let (fill, ink_colour) = value_colours(p)
+            let pad: f32 = if p.tone == bleed_engine.steps.Tone.Reference { 6.0 } else { 5.0 }
+            box_mark(mut v, at, top + 4.0, w, 19.0, rgb(if row.off { 0x2A2D31 } else { fill }), 3.0)
+            paint(mut v, p.text, at + pad, top + 6.0, w - pad, if row.off { 0x6E747C } else { ink_colour }, 13.0, false)
+            hot.push(Hot { x: at, y: top + 4.0, w, h: 19.0, msg: StepsMsg.Value(i, piece.part) })
+        } else {
+            let size: f32 = if p.tone == bleed_engine.steps.Tone.Label { 12.0 } else { 13.0 }
+            let pad: f32 = if p.tone == bleed_engine.steps.Tone.Label { 5.0 } else if p.tone == bleed_engine.steps.Tone.Sign { 2.0 } else { 0.0 }
+            paint(mut v, p.text, at + pad, top + (if size < 13.0 { 7.0 } else { 6.0 }), room, if row.off { 0x6E747C } else { colour }, size, bold)
+            if p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Function { hot.push(Hot { x: at, y: top + 3.0, w, h: 20.0, msg: StepsMsg.Callee(i, piece.part) }) }
+        }
+        // A name that leads nowhere is underlined.
+        for m in s.steps.marks {
+            if m.from >= p.from && m.from < p.to { icons.push(IconMark { icon: StepIcon.Wave, x: at + 2.0, y: top + 21.0, size: w - 4.0, colour: if m.doubt { AMBER } else { 0xF0544C } }) }
+        }
+        at += w
+        if row.off && line == 0 { box_mark(mut v, x, y + 13.0, (at - x).max(0.0), 1.0, rgb(0x6E747C), 0.0) }
+    }
+    // What is left out of a long row, or the way back from all of it.
+    let cut = pieces.len() < row.parts.len()
+    if cut || line >= MOST_LINES {
+        let more = if cut { "…" } else { "▴ less" }
+        let wide = if cut { 18.0 } else { 50.0 }
+        box_mark(mut v, at + 4.0, y + line.to_f32() * ROW_LINE + 4.0, wide, 19.0, rgb(0x33383F), 3.0)
+        paint(mut v, more, at + 8.0, y + line.to_f32() * ROW_LINE + 6.0, wide, 0xC5CCD6, 12.0, false)
+        hot.push(Hot { x: at + 4.0, y: y + line.to_f32() * ROW_LINE + 4.0, w: wide, h: 19.0, msg: StepsMsg.Widen(i) })
+        at += wide + 6.0
+    }
+    s.paint_row_end(mut v, i, at + 13.0, y + line.to_f32() * ROW_LINE, width, mut hot)
+    if problem is .Some(m) { paint_problem(mut v, m, x, y + (line + 1).to_f32() * ROW_LINE, width, mut hot) }
+}
+
+/// What is wrong with a name, and the button that repairs it.
+fn paint_problem(mut v: ui.View<Msg>, m: Underline, x: f32, y: f32, width: f32, mut hot: Vec<Hot>) {
+    let repair = if m.instead.len() > 0 { "Change to ${m.instead}" } else { "" }
+    let button = if repair.len() > 0 { text_wide(repair, 12.0, false) + 16.0 } else { 0.0 }
+    let room = width - x - button - 90.0
+    let said = fitted_to(m.message, room.max(80.0), 12.5)
+    let long = text_wide(said, 12.5, false) + 20.0
+    let all = long + (if repair.len() > 0 { button + 70.0 } else { 0.0 })
+    box_mark(mut v, x, y + 2.0, all.min(width - x - 6.0), 23.0, rgb(0x3A2222), 4.0)
+    paint(mut v, said, x + 10.0, y + 7.0, long, 0xF5C4BF, 12.5, false)
+    if repair.len() == 0 { return }
+    box_mark(mut v, x + long, y + 4.0, button, 19.0, rgb(0x5A5A5A), 3.0)
+    paint(mut v, repair, x + long + 8.0, y + 7.0, button, 0xFFFFFF, 12.0, false)
+    paint(mut v, "Alt+Enter", x + long + button + 8.0, y + 8.0, 60.0, 0xC9A19D, 11.0, false)
+    hot.push(Hot { x: x + long, y: y + 4.0, w: button, h: 19.0, msg: StepsMsg.Repair(m.from, m.to, m.instead.clone()) })
+}
+
+/// What stands after the words of a row: what a talk says, a button to listen, what a fold holds, a description.
+fn App.paint_row_end(s: App, mut v: ui.View<Msg>, i: u64, from: f32, y: f32, width: f32, mut hot: Vec<Hot>) {
+    let row = s.steps.rows[i].clone()
+    let at = from
+    let end = width - 12.0
+    for p in row.parts {
+        if p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Sound && p.text.len() > 2 && at + 70.0 < end {
+            paint(mut v, "▶ listen", end - 52.0, y + 7.0, 56.0, 0x8B929B, 12.0, false)
+            hot.push(Hot { x: end - 58.0, y, w: 62.0, h: ROW_LINE, msg: StepsMsg.Listen(p.text[1..p.text.len() - 1].clone()) })
+            end -= 66.0
+            break
+        }
+    }
+    if s.steps_folded(i) {
+        let count = if row.holds == 1 { "1 step" } else { "${row.holds} steps" }
+        let w = text_wide(count, 12.0, false)
+        if at + w < end { paint(mut v, count, end - w, y + 7.0, w + 4.0, 0x8B929B, 12.0, false); end -= w + 14.0 }
+        if row.summary.len() > 0 && end - at > 60.0 { paint(mut v, fitted_to(row.summary, end - at, 12.5), at, y + 6.0, end - at, 0x8B929B, 12.5, false) }
+        return
+    }
+    let said = if i < s.steps.says.len() { s.steps.says[i].clone() } else { "" }
+    if said.len() > 0 && end - at > 80.0 { paint(mut v, fitted_to(said, end - at, 12.5), at, y + 6.0, end - at, 0x9FB39A, 12.5, false); return }
+    let note = s.own_note(row)
+    if note.len() > 0 && end - at > 130.0 {
+        let text = fitted_to(note, (end - at - 16.0).min(width * 0.45), 12.0)
+        let w = text_wide(text, 12.0, false)
+        paint(mut v, text, end - w, y + 7.0, w + 4.0, 0x8B929B, 12.0, false)
+    }
+}
+
+/// What the function a row calls does, when it is one of this file. Those of the engine say it in the panel.
+fn App.own_note(s: App, row: bleed_engine.steps.Row) -> str {
+    let .Some(o) = s.steps.outline else { return "" }
+    for p in row.parts {
+        if !(p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Function) { continue }
+        for e in o.entries { if e.title == p.text { return e.note.clone() } }
+    }
+    ""
+}
+
+/// A text cut so that it fits.
+pub fn fitted_to(what: str, room: f32, size: f32) -> str {
+    if text_wide(what, size, false) <= room { return what.clone() }
+    let kept: u64 = 0
+    for i in 1..what.len() {
+        if (what.byte(i) & 0xC0u8) == 0x80u8 { continue }
+        if text_wide("${what[0..i]}…", size, false) > room { break }
+        kept = i
+    }
+    "${what[0..kept]}…"
+}
+
+fn App.paint_card(s: App, mut v: ui.View<Msg>, width: f32, mut hot: Vec<Hot>, mut icons: Vec<IconMark>) {
+    let .Some(card) = s.steps.card else { return }
+    let high = s.card_high(width)
+    box_mark(mut v, 0.0, 0.0, width, high, rgb(CARD_BACK), 0.0)
+    box_mark(mut v, 0.0, high - 1.0, width, 1.0, rgb(0x2C3036), 0.0)
+    icons.push(IconMark { icon: if card.is_task { StepIcon.Wait } else { StepIcon.Function }, x: 16.0, y: 12.0, size: 15.0, colour: if card.is_task { 0xD0922C } else { 0x9AA7B8 } })
+    let head = if s.steps.piece == 0 { card.title.clone() } else { "${near_name(card.title, card.title)} (${card.params})" }
+    paint(mut v, head, 38.0, 11.0, width - 50.0, 0xFFFFFF, 15.0, true)
+    let kind = if s.steps.piece == 0 { "the whole file" } else if card.is_task { "task · takes time" } else { "function" }
+    let after = 50.0 + text_wide(head, 15.0, true)
+    paint(mut v, kind, after, 13.0, width - after, 0x8B929B, 13.0, false)
+    let y: f32 = 32.0
+    for line in card_lines(card.note, width) {
+        paint(mut v, line, 16.0, y + 2.0, width - 24.0, 0xB9CDB3, 13.0, false)
+        y += 20.0
+    }
+    for w in card_words(card, width) {
+        let top = y + w.line.to_f32() * LINK_LINE
+        paint(mut v, w.text, w.x, top + 3.0, width, 0x9AA1A9, 12.0, false)
+        if w.link is .Some(l) {
+            let long = text_wide(w.text, 12.0, false)
+            box_mark(mut v, w.x, top + 17.0, long, 1.0, rgb(0x6E747C), 0.0)
+            let msg = if w.caller { StepsMsg.Go(l.file.clone(), l.at) } else { StepsMsg.Open(l.file.clone(), l.at) }
+            hot.push(Hot { x: w.x, y: top, w: long, h: 19.0, msg })
+        }
+    }
+}
+
+/// Three ways to begin a script that has nothing in it yet.
+pub fn beginnings(whole_file: bool) -> Vec<(str, str)> {
+    if whole_file {
+        [("A function to call by name", "function greet() {\n}"), ("A task: steps that take time", "task wander() {\n    wait 1\n}"),
+            ("An object with functions of its own", "const Thing = {\n    function use() {\n    },\n}")]
+    } else {
+        [("Wait a moment", "wait 1"), ("Do something only if…", "if true {\n}"), ("Repeat a few times", "for i in 0..3 {\n}")]
+    }
+}
+
+/// The card above a function: its name, what it is for, who runs it and what it runs. The steps and the graph share it.
+pub fn function_card(s: App, mut v: ui.View<Msg>, width: f32, high: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(0x2A2A2A)), clip_children: true })
+    v.stack("card", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        let hot: Vec<Hot> = []
+        let icons: Vec<IconMark> = []
+        s.paint_card(mut v, width, mut hot, mut icons)
+        step_icons_layer(mut v, width, high, move icons)
+        hears(mut v, width, high, 0u8, move hot, [])
+    }
+}
+
+/// The script of the board as steps: the card stays, the rows under it move.
+pub fn steps_area(s: App, mut v: ui.View<Msg>, node: u64, width: f32, height: f32) {
+    let card = s.card_high(width).min(height - 40.0).max(0.0)
+    // Without a ground of its own a widget is not under the mouse.
+    let style = v.style(ui.Style { bg: .Some(rgb(0x2A2A2A)), clip_children: true })
+    v.col("steps", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        if card > 0.0 {
+            function_card(s, mut v, width, card)
+        }
+        s.step_rows(mut v, style, width, height - card)
+    }
+}
+
+/// Hands presses, drags and the wheel over the widget just made to the messages of the places in it.
+/// A clear sheet over what was painted, which hears the mouse. `list` says whose wheel it is: 0 the steps (and the
+/// card), 1 the panel, 2 the outline.
+pub fn hears(mut v: ui.View<Msg>, width: f32, height: f32, list: u8, move hot: Vec<Hot>, move bands: Vec<Band>) {
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.0)) })
+    v.stack("ear", ui.Box { style: clear, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => () }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                if button is .Left {
+                    let k = hot.len()
+                    while k > 0 {
+                        k -= 1
+                        let h = hot[k].clone()
+                        if ev.x >= h.x && ev.x < h.x + h.w && ev.y >= h.y && ev.y < h.y + h.h { return .Send(Msg.Steps(h.msg)) }
+                    }
+                }
+                .Pass
+            }
+            // The handler of the press keeps the mouse until the button is let go, so whether something is dragged
+            // is for the update to know.
+            .Move => {
+                for b in bands { if ev.y >= b.y && ev.y < b.y + b.h { return .Send(Msg.Steps(StepsMsg.Over(b.row))) } }
+                .Pass
+            }
+            .Up { button } => .Send(Msg.Steps(StepsMsg.Release))
+            .Wheel { dx, dy, precise } => .Send(Msg.Steps(if list == 1u8 { StepsMsg.PanelWheel(dy) } else if list == 2u8 { StepsMsg.SideWheel(dy) } else { StepsMsg.Wheel(dy) }))
+            _ => .Pass
+        }
+    })
+}
+
+fn App.step_rows(s: App, mut v: ui.View<Msg>, style: ui.StyleId, width: f32, height: f32) {
+    let field = StepField { x: 0.0, y: 0.0, w: 0.0, shown: false }
+    let popup_at: f32 = -1.0
+    v.stack("rows", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        // The places that can be pressed are gathered while painting, so the mouse is heard from in here.
+        let hot: Vec<Hot> = []
+        let bands: Vec<Band> = []
+        let icons: Vec<IconMark> = []
+        box_mark(mut v, 0.0, 0.0, width, height, rgb(ROWS_BACK), 0.0)
+        let y = 5.0 - s.steps.scroll
+        for i in s.steps_visible() {
+            if y > height { break }
+            let high = s.step_high(i, width)
+            if y + high > 0.0 {
+                s.paint_row(mut v, i, y, width, mut hot, mut icons)
+                if s.steps.mode == StepsMode.Value && s.steps.chosen == i { field = s.value_field_at(i, y, width) }
+            }
+            bands.push(Band { y, h: high, row: i })
+            if s.steps.drop is .Some(d) && d == i { box_mark(mut v, text_left(s.steps.rows[i].depth) - 24.0, y - 1.0, width, 2.0, rgb(AMBER), 0.0) }
+            y += high
+            if s.steps.mode == StepsMode.Add && s.steps.chosen == i {
+                let inside = s.steps.rows[i].inner > 0 && !s.steps_folded(i)
+                let x = text_left(s.steps.rows[i].depth + (if inside { 1u64 } else { 0 }))
+                line_mark(mut v, 0.0, y, width, ROW_LINE + 2.0, rgb(0x22303F), 0.0, rgb(0x4772B3), 1.0)
+                paint(mut v, "+", 26.0, y + 6.0, 14.0, 0x8B929B, 12.0, false)
+                field = StepField { x, y: y + 3.0, w: (width - x - 12.0).max(200.0), shown: true }
+                popup_at = y + ROW_LINE + 2.0
+                y += ROW_LINE + 2.0
+            }
+        }
+        if s.steps.rows.len() == 0 || s.only_comments() && s.steps.mode != StepsMode.Add { popup_at = s.paint_empty(mut v, y, width, mut hot, mut field) }
+        else if y < height && s.steps.mode != StepsMode.Add {
+            paint(mut v, "+  Add a step…", 62.0, y + 6.0, width, 0x7B828B, 13.0, false)
+            paint(mut v, "or Enter", 62.0 + text_wide("+  Add a step…  ", 13.0, false), y + 6.0, width, 0x666C74, 13.0, false)
+            hot.push(Hot { x: 0.0, y, w: width, h: ROW_LINE, msg: StepsMsg.AddAtEnd })
+        }
+        step_icons_layer(mut v, width, height, move icons)
+        hears(mut v, width, height, 0u8, move hot, move bands)
+        // What is painted after a widget does not show, so the field comes last.
+        s.step_field(mut v, field, width, height)
+        if field.shown && s.steps_suggesting() { hints_popup(s, mut v, field.x, field.y + 23.0, field.y, width, height) }
+    }
+}
+
+/// Where the field that is typed into stands.
+struct StepField { x: f32, y: f32, w: f32, shown: bool }
+
+/// The field over the value being typed.
+fn App.value_field_at(s: App, i: u64, y: f32, width: f32) -> StepField {
+    let row = s.steps.rows[i].clone()
+    let x = text_left(row.depth)
+    let at = x
+    let line: u64 = 0
+    for piece in broken(row, width, s.row_wide(i)) {
+        let p = row.parts[piece.part].clone()
+        if piece.line != line { line = piece.line; at = x + 18.0 }
+        else if !p.glued && piece.part > 0 { at += 4.0 }
+        if piece.part == s.steps.part {
+            let long = (text_wide(s.steps.typed, 13.0, false) + 40.0).max(part_wide(p) + 8.0).max(90.0).min(width - 40.0)
+            return StepField { x: at.min(width - long - 8.0), y: y + 3.0 + line.to_f32() * ROW_LINE, w: long, shown: true }
+        }
+        at += part_wide(p)
+    }
+    StepField { x, y, w: 160.0, shown: true }
+}
+
+fn App.step_field(s: App, mut v: ui.View<Msg>, field: StepField, width: f32, height: f32) {
+    if !field.shown { return }
+    let pad = ui.Insets { left: field.x.max(0.0), top: field.y.max(0.0).min(height - 24.0), right: 0.0, bottom: 0.0 }
+    v.col("typing", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), border_w: 1.0, border: .Some(rgb(AMBER)), radius: 3.0, color: .Some(rgb(INK)), font: face(13.0, false), pad: ui.Insets.xy(5.0, 0.0), clip_children: true })
+        let spec = ui.FieldSpec { w: ui.Sizing.Fixed { pt: field.w }, h: ui.Sizing.Fixed { pt: 21.0 }, style }
+        if s.steps.mode == StepsMode.Add { v.field("new-step", "step", s.steps.typed, spec, { move t => Msg.Steps(StepsMsg.Typed(t.clone())) }) }
+        else { v.field("step-value", "step value", s.steps.typed, spec, { move t => Msg.Steps(StepsMsg.Typed(t.clone())) }) }
+    }
+}
+
+fn App.only_comments(s: App) -> bool {
+    for row in s.steps.rows { if row.kind != bleed_engine.steps.RowKind.Note { return false } }
+    true
+}
+
+/// A script with nothing in it offers three beginnings; returns where the suggestions would go.
+fn App.paint_empty(s: App, mut v: ui.View<Msg>, y: f32, width: f32, mut hot: Vec<Hot>, mut field: StepField) -> f32 {
+    let x = text_left(0) - 24.0
+    if s.steps.mode == StepsMode.Add {
+        field = StepField { x: x + 20.0, y: y + 6.0, w: (width - x - 40.0).max(200.0), shown: true }
+        return y + 30.0
+    }
+    paint(mut v, "Nothing happens here yet. Begin with one of these, or press Enter and type.", x, y + 8.0, width - x, DIM, 12.5, false)
+    let all = beginnings(s.steps.piece == 0)
+    for i in 0..all.len() {
+        let top = y + 36.0 + i.to_f32() * 34.0
+        box_mark(mut v, x, top, 340.0, 28.0, rgb(RAISED), 5.0)
+        paint(mut v, all[i].0, x + 12.0, top + 7.0, 320.0, INK, 12.5, false)
+        hot.push(Hot { x, y: top, w: 340.0, h: 28.0, msg: StepsMsg.Begin(i) })
+    }
+    -1.0
+}

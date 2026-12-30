@@ -120,8 +120,11 @@ export function listen(surface, send, say) {
     // In the large field Enter makes a new line.
     const ends = e.key === 'Escape' || (e.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement));
     // Tab goes from a typed number to the next field.
-    const next = e.target.getAttribute?.('aria-label') === 'number' && e.key === 'Tab';
-    if (isInput(e.target) && !always && !ends && !through && !next) return;
+    const label = e.target.getAttribute?.('aria-label');
+    const next = ['number', 'value', 'step value', 'step'].includes(label) && e.key === 'Tab';
+    // A step being typed has a list of suggestions under it.
+    const picking = (label === 'step' || label === 'step value') && (e.key === 'ArrowUp' || e.key === 'ArrowDown');
+    if (isInput(e.target) && !always && !ends && !through && !next && !picking) return;
     if (ends && isInput(e.target)) surface.focus({ preventScroll: true });
     const code = keyCode(e);
     if (!code) return;

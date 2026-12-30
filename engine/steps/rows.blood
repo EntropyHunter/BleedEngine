@@ -1,0 +1,863 @@
+namespace bleed_engine.steps
+
+// From the syntax tree to rows: one statement is one row, what happens inside it is set in under it.
+
+struct Maker {
+    out: Vec<Row>,
+    /// The next comment that has no row yet.
+    remark: u64,
+    /// The talks, sounds and other names of the game, and the object that `self` stands for.
+    lore: Lore,
+    owner: str
+}
+
+/// The rows of a function of the script; piece 0 is the whole file.
+pub fn Source.rows(s: Source, piece: u64, c: bleed_engine.graph.Catalog, lore: Lore, owner: str) -> Vec<Row> {
+    if piece >= s.pieces.len() { return [] }
+    let f = s.ast.funcs[s.pieces[piece]]
+    let body = s.ast.at(f.body)
+    let (from, to): (u64, u64) = if piece == 0 { (0, s.src.len()) } else { (body.from.to_u64(), body.to.to_u64()) }
+    let m = Maker { out: [], remark: 0, lore: Lore { talks: lore.talks.clone(), texts: lore.texts.clone(), sounds: lore.sounds.clone(), textures: lore.textures.clone() }, owner: owner.clone() }
+    while m.remark < s.remarks.len() && s.remarks[m.remark].from < from { m.remark += 1 }
+    s.block_rows(mut m, c, f.body, 0)
+    s.remarks_to(mut m, to, 0)
+    number(mut m.out)
+    let Maker { out, .. } = move m
+    out
+}
+
+/// Counts what every row holds, gives it its key and says in short what is inside.
+fn number(mut rows: Vec<Row>) {
+    let path: Vec<u64> = []
+    for i in 0..rows.len() {
+        let depth = rows[i].depth
+        while path.len() > depth + 1 { let _ = (try path.pop()).ok() }
+        if path.len() == depth + 1 { path[depth] += 1 }
+        while path.len() < depth + 1 { path.push(0) }
+        let key = "${path[0]}"
+        for k in 1..path.len() { key = "$key.${path[k]}" }
+        rows[i].key = key
+        let j = i + 1
+        while j < rows.len() && rows[j].depth > depth { j += 1 }
+        rows[i].holds = j - i - 1
+    }
+    for i in 0..rows.len() { if rows[i].holds > 0 { rows[i].summary = summary_of(rows, i) } }
+}
+
+/// The statements of a block, or the single statement that stands in its place.
+fn Source.block_rows(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    if n == 0 { return }
+    let x = s.ast.at(n)
+    if x.k != bleed_engine.vm.Nk.Block { s.statement(mut m, c, n, depth); return }
+    for i in 0..s.ast.count(x.a) { s.statement(mut m, c, s.ast.item(x.a, i), depth) }
+    // Comments after the last statement, before the closing brace.
+    if x.to > 0 { s.remarks_to(mut m, x.to.to_u64(), depth) }
+}
+
+/// Makes rows of the comments that stand before `to` and have none yet.
+fn Source.remarks_to(s: Source, mut m: Maker, to: u64, depth: u64) {
+    while m.remark < s.remarks.len() && s.remarks[m.remark].from < to {
+        let first = s.remarks[m.remark]
+        m.remark += 1
+        let words = s.remark_text(first)
+        // One after the code of a line belongs to that row.
+        if !first.own_line && m.out.len() > 0 {
+            let last = m.out.len() - 1
+            m.out[last].parts.push(Part { text: "// $words", tone: Tone.Comment, from: first.from, to: first.to })
+            continue
+        }
+        let end = first.to
+        while m.remark < s.remarks.len() && s.remarks[m.remark].from < to && s.remarks[m.remark].own_line && s.line_of(s.remarks[m.remark].from) == s.line_of(end) + 1 {
+            words = "$words ${s.remark_text(s.remarks[m.remark])}"
+            end = s.remarks[m.remark].to
+            m.remark += 1
+        }
+        m.out.push(Row { kind: RowKind.Note, depth, parts: [Part { text: words, tone: Tone.Comment, from: first.from, to: end }], from: first.from, to: end, line: s.line_of(first.from), key: "", role: Role.Remark })
+    }
+}
+
+fn Source.remark_text(s: Source, r: Remark) -> str {
+    let i = r.from
+    while i < r.to && s.src[i] == '/' { i += 1 }
+    if i < r.to && s.src[i] == ' ' { i += 1 }
+    s.slice(i, r.to)
+}
+
+// ---- small things ----
+
+fn said(text: str) -> Part { Part { text: text.clone(), tone: Tone.Word } }
+fn sign(text: str) -> Part { Part { text: text.clone(), tone: Tone.Sign } }
+fn label(text: str) -> Part { Part { text: text.clone(), tone: Tone.Label } }
+
+fn Source.row(s: Source, kind: RowKind, depth: u64, from: u64, to: u64, move parts: Vec<Part>) -> Row {
+    Row { kind, depth, parts: move parts, from, to, line: s.line_of(from), key: "" }
+}
+
+fn Source.node_from(s: Source, n: u32) -> u64 { s.ast.at(n).from.to_u64() }
+fn Source.node_to(s: Source, n: u32) -> u64 { s.ast.at(n).to.to_u64() }
+
+/// The last place before `at` where the word stands: the `else` before an `if`.
+fn Source.word_before(s: Source, word: str, at: u64) -> u64 {
+    let w = std.bytes.of_str(word)
+    let i = if at >= w.len() { at - w.len() + 1 } else { 0 }
+    while i > 0 {
+        i -= 1
+        if i + w.len() <= s.src.len() && s.src.view_of()[i..i + w.len()] == w { return i }
+    }
+    at
+}
+
+/// The end of the text before `to` without blanks and comments.
+fn Source.trimmed(s: Source, from: u64, to: u64) -> u64 {
+    let end = from
+    let i = from
+    while i < to {
+        let t = match (try bleed_engine.vm.next_token(s.src, i)) { .Ok(t) => t, .Err(_) => break }
+        if t.kind == bleed_engine.vm.Tok.End || t.from >= to { break }
+        i = if t.kind == bleed_engine.vm.Tok.Str { bleed_engine.vm.skip_string(s.src, t.from) } else { t.to }
+        end = i
+    }
+    end
+}
+
+/// The functions with a body that are written inside `from..to`, the outermost ones.
+fn Source.functions_in(s: Source, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let past = from
+    for k in 1..s.pieces.len() {
+        let f = s.ast.funcs[s.pieces[k]]
+        let start = f.start.to_u64()
+        if start < past || start >= to || f.to.to_u64() > to { continue }
+        out.push(s.pieces[k])
+        past = f.to.to_u64()
+    }
+    out
+}
+
+fn Source.params_of(s: Source, func: u64) -> str {
+    let out = ""
+    for q in s.ast.funcs[func].params {
+        let one = s.slice(s.node_from(q), s.node_to(q))
+        out = if out.len() == 0 { one } else { "$out, $one" }
+    }
+    out
+}
+
+/// `steps`, or `steps (a, b)` when the function takes something.
+fn Source.with_params(s: Source, name: str, func: u64) -> str {
+    let params = s.params_of(func)
+    if params.len() == 0 { name.clone() } else { "$name ($params)" }
+}
+
+/// Where the body of a function begins.
+fn Source.body_at(s: Source, func: u64) -> u64 { s.node_from(s.ast.funcs[func].body) }
+
+// ---- statements ----
+
+fn Source.statement(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    if n == 0 { return }
+    let x = s.ast.at(n)
+    // What the parser made itself, for `wrap`, nobody wrote.
+    if x.k == bleed_engine.vm.Nk.Let && x.flag == bleed_engine.vm.MADE { return }
+    let from = x.from.to_u64()
+    s.remarks_to(mut m, from, depth)
+    match x.k {
+        .If => s.if_rows(mut m, c, n, depth)
+        .While => s.loop_row(mut m, c, n, depth, "while", x.b, from + 5)
+        .Repeat => s.repeat_row(mut m, c, n, depth)
+        .ForIn => s.loop_row(mut m, c, n, depth, "for each", x.c, from + 3)
+        .ForRange => s.loop_row(mut m, c, n, depth, "for each", s.ast.item(x.c, 1), from + 3)
+        .For => s.loop_row(mut m, c, n, depth, "for", s.ast.item(x.c, 1), from + 3)
+        .Match => s.match_rows(mut m, c, n, depth)
+        .Try => s.try_rows(mut m, c, n, depth)
+        .Block => s.plain_block(mut m, c, n, depth)
+        .FuncDecl => s.function_row(mut m, c, x.a.to_u64(), depth, from, x.to.to_u64(), "new function", s.word(s.ast.funcs[x.a.to_u64()].name), Role.Step)
+        .ClassDecl => s.class_rows(mut m, c, n, depth)
+        .Label => {
+            let row = s.row(RowKind.Inside, depth, from, x.to.to_u64(), [said("${s.word(x.a)}:")])
+            m.out.push(row)
+            s.statement(mut m, c, x.b, depth + 1)
+        }
+        _ => s.simple_row(mut m, c, n, depth)
+    }
+    s.remarks_to(mut m, x.to.to_u64(), depth)
+}
+
+fn Source.function_row(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, func: u64, depth: u64, from: u64, to: u64, word: str, name: str, role: Role) {
+    let parts: Vec<Part> = [said(word), Part { text: name.clone(), tone: Tone.Name }, Part { text: "(${s.params_of(func)})", tone: Tone.Dim, glued: true }]
+    let row = s.row(RowKind.Make, depth, from, to, move parts)
+    row.role = role
+    row.inner = s.body_at(func)
+    m.out.push(row)
+    s.block_rows(mut m, c, s.ast.funcs[func].body, depth + 1)
+}
+
+fn Source.class_rows(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    let x = s.ast.at(n)
+    let info = s.ast.classes[x.a.to_u64()]
+    let head = s.row(RowKind.Make, depth, x.from.to_u64(), x.to.to_u64(), [said("new class"), Part { text: s.word(info.name), tone: Tone.Name }])
+    m.out.push(head)
+    for f in s.functions_in(x.from.to_u64(), x.to.to_u64()) {
+        let func = s.ast.funcs[f]
+        let name = if func.name == 0 { "" } else { s.word(func.name) }
+        s.remarks_to(mut m, func.start.to_u64(), depth + 1)
+        s.function_row(mut m, c, f, depth + 1, func.start.to_u64(), func.to.to_u64(), "function", name, Role.Member)
+    }
+}
+
+/// `{ … }` by itself, or what `wrap name(…) { … }` was read as.
+fn Source.plain_block(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    let x = s.ast.at(n)
+    let from = x.from.to_u64()
+    let wraps = s.ast.count(x.a) == 2 && s.ast.at(s.ast.item(x.a, 0)).flag == bleed_engine.vm.MADE && s.ast.at(s.ast.item(x.a, 0)).k == bleed_engine.vm.Nk.Let
+    if wraps {
+        for f in s.functions_in(from, x.to.to_u64()) {
+            let func = s.ast.funcs[f]
+            s.function_row(mut m, c, f, depth, from, x.to.to_u64(), "wrap", s.word(func.name), Role.Step)
+        }
+        return
+    }
+    let row = s.row(RowKind.Inside, depth, from, x.to.to_u64(), [said("block")])
+    row.inner = from
+    m.out.push(row)
+    s.block_rows(mut m, c, n, depth + 1)
+}
+
+/// `while`, `for`: the head as written, the body under it.
+fn Source.loop_row(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64, word: str, body: u32, head: u64) {
+    let x = s.ast.at(n)
+    let parts: Vec<Part> = [said(word)]
+    let open = s.node_from(body)
+    s.parts(head, open, [], m.lore, mut parts)
+    let row = s.row(RowKind.Loop, depth, x.from.to_u64(), x.to.to_u64(), move parts)
+    row.inner = open
+    m.out.push(row)
+    s.block_rows(mut m, c, body, depth + 1)
+}
+
+fn Source.repeat_row(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    let x = s.ast.at(n)
+    let parts: Vec<Part> = [said("repeat while")]
+    let after = s.node_to(x.b)
+    let word = after
+    while word + 5 < x.to.to_u64() && s.slice(word, word + 5) != "while" { word += 1 }
+    s.parts(word + 5, x.to.to_u64(), [], m.lore, mut parts)
+    let row = s.row(RowKind.Loop, depth, x.from.to_u64(), x.to.to_u64(), move parts)
+    row.inner = s.node_from(x.b)
+    m.out.push(row)
+    s.block_rows(mut m, c, x.b, depth + 1)
+}
+
+fn Source.try_rows(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    let x = s.ast.at(n)
+    let row = s.row(RowKind.Try, depth, x.from.to_u64(), x.to.to_u64(), [said("try")])
+    row.inner = s.node_from(x.a)
+    m.out.push(row)
+    s.block_rows(mut m, c, x.a, depth + 1)
+    if x.c != 0 {
+        // The parser keeps the block of `catch` inside a block of its own.
+        let handler = s.ast.item(s.ast.at(x.c).a, 0)
+        let at = s.word_before("catch", s.node_from(handler))
+        let parts: Vec<Part> = [said("when it fails")]
+        if x.b != 0 { parts.push(Part { text: s.slice(s.node_from(x.b), s.node_to(x.b)), tone: Tone.Dim, from: s.node_from(x.b), to: s.node_to(x.b) }) }
+        let other = s.row(RowKind.Otherwise, depth, at, s.node_to(handler), move parts)
+        other.role = Role.CatchPart
+        other.inner = s.node_from(handler)
+        m.out.push(other)
+        s.block_rows(mut m, c, handler, depth + 1)
+    }
+    if x.d != 0 {
+        let at = s.word_before("finally", s.node_from(x.d))
+        let last = s.row(RowKind.Always, depth, at, s.node_to(x.d), [said("always, at the end")])
+        last.role = Role.FinallyPart
+        last.inner = s.node_from(x.d)
+        m.out.push(last)
+        s.block_rows(mut m, c, x.d, depth + 1)
+    }
+}
+
+// ---- if ----
+
+/// The only statement of a block, or 0.
+fn Source.only(s: Source, block: u32) -> u32 {
+    let x = s.ast.at(block)
+    if x.k != bleed_engine.vm.Nk.Block || s.ast.count(x.a) != 1 { return 0 }
+    s.ast.item(x.a, 0)
+}
+
+/// Nothing but the one statement stands inside: no comment, no function with a body.
+fn Source.is_bare(s: Source, x: bleed_engine.vm.Node) -> bool {
+    let (from, to) = (x.from.to_u64(), x.to.to_u64())
+    for r in s.remarks { if r.from >= from && r.from < to { return false } }
+    s.functions_in(from, to).len() == 0
+}
+
+/// `if false { … }` around one statement that names nothing is that statement switched off.
+fn Source.muted(s: Source, x: bleed_engine.vm.Node) -> u32 {
+    if x.c != 0 || s.ast.at(x.a).k != bleed_engine.vm.Nk.False { return 0 }
+    let inner = s.only(x.b)
+    if inner == 0 { return 0 }
+    match s.ast.at(inner).k { .Expr | .If | .While | .Repeat | .ForIn => inner, _ => 0 }
+}
+
+fn Source.if_rows(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    let x = s.ast.at(n)
+    let (from, to) = (x.from.to_u64(), x.to.to_u64())
+    let off = s.muted(x)
+    if off != 0 {
+        let first = m.out.len()
+        s.statement(mut m, c, off, depth)
+        // The row of the statement stands for the whole `if false`; what it holds is off as well.
+        for i in first..m.out.len() { m.out[i].off = true }
+        for i in first..m.out.len() {
+            if m.out[i].role == Role.Remark { continue }
+            m.out[i].from = from
+            m.out[i].to = to
+            m.out[i].line = s.line_of(from)
+            break
+        }
+        return
+    }
+    if s.stop_if(mut m, n, depth) || s.short_if(mut m, c, n, depth) { return }
+    let k = n
+    let word = "if"
+    let start = from
+    while k != 0 {
+        let y = s.ast.at(k)
+        if y.k != bleed_engine.vm.Nk.If {
+            let at = start
+            let other = s.row(RowKind.Otherwise, depth, at, s.node_to(k), [said("else")])
+            other.role = Role.ElsePart
+            other.inner = s.node_from(k)
+            m.out.push(other)
+            s.block_rows(mut m, c, k, depth + 1)
+            return
+        }
+        let open = s.node_from(y.b)
+        let parts: Vec<Part> = [said(word)]
+        s.parts(y.from.to_u64() + 2, open, [], m.lore, mut parts)
+        let row = s.row(if k == n { RowKind.Branch } else { RowKind.Otherwise }, depth, start, if k == n { to } else { s.node_to(y.b) }, move parts)
+        if k != n { row.role = Role.ElsePart }
+        row.inner = open
+        m.out.push(row)
+        s.block_rows(mut m, c, y.b, depth + 1)
+        if y.c != 0 {
+            let next = s.ast.at(y.c)
+            start = s.word_before("else", next.from.to_u64())
+            word = "else if"
+        }
+        k = y.c
+    }
+}
+
+/// `if c { return }` → `stop here if c`.
+fn Source.stop_if(s: Source, mut m: Maker, n: u32, depth: u64) -> bool {
+    let x = s.ast.at(n)
+    if x.c != 0 || !s.is_bare(x) { return false }
+    let inner = s.only(x.b)
+    if inner == 0 { return false }
+    let y = s.ast.at(inner)
+    let word = match y.k { .Return => "stop here if", .Break => "leave the loop if", .Continue => "next turn if", _ => return false }
+    if y.k != bleed_engine.vm.Nk.Return && y.a != 0 { return false }
+    let parts: Vec<Part> = [said(word)]
+    s.parts(x.from.to_u64() + 2, s.node_from(x.b), [], m.lore, mut parts)
+    if y.k == bleed_engine.vm.Nk.Return && y.a != 0 {
+        parts.push(sign("→"))
+        parts.push(said("give back"))
+        s.parts(y.from.to_u64() + 6, y.to.to_u64(), [], m.lore, mut parts)
+    }
+    let row = s.row(RowKind.StopIf, depth, x.from.to_u64(), x.to.to_u64(), move parts)
+    m.out.push(row)
+    true
+}
+
+/// `if c { one() }` written on one line stays on one row.
+fn Source.short_if(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) -> bool {
+    let x = s.ast.at(n)
+    if x.c != 0 || !s.is_bare(x) || s.line_of(x.from.to_u64()) != s.line_of(x.to.to_u64()) { return false }
+    let inner = s.only(x.b)
+    if inner == 0 || s.ast.at(inner).k != bleed_engine.vm.Nk.Expr { return false }
+    let first = m.out.len()
+    s.simple_row(mut m, c, inner, depth)
+    if m.out.len() != first + 1 { return true }
+    let parts: Vec<Part> = [said("if")]
+    s.parts(x.from.to_u64() + 2, s.node_from(x.b), [], m.lore, mut parts)
+    parts.push(sign("→"))
+    for p in m.out[first].parts { parts.push(p.clone()) }
+    m.out[first].parts = move parts
+    m.out[first].from = x.from.to_u64()
+    m.out[first].to = x.to.to_u64()
+    true
+}
+
+// ---- match ----
+
+fn Source.match_rows(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    let x = s.ast.at(n)
+    let parts: Vec<Part> = [said("choose by")]
+    let open = s.node_from(x.a)
+    // The value ends where the brace of the cases opens.
+    let brace = s.node_to(x.a)
+    while brace < x.to.to_u64() && s.src[brace] != '{' { brace += 1 }
+    s.parts(x.from.to_u64() + 5, brace, [], m.lore, mut parts)
+    let _ = open
+    let row = s.row(RowKind.Branch, depth, x.from.to_u64(), x.to.to_u64(), move parts)
+    row.inner = brace
+    m.out.push(row)
+    for i in 0..s.ast.count(x.b) { s.case_rows(mut m, c, s.ast.item(x.b, i), depth + 1) }
+    s.remarks_to(mut m, x.to.to_u64(), depth + 1)
+}
+
+fn Source.case_rows(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    let x = s.ast.at(n)
+    let (from, to) = (x.from.to_u64(), x.to.to_u64())
+    s.remarks_to(mut m, from, depth)
+    let parts: Vec<Part> = []
+    if x.a == 0 { parts.push(said("anything else")) }
+    for i in 0..s.ast.count(x.a) {
+        let v = s.ast.at(s.ast.item(x.a, i))
+        if i > 0 { parts.push(Part { text: ",", tone: Tone.Sign, glued: true }) }
+        s.parts(v.from.to_u64(), v.to.to_u64(), [], m.lore, mut parts)
+    }
+    let body = s.ast.at(x.b)
+    let braces = body.k == bleed_engine.vm.Nk.Block && s.src[body.from.to_u64()] == '{'
+    let row = s.row(RowKind.Branch, depth, from, to, move parts)
+    row.role = Role.CasePart
+    if braces {
+        row.inner = body.from.to_u64()
+        m.out.push(row)
+        s.block_rows(mut m, c, x.b, depth + 1)
+        return
+    }
+    // One statement after `=>` stays on the row of its case.
+    let first = m.out.len()
+    s.statement(mut m, c, x.b, depth)
+    if m.out.len() != first + 1 {
+        for i in first..m.out.len() { m.out[i].depth += 1 }
+        let _ = (try m.out.insert(first, row)).ok()
+        return
+    }
+    row.parts.push(sign("→"))
+    for p in m.out[first].parts { row.parts.push(p.clone()) }
+    row.kind = m.out[first].kind
+    m.out[first] = row
+}
+
+// ---- statements of one row ----
+
+/// What a statement is made of: the words before, the value, and what kind it is.
+fn Source.simple_row(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    let x = s.ast.at(n)
+    let (from, to) = (x.from.to_u64(), x.to.to_u64())
+    let w = Words { parts: [], kind: RowKind.Raw, note: "", bodies: [], members: 0 }
+    match x.k {
+        .Let => s.let_words(mut w, c, m, n)
+        .Expr => s.expression_words(mut w, c, m, x.a)
+        .Return => {
+            w.kind = if x.a == 0 { RowKind.Stop } else { RowKind.Give }
+            w.parts.push(said(if x.a == 0 { "stop here" } else { "give back" }))
+            if x.a != 0 { s.value_words(mut w, c, m, x.a, from + 6, to, false) }
+        }
+        .Throw => {
+            w.kind = RowKind.Stop
+            w.parts.push(said("fail with"))
+            s.value_words(mut w, c, m, x.a, from + 5, to, false)
+        }
+        .Break => { w.kind = RowKind.Stop; w.parts.push(said("leave the loop")) }
+        .Continue => { w.kind = RowKind.Stop; w.parts.push(said("next turn")) }
+        _ => s.parts(from, to, [], m.lore, mut w.parts)
+    }
+    let Words { parts, kind, note, bodies, members } = move w
+    let row = s.row(kind, depth, from, to, move parts)
+    row.note = note
+    if bodies.len() == 1 && members == 0 { row.inner = s.body_at(bodies[0].0) }
+    m.out.push(row)
+    if members != 0 { s.member_rows(mut m, c, members, depth + 1) }
+    // The only function given inside stands right under the row; of several each has a row with its name.
+    if bodies.len() == 1 && members == 0 { s.block_rows(mut m, c, s.ast.funcs[bodies[0].0].body, depth + 1); return }
+    for (func, name) in bodies {
+        let f = s.ast.funcs[func]
+        let head = s.row(RowKind.Inside, depth + 1, f.start.to_u64(), f.to.to_u64(), [label(s.with_params(name, func))])
+        head.role = Role.Member
+        head.inner = s.body_at(func)
+        s.remarks_to(mut m, f.start.to_u64(), depth + 1)
+        m.out.push(head)
+        s.block_rows(mut m, c, f.body, depth + 2)
+    }
+}
+
+/// What is being written for a row.
+struct Words {
+    parts: Vec<Part>,
+    kind: RowKind,
+    note: str,
+    /// Functions given inside, with what they are called there.
+    bodies: Vec<(u64, str)>,
+    /// An object with functions, whose fields become rows of their own.
+    members: u32
+}
+
+fn Source.let_words(s: Source, mut w: Words, c: bleed_engine.graph.Catalog, m: Maker, n: u32) {
+    let x = s.ast.at(n)
+    w.kind = RowKind.Set
+    for i in 0..s.ast.count(x.a) {
+        let d = s.ast.at(s.ast.item(x.a, i))
+        let target = s.ast.at(d.a)
+        if i == 0 { w.parts.push(said("new")) } else { w.parts.push(Part { text: ",", tone: Tone.Sign, glued: true }) }
+        let value = s.ast.at(d.b)
+        if d.b != 0 && value.k == bleed_engine.vm.Nk.Func && s.ast.count(x.a) == 1 {
+            let func = value.a.to_u64()
+            let name = s.slice(target.pos.to_u64(), s.name_end(target.pos.to_u64()))
+            w.kind = RowKind.Make
+            w.parts.push(said("function"))
+            w.parts.push(Part { text: name, tone: Tone.Name })
+            w.parts.push(Part { text: "(${s.params_of(func)})", tone: Tone.Dim, glued: true })
+            if s.ast.funcs[func].expr_body {
+                let body = s.ast.at(s.ast.funcs[func].body)
+                s.parts(body.from.to_u64(), body.to.to_u64(), [], m.lore, mut w.parts)
+            } else { w.bodies.push((func, "")) }
+            return
+        }
+        let target_end = if d.b == 0 { s.trimmed(d.pos.to_u64(), if i + 1 < s.ast.count(x.a) { s.ast.at(s.ast.item(x.a, i + 1)).pos.to_u64() } else { x.to.to_u64() }) } else { s.equals_before(value.from.to_u64()) }
+        s.parts(d.pos.to_u64(), target_end, [], m.lore, mut w.parts)
+        if d.b == 0 { continue }
+        w.parts.push(sign("="))
+        let end = if i + 1 < s.ast.count(x.a) { s.comma_before(s.ast.at(s.ast.item(x.a, i + 1)).pos.to_u64()) } else { x.to.to_u64() }
+        s.value_words(mut w, c, m, d.b, target_end + 1, end, true)
+    }
+}
+
+fn Source.name_end(s: Source, at: u64) -> u64 {
+    let i = at
+    while i < s.src.len() && bleed_engine.vm.is_name_char(s.src[i]) { i += 1 }
+    i
+}
+
+fn Source.equals_before(s: Source, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.src[i - 1] != '=' { i -= 1 }
+    if i > 0 { i - 1 } else { at }
+}
+
+fn Source.comma_before(s: Source, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.src[i - 1] != ',' { i -= 1 }
+    if i > 0 { i - 1 } else { at }
+}
+
+fn Source.expression_words(s: Source, mut w: Words, c: bleed_engine.graph.Catalog, m: Maker, n: u32) {
+    let x = s.ast.at(n)
+    let (from, to) = (x.from.to_u64(), x.to.to_u64())
+    match x.k {
+        .Assign => {
+            w.kind = RowKind.Set
+            let value = s.ast.at(x.b)
+            let at = s.operator_after(x.a, x.b)
+            s.parts(from, at.0, [], m.lore, mut w.parts)
+            w.parts.push(sign(s.slice(at.0, at.1)))
+            s.value_words(mut w, c, m, x.b, at.1, to, true)
+            let _ = value
+        }
+        .Update => { w.kind = RowKind.Set; s.parts(from, to, [], m.lore, mut w.parts) }
+        .Await | .Call | .Chain | .New => s.value_words(mut w, c, m, n, from, to, false)
+        _ => s.other_words(mut w, m, from, to)
+    }
+}
+
+/// Where the `=`, `+=` of an assignment stands.
+fn Source.operator_after(s: Source, target: u32, value: u32) -> (u64, u64) {
+    let i = s.node_to(target)
+    let end = s.ast.at(value).pos.to_u64()
+    while i < end {
+        let t = match (try bleed_engine.vm.next_token(s.src, i)) { .Ok(t) => t, .Err(_) => break }
+        if t.kind == bleed_engine.vm.Tok.Op && t.op != bleed_engine.vm.op1(')') && t.op != bleed_engine.vm.op1(']') { return (t.from, t.to) }
+        i = t.to
+    }
+    (s.node_to(target), s.node_to(target))
+}
+
+/// Anything else: the words as they are, functions inside under it.
+fn Source.other_words(s: Source, mut w: Words, m: Maker, from: u64, to: u64) {
+    let holes: Vec<Hole> = []
+    for f in s.functions_in(from, to) {
+        let func = s.ast.funcs[f]
+        let name = if func.name == 0 { "steps" } else { s.word(func.name) }
+        if s.slice(func.start.to_u64(), func.start.to_u64() + 5) == "prop " { name = "prop $name" }
+        holes.push(Hole { from: func.start.to_u64(), to: func.to.to_u64(), label: s.with_params(name, f) })
+        w.bodies.push((f, name))
+    }
+    s.parts(from, to, holes, m.lore, mut w.parts)
+}
+
+/// The value of a statement; `from..to` is where it is written. `set` says that something keeps it.
+fn Source.value_words(s: Source, mut w: Words, c: bleed_engine.graph.Catalog, m: Maker, n: u32, from: u64, to: u64, set: bool) {
+    let x = s.ast.at(n)
+    if x.k == bleed_engine.vm.Nk.Chain { s.value_words(mut w, c, m, x.a, from, to, set); return }
+    if x.k == bleed_engine.vm.Nk.Await {
+        let y = s.ast.at(x.a)
+        if y.k == bleed_engine.vm.Nk.Call && s.is_sleep(y, x.pos) {
+            w.kind = RowKind.Wait
+            w.parts.push(said("wait"))
+            let v = s.ast.at(s.ast.item(y.b, 0))
+            s.parts(x.pos.to_u64() + 4, x.to.to_u64(), [], m.lore, mut w.parts)
+            if v.k == bleed_engine.vm.Nk.Num { w.parts.push(Part { text: "s", tone: Tone.Dim }) }
+            return
+        }
+        w.parts.push(said("wait for"))
+        let after = x.pos.to_u64()
+        while after < x.to.to_u64() && s.slice(after, after + 3) != "for" { after += 1 }
+        s.value_words(mut w, c, m, x.a, after + 3, x.to.to_u64(), set)
+        if w.kind == RowKind.Run || w.kind == RowKind.Raw || w.kind == RowKind.Set { w.kind = RowKind.Wait }
+        return
+    }
+    if x.k == bleed_engine.vm.Nk.Call {
+        s.call_words(mut w, c, m, n)
+        if set && !(w.kind == RowKind.Talk || w.kind == RowKind.Sound) { w.kind = RowKind.Set }
+        return
+    }
+    if x.k == bleed_engine.vm.Nk.Object && s.functions_in(x.from.to_u64(), x.to.to_u64()).len() > 0 {
+        w.members = n
+        w.parts.push(Part { text: "{ … }", tone: Tone.Dim })
+        return
+    }
+    let a = s.trimmed_start(from, to)
+    let b = s.trimmed(from, to)
+    // `x = (y = z)`: the brackets say nothing on a row of its own.
+    if x.k == bleed_engine.vm.Nk.Assign && b > a + 1 && s.src[a] == '(' && s.src[b - 1] == ')' { s.other_words(mut w, m, a + 1, b - 1) }
+    else { s.other_words(mut w, m, a, b) }
+}
+
+fn Source.trimmed_start(s: Source, from: u64, to: u64) -> u64 {
+    match (try bleed_engine.vm.next_token(s.src, from)) { .Ok(t) => if t.from < to { t.from } else { from }, .Err(_) => from }
+}
+
+/// `wait 0.5`: the call stands where the word `wait` does, nobody wrote it.
+fn Source.is_sleep(s: Source, call: bleed_engine.vm.Node, at: u32) -> bool {
+    let callee = s.ast.at(call.a)
+    callee.k == bleed_engine.vm.Nk.Ident && callee.pos == at && s.word(callee.a) == SLEEP
+}
+
+/// The name a call is made by: `Arms.gesture`.
+fn Source.callee_name(s: Source, n: u32) -> str {
+    let x = s.ast.at(n)
+    match x.k {
+        .Ident => s.word(x.a)
+        .Member => { let owner = s.callee_name(x.a); if owner.len() == 0 { s.word(x.b) } else { "$owner.${s.word(x.b)}" } }
+        _ => ""
+    }
+}
+
+fn Source.object_name_end(s: Source, call: bleed_engine.vm.Node) -> u64 {
+    let i = s.ast.at(call.a).pos.to_u64()
+    let end = call.to.to_u64()
+    // The `(` of this call: after the callee.
+    let at = s.node_to(call.a)
+    if at > i { i = at }
+    while i < end && s.src[i] != '(' { i += 1 }
+    i
+}
+
+fn last_word(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let i = b.len()
+    while i > 0 && b[i - 1] != '.' { i -= 1 }
+    name[i..name.len()].clone()
+}
+
+fn first_step(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let i: u64 = 0
+    while i < b.len() && b[i] != '.' { i += 1 }
+    name[0..i].clone()
+}
+
+fn Source.call_words(s: Source, mut w: Words, c: bleed_engine.graph.Catalog, m: Maker, n: u32) {
+    let x = s.ast.at(n)
+    let callee = s.ast.at(x.a)
+    // `((view) => shot(…))()`: what is read is what the function does at once.
+    if callee.k == bleed_engine.vm.Nk.Func && s.ast.count(x.b) == 0 && s.ast.funcs[callee.a.to_u64()].expr_body {
+        let func = callee.a.to_u64()
+        let params = s.params_of(func)
+        if params.len() > 0 { w.parts.push(Part { text: "($params) ⇒", tone: Tone.Dim }) }
+        let body = s.ast.at(s.ast.funcs[func].body)
+        let at = w.parts.len()
+        s.value_words(mut w, c, m, s.ast.funcs[func].body, body.from.to_u64(), body.to.to_u64(), false)
+        if at < w.parts.len() { w.parts[at].glued = false }
+        return
+    }
+    let name = s.callee_name(x.a)
+    let known = c.find(name, m.owner)
+    let open = s.object_name_end(x)
+    let callee_from = if x.from == 0 { x.pos.to_u64() } else { x.from.to_u64() }
+    let first = w.parts.len()
+    // What is called may itself hold functions: `((x) => …)()`.
+    s.other_words(mut w, m, callee_from, s.trimmed(callee_from, open))
+    if known is .Some(k) {
+        w.note = first_sentence(c.all[k].note)
+        if w.parts.len() > first {
+            let last = w.parts.len() - 1
+            w.parts[last].sort = .Some(bleed_engine.project.Sort.Function)
+        }
+    }
+    for i in 0..s.ast.count(x.b) {
+        let a = s.ast.item(x.b, i)
+        let param = if known is .Some(k) && i < c.all[k].params.len() { bleed_engine.graph.parameter_name(c.all[k].params[i]) } else { "" }
+        s.argument(mut w, m, a, i, param)
+    }
+    w.kind = s.call_kind(w, x, name)
+}
+
+fn Source.argument(s: Source, mut w: Words, m: Maker, n: u32, i: u64, param: str) {
+    let x = s.ast.at(n)
+    let from = if x.from == 0 { x.pos.to_u64() } else { x.from.to_u64() }
+    let to = x.to.to_u64()
+    if x.k == bleed_engine.vm.Nk.Func && has_body(s.ast.funcs[x.a.to_u64()]) {
+        let func = x.a.to_u64()
+        let name = if param.len() > 0 { param.clone() } else { "do" }
+        w.parts.push(label(s.with_params(name, func)))
+        w.bodies.push((func, name))
+        return
+    }
+    if x.k == bleed_engine.vm.Nk.Object {
+        // Functions deeper down need rows to stand in, one for each field.
+        if w.members == 0 && s.holds_deeper(x) { w.members = n; w.parts.push(Part { text: "{ … }", tone: Tone.Dim }) }
+        else { s.record(mut w, m, x) }
+        return
+    }
+    if x.k == bleed_engine.vm.Nk.Spread { s.other_words(mut w, m, x.pos.to_u64(), to); return }
+    if i > 0 && param.len() > 0 { w.parts.push(label(param)) }
+    let at = w.parts.len()
+    s.other_words(mut w, m, s.open_bracket(from), s.close_bracket(from, to))
+    if i > 0 && at < w.parts.len() { w.parts[at].glued = false }
+}
+
+/// Whether an object among the fields of this one has functions with a body.
+fn Source.holds_deeper(s: Source, x: bleed_engine.vm.Node) -> bool {
+    for i in 0..s.ast.count(x.a) {
+        let p = s.ast.at(s.ast.item(x.a, i))
+        let v = s.ast.at(p.b)
+        if v.k == bleed_engine.vm.Nk.Object && s.functions_in(v.from.to_u64(), v.to.to_u64()).len() > 0 { return true }
+    }
+    false
+}
+
+/// A node leaves out the brackets around it; they are a part of what is written.
+fn Source.open_bracket(s: Source, from: u64) -> u64 {
+    let i = from
+    loop {
+        let j = i
+        while j > 0 && (s.src[j - 1] == ' ' || s.src[j - 1] == '\n') { j -= 1 }
+        // The bracket of the call itself has something of the callee before it.
+        if j < 2 || s.src[j - 1] != '(' { return i }
+        let k = j - 1
+        while k > 0 && (s.src[k - 1] == ' ' || s.src[k - 1] == '\n') { k -= 1 }
+        if k == 0 || !(s.src[k - 1] == ',' || s.src[k - 1] == '(') { return i }
+        i = j - 1
+    }
+}
+
+/// And the closing ones that belong to the brackets opened inside.
+fn Source.close_bracket(s: Source, from: u64, to: u64) -> u64 {
+    let depth: i64 = 0
+    let i = s.open_bracket(from)
+    let end = to
+    while i < s.src.len() {
+        if i >= to && depth <= 0 { break }
+        let t = match (try bleed_engine.vm.next_token(s.src, i)) { .Ok(t) => t, .Err(_) => break }
+        if t.kind == bleed_engine.vm.Tok.End { break }
+        i = if t.kind == bleed_engine.vm.Tok.Str { bleed_engine.vm.skip_string(s.src, t.from) } else { t.to }
+        if t.kind == bleed_engine.vm.Tok.Op && t.op == bleed_engine.vm.op1('(') { depth += 1 }
+        if t.kind == bleed_engine.vm.Tok.Op && t.op == bleed_engine.vm.op1(')') { depth -= 1; if depth < 0 { break } }
+        if i > end { end = i }
+    }
+    end
+}
+
+/// `{ volume: 0.5, loud }` → `volume 0.5  loud loud`.
+fn Source.record(s: Source, mut w: Words, m: Maker, x: bleed_engine.vm.Node) {
+    for i in 0..s.ast.count(x.a) {
+        let p = s.ast.at(s.ast.item(x.a, i))
+        let v = s.ast.at(p.b)
+        let from = if v.from == 0 { v.pos.to_u64() } else { v.from.to_u64() }
+        if p.flag == bleed_engine.vm.PROP_SPREAD { s.other_words(mut w, m, p.pos.to_u64(), p.to.to_u64()); continue }
+        if p.flag != bleed_engine.vm.PROP_VALUE || v.k == bleed_engine.vm.Nk.Func && !has_body(s.ast.funcs[v.a.to_u64()]) && s.ast.funcs[v.a.to_u64()].written == bleed_engine.vm.Written.Field {
+            s.other_words(mut w, m, p.pos.to_u64(), p.to.to_u64())
+            continue
+        }
+        let key = s.word(p.a)
+        if v.k == bleed_engine.vm.Nk.Func && has_body(s.ast.funcs[v.a.to_u64()]) {
+            w.parts.push(label(s.with_params(key, v.a.to_u64())))
+            w.bodies.push((v.a.to_u64(), key))
+            continue
+        }
+        w.parts.push(Part { text: key, tone: Tone.Label, from: p.pos.to_u64(), to: p.pos.to_u64() })
+        let at = w.parts.len()
+        s.other_words(mut w, m, s.open_bracket(from), s.close_bracket(from, v.to.to_u64()))
+        if at < w.parts.len() { w.parts[at].glued = false }
+    }
+}
+
+/// What a call is follows from the sort of the names it is given.
+fn Source.call_kind(s: Source, w: Words, x: bleed_engine.vm.Node, name: str) -> RowKind {
+    for p in w.parts {
+        if p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Talk && p.tone == Tone.Reference { return RowKind.Talk }
+    }
+    if s.ast.count(x.b) > 0 && s.ast.at(s.ast.item(x.b, 0)).k == bleed_engine.vm.Nk.Str {
+        if bleed_engine.project.meaning_of_call(last_word(name)) is .Some(meaning) {
+            match meaning.0 {
+                .Sound => return RowKind.Sound
+                .Effect => return RowKind.Effect
+                .Texture => return RowKind.Make
+                _ => {}
+            }
+        }
+    }
+    for p in w.parts { if p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Sound { return RowKind.Sound } }
+    let owner = first_step(name)
+    if owner == "Sequence" || owner == "Sequences" { RowKind.Sequence } else { RowKind.Run }
+}
+
+// ---- objects with functions ----
+
+fn Source.member_word(s: Source, p: bleed_engine.vm.Node) -> str {
+    if p.flag == bleed_engine.vm.PROP_VALUE || p.flag == bleed_engine.vm.PROP_COMPUTED { "function" } else { "prop" }
+}
+
+fn Source.member_rows(s: Source, mut m: Maker, c: bleed_engine.graph.Catalog, n: u32, depth: u64) {
+    let x = s.ast.at(n)
+    for i in 0..s.ast.count(x.a) {
+        let p = s.ast.at(s.ast.item(x.a, i))
+        let from = p.pos.to_u64()
+        s.remarks_to(mut m, from, depth)
+        let v = s.ast.at(p.b)
+        if v.k == bleed_engine.vm.Nk.Func && has_body(s.ast.funcs[v.a.to_u64()]) {
+            let func = v.a.to_u64()
+            // `"a name": task () => …` is known by its key.
+            let quoted = s.src[from] == '"' || s.src[from] == '\''
+            let name = if quoted { s.slice(from, bleed_engine.vm.skip_string(s.src, from)) } else if s.ast.funcs[func].name != 0 { s.word(s.ast.funcs[func].name) } else { "" }
+            s.function_row(mut m, c, func, depth, from, p.to.to_u64(), s.member_word(p), name, Role.Member)
+        } else if p.flag == bleed_engine.vm.PROP_VALUE && v.k == bleed_engine.vm.Nk.Func {
+            // A short one stays on its row.
+            let func = v.a.to_u64()
+            let body = s.ast.at(s.ast.funcs[func].body)
+            let parts: Vec<Part> = [said("function"), Part { text: s.word(p.a), tone: Tone.Name, from, to: s.name_end(from) }, Part { text: "(${s.params_of(func)})", tone: Tone.Dim, glued: true }]
+            s.parts(body.from.to_u64(), s.close_bracket(body.from.to_u64(), body.to.to_u64()), [], m.lore, mut parts)
+            let row = s.row(RowKind.Make, depth, from, p.to.to_u64(), move parts)
+            row.role = Role.Member
+            m.out.push(row)
+        } else {
+            let w = Words { parts: [], kind: RowKind.Set, note: "", bodies: [], members: 0 }
+            if p.flag == bleed_engine.vm.PROP_VALUE {
+                w.parts.push(Part { text: s.word(p.a), tone: Tone.Label, from, to: from })
+                s.value_words(mut w, c, m, p.b, v.from.to_u64(), p.to.to_u64(), true)
+            } else { s.other_words(mut w, m, from, p.to.to_u64()) }
+            let Words { parts, kind, bodies, members, .. } = move w
+            let row = s.row(RowKind.Set, depth, from, p.to.to_u64(), move parts)
+            row.role = Role.Member
+            m.out.push(row)
+            if members != 0 { s.member_rows(mut m, c, members, depth + 1) }
+            for (func, name) in bodies { s.block_rows(mut m, c, s.ast.funcs[func].body, depth + 1) }
+        }
+        s.remarks_to(mut m, p.to.to_u64(), depth)
+    }
+}

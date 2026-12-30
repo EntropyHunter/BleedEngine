@@ -1,0 +1,549 @@
+namespace desk
+
+// What the mouse and the keys do in the Steps look. Every change is made by `engine/steps` on the text of the file and
+// goes into its place by `put_script`.
+
+pub enum StepsMsg {
+    Nothing
+    /// A row is pressed.
+    Press(u64)
+    Over(u64)
+    Release
+    Fold(u64)
+    /// The "…" of a long row, which shows the rest of it, and the way back.
+    Widen(u64)
+    /// A value of a row is pressed: the row and the part.
+    Value(u64, u64)
+    /// The name of a function in a row.
+    Callee(u64, u64)
+    AddAtEnd
+    Begin(u64)
+    Wheel(f32)
+    SideWheel(f32)
+    /// Goes to a byte of a file.
+    Go(str, u64)
+    /// Shows a function of a file.
+    Open(str, u64)
+    /// Up and down.
+    Walk(bool)
+    /// Right unfolds, left folds or goes to the row around.
+    Side(bool)
+    Tab
+    Grab
+    Enter
+    Space
+    Typed(str)
+    Listen(str)
+    /// The chosen step's talk in the list of talks.
+    OpenData
+    /// The left list shows the graphs, or the outline.
+    Graphs(bool)
+    /// Folds or unfolds a heading of the outline.
+    Group(str)
+    PanelWheel(f32)
+    ShowUses(str, bleed_engine.project.Sort)
+    /// Writes the name that was meant over the wrong one.
+    Repair(u64, u64, str)
+    RepairChosen
+}
+
+pub fn App.steps_update(mut s: App, msg: StepsMsg) needs { bleed_engine.gl.Gl } {
+    match msg {
+        .Nothing => ()
+        .Press(i) => {
+            s.steps_settle()
+            if i < s.steps.rows.len() { s.steps.chosen = i; s.steps.dragged = .Some(i); s.steps.drop = .None }
+        }
+        .Over(i) => if s.steps.dragged is .Some(from) {
+            let inside = i >= from && i <= from + s.steps.rows[from].holds
+            s.steps.drop = if inside { .None } else { .Some(i) }
+        }
+        .Release => s.steps_drop()
+        .Fold(i) => s.steps_fold(i)
+        .Widen(i) => {
+            if i < s.steps.rows.len() {
+                let key = s.wide_key(i)
+                if (try s.steps.turned.get(key)) is .Ok(_) { let _ = s.steps.turned.remove(key) }
+                else { s.steps.turned.insert(key, true) }
+            }
+        }
+        .Value(i, part) => { s.steps_settle(); s.steps_type(i, part) }
+        .Callee(i, part) => { s.steps_settle(); s.steps.chosen = i; s.steps_follow(i) }
+        .AddAtEnd => { s.steps_settle(); s.steps_add_last() }
+        .Begin(i) => s.steps_begin(i)
+        .Wheel(dy) => s.steps_scroll(dy)
+        .SideWheel(dy) => s.steps.side_scroll = (s.steps.side_scroll + dy).max(0.0)
+        .Go(file, at) => { s.steps_settle(); s.go_to(file, "", at, "") }
+        .Open(file, piece) => { s.steps_settle(); s.steps_open_piece(file, piece) }
+        .Walk(down) => s.steps_walk(down)
+        .Side(open) => s.steps_side(open)
+        .Tab => s.steps_tab()
+        .Grab => s.steps_grab()
+        .Enter => s.steps_enter()
+        .Space => s.steps_preview()
+        .Typed(t) => { s.steps.typed = t.clone(); s.steps_suggest() }
+        .Listen(name) => s.steps_listen(name)
+        .OpenData => if s.steps.info is .Some(info) { let file = info.data_file.clone(); let path = info.data_path.clone(); s.go_to(file, path, 0, "") }
+        .Graphs(on) => { s.steps.graphs = on; s.steps.side_scroll = 0.0 }
+        .Group(name) => if s.steps.shut.contains(name) {
+            let left: Vec<str> = []
+            for g in s.steps.shut { if g != name { left.push(g.clone()) } }
+            s.steps.shut = move left
+        } else { s.steps.shut.push(name.clone()) }
+        .ShowUses(name, sort) => { s.whole.first = 0; s.show_uses(name.clone(), sort) }
+        .PanelWheel(dy) => s.steps.panel_scroll = (s.steps.panel_scroll + dy).max(0.0)
+        .Repair(from, to, instead) => s.steps_repair(from, to, instead.clone())
+        .RepairChosen => {
+            let i = s.steps.chosen
+            if i < s.steps.rows.len() && s.step_problem(i) is .Some(m) && m.instead.len() > 0 { s.steps_repair(m.from, m.to, m.instead.clone()) }
+        }
+    }
+}
+
+fn App.steps_row(s: App) -> Option<bleed_engine.steps.Row> {
+    if s.steps.chosen < s.steps.rows.len() { .Some(s.steps.rows[s.steps.chosen].clone()) } else { .None }
+}
+
+fn App.steps_text(s: App) -> str { s.script_source(s.steps.file) }
+
+/// Puts a change in its place and chooses the step it touched; a refused one says why.
+fn App.steps_apply(mut s: App, change: Result<bleed_engine.steps.Edit, bleed_engine.steps.Refused>, name: str) -> bool {
+    match change {
+        .Err(e) => { s.say(e.message.clone(), true); false }
+        .Ok(edit) => {
+            let file = s.steps.file.clone()
+            s.put_script(file, edit.text.clone(), name)
+            s.steps_refresh()
+            s.steps_choose_at(edit.at)
+            s.say("", false)
+            true
+        }
+    }
+}
+
+/// Chooses the row that begins at the byte, or else the last one before it, and looks at it.
+pub fn App.steps_choose_at(mut s: App, at: u64) {
+    let best: u64 = 0
+    let exact = false
+    for i in 0..s.steps.rows.len() {
+        if s.steps.rows[i].from == at && !exact { best = i; exact = true }
+        else if !exact && s.steps.rows[i].from <= at { best = i }
+    }
+    s.steps.chosen = best
+    s.steps_unfold_to(best)
+    s.steps_look_at(best)
+}
+
+fn App.steps_unfold_to(mut s: App, i: u64) {
+    if i >= s.steps.rows.len() { return }
+    let depth = s.steps.rows[i].depth
+    let k = i
+    while k > 0 && depth > 0 {
+        k -= 1
+        if s.steps.rows[k].depth < depth {
+            depth = s.steps.rows[k].depth
+            if s.steps_folded(k) { s.steps_fold(k) }
+        }
+    }
+}
+
+/// Scrolls so that the row can be seen.
+fn App.steps_look_at(mut s: App, i: u64) {
+    let width = s.board_width()
+    let room = s.board_height() - s.card_high(width)
+    let y: f32 = 6.0
+    for k in s.steps_visible() {
+        if k == i { break }
+        y += s.step_high(k, width)
+    }
+    if y - 30.0 < s.steps.scroll { s.steps.scroll = (y - 30.0).max(0.0) }
+    else if y + 70.0 > s.steps.scroll + room { s.steps.scroll = y + 70.0 - room }
+}
+
+fn App.steps_scroll(mut s: App, by: f32) {
+    let width = s.board_width()
+    let total: f32 = 0.0
+    for i in s.steps_visible() { total += s.step_high(i, width) }
+    let most = (total + 80.0 - (s.board_height() - s.card_high(width))).max(0.0)
+    s.steps.scroll = (s.steps.scroll + by).max(0.0).min(most)
+}
+
+fn App.steps_fold(mut s: App, i: u64) {
+    if i >= s.steps.rows.len() || s.steps.rows[i].holds == 0 { return }
+    let key = "${s.steps.file}|${s.steps.piece}|${s.steps.rows[i].key}"
+    if (try s.steps.turned.get(key)) is .Ok(_) { let _ = s.steps.turned.remove(key) }
+    else { s.steps.turned.insert(key, true) }
+    if s.steps.chosen > i && s.steps.chosen <= i + s.steps.rows[i].holds && s.steps_folded(i) { s.steps.chosen = i }
+}
+
+fn App.steps_walk(mut s: App, down: bool) {
+    if s.steps.mode == StepsMode.Grab { s.steps_carry(down); return }
+    if s.steps.mode == StepsMode.Add || s.steps.mode == StepsMode.Value {
+        if s.steps_suggesting() { s.hint_step(down) }
+        return
+    }
+    let shown = s.steps_visible()
+    for k in 0..shown.len() {
+        if shown[k] != s.steps.chosen { continue }
+        if down && k + 1 < shown.len() { s.steps.chosen = shown[k + 1] }
+        else if !down && k > 0 { s.steps.chosen = shown[k - 1] }
+        break
+    }
+    s.steps_look_at(s.steps.chosen)
+}
+
+fn App.steps_side(mut s: App, open: bool) {
+    let i = s.steps.chosen
+    if i >= s.steps.rows.len() { return }
+    if open {
+        if s.steps_folded(i) { s.steps_fold(i) } else if s.steps.rows[i].holds > 0 { s.steps.chosen = i + 1 }
+    } else if s.steps.rows[i].holds > 0 && !s.steps_folded(i) { s.steps_fold(i) }
+    else if s.steps.rows[i].depth > 0 {
+        let k = i
+        while k > 0 && s.steps.rows[k].depth >= s.steps.rows[i].depth { k -= 1 }
+        s.steps.chosen = k
+    }
+    s.steps_look_at(s.steps.chosen)
+}
+
+/// Goes to the function the row calls.
+fn App.steps_follow(mut s: App, i: u64) {
+    s.steps.info_stamp = ""
+    s.steps_refresh()
+    let .Some(info) = s.steps.info else { return }
+    if info.callee_file.len() == 0 { s.say("This function is not written in the scripts.", false); return }
+    let file = info.callee_file.clone()
+    let piece = info.callee_piece
+    s.open_graph(file, piece)
+}
+
+// ---- values ----
+
+/// What the field shows for a part: a text without its quotes.
+fn value_in_field(written: str) -> str {
+    if written.len() >= 2 && written.starts_with("\"") && written.ends_with("\"") { written[1..written.len() - 1].clone() } else { written.clone() }
+}
+
+fn App.steps_type(mut s: App, i: u64, part: u64) {
+    if i >= s.steps.rows.len() || part >= s.steps.rows[i].parts.len() { return }
+    let p = s.steps.rows[i].parts[part].clone()
+    let text = s.steps_text()
+    if p.to <= p.from || p.to > text.len() { return }
+    s.steps.chosen = i
+    s.steps.part = part
+    s.steps.typed = value_in_field(text[p.from..p.to].clone())
+    s.steps.mode = StepsMode.Value
+    s.close_hints()
+    s.steps.dragged = .None
+    // A field of the same name may be open already; it has to be given the keys again.
+    s.typing_in = ""
+}
+
+/// A function picked in the outline, shown in the look one is in: the text goes to where it begins.
+fn App.steps_open_piece(mut s: App, file: str, piece: u64) {
+    s.open_graph(file, piece)
+    if s.look_now() != ScriptLook.Text { return }
+    let .Ok(source) = (try bleed_engine.steps.Source.open(s.script_source(file))) else { return }
+    if piece < source.pieces.len() { s.code.jump = .Some(source.range(piece).0) }
+}
+
+/// Writes the typed value into the text; false when it was refused and the field stays.
+fn App.steps_keep_value(mut s: App) -> bool {
+    let .Some(row) = s.steps_row() else { s.steps.mode = StepsMode.Look; return true }
+    if s.steps.part >= row.parts.len() { s.steps.mode = StepsMode.Look; return true }
+    let p = row.parts[s.steps.part].clone()
+    let text = s.steps_text()
+    let was = if p.to <= text.len() { text[p.from..p.to].clone() } else { "" }
+    let quoted = was.len() >= 2 && was.starts_with("\"") && was.ends_with("\"")
+    let new = if quoted { "\"${s.steps.typed}\"" } else { s.steps.typed.clone() }
+    s.steps.mode = StepsMode.Look
+    // A value wiped out is taken as given up: a step is removed with X, not by emptying it.
+    if new == was || new.trim().len() == 0 { return true }
+    let chosen = s.steps.chosen
+    if !s.steps_apply(try bleed_engine.steps.set_text(text, p.from, p.to, new), "Change value") { s.steps.mode = StepsMode.Value; return false }
+    s.steps.chosen = chosen
+    true
+}
+
+/// Tab: the next value that can be typed, in this row or a later one.
+fn App.steps_tab(mut s: App) {
+    if s.steps_suggesting() { s.steps_take_hint(); return }
+    if s.steps.mode == StepsMode.Add { return }
+    let row = s.steps.chosen
+    let after = if s.steps.mode == StepsMode.Value { s.steps.part + 1 } else { 0 }
+    if s.steps.mode == StepsMode.Value && !s.steps_keep_value() { return }
+    for i in s.steps_visible() {
+        if i < row { continue }
+        let first = if i == row { after } else { 0 }
+        for k in first..s.steps.rows[i].parts.len() {
+            if s.steps.rows[i].parts[k].can_type { s.steps_type(i, k); s.steps_look_at(i); return }
+        }
+    }
+}
+
+// ---- new steps ----
+
+/// Ends what is being typed before something else is done: a value is kept, an unfinished line is kept too.
+pub fn App.steps_settle(mut s: App) {
+    match s.steps.mode {
+        .Value => { if !s.steps_keep_value() { s.steps.mode = StepsMode.Look } }
+        .Add => { if s.steps.typed.trim().len() > 0 { s.steps_keep_new() }; s.steps.mode = StepsMode.Look; s.close_hints() }
+        .Grab => s.steps.mode = StepsMode.Look
+        .Look => ()
+    }
+}
+
+fn App.steps_open_line(mut s: App) {
+    s.steps.mode = StepsMode.Add
+    s.steps.typed = ""
+    s.close_hints()
+    s.typing_in = ""
+    s.steps_room_below()
+}
+
+/// Scrolls up far enough for the suggestions to stand under the typed line.
+fn App.steps_room_below(mut s: App) {
+    let width = s.board_width()
+    let room = s.board_height() - s.card_high(width)
+    let y: f32 = 6.0
+    for k in s.steps_visible() {
+        y += s.step_high(k, width)
+        if k == s.steps.chosen { break }
+    }
+    let past = y - s.steps.scroll + 220.0 - room
+    if past > 0.0 { s.steps.scroll = (s.steps.scroll + past).min((y - 40.0).max(0.0)) }
+}
+
+fn App.steps_add_last(mut s: App) {
+    let shown = s.steps_visible()
+    if shown.len() > 0 { s.steps.chosen = shown[shown.len() - 1] }
+    // Behind the last step of the function, not inside the last block.
+    while s.steps.chosen < s.steps.rows.len() && s.steps.rows[s.steps.chosen].depth > 0 {
+        let k = s.steps.chosen
+        while k > 0 && s.steps.rows[k].depth > 0 { k -= 1 }
+        s.steps.chosen = k
+        break
+    }
+    s.steps_open_line()
+}
+
+fn App.steps_enter(mut s: App) {
+    if s.steps_suggesting() {
+        s.steps_take_hint()
+        // A value is done with the suggestion; a line may still want its parameters.
+        if s.steps.mode == StepsMode.Add { return }
+    }
+    match s.steps.mode {
+        .Value => { let _ = s.steps_keep_value() }
+        .Add => { if s.steps.typed.trim().len() == 0 { s.steps.mode = StepsMode.Look; s.close_hints() } else { s.steps_keep_new() } }
+        .Grab => s.steps.mode = StepsMode.Look
+        .Look => s.steps_open_line()
+    }
+}
+
+fn App.steps_keep_new(mut s: App) {
+    let block = bleed_engine.steps.closed_up(s.steps.typed.trim().clone())
+    let text = s.steps_text()
+    let change = if s.steps_row() is .Some(row) {
+        try bleed_engine.steps.insert_under(text, row, block, !s.steps_folded(s.steps.chosen))
+    } else { try bleed_engine.steps.append(text, s.steps.body, block) }
+    s.steps.mode = StepsMode.Look
+    s.close_hints()
+    let typed = s.steps.typed.clone()
+    if !s.steps_apply(change, "Add step") { s.steps.mode = StepsMode.Add; s.steps.typed = typed; s.typing_in = "" }
+}
+
+fn App.steps_begin(mut s: App, i: u64) {
+    let all = beginnings(s.steps.piece == 0)
+    if i >= all.len() { return }
+    let _ = s.steps_apply(try bleed_engine.steps.append(s.steps_text(), s.steps.body, all[i].1.clone()), "Begin")
+}
+
+// ---- repairs ----
+
+fn App.steps_repair(mut s: App, from: u64, to: u64, instead: str) {
+    let chosen = s.steps.chosen
+    let text = s.steps_text()
+    if to > text.len() { return }
+    if s.steps_apply(try bleed_engine.steps.set_text(text, from, to, instead), "Repair name") { s.steps.chosen = chosen }
+}
+
+// ---- suggestions ----
+
+/// Stands where the typed line will be, to find its place in the script.
+const PLACE: str = "__typed_line__"
+
+/// The script as it would be with what is typed now, and the byte where the typed piece begins.
+fn App.steps_as_typed(s: App) -> Option<(str, u64)> {
+    let text = s.steps_text()
+    if s.steps.mode == StepsMode.Value {
+        let .Some(row) = s.steps_row() else { return .None }
+        if s.steps.part >= row.parts.len() { return .None }
+        let p = row.parts[s.steps.part].clone()
+        if p.to > text.len() || p.to <= p.from { return .None }
+        let quoted = text.byte(p.from) == '"'
+        let new = if quoted { "\"${s.steps.typed}\"" } else { s.steps.typed.clone() }
+        return .Some(("${text[0..p.from]}$new${text[p.to..text.len()]}", p.from + (if quoted { 1u64 } else { 0 })))
+    }
+    let change = if s.steps_row() is .Some(row) {
+        try bleed_engine.steps.insert_under(text, row, PLACE, !s.steps_folded(s.steps.chosen))
+    } else { try bleed_engine.steps.append(text, s.steps.body, PLACE) }
+    let .Ok(edit) = change else { return .None }
+    let .Ok(at) = (try edit.text.find(PLACE)) else { return .None }
+    // Quotes and brackets still open are closed behind the cursor, as the text look keeps them.
+    .Some(("${edit.text[0..at]}${bleed_engine.steps.closed_up(s.steps.typed.clone())}${edit.text[at + PLACE.len()..edit.text.len()]}", at))
+}
+
+/// Opens, renews or closes the list under what is typed.
+fn App.steps_suggest(mut s: App) {
+    let .Some(typed) = s.steps_as_typed() else { s.close_hints(); return }
+    s.steps.typed_at = typed.1
+    s.ask_hints(HintsFor.Steps, s.steps.file, typed.0, typed.1 + s.steps.typed.len(), false)
+}
+
+/// True when the list of suggestions is open for what is typed here.
+pub fn App.steps_suggesting(s: App) -> bool {
+    s.hints.open && s.hints.owner == HintsFor.Steps && (s.steps.mode == StepsMode.Value || s.steps.mode == StepsMode.Add)
+}
+
+/// Puts the chosen suggestion into what is typed.
+pub fn App.steps_take_hint(mut s: App) {
+    if !s.steps_suggesting() { return }
+    let .Some(hint) = s.chosen_hint() else { s.close_hints(); return }
+    let begun = if hint.0 >= s.steps.typed_at { hint.0 - s.steps.typed_at } else { 0 }
+    let keep = if begun < s.steps.typed.len() { begun } else { s.steps.typed.len() }
+    // The field keeps the cursor at the end, so what would follow it is closed when the line is kept.
+    let taken = hint.2.split("|")[0].clone()
+    s.steps.typed = "${s.steps.typed[0..keep]}$taken"
+    s.close_hints()
+    s.order(deed("type").with("label", bleed_engine.data.text(if s.steps.mode == StepsMode.Add { "step" } else { "step value" })).with("end", bleed_engine.data.truth(true)))
+}
+
+// ---- changes of whole steps ----
+
+pub fn App.steps_delete(mut s: App) {
+    let .Some(row) = s.steps_row() else { return }
+    if s.steps.mode != StepsMode.Look { return }
+    let i = s.steps.chosen
+    if s.steps_apply(try bleed_engine.steps.delete_step(s.steps_text(), row), "Delete step") {
+        s.steps.chosen = if i < s.steps.rows.len() { i } else if s.steps.rows.len() > 0 { s.steps.rows.len() - 1 } else { 0 }
+    }
+}
+
+pub fn App.steps_duplicate(mut s: App) {
+    let .Some(row) = s.steps_row() else { return }
+    let _ = s.steps_apply(try bleed_engine.steps.duplicate_step(s.steps_text(), row), "Duplicate step")
+}
+
+pub fn App.steps_mute(mut s: App) {
+    let .Some(row) = s.steps_row() else { return }
+    let name = if row.off { "Unmute step" } else { "Mute step" }
+    let _ = s.steps_apply(try bleed_engine.steps.toggle_mute(s.steps_text(), row), name)
+}
+
+pub fn App.steps_copy(mut s: App) {
+    let .Some(row) = s.steps_row() else { return }
+    s.steps.clip = bleed_engine.steps.copied(s.steps_text(), row)
+    s.say("Copied the step.", false)
+}
+
+pub fn App.steps_paste(mut s: App) {
+    if s.steps.clip.len() == 0 { return }
+    let block = s.steps.clip.clone()
+    let text = s.steps_text()
+    let change = if s.steps_row() is .Some(row) {
+        try bleed_engine.steps.insert_under(text, row, block, false)
+    } else { try bleed_engine.steps.append(text, s.steps.body, block) }
+    let _ = s.steps_apply(change, "Paste step")
+}
+
+// ---- moving ----
+
+fn App.steps_grab(mut s: App) {
+    if s.steps.mode == StepsMode.Grab { s.steps.mode = StepsMode.Look; return }
+    let .Some(row) = s.steps_row() else { return }
+    if s.steps.mode != StepsMode.Look || !bleed_engine.steps.movable(row) { return }
+    s.steps.before = s.steps_text()
+    s.steps.before_at = row.from
+    s.steps.mode = StepsMode.Grab
+    s.say("Move with ↑ ↓, Enter keeps it, Esc puts it back.", false)
+}
+
+/// One place up or down: past the step next to it, or out of its block at an end.
+fn App.steps_carry(mut s: App, down: bool) {
+    let i = s.steps.chosen
+    let .Some(row) = s.steps_row() else { return }
+    let target: Option<u64> = .None
+    if down {
+        let j = i + row.holds + 1
+        if j < s.steps.rows.len() && s.steps.rows[j].depth == row.depth { target = .Some(j) }
+    } else {
+        let j = i
+        while j > 0 {
+            j -= 1
+            if s.steps.rows[j].depth < row.depth { break }
+            if s.steps.rows[j].depth == row.depth { target = .Some(j); break }
+        }
+    }
+    let behind = down
+    if target is .None {
+        // Out of the block: past the step around it.
+        let j = i
+        while j > 0 {
+            j -= 1
+            if s.steps.rows[j].depth < row.depth { target = .Some(j); break }
+        }
+    }
+    let .Some(t) = target else { return }
+    let other = s.steps.rows[t].clone()
+    let _ = s.steps_apply(try bleed_engine.steps.move_step(s.steps_text(), row, other, behind), "Move step")
+}
+
+fn App.steps_drop(mut s: App) {
+    let from = s.steps.dragged
+    let to = s.steps.drop
+    s.steps.dragged = .None
+    s.steps.drop = .None
+    let .Some(i) = from else { return }
+    let .Some(t) = to else { return }
+    if i >= s.steps.rows.len() || t >= s.steps.rows.len() || i == t { return }
+    let row = s.steps.rows[i].clone()
+    let other = s.steps.rows[t].clone()
+    let _ = s.steps_apply(try bleed_engine.steps.move_step(s.steps_text(), row, other, false), "Move step")
+}
+
+/// Escape; true when there was something to give up.
+pub fn App.steps_escape(mut s: App) -> bool {
+    if !s.steps_shown() { return false }
+    match s.steps.mode {
+        .Value | .Add => {
+            // Escape closes the list first, then gives up what is typed.
+            if s.steps_suggesting() { s.close_hints(); return true }
+            s.steps.mode = StepsMode.Look
+            true
+        }
+        .Grab => {
+            s.steps.mode = StepsMode.Look
+            let file = s.steps.file.clone()
+            let before = s.steps.before.clone()
+            s.put_script(file, before, "Put back")
+            s.steps_refresh()
+            s.steps_choose_at(s.steps.before_at)
+            true
+        }
+        .Look => false
+    }
+}
+
+// ---- preview ----
+
+fn App.steps_listen(mut s: App, name: str) {
+    if s.sound_file(name) is .Some(file) { s.order(file_deed("sound", file)) }
+    else { s.say("There is no recording called $name: it is made by the game while it runs.", false) }
+}
+
+/// Space: plays the sound of the step, or unfolds it.
+fn App.steps_preview(mut s: App) {
+    if s.steps.info is .Some(info) && info.sound.len() > 0 { s.steps_listen(info.sound.clone()); return }
+    s.steps_fold(s.steps.chosen)
+}

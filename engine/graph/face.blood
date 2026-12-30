@@ -1,0 +1,354 @@
+namespace bleed_engine.graph
+
+// What a box of a script's graph shows: the sentence of its step, made of the parts of its row in the steps of the
+// script, else of its own pins. Every piece has its place in the box, so the page draws and presses what is here.
+
+/// What a press on a piece does.
+@derive(Copy, Eq)
+pub enum Act {
+    Nothing
+    /// Types another text over `from..to` of the file.
+    Text
+    /// Types into the input with this number.
+    Pin
+    /// A wire is pulled from the output with this number.
+    Out
+    /// Shows the graph of the function with this number.
+    Open
+    /// One more argument, case or field.
+    Add
+}
+
+pub struct Chip {
+    pub text: str,
+    pub tone: bleed_engine.steps.Tone,
+    /// From the left and the top of the box.
+    pub x: f64,
+    pub y: f64,
+    pub wide: f64,
+    pub act: Act = Act.Nothing,
+    pub from: u64 = 0,
+    pub to: u64 = 0,
+    pub k: u64 = 0
+}
+
+/// A step of a function that the box holds: a small box inside of it.
+pub struct Inner { pub x: f64, pub y: f64, pub wide: f64, pub high: f64, pub kind: bleed_engine.steps.RowKind, pub chips: Vec<Chip> }
+
+pub struct Face {
+    pub wide: f64 = 0.0,
+    pub high: f64 = 0.0,
+    /// The height without what only the chosen box shows.
+    pub closed: f64 = 0.0,
+    pub kind: bleed_engine.steps.RowKind = bleed_engine.steps.RowKind.Raw,
+    /// The sign at the start of the first line: "" for none.
+    pub icon: str = "",
+    pub chips: Vec<Chip> = [],
+    pub inner: Vec<Inner> = [],
+    /// Said beside the box, at the end of a short red line: `stop`, `give back x`.
+    pub pill: str = "",
+    /// Switched off.
+    pub off: bool = false,
+    /// It shares its box with the settings before and after it.
+    pub joins: bool = false,
+    /// The start of the function.
+    pub head: bool = false,
+    /// Its row in the steps of the script was found.
+    pub from_text: bool = false
+}
+
+/// The width of the column, how far a long sentence may widen its box, and of the box of the start.
+pub const COLUMN: f64 = 520.0
+pub const WIDEST: f64 = 640.0
+pub const HEAD_WIDE: f64 = 300.0
+pub const LINE_HIGH: f64 = 22.0
+/// How many steps of a given function are shown inside of the box that holds it.
+pub const MOST_INSIDE: u64 = 6
+/// A longer sentence shows this many lines until its box is chosen.
+pub const SHOWN_LINES: u64 = 4
+const LEFT: f64 = 16.0
+const RIGHT: f64 = 14.0
+const TOP: f64 = 7.0
+const BOTTOM: f64 = 7.0
+const ICON_ROOM: f64 = 24.0
+const SPACE: f64 = 4.0
+
+// The widths of the letters of the editor's font at size 100, from the space to `~`.
+const PLAIN: [u8; 95] = [28,29,47,63,64,98,64,30,36,36,50,66,29,46,29,36,63,41,61,62,65,59,62,57,62,62,29,30,66,66,66,51,97,69,65,73,72,60,59,75,74,27,57,67,57,90,75,76,64,76,64,64,65,74,69,99,68,68,63,36,36,36,47,46,32,56,61,57,61,58,37,61,59,24,24,55,24,88,59,60,61,61,38,53,33,59,56,82,55,56,55,43,33,43,66]
+const BOLD: [u8; 95] = [24,34,55,65,65,102,67,34,38,38,56,68,33,47,33,39,67,43,63,65,68,62,65,58,65,65,33,34,68,68,68,56,102,75,66,74,72,61,59,75,75,28,58,72,57,93,76,77,65,78,66,65,67,73,75,104,74,73,66,38,39,38,49,48,37,58,63,59,63,60,40,63,62,27,27,58,27,91,62,61,63,63,41,56,37,62,60,85,58,60,57,47,37,47,68]
+
+/// How wide a text is when painted.
+pub fn text_wide(text: str, size: f64, bold: bool) -> f64 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c >= 32u8 && c < 127u8 {
+            let k = (c - 32u8).to_u64()
+            sum += if bold { BOLD[k].to_u64() } else { PLAIN[k].to_u64() }
+            continue
+        }
+        if c < 128u8 || (c & 0xC0u8) == 0x80u8 { continue }
+        // `›`, `…`, arrows, and the other letters with marks.
+        let second: u8 = if i < text.len() { text.byte(i) } else { 0u8 }
+        let third: u8 = if i + 1 < text.len() { text.byte(i + 1) } else { 0u8 }
+        sum += if c == 0xE2u8 && second == 0x80u8 && third == 0xBAu8 { 40u64 } else if c == 0xE2u8 && second == 0x80u8 && third == 0xA6u8 { 88u64 }
+            else if c == 0xE2u8 && second == 0x86u8 { 100u64 } else if c == 0xE2u8 && second == 0x80u8 { 45u64 } else { 58u64 }
+    }
+    sum.to_f64() * size / 100.0
+}
+
+/// Whether a part stands in a box of its own.
+pub fn chip_boxed(tone: bleed_engine.steps.Tone) -> bool {
+    match tone { .Number | .Text | .Truth | .Reference => true, _ => false }
+}
+
+/// The size of the letters of a piece.
+pub fn chip_size(tone: bleed_engine.steps.Tone) -> f64 {
+    match tone { .Label => 12.0, .Comment => 12.5, _ => 13.0 }
+}
+
+fn chip_width(text: str, tone: bleed_engine.steps.Tone) -> f64 {
+    let w = text_wide(text, chip_size(tone), tone == bleed_engine.steps.Tone.Word)
+    if chip_boxed(tone) { return w + 10.0 }
+    match tone { .Sign => w + 4.0, .Label => w + 5.0, _ => w }
+}
+
+/// Puts pieces one after another and goes on in the next line when one does not fit.
+pub struct Flow {
+    pub chips: Vec<Chip>,
+    left: f64,
+    /// Where the next line begins.
+    next_left: f64,
+    right: f64,
+    x: f64,
+    y: f64,
+    fresh: bool
+}
+
+pub fn flow(left: f64, next_left: f64, right: f64, y: f64) -> Flow { Flow { chips: [], left, next_left, right, x: left, y, fresh: true } }
+
+pub fn Flow.put(mut f: Flow, text: str, tone: bleed_engine.steps.Tone, glued: bool) {
+    let wide = chip_width(text, tone)
+    let room = f.right - f.next_left
+    let shown = text.clone()
+    if wide > room {
+        shown = shortened(text, tone, room)
+        wide = chip_width(shown, tone)
+    }
+    let gap = if f.fresh || glued { 0.0 } else { SPACE }
+    if !f.fresh && f.x + gap + wide > f.right { f.next_line() ; gap = 0.0 }
+    f.chips.push(Chip { text: shown, tone, x: f.x + gap, y: f.y, wide })
+    f.x += gap + wide
+    f.fresh = false
+}
+
+pub fn Flow.next_line(mut f: Flow) {
+    f.y += LINE_HIGH
+    f.x = f.next_left
+    f.fresh = true
+}
+
+/// Under the last line written.
+pub fn Flow.end(f: Flow) -> f64 { if f.fresh { f.y } else { f.y + LINE_HIGH } }
+
+fn Flow.last(mut f: Flow, act: Act, from: u64, to: u64, k: u64) {
+    if f.chips.len() == 0 { return }
+    let i = f.chips.len() - 1
+    f.chips[i].act = act
+    f.chips[i].from = from
+    f.chips[i].to = to
+    f.chips[i].k = k
+}
+
+fn shortened(text: str, tone: bleed_engine.steps.Tone, room: f64) -> str {
+    let kept: u64 = 0
+    for i in 1..text.len() {
+        if (text.byte(i) & 0xC0u8) == 0x80u8 { continue }
+        if chip_width("${text[0..i]}…", tone) > room { break }
+        kept = i
+    }
+    "${text[0..kept]}…"
+}
+
+/// How wide the parts are in one line.
+fn line_wide(parts: [bleed_engine.steps.Part]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..parts.len() { sum += chip_width(parts[i].text, parts[i].tone) + if i == 0 || parts[i].glued { 0.0 } else { SPACE } }
+    sum
+}
+
+fn Flow.parts(mut f: Flow, parts: [bleed_engine.steps.Part]) {
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if p.tone == bleed_engine.steps.Tone.Comment { continue }
+        f.put(p.text, p.tone, p.glued)
+        if p.can_type || p.tone == bleed_engine.steps.Tone.Reference { f.last(Act.Text, p.from, p.to, i) }
+    }
+}
+
+/// The sign of a kind of row.
+pub fn kind_icon(k: bleed_engine.steps.RowKind) -> str {
+    match k {
+        .Wait => "wait", .Talk => "talk", .Set => "set", .Sound => "sound", .StopIf | .Stop | .Give => "stop", .Branch | .Otherwise => "branch",
+        .Loop => "every", .Try | .Always => "safe", .Effect | .Sequence => "fx", .Make => "wrap", _ => "call"
+    }
+}
+
+/// The box of a row. `wide` is the room of its column, `said` what the talk of the row says, `grouped` that the box is
+/// shared with settings beside it and has no sign.
+pub fn row_face(row: bleed_engine.steps.Row, wide: f64, said: str, grouped: bool, lines: u64) -> Face {
+    let parts: Vec<bleed_engine.steps.Part> = [p.clone() for p in row.parts]
+    let kind = kind_shown(row)
+    let pill = if row.kind == bleed_engine.steps.RowKind.StopIf { cut_pill(mut parts) } else { "" }
+    let icon = if grouped { "" } else { kind_icon(kind) }
+    let left = if icon.len() > 0 { LEFT + ICON_ROOM } else { LEFT }
+    let need = left + line_wide(parts) + RIGHT
+    let w = if need > wide && need <= wide + (WIDEST - COLUMN) { (need / 10.0).ceil() * 10.0 } else { wide }
+    let f = flow(left, LEFT, w - RIGHT, TOP)
+    f.parts(parts)
+    // What a talk says stands for its description.
+    if row.note.len() > 0 && said.len() == 0 && row.kind != bleed_engine.steps.RowKind.Talk && f.x + 60.0 < f.right {
+        f.put(shortened(row.note, bleed_engine.steps.Tone.Label, f.right - f.x - 12.0), bleed_engine.steps.Tone.Label, false)
+    }
+    f.cap(lines)
+    let y = f.end()
+    if said.len() > 0 {
+        let line = flow(LEFT + 8.0, LEFT + 8.0, w - RIGHT, y)
+        line.put(said, bleed_engine.steps.Tone.Comment, false)
+        y = line.end()
+        for c in line.chips { f.chips.push(c.clone()) }
+    }
+    let Flow { chips, .. } = move f
+    Face { wide: w, high: y + BOTTOM, closed: y + BOTTOM, kind, icon, chips, pill, off: row.off, from_text: true }
+}
+
+/// A step that is waited for looks like one, whatever it starts.
+pub fn kind_shown(row: bleed_engine.steps.Row) -> bleed_engine.steps.RowKind {
+    let plain = match row.kind { .Run | .Sound | .Sequence | .Effect => true, _ => false }
+    if plain && row.parts.len() > 0 && row.parts[0].text.starts_with("wait") { bleed_engine.steps.RowKind.Wait } else { row.kind }
+}
+
+/// Takes `→ give back x` off the parts of `stop here if …`; the pill beside the box says it.
+fn cut_pill(mut parts: Vec<bleed_engine.steps.Part>) -> str {
+    for i in 0..parts.len() {
+        if parts[i].text != "→" { continue }
+        let said = bleed_engine.steps.line_of_parts([parts[k].clone() for k in i + 1..parts.len()])
+        while parts.len() > i { let _ = (try parts.pop()).ok() }
+        return cut_to(said, 26)
+    }
+    "stop"
+}
+
+/// Takes away the room above or below, where the box goes on into a neighbour.
+pub fn Face.tighten(mut f: Face, above: bool, below: bool) {
+    if above {
+        for i in 0..f.chips.len() { f.chips[i].y -= TOP }
+        f.high -= TOP
+    }
+    if below { f.high -= BOTTOM }
+    f.closed = f.high
+}
+
+/// Keeps the first `lines` lines and says that there is more.
+fn Flow.cap(mut f: Flow, lines: u64) {
+    let foot = TOP + lines.to_f64() * LINE_HIGH
+    if f.y < foot { return }
+    while f.chips.len() > 0 && f.chips[f.chips.len() - 1].y >= foot - 1.0 { let _ = (try f.chips.pop()).ok() }
+    f.y = foot - LINE_HIGH
+    f.next_line()
+    f.put("… more", bleed_engine.steps.Tone.Label, false)
+}
+
+/// The steps of a given function, `rows`, as small boxes at the foot of the box. Says the box that opens piece `piece`.
+pub fn Face.hold(mut f: Face, rows: [bleed_engine.steps.Row], from: u64, count: u64, piece: u64) {
+    if count == 0 { return }
+    let y = f.high - 2.0
+    let top = rows[from].depth
+    let shown = if count > MOST_INSIDE { MOST_INSIDE - 1 } else { count }
+    for i in from..from + shown {
+        let r = rows[i].clone()
+        let x = 26.0 + (r.depth - top).to_f64() * 18.0
+        let w = f.wide - x - 20.0
+        let inside = flow(14.0 + ICON_ROOM, 14.0, w - 10.0, TOP)
+        inside.parts(r.parts)
+        let high = inside.end() + BOTTOM
+        let Flow { chips, .. } = move inside
+        f.inner.push(Inner { x, y, wide: w, high, kind: kind_shown(r), chips })
+        y += high + 4.0
+    }
+    if shown < count {
+        f.chips.push(Chip { text: "… ${count - shown} more", tone: bleed_engine.steps.Tone.Label, x: 26.0, y, wide: 90.0, act: Act.Open, k: piece })
+        y += LINE_HIGH
+    }
+    f.high = y + 6.0
+    f.closed = f.high
+}
+
+/// The box of a node that has no row: its word and its pins, as they are typed. `shows` are the inputs it shows.
+pub fn pin_face(l: Look, kind: str, wide: f64) -> Face {
+    let row_kind = match kind {
+        "start" => bleed_engine.steps.RowKind.Make
+        "let" | "set" => bleed_engine.steps.RowKind.Set
+        "wait" => bleed_engine.steps.RowKind.Wait
+        "if" | "match" => bleed_engine.steps.RowKind.Branch
+        "while" | "repeat" | "each" | "count" | "for" => bleed_engine.steps.RowKind.Loop
+        "return" | "throw" | "break" | "continue" => bleed_engine.steps.RowKind.Stop
+        "try" => bleed_engine.steps.RowKind.Try
+        _ => bleed_engine.steps.RowKind.Run
+    }
+    let icon = kind_icon(row_kind)
+    let f = flow(LEFT + ICON_ROOM, LEFT, wide - RIGHT, TOP)
+    f.put(l.title, bleed_engine.steps.Tone.Word, false)
+    for k in 0..l.ins.len() {
+        let p = l.ins[k].clone()
+        if p.hidden || p.use_as == Use.Flow || p.use_as == Use.More { continue }
+        if p.label.len() > 0 { f.put(p.label, bleed_engine.steps.Tone.Label, false) }
+        if p.opens is .Some(piece) { f.put("function ›", bleed_engine.steps.Tone.Label, false); f.last(Act.Open, 0, 0, piece); continue }
+        if p.wired { f.put("●", bleed_engine.steps.Tone.Sign, false); continue }
+        f.put(if p.text.len() == 0 { "…" } else { cut_to(p.text, 44) }, bleed_engine.steps.Tone.Text, false)
+        f.last(Act.Pin, 0, 0, k)
+    }
+    let y = f.end()
+    let Flow { chips, .. } = move f
+    Face { wide, high: y + BOTTOM, closed: y + BOTTOM, kind: row_kind, icon, chips }
+}
+
+/// A folded box keeps its first line.
+pub fn Face.fold(mut f: Face) {
+    let foot = TOP + LINE_HIGH
+    let kept: Vec<Chip> = [c.clone() for c in f.chips if c.y < foot - 1.0]
+    f.chips = move kept
+    f.inner = []
+    f.high = foot + BOTTOM
+    f.closed = f.high
+}
+
+/// What only the chosen box shows: a slim line with the pins that the sentence does not say.
+pub fn Face.open_up(mut f: Face, l: Look) {
+    let line = flow(LEFT, LEFT, f.wide - RIGHT, f.high - 4.0)
+    for k in 0..l.ins.len() {
+        let p = l.ins[k].clone()
+        if p.use_as == Use.Flow || p.use_as == Use.More || p.opens is .Some(_) { continue }
+        // What the sentence already says is changed there.
+        if f.from_text && (p.text.len() > 0 || p.wired) { continue }
+        if !f.from_text && !p.hidden { continue }
+        line.put("+ ${p.label}", bleed_engine.steps.Tone.Label, false)
+        line.last(Act.Pin, 0, 0, k)
+    }
+    for k in 0..l.ins.len() {
+        if l.ins[k].use_as != Use.More { continue }
+        line.put("+ add", bleed_engine.steps.Tone.Label, false)
+        line.last(Act.Add, 0, 0, k)
+    }
+    for k in 0..l.outs.len() {
+        let p = l.outs[k].clone()
+        if p.use_as != Use.Flow || p.name == "next" || p.wired { continue }
+        line.put("▾ ${p.label}", bleed_engine.steps.Tone.Label, false)
+        line.last(Act.Out, 0, 0, k)
+    }
+    if line.chips.len() == 0 { return }
+    f.high = line.end() + BOTTOM - 2.0
+    for c in line.chips { f.chips.push(c.clone()) }
+}

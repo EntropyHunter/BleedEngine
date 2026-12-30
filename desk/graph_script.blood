@@ -1,0 +1,272 @@
+namespace desk
+
+// The board of a function as it is seen: one column of boxes that say the steps in words, dashed frames round what an
+// `if`, a loop or a `try` holds, white arrows between them.
+
+/// A box of the board in the view.
+@derive(Copy)
+struct At { x: f32, y: f32, w: f32, h: f32 }
+
+fn App.box_at(s: App, eye: Eye, i: u64) -> At {
+    let (bx, by) = s.boards[0].at(i)
+    let (x, y) = eye.to_view(bx, by)
+    At { x, y, w: s.boards[0].faces[i].wide.to_f32() * eye.zoom.to_f32(), h: s.boards[0].faces[i].high.to_f32() * eye.zoom.to_f32() }
+}
+
+/// For every node, the one whose box it goes on in: settings that stand on one another are one box.
+fn App.joined_below(s: App) -> Vec<Option<u64>> {
+    let count = s.boards[0].graph.nodes.len()
+    let out: Vec<Option<u64>> = [Option<u64>.None for _ in 0..count]
+    for w in s.boards[0].graph.wires {
+        if w.pin != "in" || w.out != "next" { continue }
+        let .Some(a) = s.boards[0].graph.number_of(w.from) else { continue }
+        let .Some(b) = s.boards[0].graph.number_of(w.to) else { continue }
+        if !s.boards[0].faces[a].joins || !s.boards[0].faces[b].joins { continue }
+        let (ax, ay) = s.boards[0].at(a)
+        let (bx, by) = s.boards[0].at(b)
+        if (ax - bx).abs() < 2.0 && (ay + s.boards[0].faces[a].high - by).abs() < 2.0 { out[a] = .Some(b) }
+    }
+    out
+}
+
+fn script_board(s: App, mut v: ui.View<Msg>, eye: Eye, width: f32, height: f32) {
+    let z = eye.zoom.to_f32()
+    let between = s.boards[0].between()
+    for f in between.frames {
+        let (x, y) = eye.to_view(f.x, f.y)
+        let (w, h) = (f.wide.to_f32() * z, f.high.to_f32() * z)
+        if seen(x, y, w, h, width, height) { paint_dashed(mut v, x, y, w, h, z) }
+    }
+    board_arrows(s, mut v, eye, between.arrows, width, height)
+    let count = s.boards[0].graph.nodes.len()
+    let raised = if s.canvas.chosen.len() == 1 { s.boards[0].graph.number_of(s.canvas.chosen[0]) ?? count } else { count }
+    let signs: Vec<Sign> = []
+    v.stack("boxes", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let problems: Map<str, str> = Map.new()
+        for p in s.boards[0].problems { let _ = problems.insert(p.node.clone(), p.message.clone()) }
+        for id in s.boards[0].loose { let _ = problems.insert(id.clone(), "Not joined: it will not run.") }
+        script_backs(s, mut v, eye, between.headings, width, height)
+        for i in 0..count { if i != raised && !s.boards[0].is_tucked(i) { script_node(s, mut v, eye, i, problems, mut signs, width, height) } }
+        for h in between.headings {
+            let (x, y) = eye.to_view(h.x, h.y)
+            if !seen(x, y, h.wide.to_f32() * z, h.high.to_f32() * z, width, height) { continue }
+            signs.push(Sign { name: "safe", x: x + 16.0 * z, y: y + 10.0 * z, colour: 0x8791A0 })
+            words(mut v, h.text, x + 40.0 * z, y + 10.0 * z, h.wide.to_f32() * z, 13.0 * z, rgb(0xC5CCD6), .Left, true)
+        }
+        if raised < count && !s.boards[0].is_tucked(raised) { script_node(s, mut v, eye, raised, problems, mut signs, width, height) }
+    }
+    paint_signs(mut v, move signs, z, width, height)
+}
+
+/// The grounds of the boxes with their bars: one for settings that share a box, and for a header with its first step.
+fn script_backs(s: App, mut v: ui.View<Msg>, eye: Eye, headings: [bleed_engine.graph.Heading], width: f32, height: f32) {
+    let z = eye.zoom.to_f32()
+    let below = s.joined_below()
+    let count = s.boards[0].graph.nodes.len()
+    let led: Vec<bool> = Vec.filled(count, false)
+    for b in below { if b is .Some(k) { led[k] = true } }
+    for i in 0..count {
+        if led[i] || s.boards[0].is_tucked(i) { continue }
+        let a = s.box_at(eye, i)
+        let kind = s.boards[0].faces[i].kind
+        // The label of `try` has no box.
+        if kind == bleed_engine.steps.RowKind.Try { continue }
+        let bottom = a.y + a.h
+        let k = i
+        let steps: u64 = 0
+        while below[k] is .Some(n) && steps < count {
+            let b = s.box_at(eye, n)
+            bottom = b.y + b.h
+            k = n
+            steps += 1
+        }
+        let top = a.y
+        let (bx, by) = s.boards[0].at(i)
+        for h in headings { if (h.y + h.high - by).abs() < 2.0 && (h.x - bx).abs() < 2.0 { top = a.y - h.high.to_f32() * z } }
+        if !seen(a.x, top, a.w, bottom - top, width, height) { continue }
+        let looked = s.playing && s.play.caught && s.step_node() == s.boards[0].graph.nodes[i].id
+        if looked { box_mark(mut v, a.x - 5.0, top - 5.0, a.w + 10.0, bottom - top + 10.0, rgb(AMBER), 9.0 * z) }
+        let head = s.boards[0].faces[i].head
+        line_mark(mut v, a.x, top, a.w, bottom - top, rgb(BOX_BACK), 7.0 * z, rgb(BOX_EDGE), 1.0)
+        box_mark(mut v, a.x + 1.0, top + 1.0, 4.0 * z, bottom - top - 2.0, rgb(if head { 0xD0524A } else { kind_bar(kind) }), 2.0 * z)
+    }
+}
+
+fn script_node(s: App, mut v: ui.View<Msg>, eye: Eye, i: u64, problems: Map<str, str>, mut signs: Vec<Sign>, width: f32, height: f32) {
+    let z = eye.zoom.to_f32()
+    let a = s.box_at(eye, i)
+    if !seen(a.x, a.y - 50.0 * z, a.w + 140.0 * z, a.h + 50.0 * z, width, height) { return }
+    let face = s.boards[0].faces[i].clone()
+    let id = s.boards[0].graph.nodes[i].id.clone()
+    let problem = (try problems.get(id)).ok()
+    let chosen = has_text(s.canvas.chosen, id)
+    let ran = s.playing && has_text(s.play.lit, id)
+    if problem is .Some(_) || chosen || ran {
+        let edge = if problem is .Some(_) { rgb(RED) } else if chosen { rgb(AMBER) } else { rgb(0x8A6A20) }
+        line_mark(mut v, a.x, a.y, a.w, a.h, ui.Color.from_rgb(BOX_BACK, if chosen { 1.0 } else { 0.0 }), 7.0 * z, edge, if ran && !chosen { 3.0 } else { 2.0 })
+        if chosen { box_mark(mut v, a.x + 2.0, a.y + 2.0, 4.0 * z, a.h - 4.0, rgb(if face.head { 0xD0524A } else { kind_bar(face.kind) }), 2.0 * z) }
+    }
+    if s.playing { box_mark(mut v, a.x - 7.0 * z, a.y - 7.0 * z, 14.0 * z, 14.0 * z, rgb(if s.has_stop(id) { RED } else { 0x55393B }), 7.0 * z) }
+    let note = s.boards[0].graph.nodes[i].note.clone()
+    if note.len() > 0 && z > 0.45 { words(mut v, note.split("\n")[0].clone(), a.x, a.y - 16.0 * z, a.w.max(360.0 * z), 11.5 * z, rgb(0x9FB39A), .Left, false) }
+    if problem is .Some(message) { words(mut v, message, a.x + a.w + 8.0, a.y + 2.0, 420.0 * z, 11.5 * z, rgb(RED), .Left, false) }
+    if z < 0.35 { return }
+    if face.icon.len() > 0 {
+        let inset = if face.kind == bleed_engine.steps.RowKind.Try { 6.0 } else { 16.0 }
+        let top = if face.head { 9.0 } else if face.kind == bleed_engine.steps.RowKind.Try { 5.0 } else { 10.0 }
+        signs.push(Sign { name: face.icon.clone(), x: a.x + inset * z, y: a.y + top * z, colour: if face.head { 0xD0524A } else if face.kind == bleed_engine.steps.RowKind.Try { 0xC5CCD6 } else { kind_bar(face.kind) } })
+    }
+    for c in face.chips { paint_chip(mut v, c, a.x + c.x.to_f32() * z, a.y + c.y.to_f32() * z, z, face.off) }
+    for inner in face.inner {
+        let (x, y) = (a.x + inner.x.to_f32() * z, a.y + inner.y.to_f32() * z)
+        let (w, h) = (inner.wide.to_f32() * z, inner.high.to_f32() * z)
+        line_mark(mut v, x, y, w, h, rgb(INNER_BACK), 7.0 * z, rgb(BOX_EDGE), 1.0)
+        box_mark(mut v, x + 1.0, y + 1.0, 4.0 * z, h - 2.0, rgb(kind_bar(inner.kind)), 2.0 * z)
+        signs.push(Sign { name: bleed_engine.graph.kind_icon(inner.kind), x: x + 14.0 * z, y: y + 10.0 * z, colour: kind_bar(inner.kind) })
+        for c in inner.chips { paint_chip(mut v, c, x + c.x.to_f32() * z, y + c.y.to_f32() * z, z, face.off) }
+    }
+    if face.pill.len() > 0 {
+        let from = a.x + a.w
+        let long = bleed_engine.graph.text_wide(face.pill, 13.0, false).to_f32() * z + 26.0 * z
+        box_mark(mut v, from, a.y + 17.0 * z, 52.0 * z, 2.0 * z, rgb(PILL_EDGE), 0.0)
+        line_mark(mut v, from + 52.0 * z, a.y + 4.0 * z, long, 28.0 * z, rgb(BOX_BACK), 7.0 * z, rgb(PILL_EDGE), 1.0)
+        words(mut v, face.pill, from + 65.0 * z, a.y + 10.0 * z, long, 13.0 * z, rgb(0xF0857D), .Left, false)
+    }
+    node_dots(s, mut v, i, a, z, chosen)
+    if s.boards[0].graph.nodes[i].fields.has("muted") {
+        box_mark(mut v, a.x, a.y, a.w, a.h, ui.Color.from_rgb(0x15171B, 0.55), 7.0 * z)
+        words(mut v, "muted", a.x, a.y + a.h - 15.0 * z, a.w - 8.0 * z, 10.5 * z, rgb(AMBER), .Right, false)
+    }
+}
+
+/// Dots for values: on values that wires bring, and on every input while a wire is pulled.
+fn node_dots(s: App, mut v: ui.View<Msg>, i: u64, a: At, z: f32, chosen: bool) {
+    let pulling = s.canvas.grab == Grab.Wire
+    let look = s.boards[0].looks[i].clone()
+    for p in look.spots {
+        let list = if p.is_out { look.outs.clone() } else { look.ins.clone() }
+        for pin in list {
+            if pin.name != p.name { continue }
+            let x = a.x + p.x.to_f32() * z
+            let y = a.y + p.y.to_f32() * z
+            if pin.use_as == bleed_engine.graph.Use.Value {
+                let shown = pin.wired && s.is_drawn_wire(i, pin.name, p.is_out) || (pulling || chosen) && !p.is_out && s.has_value_nodes()
+                if shown { dot(mut v, x - 3.0 * z, y, pin.wired, bleed_engine.graph.ANY_VALUE, z) }
+            } else if pulling && !p.is_out { dot(mut v, x - 3.0 * z, y, pin.wired, 0xFFFFFF, z) }
+        }
+    }
+}
+
+/// Whether a wire of this pin leads to a box that is drawn: a value said by the box itself has no wire.
+fn App.is_drawn_wire(s: App, i: u64, pin: str, is_out: bool) -> bool {
+    let id = s.boards[0].graph.nodes[i].id.clone()
+    for w in s.boards[0].graph.wires {
+        let mine = if is_out { w.from == id && w.out == pin } else { w.to == id && w.pin == pin }
+        if !mine { continue }
+        let other = if is_out { w.to.clone() } else { w.from.clone() }
+        if s.boards[0].graph.number_of(other) is .Some(k) && !s.boards[0].is_tucked(k) { return true }
+    }
+    false
+}
+
+/// Whether any node on the board only gives a value: without one there is nothing to pull from.
+fn App.has_value_nodes(s: App) -> bool {
+    for i in 0..s.boards[0].graph.nodes.len() {
+        if s.boards[0].is_tucked(i) || s.boards[0].graph.nodes[i].kind == "start" { continue }
+        let flow = false
+        for p in s.boards[0].looks[i].ins { if p.use_as == bleed_engine.graph.Use.Flow { flow = true } }
+        if !flow { return true }
+    }
+    false
+}
+
+/// A white line ready to be drawn in the view.
+struct Path { points: Vec<(f32, f32)>, head: bool, lit: bool }
+
+const PATHS_A_CANVAS: u64 = 16
+
+fn board_arrows(s: App, mut v: ui.View<Msg>, eye: Eye, arrows: [bleed_engine.graph.Arrow], width: f32, height: f32) {
+    let z = eye.zoom.to_f32()
+    let paths: Vec<Path> = []
+    for a in arrows {
+        let points: Vec<(f32, f32)> = [eye.to_view(p.0, p.1) for p in a.points]
+        let (left, top, right, bottom) = (points[0].0, points[0].1, points[0].0, points[0].1)
+        for p in points { left = left.min(p.0); top = top.min(p.1); right = right.max(p.0); bottom = bottom.max(p.1) }
+        // Boxes that share a border have no line to see between them.
+        if !a.head && bottom - top < 2.0 && right - left < 2.0 { continue }
+        if !seen(left - 6.0, top, right - left + 12.0, bottom - top, width, height) { continue }
+        let lit = false
+        if a.wire is .Some(k) {
+            let w = s.boards[0].graph.wires[k].clone()
+            lit = s.playing && has_text(s.play.lit_wires, "${w.from}:${w.out}")
+        }
+        paths.push(Path { points: move points, head: a.head, lit })
+    }
+    let values = value_lines(s, eye, width, height)
+    let parts = (paths.len() + PATHS_A_CANVAS - 1) / PATHS_A_CANVAS
+    for p in 0..parts {
+        v.col_ix(p, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+            v.canvas("arrows", ui.Size.new(width, height)) { mut c, t =>
+                for i in p * PATHS_A_CANVAS..(p + 1) * PATHS_A_CANVAS {
+                    if i >= paths.len() { break }
+                    draw_path(mut c, paths[i], z)
+                }
+            }
+        }
+    }
+    if values.len() > 0 {
+        v.col("value-lines", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+            v.canvas("value-wires", ui.Size.new(width, height)) { mut c, t => for l in values { draw_line(mut c, l, z) } }
+        }
+    }
+}
+
+/// The coloured wires of the values that someone put on the board.
+fn value_lines(s: App, eye: Eye, width: f32, height: f32) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for w in s.boards[0].graph.wires {
+        if w.pin == "in" { continue }
+        let .Some(a) = s.boards[0].graph.number_of(w.from) else { continue }
+        let .Some(b) = s.boards[0].graph.number_of(w.to) else { continue }
+        if s.boards[0].is_tucked(a) || s.boards[0].is_tucked(b) { continue }
+        let (x0, y0) = s.pin_place(eye, a, w.out, true)
+        let (x1, y1) = s.pin_place(eye, b, w.pin, false)
+        if !seen(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs(), width, height) { continue }
+        out.push(Line { x0, y0, x1, y1, colour: s.boards[0].graph.gives_colour(w.from), flow: false, back: false, lane: 0.0, lit: false, shape: Shape.Across })
+    }
+    out
+}
+
+fn draw_path(mut c: ui.canvas.Ctx, p: Path, z: f32) {
+    let ink = if p.lit { rgb(AMBER) } else { rgb(ARROW_INK) }
+    let width = (if p.lit { 4.0 } else { 2.0 }) * z.max(0.5)
+    let count = p.points.len()
+    for i in 1..count {
+        let to = p.points[i]
+        let y = if p.head && i + 1 == count && to.1 > p.points[i - 1].1 { to.1 - 5.0 * z } else { to.1 }
+        c.line(pt(p.points[i - 1].0, p.points[i - 1].1), pt(to.0, y), ui.canvas.StrokeStyle { width, ink })
+    }
+    if !p.head { return }
+    let end = p.points[count - 1]
+    // A full head, line by line.
+    let k: f32 = 0.0
+    while k <= 8.0 {
+        let half = 5.0 * k / 8.0
+        c.line(pt(end.0 - half * z, end.1 - k * z), pt(end.0 + half * z, end.1 - k * z), ui.canvas.StrokeStyle { width: 1.2 * z, ink })
+        k += 1.0
+    }
+}
+
+/// The small plus on the white line under the mouse.
+fn paint_plus(s: App, mut v: ui.View<Msg>) {
+    if s.canvas.over_wire is .None || s.canvas.grab != Grab.Nothing || s.menu == Menu.Palette { return }
+    let (x, y) = s.to_view(s.canvas.over_x, s.canvas.over_y)
+    let z = s.canvas.zoom.to_f32()
+    let r = 9.0 * z
+    let style = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("plus", ui.Box { style, w: ui.Sizing.Fixed { pt: s.board_width() }, h: ui.Sizing.Fixed { pt: s.board_height() } }) { mut v =>
+        line_mark(mut v, x - r, y - r, 2.0 * r, 2.0 * r, rgb(0x4772B3), r, rgb(0xE8EAED), 1.0)
+        box_mark(mut v, x - 5.0 * z, y - z, 10.0 * z, 2.0 * z, rgb(0xFFFFFF), 0.0)
+        box_mark(mut v, x - z, y - 5.0 * z, 2.0 * z, 10.0 * z, rgb(0xFFFFFF), 0.0)
+    }
+}

@@ -1,0 +1,78 @@
+namespace bleed_engine.steps
+
+const SHED: str = """
+// the yard
+function f() {
+    // first of all
+    knock()
+
+    wait 1   // a while
+    if x {
+        stop(1)
+    } else {
+        go()
+    }
+    const a = 2
+}
+"""
+
+fn row_saying(text: str, words: str) -> Row {
+    let none = Row { kind: RowKind.Raw, depth: 0, parts: [], from: 0, to: 0, line: 0, key: "" }
+    let .Ok(s) = (try Source.open(text)) else { return none }
+    for r in s.rows(1, bleed_engine.graph.Catalog.new(), Lore {}, "") { if line_of_parts(r.parts).starts_with(words) { return r.clone() } }
+    none
+}
+
+fn done(e: Result<Edit, Refused>) -> str { match e { .Ok(x) => x.text.clone(), .Err(r) => "refused: ${r.message}" } }
+
+test "deleting takes the line and the comment above, and nothing else" {
+    let out = done(try delete_step(SHED, row_saying(SHED, "knock")))
+    assert out == SHED.replace("    // first of all\n    knock()\n", "")
+}
+
+test "a new step goes under the chosen one, inside what is open" {
+    assert done(try insert_under(SHED, row_saying(SHED, "stop"), "bang()", true)) == SHED.replace("stop(1)\n", "stop(1)\n        bang()\n")
+    assert done(try insert_under(SHED, row_saying(SHED, "if x"), "bang()", true)) == SHED.replace("if x {\n", "if x {\n        bang()\n")
+    assert done(try insert_under(SHED, row_saying(SHED, "wait"), "bang()", true)) == SHED.replace("// a while\n", "// a while\n    bang()\n")
+    assert done(try insert_under(SHED, row_saying(SHED, "wait"), "bang(", true)).starts_with("refused")
+}
+
+test "a step at the end, in an empty function and in an empty file" {
+    assert done(try append("function f() {}\n", 13, "go()")) == "function f() {\n    go()\n}\n"
+    assert done(try append(SHED, SHED.split("() {")[0].len() + 3, "bang()")) == SHED.replace("const a = 2\n", "const a = 2\n    bang()\n")
+    assert done(try append("", 0, "go()")) == "go()\n"
+}
+
+test "duplicate, move and delete else" {
+    assert done(try duplicate_step(SHED, row_saying(SHED, "wait"))) == SHED.replace("    wait 1   // a while\n", "    wait 1   // a while\n    wait 1   // a while\n")
+    let moved = done(try move_step(SHED, row_saying(SHED, "go"), row_saying(SHED, "knock"), false))
+    assert moved == SHED.replace("        go()\n", "").replace("    // first of all\n", "    go()\n    // first of all\n")
+    assert done(try delete_step(SHED, row_saying(SHED, "else"))) == SHED.replace(" else {\n        go()\n    }", "")
+}
+
+test "muting wraps the statement and unmuting gives the text back" {
+    let off = done(try toggle_mute(SHED, row_saying(SHED, "knock")))
+    assert off == SHED.replace("    knock()\n", "    if false {\n        knock()\n    }\n")
+    assert done(try toggle_mute(off, row_saying(off, "knock"))) == SHED
+    assert done(try toggle_mute(SHED, row_saying(SHED, "new a"))).starts_with("refused: Only")
+}
+
+test "a typed value replaces only itself" {
+    let .Ok(s) = (try Source.open(SHED)) else { assert false; return }
+    let row = row_saying(SHED, "wait")
+    let part = row.parts[1].clone()
+    assert done(try set_text(SHED, part.from, part.to, "2.5")) == SHED.replace("wait 1 ", "wait 2.5 ")
+    assert done(try set_text(SHED, part.from, part.to, "(")).starts_with("refused")
+    let _ = s
+}
+
+test "what was left open is closed" {
+    assert closed_up("play(\"a") == "play(\"a\")"
+    assert closed_up("if x {") == "if x { }"
+    assert closed_up("f([1, 2") == "f([1, 2])"
+}
+
+test "what a talk says in a few words" {
+    let .Ok(v) = (try bleed_engine.data.parse(std.bytes.of_str("{\"who\":\"Ann\",\"question\":\"Well?\",\"answers\":[{\"text\":\"Yes\"},{\"text\":\"No\"}]}"))) else { assert false; return }
+    assert talk_line(talk_shown(v), 20) == "Ann: „Well?”  2 answers"
+}

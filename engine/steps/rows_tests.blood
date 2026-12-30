@@ -1,0 +1,151 @@
+namespace bleed_engine.steps
+
+const HOUSE: str = """
+/// A house with a door.
+const House = {
+    opened: 0,
+    // ---------- the door ----------
+    /// Opens the door and waits.
+    task open(who) {
+        // nobody else has the key
+        if not State.flags.key and who != "Joe" { return }
+        if State.opened > 3 { return false }
+        self.opened += 1   // once more
+        if Sound.on { play("creak", 0.5, { tempo: 1.3, length: -2 }) }
+        wait 0.5
+        if false { bang() }
+        let answer = wait for talk(Talks.door.hello)
+        self.withLock(task () => {
+            wait 1
+        })
+        if answer == 1 {
+            bang()
+        } else if answer == 2 {
+            knock()
+        } else {
+            return
+        }
+        match who {
+            "Joe" => return
+            "Ann", "Bob" => {
+                knock()
+            }
+            else => bang()
+        }
+        for x in [1, 2] { if x == 2 { break } }
+        try { bang() } catch oh { knock() } finally { self.opened = 0 }
+    },
+}
+"""
+
+fn lore() -> Lore { Lore { talks: ["door"], sounds: ["creak"] } }
+
+fn rows_of(text: str, piece: u64) -> Vec<Row> {
+    let .Ok(s) = (try Source.open(text)) else { return [] }
+    let catalog = bleed_engine.graph.Catalog.new()
+    if (try bleed_engine.graph.Script.open(text)) is .Ok(script) { catalog.add_script("house.bleed", script) }
+    s.rows(piece, catalog, lore(), "House")
+}
+
+fn shown(rows: [Row]) -> str {
+    let out = ""
+    for i in 0..rows.len() {
+        let pad = "                    "[0..rows[i].depth * 2].clone()
+        let off = if rows[i].off { "off: " } else { "" }
+        out = "$out$pad$off${line_of_parts(rows[i].parts)}\n"
+    }
+    out
+}
+
+test "a function is one row for a statement, what belongs to it set in" {
+    let want = """
+nobody else has the key
+stop here if not State.flags.key and who != "Joe"
+stop here if State.opened > 3 → give back false
+self.opened += 1 // once more
+if Sound.on → play "creak" 0.5 tempo 1.3 length -2
+wait 0.5 s
+off: bang
+new answer = wait for talk door › hello
+self.withLock do
+  wait 1 s
+if answer == 1
+  bang
+else if answer == 2
+  knock
+else
+  stop here
+choose by who
+  "Joe" → stop here
+  "Ann", "Bob"
+    knock
+  anything else → bang
+for each x in [1, 2]
+  leave the loop if x == 2
+try
+  bang
+when it fails oh
+  knock
+always, at the end
+  self.opened = 0
+
+"""
+    assert shown(rows_of(HOUSE, 1)) == want
+}
+
+test "rows know their kind, their place in the file and their keys" {
+    let rows = rows_of(HOUSE, 1)
+    let kinds = [r.kind for r in rows]
+    assert kinds[1] == RowKind.StopIf && kinds[4] == RowKind.Sound && kinds[5] == RowKind.Wait && kinds[7] == RowKind.Talk && kinds[8] == RowKind.Run
+    assert HOUSE[rows[1].from..rows[1].to] == "if not State.flags.key and who != \"Joe\" { return }"
+    assert HOUSE[rows[6].from..rows[6].to] == "if false { bang() }"
+    assert rows[8].holds == 1 && rows[9].depth == 1
+    assert rows[9].key == "8.0"
+    assert rows[1].line == 8
+    for r in rows { assert r.from <= r.to && r.to <= HOUSE.len() }
+}
+
+test "a sound and a talk are told from the names given" {
+    let rows = rows_of(HOUSE, 1)
+    let sounds: u64 = 0
+    let talks: u64 = 0
+    for r in rows {
+        for p in r.parts {
+            if p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Sound { sounds += 1; assert p.can_type && HOUSE[p.from..p.to] == "\"creak\"" }
+            if p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Talk { talks += 1; assert HOUSE[p.from..p.to] == "Talks.door.hello" }
+        }
+    }
+    assert sounds == 1 && talks == 1
+}
+
+test "the whole file shows the fields of an object and their functions" {
+    let text = shown(rows_of(HOUSE, 0))
+    assert text.starts_with("A house with a door.\nnew House = { … }\n  opened 0\n")
+    assert text.contains("function open(who)")
+    assert text.contains("    stop here if State.opened > 3 → give back false")
+}
+
+test "several functions given in one call have a row each" {
+    let text = shown(rows_of("function f() {\n    talk(a, { yes: () => {\n        go()\n    }, no: () => {\n        stay(1)\n    } })\n}", 1))
+    assert text == "talk a yes no\n  yes\n    go\n  no\n    stay 1\n"
+}
+
+test "a folded row says what is inside" {
+    let rows = rows_of("function f(t) {\n    if t {\n        if State.x > 1 { return }\n        knock()\n        State.done = 1\n    }\n}\nfunction knock() {}", 1)
+    assert rows[0].summary == "stop if State.x > 1 · knock · sets done"
+}
+
+test "a file that cannot be read gives no rows" {
+    assert (try Source.open("function (")) is .Err(_)
+}
+
+test "functions inside a function called on the spot have rows too" {
+    let text = shown(rows_of("function f() {\n    ((v) => shot(v, { one: () => {\n        go()\n    } }))()\n}", 1))
+    assert text.contains("\n  go\n")
+}
+
+test "functions in an object inside a call's object are rows, and needless brackets go" {
+    let text = shown(rows_of("function f() {\n    play({ points: { a: 1 }, calls: { step1: () => {\n        go()\n    } } })\n    let x = (y = 2)\n}", 1))
+    assert text.contains("step1") && text.contains("go\n") && !text.contains("step1: step1")
+    assert text.contains("new x = y = 2\n")
+}

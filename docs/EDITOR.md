@@ -178,12 +178,18 @@ Poses are kept in `data/poses.json`; the characters' builds come from `data/look
 ## Node graphs
 
 Scripts, talks and cut scenes are shown as graphs of nodes. Choose one in **Graphs**; **New graph** makes one. A script's function can also
-be looked at as **Steps** or as **Text** (words above the area).
+be looked at as **Steps** (below) or as **Text** (words above the area).
 
-A script's function reads from the top down: the white wire enters a node above and leaves it below, and what an `if`
-or a loop holds stands beside it. A condition or a calculation is one line in its pin, settings that follow one another
-share a box, and a function given inside a call shows its first lines; click them to open it. A node shows only what is
-used: click it to see all its pins. Talks keep their left-to-right boards.
+A script's function is one column of boxes read from the top down, under a card with its name, what it is for, who calls
+it and what it calls. Each box says its step in words. Settings that follow one another share a box, each line chosen on
+its own. A talk shows its first line. A `stop here if …` has its way out at the right. What `try`, `if` or a loop holds
+stands under it in a dashed frame; the ways of an either-or stand side by side. A function given inside a call is drawn
+in the call's box; click **… N more** to open it. Talks keep their left-to-right boards.
+
+Click a box to choose it: it shows its pins and what can be added. Click a value to type in place; **Enter** keeps it,
+**Tab** goes to the next one, and only that place in the text changes. **+** on the white wire under the mouse adds a step
+there. Double-click a one-line `if` to see it as two boxes. Moving boxes about does not change the text; a change of the
+steps themselves writes the whole function anew.
 
 No gesture throws steps away unnoticed. Steps that no white wire leads to are outlined in red and a banner counts them;
 until they are joined or deleted (**Delete them**) the script keeps its last version.
@@ -210,6 +216,48 @@ that call elsewhere come first.
 
 **▶ Rehearse** above a talk plays it without the game: choose answers, step with **Next**, start again with **Repeat** or
 **Restart**, and set the facts the talk asks about. **Edit recording** opens the sound of the current line.
+
+## Scripts as steps
+
+**Steps** above a script shows a function as a list, one statement to a row, with the number of its line. A condition or
+a formula stays whole on its row, values that can be typed stand in boxes, and `if … { return }` reads **stop here
+if …**. What an `if`, a loop or a function given to a call holds is set in under it and can be folded; a folded row says
+what is inside. A row never takes more than two lines: **…** shows the rest of it and **▴ less** closes it again. A
+name that leads nowhere is underlined, with its repair under the row.
+
+The card above the rows stays while they scroll: the function's description, where it is called from and what it
+calls. Names on it, and names of functions in the rows, are links.
+
+**On the left**, the outline of the file: its description and its functions under the headings written in it
+(`// ---- the performance ----`). A heading folds, and a click opens the function in the look you are in. **Outline ▾**
+becomes **Graphs ▾**, the list of all scripts; functions without a name, or written inside another one, are listed there
+only when you search for them. **Search all scripts** searches names, files and lines.
+
+**On the right**, what the chosen step is about: its values by name, what the called function does, what is said in a
+talk, **▶ Listen** for a sound, a picture of a texture, where else the name is used and what often comes next. With
+nothing chosen it shows the card of the function. The outline and this panel stand beside **Graph** and **Text** too,
+for the chosen node or the line with the cursor.
+
+Click a value to type a new one: **Enter** keeps it, **Esc** gives up, **Tab** keeps it and goes to the next. **Enter**
+on a row opens a line under it to type a new step, with the same suggestions as in Text. Only the letters that have to
+change are changed, so comments, blank lines and layout stay; a change that would break the script is refused and the
+status bar says why.
+
+| Key or gesture | What it does |
+| --- | --- |
+| **Up**, **Down** | choose the step above or below |
+| **Left**, **Right**, the triangle | fold, unfold |
+| **Tab** | type the step's next value |
+| **Enter** | add a step below |
+| **X**, **Delete** | delete the step |
+| **Shift+D** | duplicate |
+| **Ctrl+C**, **Ctrl+V** | copy, paste below |
+| **G**, or drag | move; **Enter** keeps the place, **Esc** puts it back |
+| **M** | mute (wraps the step in `if false`), unmute |
+| **Space** | hear the step's sound; on other rows fold and unfold |
+| **Alt+Enter** | take the repair under the row |
+
+An empty script offers three beginnings.
 
 ## Scripts as text
 

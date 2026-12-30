@@ -1,0 +1,111 @@
+namespace bleed_engine.steps
+
+// A script read once, for everything that asks about its functions, comments and lines.
+
+/// A comment: `from..to` in the file, and whether only blanks stand before it on its line.
+pub struct Remark { pub from: u64, pub to: u64, pub own_line: bool }
+
+pub struct Source {
+    pub src: Vec<u8>,
+    pub ast: bleed_engine.vm.Ast,
+    pub st: bleed_engine.vm.Strings,
+    pub remarks: Vec<Remark>,
+    /// The function of each piece, numbered like `graph.Script.pieces`: 0 is the file.
+    pub pieces: Vec<u64>,
+    /// Where every line starts.
+    lines: Vec<u64>
+}
+
+/// `wait 0.5` calls a function of this name.
+const SLEEP: str = "pause"
+
+pub fn Source.open(text: str) -> Source fails { bleed_engine.graph.Wrong } {
+    let src = std.bytes.of_str(text)
+    let st = bleed_engine.vm.Strings.new()
+    let ast = match (try bleed_engine.vm.parse_file(src, mut st, SLEEP)) {
+        .Ok(a) => a
+        .Err(e) => fail bleed_engine.graph.Wrong { message: e.message, at: e.at }
+    }
+    let lines: Vec<u64> = [0]
+    for i in 0..src.len() { if src[i] == '\n' { lines.push(i + 1) } }
+    let order: Vec<(u64, u64)> = []
+    for i in 1..ast.funcs.len() { if has_body(ast.funcs[i]) { order.push((ast.funcs[i].start.to_u64(), i)) } }
+    order.sort_by_key { o => o.0 }
+    let pieces: Vec<u64> = [0]
+    for o in order { pieces.push(o.1) }
+    let keep: Vec<u8> = []
+    for b in src { keep.push(b) }
+    Source { src: keep, remarks: remarks_of(src), ast, st, pieces, lines }
+}
+
+/// A function with a body in braces that somebody wrote.
+pub fn has_body(f: bleed_engine.vm.Func) -> bool { f.written != bleed_engine.vm.Written.Nowhere && !f.expr_body }
+
+/// The comments of a file; a `//` inside a text is not one.
+fn remarks_of(src: [u8]) -> Vec<Remark> {
+    let out: Vec<Remark> = []
+    let i: u64 = 0
+    let own = true
+    while i < src.len() {
+        let c = src[i]
+        if c == '\n' { own = true; i += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '/' && bleed_engine.vm.peek_at(src, i + 1) == '/' {
+            let from = i
+            while i < src.len() && src[i] != '\n' { i += 1 }
+            out.push(Remark { from, to: i, own_line: own })
+            continue
+        }
+        own = false
+        let next = bleed_engine.vm.peek_at(src, i + 1)
+        if c == '"' { i = bleed_engine.vm.skip_string(src, i); continue }
+        if c == 'r' && (next == '"' || next == '#') && !(i > 0 && bleed_engine.vm.is_name_char(src[i - 1])) {
+            if (try bleed_engine.vm.next_token(src, i)) is .Ok(t) { i = t.to; continue }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The number of the line of a byte, from 1.
+pub fn Source.line_of(s: Source, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = s.lines.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if s.lines[mid] <= at { low = mid } else { high = mid }
+    }
+    low + 1
+}
+
+pub fn Source.slice(s: Source, from: u64, to: u64) -> str {
+    let end = if to > s.src.len() { s.src.len() } else { to }
+    if from >= end { return "" }
+    std.text.from_utf8_lossy(s.src.view_of()[from..end])
+}
+
+pub fn Source.word(s: Source, atom: u32) -> str { std.text.from_utf8_lossy(bleed_engine.vm.utf8_of_units(s.st.atom_units(atom))) }
+
+/// The piece that is this function, when it has a body in braces.
+pub fn Source.piece_of(s: Source, func: u64) -> Option<u64> {
+    for k in 1..s.pieces.len() { if s.pieces[k] == func { return .Some(k) } }
+    .None
+}
+
+/// Where a piece begins and ends.
+pub fn Source.range(s: Source, piece: u64) -> (u64, u64) {
+    if piece == 0 || piece >= s.pieces.len() { return (0, s.src.len()) }
+    let f = s.ast.funcs[s.pieces[piece]]
+    (f.start.to_u64(), f.to.to_u64())
+}
+
+/// The smallest piece that holds the byte.
+pub fn Source.piece_at(s: Source, at: u64) -> u64 {
+    let best: u64 = 0
+    let size = s.src.len() + 1
+    for k in 1..s.pieces.len() {
+        let (from, to) = s.range(k)
+        if from <= at && at < to && to - from < size { best = k; size = to - from }
+    }
+    best
+}

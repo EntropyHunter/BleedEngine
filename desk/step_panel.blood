@@ -1,0 +1,186 @@
+namespace desk
+
+// The right panel of a script, in all its looks: what the chosen step does, what it is given and what it speaks of.
+// With no step chosen it tells about the function. It is painted, and what can be pressed goes to the mouse.
+
+const PANEL_SIDE: f32 = 14.0
+const BODY_LINE: f32 = 17.0
+/// The column the names of the values stand in.
+const NAMES_WIDE: f32 = 96.0
+
+/// Painted words of at most `lines` lines; returns where the next thing goes.
+fn panel_words(mut v: ui.View<Msg>, what: str, y: f32, width: f32, colour: u32, size: f32, bold: bool, line_high: f32, lines: u64) -> f32 {
+    let all = wrap_to(what, width - PANEL_SIDE * 2.0, size, bold)
+    let at = y
+    for i in 0..all.len() {
+        if i == lines { break }
+        let said = if i + 1 == lines && all.len() > lines { "${all[i]}…" } else { all[i].clone() }
+        paint(mut v, said, PANEL_SIDE, at, width - PANEL_SIDE, colour, size, bold)
+        at += line_high
+    }
+    at
+}
+
+fn panel_rule(mut v: ui.View<Msg>, y: f32, width: f32) -> f32 {
+    box_mark(mut v, PANEL_SIDE, y + 10.0, width - PANEL_SIDE * 2.0, 1.0, rgb(0x444444), 0.0)
+    y + 22.0
+}
+
+fn panel_title(mut v: ui.View<Msg>, what: str, y: f32) -> f32 {
+    paint(mut v, what, PANEL_SIDE, y + 3.0, 300.0, 0xF0F0F0, 13.0, true)
+    y + 24.0
+}
+
+/// A button painted at `x`; returns where the next one begins.
+fn panel_button(mut v: ui.View<Msg>, label: str, x: f32, y: f32, mut hot: Vec<Hot>, move msg: StepsMsg) -> f32 {
+    let w = text_wide(label, 13.0, false) + 20.0
+    box_mark(mut v, x, y, w, 22.0, rgb(0x545454), 4.0)
+    paint(mut v, label, x + 10.0, y + 3.0, w, 0xE6E6E6, 13.0, false)
+    hot.push(Hot { x, y, w, h: 22.0, msg })
+    x + w + 5.0
+}
+
+/// A name and a link to it for every entry, one under another.
+fn panel_links(mut v: ui.View<Msg>, links: Vec<bleed_engine.steps.Link>, caller: bool, y: f32, width: f32, mut hot: Vec<Hot>) -> f32 {
+    let at = y
+    for i in 0..links.len() {
+        if i == 8 { paint(mut v, "… ${links.len() - 8} more", PANEL_SIDE, at + 2.0, width, 0xA8A8A8, 12.0, false); return at + 20.0 }
+        let l = links[i].clone()
+        let said = fitted_to(if l.count > 1 { "${l.name} ×${l.count}" } else { l.name.clone() }, width - PANEL_SIDE * 2.0, 12.0)
+        paint(mut v, said, PANEL_SIDE, at + 2.0, width - PANEL_SIDE, 0x8CB8F5, 12.0, false)
+        let msg = if caller { StepsMsg.Go(l.file.clone(), l.at) } else { StepsMsg.Open(l.file.clone(), l.at) }
+        hot.push(Hot { x: 0.0, y: at, w: width, h: 20.0, msg })
+        at += 20.0
+    }
+    at
+}
+
+/// The function itself, when no step is chosen.
+fn App.panel_function(s: App, mut v: ui.View<Msg>, y: f32, width: f32, mut hot: Vec<Hot>, mut icons: Vec<IconMark>) -> f32 {
+    let .Some(card) = s.steps.card else { return panel_words(mut v, "The script can't be read; the text look shows what is wrong.", y, width, 0xA8A8A8, 12.0, false, BODY_LINE, 4) }
+    icons.push(IconMark { icon: if card.is_task { StepIcon.Wait } else { StepIcon.Function }, x: PANEL_SIDE, y: y + 3.0, size: 16.0, colour: if card.is_task { 0xD0922C } else { 0x9AA7B8 } })
+    paint(mut v, fitted_to(card.title, width - 50.0, 14.0), PANEL_SIDE + 22.0, y + 3.0, width, 0xF0F0F0, 14.0, true)
+    let at = y + 28.0
+    if card.note.len() > 0 { at = panel_words(mut v, card.note, at, width, 0xB9CDB3, 12.0, false, BODY_LINE, 8) + 6.0 }
+    if card.callers.len() > 0 {
+        at = panel_title(mut v, "Called from", panel_rule(mut v, at, width))
+        at = panel_links(mut v, card.callers, true, at, width, mut hot)
+    }
+    if card.calls.len() > 0 {
+        at = panel_title(mut v, "Calls", panel_rule(mut v, at, width))
+        at = panel_links(mut v, card.calls, false, at, width, mut hot)
+    }
+    at
+}
+
+/// The chosen step; returns where it ends and, for a texture, where its picture goes.
+fn App.panel_step(s: App, mut v: ui.View<Msg>, info: StepInfo, y: f32, width: f32, mut hot: Vec<Hot>, mut icons: Vec<IconMark>, mut picture: f32) -> f32 {
+    let kind = if s.steps.chosen < s.steps.rows.len() { s.steps.rows[s.steps.chosen].kind } else { bleed_engine.steps.RowKind.Raw }
+    let (icon, colour) = step_sign(kind)
+    icons.push(IconMark { icon, x: PANEL_SIDE, y: y + 3.0, size: 16.0, colour })
+    paint(mut v, fitted_to(info.title, width - 50.0, 14.0), PANEL_SIDE + 22.0, y + 3.0, width, 0xF0F0F0, 14.0, true)
+    let at = y + 26.0
+    if info.about.len() > 0 { at = panel_words(mut v, info.about, at, width, 0xB9CDB3, 12.0, false, BODY_LINE, 6) + 10.0 }
+    for i in 0..info.values.len() {
+        if i == 8 { break }
+        let (name, value) = info.values[i].clone()
+        let named = fitted_to(name, NAMES_WIDE - 10.0, 13.0)
+        paint(mut v, named, PANEL_SIDE + NAMES_WIDE - 10.0 - text_wide(named, 13.0, false), at + 5.0, NAMES_WIDE, 0xA8A8A8, 13.0, false)
+        let x = PANEL_SIDE + NAMES_WIDE
+        let w = (width - x - PANEL_SIDE).max(40.0)
+        box_mark(mut v, x, at + 2.0, w, 22.0, rgb(0x545454), 4.0)
+        paint(mut v, fitted_to(value, w - 16.0, 13.0), x + 8.0, at + 5.0, w - 8.0, if value.starts_with("\"") { 0xA5DD8A } else { 0xFFFFFF }, 13.0, false)
+        at += 27.0
+    }
+    if info.data_file.len() > 0 && info.talk is .Some(talk) {
+        at = panel_title(mut v, "What is said", panel_rule(mut v, at, width))
+        let inner = width - PANEL_SIDE * 2.0 - 22.0
+        let lines: Vec<(str, u32)> = []
+        for i in 0..talk.lines.len() {
+            if i == 5 { lines.push(("… ${talk.lines.len() - 5} more", 0xA8A8A8u32)); break }
+            let line = talk.lines[i].clone()
+            lines.push((if line.who.len() > 0 { line.who.clone() } else { "narration" }, 0x9FB39Au32))
+            for part in wrap_to(line.text, inner, 13.0, false) { lines.push((part.clone(), 0xDFE2E6u32)) }
+        }
+        for answer in talk.answers { for part in wrap_to("→ $answer", inner, 13.0, false) { lines.push((part.clone(), 0xF0B04Au32)) } }
+        let high = lines.len().to_f32() * 19.0 + 18.0
+        box_mark(mut v, PANEL_SIDE, at, width - PANEL_SIDE * 2.0, high, rgb(ROWS_BACK), 5.0)
+        for i in 0..lines.len() { paint(mut v, lines[i].0.clone(), PANEL_SIDE + 11.0, at + 10.0 + i.to_f32() * 19.0, inner, lines[i].1, 13.0, false) }
+        at += high + 9.0
+    }
+    let x = PANEL_SIDE
+    let buttons = false
+    if info.sound.len() > 0 { x = panel_button(mut v, "▶ Listen", x, at, mut hot, StepsMsg.Listen(info.sound.clone())); buttons = true }
+    if info.data_file.len() > 0 { x = panel_button(mut v, if info.talk is .Some(_) { "Open the talk" } else { "Open in the data" }, x, at, mut hot, StepsMsg.OpenData); buttons = true }
+    if info.callee_file.len() > 0 {
+        let label = "Open ${bleed_engine.project.base_name(info.callee_file)}"
+        if x + text_wide(label, 13.0, false) + 20.0 > width { at += 27.0; x = PANEL_SIDE }
+        x = panel_button(mut v, label, x, at, mut hot, StepsMsg.Open(info.callee_file.clone(), info.callee_piece))
+        buttons = true
+    }
+    if buttons { at += 28.0 }
+    if info.texture.len() > 0 { picture = at; at += 102.0 }
+    if info.used.len() > 0 && info.uses.len() > 0 {
+        at = panel_title(mut v, "Used elsewhere", panel_rule(mut v, at, width))
+        paint(mut v, fitted_to("${info.used}: ${info.uses.len()} places", width - 30.0, 12.0), PANEL_SIDE, at + 2.0, width, 0xA8A8A8, 12.0, false)
+        at += 19.0
+        let shown: u64 = 0
+        for i in 0..info.uses.len() {
+            if shown == 4 { break }
+            let u = info.uses[i].clone()
+            if u.line == 0 { continue }
+            shown += 1
+            paint(mut v, fitted_to("${bleed_engine.project.base_name(u.file)}:${u.line}  ${u.text}", width - PANEL_SIDE * 2.0, 12.0), PANEL_SIDE, at + 2.0, width - PANEL_SIDE, 0x8CB8F5, 12.0, false)
+            hot.push(Hot { x: 0.0, y: at, w: width, h: 19.0, msg: StepsMsg.Go(u.file.clone(), u.at) })
+            at += 19.0
+        }
+        let sort = if info.sound.len() > 0 { bleed_engine.project.Sort.Sound } else if info.texture.len() > 0 { bleed_engine.project.Sort.Texture } else { bleed_engine.project.Sort.Function }
+        let _ = panel_button(mut v, "Show all", PANEL_SIDE, at + 4.0, mut hot, StepsMsg.ShowUses(info.used.clone(), sort))
+        at += 30.0
+    } else if info.code.len() > 0 {
+        at = panel_title(mut v, "Written as", panel_rule(mut v, at, width))
+        let lines = info.code.split("\n")
+        for i in 0..lines.len() {
+            if i == 6 { paint(mut v, "…", PANEL_SIDE, at, 20.0, 0xA8A8A8, 12.0, false); at += BODY_LINE; break }
+            let _ = v.paint_text(lines[i].clone(), ui.PaintText { at: ui.Rect.new(PANEL_SIDE, at, width - PANEL_SIDE * 2.0, 16.0), color: rgb(0xB9C0C9), font: ui.Font.sized(11.5, 4u8) })
+            at += BODY_LINE
+        }
+    }
+    at
+}
+
+pub fn step_panel(s: App, mut v: ui.View<Msg>, height: f32) {
+    let width = s.right_width
+    // In the graph the chosen box can have more to add; that stays under the panel.
+    let options: Vec<str> = []
+    if s.look_now() == ScriptLook.Graph && s.canvas.chosen.len() == 1 { options = s.boards[0].options(s.canvas.chosen[0]) }
+    let under = options.len().to_f32() * 26.0
+    let room = (height - under).max(80.0)
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    v.stack("step", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: room } }) { mut v =>
+        let hot: Vec<Hot> = []
+        let icons: Vec<IconMark> = []
+        box_mark(mut v, 0.0, 0.0, width, room, rgb(PANEL), 0.0)
+        let picture: f32 = -1000.0
+        let y = 8.0 - s.steps.panel_scroll
+        let end = if s.steps.info is .Some(info) { s.panel_step(mut v, info, y, width, mut hot, mut icons, mut picture) }
+            else { s.panel_function(mut v, y, width, mut hot, mut icons) }
+        if s.steps.next.len() > 0 {
+            end = panel_title(mut v, "Often used next", panel_rule(mut v, end, width))
+            for n in s.steps.next {
+                let waits = n.label.starts_with("wait")
+                icons.push(IconMark { icon: if waits { StepIcon.Wait } else { StepIcon.Call }, x: PANEL_SIDE, y: end + 4.0, size: 14.0, colour: if waits { 0xD0922C } else { 0x4A86D8 } })
+                paint(mut v, fitted_to(n.label, width - 50.0, 12.0), PANEL_SIDE + 22.0, end + 4.0, width, 0xA8A8A8, 12.0, false)
+                end += 24.0
+            }
+        }
+        step_icons_layer(mut v, width, room, move icons)
+        hears(mut v, width, room, 1u8, move hot, [])
+        if s.steps.info is .Some(info) && info.texture.len() > 0 && !s.covered() && picture > 0.0 && picture + 96.0 < room {
+            v.col("picture-place", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: room }, pad: ui.Insets { left: PANEL_SIDE, top: picture, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.surface("picture", picture_slot(4u32, layer_of(s, info.texture)), ui.Sizing.Fixed { pt: 96.0 }, ui.Sizing.Fixed { pt: 96.0 })
+            }
+        }
+    }
+    for k in 0..options.len() { small(mut v, "option$k", "+ ${options[k]}", false, Msg.AddOption(options[k].clone())) }
+}

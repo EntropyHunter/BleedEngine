@@ -356,6 +356,8 @@ async function start() {
       const field = document.querySelector(`input[aria-label="${order.label}"]`);
       field?.focus({ preventScroll: true });
       field?.select();
+      // After a text was put in for the person, typing goes on behind it: once the window has written it.
+      if (order.end) setTimeout(() => field?.setSelectionRange(field.value.length, field.value.length), 60);
     } else if (name === 'dirty') {
       unsaved = order.on;
     } else if (name === 'typing') {

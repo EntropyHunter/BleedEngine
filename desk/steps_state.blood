@@ -1,0 +1,315 @@
+namespace desk
+
+// What the Steps look keeps between pictures, and reading it anew when the script or the shown function changes.
+
+@derive(Copy, Eq)
+pub enum StepsMode {
+    Look
+    /// A value of a row is being typed.
+    Value
+    /// A new step is being typed under the chosen one.
+    Add
+    /// The arrows move the chosen step.
+    Grab
+}
+
+/// What the right panel says about the chosen step.
+pub struct StepInfo {
+    pub title: str,
+    pub about: str,
+    /// Name and value of what the step is given.
+    pub values: Vec<(str, str)>,
+    pub talk: Option<bleed_engine.steps.TalkShown>,
+    /// Where the talk or text stands in the data.
+    pub data_file: str,
+    pub data_path: str,
+    pub sound: str,
+    pub texture: str,
+    pub used: str,
+    pub uses: Vec<bleed_engine.project.Spot>,
+    /// Where the called function is written.
+    pub callee_file: str,
+    pub callee_piece: u64,
+    /// The text of the step.
+    pub code: str
+}
+
+pub struct StepsState {
+    /// What the rows were read from.
+    pub stamp: str,
+    pub file: str,
+    pub piece: u64,
+    pub rows: Vec<bleed_engine.steps.Row>,
+    /// What is said by the talk of a row, "" for the others.
+    pub says: Vec<str>,
+    pub card: Option<bleed_engine.steps.Card>,
+    pub outline: Option<bleed_engine.steps.Outline>,
+    /// Where the body of the function begins, 0 for the whole file.
+    pub body: u64,
+    pub chosen: u64,
+    /// The rows folded or unfolded by hand, by "file|piece|key".
+    pub turned: Map<str, bool>,
+    pub mode: StepsMode,
+    /// The part whose value is being typed.
+    pub part: u64,
+    pub typed: str,
+    /// Where the typed piece begins in the script as it would be with it.
+    pub typed_at: u64,
+    pub scroll: f32,
+    pub side_scroll: f32,
+    /// The left list shows the graphs instead of the outline.
+    pub graphs: bool,
+    /// The text before moving with the arrows began.
+    pub before: str,
+    pub before_at: u64,
+    /// The row being dragged, and the one it would be put before.
+    pub dragged: Option<u64>,
+    pub drop: Option<u64>,
+    pub clip: str,
+    pub info: Option<StepInfo>,
+    pub info_stamp: str,
+    /// Names in the shown file that lead nowhere.
+    pub marks: Vec<Underline>,
+    /// Outside of the Steps look: no step is chosen, the panel tells about the function.
+    pub nothing: bool,
+    /// The headings of the outline that are folded.
+    pub shut: Vec<str>,
+    pub panel_scroll: f32,
+    /// What often follows the call named `next_for`.
+    pub next: Vec<bleed_engine.steps.Next>,
+    pub next_for: str
+}
+
+pub fn StepsState.new() -> StepsState {
+    StepsState {
+        stamp: "", file: "", piece: 0, rows: [], says: [], card: .None, outline: .None, body: 0, chosen: 0, turned: Map.new(), mode: StepsMode.Look, part: 0,
+        typed: "", typed_at: 0, scroll: 0.0, side_scroll: 0.0, graphs: false, before: "", before_at: 0, dragged: .None, drop: .None, clip: "", info: .None, info_stamp: "", marks: [], nothing: false, shut: [], panel_scroll: 0.0, next: [], next_for: ""
+    }
+}
+
+/// True when the middle of the window shows a script as steps.
+pub fn App.steps_shown(s: App) -> bool { s.graph_shown() && s.look_now() == ScriptLook.Steps }
+
+/// A script is shown, in any of its looks.
+pub fn App.script_shown(s: App) -> bool { s.graph_shown() && s.boards.len() > 0 && !s.boards[0].is_talk() }
+
+/// The list on the left is the outline of the file.
+pub fn App.outline_shown(s: App) -> bool { s.script_shown() && !s.steps.graphs }
+
+/// What the engine needs to know of the names of the game to cut a script into rows.
+fn App.steps_lore(s: App) -> bleed_engine.steps.Lore {
+    let talks: Vec<str> = []
+    let texts: Vec<str> = []
+    for f in s.files {
+        if !f.name.ends_with(".json") { continue }
+        if f.name.contains("talks/") { talks.push(bleed_engine.project.base_name(f.name)) }
+        else if f.name.contains("texts/") { texts.push(bleed_engine.project.base_name(f.name)) }
+    }
+    bleed_engine.steps.Lore { talks, texts, sounds: s.whole.known.sounds.clone(), textures: s.whole.known.textures.clone() }
+}
+
+fn App.source_version(s: App, file: str) -> u64 {
+    for i in 0..s.scripts.len() { if s.scripts[i].name == file { return s.scripts[i].version } }
+    0
+}
+
+/// Reads the rows again when something they are made from changed.
+pub fn App.steps_refresh(mut s: App) {
+    if !s.script_shown() { return }
+    let file = s.boards[0].file.clone()
+    let piece = s.boards[0].piece
+    let stamp = "$file|$piece|${s.source_version(file)}|${s.whole.index.version}|${s.whole.busy}|${s.whole.known.sounds.len()}|${s.files.len()}|${s.whole.problems.len()}"
+    if stamp != s.steps.stamp {
+        if s.steps.file != file || s.steps.piece != piece {
+            s.steps.chosen = 0
+            s.steps.scroll = 0.0
+            s.steps.mode = StepsMode.Look
+        }
+        s.steps.stamp = stamp
+        s.steps.file = file.clone()
+        s.steps.piece = piece
+        s.steps_read(file, piece)
+        s.steps.marks = s.marks_in(file)
+    }
+    if s.steps.rows.len() > 0 && s.steps.chosen >= s.steps.rows.len() { s.steps.chosen = s.steps.rows.len() - 1 }
+    s.steps_focus()
+    let info_stamp = "${s.steps.stamp}|${s.steps.chosen}|${s.steps.nothing}|${s.steps.mode == StepsMode.Add}|${s.studio.version_of(s.steps_data_file())}"
+    if info_stamp != s.steps.info_stamp {
+        s.steps.info_stamp = info_stamp
+        s.steps.panel_scroll = 0.0
+        s.steps_say()
+        s.steps.info = if s.steps.nothing { .None } else { s.steps_info() }
+        s.steps_next()
+    }
+}
+
+/// In the graph the chosen node names the step, in the text the cursor does.
+fn App.steps_focus(mut s: App) {
+    s.steps.nothing = false
+    let look = s.look_now()
+    if look == ScriptLook.Steps { return }
+    let at: Option<u64> = .None
+    if look == ScriptLook.Text && s.code.file == s.steps.file { at = .Some(s.code.buffer.cursor) }
+    else if look == ScriptLook.Graph && s.canvas.chosen.len() == 1 {
+        for place in s.boards[0].places() { if place.node == s.canvas.chosen[0] { at = .Some(place.at) } }
+    }
+    s.steps.nothing = true
+    let .Some(where_) = at else { return }
+    // The innermost step around the place.
+    for i in 0..s.steps.rows.len() {
+        if s.steps.rows[i].from <= where_ && where_ < s.steps.rows[i].to { s.steps.chosen = i; s.steps.nothing = false }
+    }
+}
+
+/// What usually follows the step a new one is typed under.
+fn App.steps_next(mut s: App) {
+    if s.steps.mode != StepsMode.Add { s.steps.next = []; s.steps.next_for = ""; return }
+    let name = ""
+    if s.steps_row() is .Some(row) {
+        for p in row.parts { if p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Function { name = p.text.clone() } }
+    }
+    if name == s.steps.next_for { return }
+    let texts: Vec<str> = []
+    for f in s.scripts { texts.push(f.text.clone()) }
+    s.steps.next = bleed_engine.steps.often_next(texts, name, 3)
+    s.steps.next_for = name
+}
+
+fn App.steps_read(mut s: App, file: str, piece: u64) {
+    let text = s.script_source(file)
+    let .Ok(source) = (try bleed_engine.steps.Source.open(text)) else { s.steps.rows = []; s.steps.card = .None; return }
+    let .Ok(script) = (try bleed_engine.graph.Script.open(text)) else { s.steps.rows = []; s.steps.card = .None; return }
+    let name = if piece < script.pieces.len() { script.pieces[piece].title.clone() } else { "" }
+    let owner = if name.contains(".") { name.split(".")[0].clone() } else { "" }
+    s.steps.rows = source.rows(piece, s.catalog, s.steps_lore(), owner)
+    s.steps.outline = .Some(source.outline(script))
+    s.steps.card = .Some(source.card(script, file, piece, s.catalog, s.whole.index))
+    s.steps.body = if piece == 0 || piece >= source.pieces.len() { 0 } else { source.ast.at(source.ast.funcs[source.pieces[piece]].body).from.to_u64() }
+}
+
+// ---- the data a step speaks of ----
+
+/// The file and the place in it of `Talks.turon.reviving`, `Texts.…`.
+fn App.data_of(s: App, written: str) -> Option<(str, str)> {
+    let names = written.split(".")
+    if names.len() < 3 { return .None }
+    let folder = if names[0].lower() == "talks" { "talks/" } else if names[0].lower() == "texts" { "texts/" } else { return .None }
+    let wanted = "$folder${names[1]}.json"
+    for f in s.files {
+        if f.name != wanted && !f.name.ends_with("/$wanted") { continue }
+        let path = names[2].clone()
+        for i in 3..names.len() { path = bleed_engine.data.join(path, names[i]) }
+        return .Some((f.name.clone(), path))
+    }
+    .None
+}
+
+/// The data file the chosen row speaks of, "" when it speaks of none.
+fn App.steps_data_file(s: App) -> str {
+    if s.steps.chosen >= s.steps.rows.len() { return "" }
+    let text = s.script_source(s.steps.file)
+    for p in s.steps.rows[s.steps.chosen].parts {
+        if p.tone != bleed_engine.steps.Tone.Reference || p.to > text.len() { continue }
+        if s.data_of(text[p.from..p.to].clone()) is .Some(found) { return found.0 }
+    }
+    ""
+}
+
+/// A talk of the data, asked for from the server when it isn't here yet.
+fn App.talk_at(mut s: App, file: str, path: str) -> Option<bleed_engine.steps.TalkShown> {
+    if !s.studio.has(file) { s.order(file_deed("read", file)); return .None }
+    let v = s.studio.value_at(file, path)
+    .Some(bleed_engine.steps.talk_shown(v))
+}
+
+/// What each row's talk says, in a few words.
+fn App.steps_say(mut s: App) {
+    let text = s.script_source(s.steps.file)
+    let says: Vec<str> = []
+    for i in 0..s.steps.rows.len() {
+        let said = ""
+        let count = s.steps.rows[i].parts.len()
+        for k in 0..count {
+            let p = s.steps.rows[i].parts[k].clone()
+            if p.tone != bleed_engine.steps.Tone.Reference || p.to > text.len() { continue }
+            let .Some(found) = s.data_of(text[p.from..p.to].clone()) else { continue }
+            if s.talk_at(found.0, found.1) is .Some(talk) { said = bleed_engine.steps.talk_line(talk, 46) }
+            break
+        }
+        says.push(said)
+    }
+    s.steps.says = move says
+}
+
+// ---- about the chosen step ----
+
+fn step_kind(k: bleed_engine.steps.RowKind) -> str {
+    match k {
+        .Make => "Makes something", .Set => "Sets a value", .Run => "Runs a function", .Wait => "Waits", .Talk => "Talk", .Sound => "Sound", .Effect => "Effect",
+        .Sequence => "Sequence", .Branch => "Condition", .Otherwise => "Otherwise", .Loop => "Repeats", .StopIf => "May stop here", .Stop => "Stops here",
+        .Give => "Gives back", .Try => "Try", .Always => "Always at the end", .Inside => "Steps inside", .Note => "Comment", .Raw => "Code"
+    }
+}
+
+fn App.steps_info(mut s: App) -> Option<StepInfo> {
+    if s.steps.chosen >= s.steps.rows.len() { return .None }
+    let row = s.steps.rows[s.steps.chosen].clone()
+    let text = s.script_source(s.steps.file)
+    let info = StepInfo {
+        title: step_kind(row.kind), about: "", values: [], talk: .None, data_file: "", data_path: "", sound: "", texture: "", used: "", uses: [], callee_file: "", callee_piece: 0, code: ""
+    }
+    if row.to <= text.len() { info.code = bleed_engine.steps.copied(text, row) }
+    if row.kind == bleed_engine.steps.RowKind.Note && row.parts.len() > 0 { info.about = row.parts[0].text.clone() }
+    let label = ""
+    let owner = ""
+    if s.steps.card is .Some(card) && card.title.contains(".") { owner = card.title.split(".")[0].clone() }
+    for p in row.parts {
+        if p.tone == bleed_engine.steps.Tone.Label { label = p.text.clone(); continue }
+        if p.sort is .Some(sort) && sort == bleed_engine.project.Sort.Function && p.to <= text.len() {
+            // The part is the last name; the call is written with what stands before it.
+            let from = p.from
+            let b = std.bytes.of_str(text)
+            while from > 0 && (b[from - 1] == '.' || bleed_engine.vm.is_name_char(b[from - 1])) { from -= 1 }
+            let call = text[from..p.to].clone()
+            if s.catalog.find(call, owner) is .Some(k) {
+                info.title = s.catalog.all[k].name.clone()
+                info.about = bleed_engine.steps.without_section(s.catalog.all[k].note)
+                if info.about.len() == 0 && s.steps.outline is .Some(o) { for e in o.entries { if e.title == p.text { info.about = e.note.clone() } } }
+                info.callee_file = s.catalog.all[k].file.clone()
+                info.callee_piece = s.catalog.all[k].piece
+                info.used = s.catalog.all[k].name.clone()
+                info.uses = s.whole.index.uses_of(p.text.clone(), bleed_engine.project.Sort.Function)
+            }
+        }
+        if !p.can_type && p.tone != bleed_engine.steps.Tone.Reference { continue }
+        let value = p.text.clone()
+        info.values.push((if label.len() > 0 { label.clone() } else { "value" }, value))
+        label = ""
+        if p.sort is .Some(sort) && (sort == bleed_engine.project.Sort.Sound || sort == bleed_engine.project.Sort.Texture) && p.text.len() > 2 {
+            let name = p.text[1..p.text.len() - 1].clone()
+            if sort == bleed_engine.project.Sort.Sound { info.sound = name.clone() } else { info.texture = name.clone() }
+            info.used = name.clone()
+            info.uses = s.whole.index.uses_of(name, sort)
+        }
+        if p.tone == bleed_engine.steps.Tone.Reference && p.to <= text.len() {
+            if s.data_of(text[p.from..p.to].clone()) is .Some(found) {
+                info.data_file = found.0.clone()
+                info.data_path = found.1.clone()
+                info.talk = s.talk_at(found.0, found.1)
+            }
+        }
+    }
+    .Some(info)
+}
+
+/// The recording that a sound of this name is heard from.
+pub fn App.sound_file(s: App, name: str) -> Option<str> {
+    let folder = s.studio.value_at("sounds/names.json", "folders").text_or(name, "")
+    let inside = if folder.len() > 0 { "/$folder/" } else { "/$name." }
+    for f in s.files {
+        if f.name.starts_with("sounds/") && f.name.contains(inside) && !f.name.ends_with(".json") { return .Some(f.name.clone()) }
+    }
+    let list = s.studio.value_at(RECIPES, "sounds")
+    for x in list.items { if x.text_or("title", "") == name { return .Some(x.text_or("sound", "")) } }
+    .None
+}

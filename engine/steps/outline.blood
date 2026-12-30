@@ -1,0 +1,128 @@
+namespace bleed_engine.steps
+
+// The list of the functions of a file, grouped by the headings written in its comments.
+
+/// One function in the list.
+pub struct Entry {
+    pub piece: u64,
+    /// Short when the object it belongs to is made in this file.
+    pub title: str,
+    pub params: str,
+    /// The first sentence of the comment above it.
+    pub note: str,
+    pub line: u64,
+    pub is_task: bool,
+    /// It adds to something of another file.
+    pub added: bool,
+    /// The heading it stands under, "" before the first.
+    pub group: str
+}
+
+pub struct Outline {
+    /// The comment at the head of the file.
+    pub about: str,
+    pub entries: Vec<Entry>
+}
+
+/// The group of what is added to other files; it comes last.
+pub const ADDED: str = "added to other scripts"
+
+pub fn Source.outline(s: Source, script: bleed_engine.graph.Script) -> Outline {
+    let out = Outline { about: s.head_comment(), entries: [] }
+    let declared = s.declared()
+    let added: Vec<Entry> = []
+    let group = ""
+    let next: u64 = 0
+    // Where the last listed function ends: what is inside of one is nobody else's business.
+    let past: u64 = 0
+    for k in 1..s.pieces.len() {
+        if k >= script.pieces.len() { break }
+        let (from, to) = s.range(k)
+        if from < past { continue }
+        while next < s.remarks.len() && s.remarks[next].from < from {
+            let r = s.remarks[next]
+            next += 1
+            if !r.own_line || r.from < past { continue }
+            if section_title(s.slice(r.from + 2, r.to)) is .Some(t) { group = t }
+        }
+        past = to
+        let p = script.pieces[k]
+        let into = s.assigned_to(from)
+        let title = if into.len() > 0 { into } else if p.title.len() > 0 { p.title.clone() } else { s.called_where(from) }
+        let owner = owner_of_title(title)
+        let wraps = s.slice(from, from + 5) == "wrap "
+        let foreign = wraps || owner.len() > 0 && !listed(declared, first_step(owner))
+        let short = if !foreign && owner.len() > 0 { title[owner.len() + 1..title.len()].clone() } else { title.clone() }
+        let entry = Entry {
+            piece: k, title: short, params: s.params_of(s.pieces[k]), note: first_sentence(p.note), line: s.line_of(from),
+            is_task: p.word == "task", added: foreign, group: if foreign { ADDED } else { group.clone() }
+        }
+        if foreign { added.push(entry) } else { out.entries.push(entry) }
+    }
+    for e in added { out.entries.push(e.clone()) }
+    out
+}
+
+/// `Door` of `Door.open`.
+fn owner_of_title(title: str) -> str {
+    let b = std.bytes.of_str(title)
+    let i = b.len()
+    while i > 0 && b[i - 1] != '.' { i -= 1 }
+    if i == 0 { "" } else { title[0..i - 1].clone() }
+}
+
+/// The names the file makes on its own top level.
+fn Source.declared(s: Source) -> Vec<str> {
+    let out: Vec<str> = []
+    let body = s.ast.at(s.ast.funcs[0].body)
+    for i in 0..s.ast.count(body.a) {
+        let x = s.ast.at(s.ast.item(body.a, i))
+        if x.k == bleed_engine.vm.Nk.Let {
+            for d in 0..s.ast.count(x.a) {
+                let target = s.ast.at(s.ast.at(s.ast.item(x.a, d)).a)
+                if target.k == bleed_engine.vm.Nk.Ident { out.push(s.word(target.a)) }
+            }
+        } else if x.k == bleed_engine.vm.Nk.FuncDecl {
+            out.push(s.word(s.ast.funcs[x.a.to_u64()].name))
+        } else if x.k == bleed_engine.vm.Nk.ClassDecl {
+            out.push(s.word(s.ast.classes[x.a.to_u64()].name))
+        }
+    }
+    out
+}
+
+/// The path of `Other.hit = function …`, "" when the function is not written that way.
+fn Source.assigned_to(s: Source, from: u64) -> str {
+    let i = from
+    while i > 0 && s.src[i - 1] == ' ' { i -= 1 }
+    if i == 0 || s.src[i - 1] != '=' { return "" }
+    i -= 1
+    while i > 0 && s.src[i - 1] == ' ' { i -= 1 }
+    let end = i
+    while i > 0 && (bleed_engine.vm.is_name_char(s.src[i - 1]) || s.src[i - 1] == '.') { i -= 1 }
+    let path = s.slice(i, end)
+    if path.contains(".") { path } else { "" }
+}
+
+/// A function without a name is told by the call it is given to: `in addSpot`.
+fn Source.called_where(s: Source, from: u64) -> str {
+    let i = from
+    while i > 0 && s.src[i - 1] != '\n' { i -= 1 }
+    while i < from && s.src[i] == ' ' { i += 1 }
+    let j = i
+    while j < from && (bleed_engine.vm.is_name_char(s.src[j]) || s.src[j] == '.') { j += 1 }
+    if j > i { "in ${s.slice(i, j)}" } else { "function on line ${s.line_of(from)}" }
+}
+
+/// The comment the file starts with, up to the first blank line or code.
+fn Source.head_comment(s: Source) -> str {
+    let out = ""
+    let line: u64 = 1
+    for r in s.remarks {
+        if !r.own_line || s.line_of(r.from) != line { break }
+        let words = s.remark_text(r)
+        out = if out.len() == 0 { words } else { "$out $words" }
+        line += 1
+    }
+    out
+}

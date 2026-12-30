@@ -33,7 +33,7 @@ fn opened(title: str) -> (Board, Catalog) {
 }
 
 fn nothing_open() -> Board {
-    Board { file: "", script: Script { pieces: [] }, piece: 0, talks: [], data: bleed_engine.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 0, undone: [], done: [], next_id: 0, folded: [], loose: [], open: "" }
+    Board { file: "", script: Script { pieces: [] }, piece: 0, talks: [], data: bleed_engine.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 0, undone: [], done: [], next_id: 0, folded: [], loose: [], open: "", faces: [], tucked: [], lore: bleed_engine.steps.Lore {}, said: Map.new(), hand: false, hand_before: false, unfolded: [], rows: [], row_of: Map.new(), row_said: Map.new(), born: 0 }
 }
 
 /// The node with this title.
@@ -184,6 +184,7 @@ test "copied nodes keep their wires" {
 test "no node covers another" {
     let (b, _) = opened("Door.open")
     for i in 0..b.looks.len() { for k in 0..i {
+        if b.is_tucked(i) || b.is_tucked(k) { continue }
         let p = b.graph.nodes[i].clone()
         let q = b.graph.nodes[k].clone()
         assert p.x >= q.x + b.looks[k].wide || q.x >= p.x + b.looks[i].wide || p.y >= q.y + b.looks[k].high || q.y >= p.y + b.looks[i].high
@@ -297,30 +298,91 @@ test "a step put into the white wire stands under the one before and the rest mo
     let s = b.graph.number_of(start) ?? 0
     let i = b.graph.number_of(id) ?? 0
     let r = b.graph.number_of(back) ?? 0
-    assert b.graph.nodes[i].x == b.graph.nodes[s].x
+    // In one column: the middles stand under one another.
+    assert (b.graph.nodes[i].x + b.looks[i].wide / 2.0 - b.graph.nodes[s].x - b.looks[s].wide / 2.0).abs() < 1.0
     assert b.graph.nodes[i].y > b.graph.nodes[s].y && b.graph.nodes[r].y >= b.graph.nodes[i].y + b.looks[i].high
 }
 
-test "a function stands top down, a condition is one line and settings that follow share a box" {
-    let text = "task go() {\n    if a != b and not c { return }\n    let x = 1\n    let y = a * 2 + 1\n    wait 1\n}\n"
-    let s = Script.open(text) catch { e => return }
+fn shown(text: str, piece: u64) -> (Board, Catalog) {
     let c = Catalog.new()
-    let b = Board.open("x.bleed", text, 1, bleed_engine.data.record(), c) catch { e => return }
-    // start, if, return, two settings, wait: no node for a sign.
-    assert b.graph.nodes.len() == 6
-    let rows: Vec<u64> = []
-    for i in 0..b.looks.len() { if b.looks[i].row { rows.push(i) } }
-    assert rows.len() == 2
-    let (one, two) = (rows[0], rows[1])
-    assert b.graph.nodes[two].y == b.graph.nodes[one].y + b.looks[one].high && b.graph.nodes[two].x == b.graph.nodes[one].x
-    assert b.looks[one].wide == b.looks[two].wide
-    // Nothing covers anything.
-    for i in 0..b.looks.len() {
+    let b = Board.open("x.bleed", text, piece, bleed_engine.data.record(), c) catch { e => return (nothing_open(), c) }
+    (b, c)
+}
+
+/// The words of a box, its pieces one after another.
+fn box_words(f: Face) -> str {
+    let out = ""
+    for c in f.chips { out = if out.len() == 0 { c.text.clone() } else { "$out ${c.text}" } }
+    out
+}
+
+/// Nothing that is shown covers anything else.
+fn apart(b: Board) -> bool {
+    for i in 0..b.faces.len() {
         for j in 0..i {
-            let (p, q) = (b.graph.nodes[i].clone(), b.graph.nodes[j].clone())
-            assert p.x >= q.x + b.looks[j].wide || q.x >= p.x + b.looks[i].wide || p.y >= q.y + b.looks[j].high || q.y >= p.y + b.looks[i].high
+            if b.is_tucked(i) || b.is_tucked(j) { continue }
+            let (p, q) = (b.at(i), b.at(j))
+            let (a, z) = (b.faces[i].clone(), b.faces[j].clone())
+            if !(p.0 >= q.0 + z.wide || q.0 >= p.0 + a.wide || p.1 >= q.1 + z.high || q.1 >= p.1 + a.high) { return false }
         }
     }
+    true
+}
+
+test "the boxes say their steps: one column, settings in one box, a short condition with its stop beside" {
+    let text = "task go() {\n    if a != b and not c { return }\n    let x = 1\n    let y = a * 2 + 1\n    wait 1\n}\n"
+    let (b, c) = shown(text, 1)
+    // start, if, return, two settings, wait: the `return` is said by the box of the `if`.
+    assert b.graph.nodes.len() == 6
+    let tucked: u64 = 0
+    for i in 0..6u64 { if b.is_tucked(i) { tucked += 1 } }
+    assert tucked == 1
+    assert box_words(b.faces[1]) == "stop here if a != b and not c" && b.faces[1].pill == "stop"
+    assert box_words(b.faces[3]) == "new x = 1"
+    // The two settings share their border and width, and every box stands in the middle.
+    assert b.graph.nodes[4].y == b.graph.nodes[3].y + b.faces[3].high && b.faces[3].wide == b.faces[4].wide
+    for i in 0..6u64 { if !b.is_tucked(i) { assert (b.graph.nodes[i].x + b.faces[i].wide / 2.0).abs() < 1.0 } }
+    assert apart(b)
+    // A number is typed over its own place in the file.
+    let number = b.faces[3].chips[3].clone()
+    assert number.act == Act.Text && text[number.from..number.to] == "1"
+}
+
+test "the chosen box grows and pushes down what stands under it" {
+    let (b, c) = shown("task go() {\n    ring()\n    wait 1\n}\n", 1)
+    let below = b.at(2).1
+    b.open_up(b.graph.nodes[1].id, c)
+    assert b.faces[1].high > b.faces[1].closed && b.at(2).1 > below && apart(b)
+    b.open_up("", c)
+    assert b.at(2).1 == below
+}
+
+test "what a condition holds goes on in the column inside a frame, two ways stand side by side" {
+    let one = "function f() {\n    if a {\n        ring()\n        ring()\n    }\n    wait 1\n}\n"
+    let (b, c) = shown(one, 1)
+    assert (b.at(2).0 + b.faces[2].wide / 2.0).abs() < 1.0 && b.between().frames.len() == 1 && apart(b)
+    let two = "function f() {\n    if a {\n        ring()\n    } else {\n        knock()\n    }\n    wait 1\n}\n"
+    let (d, e) = shown(two, 1)
+    assert d.at(2).1 == d.at(3).1 && d.at(2).0 + d.faces[2].wide < d.at(3).0 && d.between().frames.len() == 0 && apart(d)
+    // Both ways lead on to what follows.
+    let joins: u64 = 0
+    for a in d.between().arrows { if a.wire is .None { joins += 1 } }
+    assert joins == 2
+}
+
+test "a try is a frame with the end of it below, under a header of its own" {
+    let text = "task go() {\n    try {\n        ring()\n    } finally {\n        done = true\n    }\n}\n"
+    let (b, c) = shown(text, 1)
+    let between = b.between()
+    assert between.frames.len() == 1 && between.headings.len() == 1
+    assert between.headings[0].text == "always, at the end"
+    assert apart(b)
+}
+
+test "a function given to a call is drawn inside of its box" {
+    let text = "task go() {\n    wait for locked(() => {\n        ring()\n        knock()\n    })\n}\n"
+    let (b, c) = shown(text, 1)
+    assert b.faces[1].inner.len() == 2 && b.faces[1].high > b.faces[1].inner[1].y
 }
 
 test "a long name keeps its end" {
@@ -345,4 +407,16 @@ test "a pin is offered the names given to it before" {
     assert found.len() == 2 && found[0].title == "\"bell\""
     assert given_before(scripts, "say", 0)[0].title == "Talks.door.first"
     assert given_before(scripts, "say", 1).len() == 0
+}
+
+test "an assignment used as a value keeps its brackets when the board is written" {
+    let (b, _) = shown("task go() {\n    let e = (self.n = Game.n)\n    ring()\n}\n", 1)
+    assert b.write().contains("let e = (self.n = Game.n)")
+}
+
+test "a box moved about leaves the text written as it was" {
+    let text = "task go() {\n    if a == b { return }\n    ring()\n}\n"
+    let (b, _) = shown(text, 1)
+    b.move_by([b.graph.nodes[1].id.clone()], 10.0, 10.0, true)
+    assert b.write() == text
 }

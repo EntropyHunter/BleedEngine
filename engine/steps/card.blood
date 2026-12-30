@@ -1,0 +1,120 @@
+namespace bleed_engine.steps
+
+// What stands on top of a function: what it is for, who runs it and what it runs.
+
+/// A function to go to.
+pub struct Link {
+    pub name: str,
+    pub file: str,
+    pub at: u64,
+    pub count: u64
+}
+
+pub struct Card {
+    pub title: str,
+    pub params: str,
+    pub note: str,
+    pub is_task: bool,
+    /// How many lines it takes.
+    pub lines: u64,
+    pub callers: Vec<Link>,
+    pub calls: Vec<Link>
+}
+
+const MOST_LINKS: u64 = 40
+
+pub fn Source.card(s: Source, script: bleed_engine.graph.Script, file: str, piece: u64, c: bleed_engine.graph.Catalog, p: bleed_engine.project.Project) -> Card {
+    let (from, to) = s.range(piece)
+    let it = script.pieces[piece]
+    let title = if piece == 0 { bleed_engine.project.base_name(file) } else if it.title.len() > 0 { it.title.clone() } else { s.called_where(from) }
+    let note = if piece == 0 { s.head_comment() } else { without_section(it.note) }
+    Card {
+        title: title.clone(), params: s.params_of(s.pieces[piece]), note, is_task: it.word == "task",
+        lines: s.line_of(to) - s.line_of(from) + 1,
+        callers: if piece == 0 || it.title.len() == 0 { [] } else { callers_of(p, file, title, from, to) },
+        calls: s.calls_in(c, owner_of_title(title), file, from, to)
+    }
+}
+
+fn add_link(mut links: Vec<Link>, name: str, file: str, at: u64) {
+    for i in 0..links.len() { if links[i].name == name && links[i].file == file { links[i].count += 1; return } }
+    if links.len() < MOST_LINKS { links.push(Link { name: name.clone(), file: file.clone(), at, count: 1 }) }
+}
+
+/// The functions of the scripts that are called between the two places, in the order they first stand there.
+fn Source.calls_in(s: Source, c: bleed_engine.graph.Catalog, owner: str, file: str, from: u64, to: u64) -> Vec<Link> {
+    let found: Vec<(u64, u64)> = []
+    for n in s.ast.nodes {
+        if n.k != bleed_engine.vm.Nk.Call { continue }
+        let at = n.pos.to_u64()
+        if at < from || at >= to { continue }
+        let name = s.callee_name(n.a)
+        if name.len() == 0 { continue }
+        if c.find(name, owner) is .Some(k) { if c.all[k].file.len() > 0 { found.push((at, k)) } }
+    }
+    found.sort_by_key { f => f.0 }
+    let out: Vec<Link> = []
+    for f in found { add_link(mut out, c.all[f.1].name, c.all[f.1].file, c.all[f.1].piece) }
+    out
+}
+
+/// Where the function is called, by the function that calls it. `at` is the place of the first call.
+fn callers_of(p: bleed_engine.project.Project, file: str, title: str, from: u64, to: u64) -> Vec<Link> {
+    let owner = owner_of_title(title)
+    let short = if owner.len() > 0 { title[owner.len() + 1..title.len()].clone() } else { title.clone() }
+    let out: Vec<Link> = []
+    let known: Vec<str> = []
+    let sources: Vec<Source> = []
+    for spot in p.uses_of(short, bleed_engine.project.Sort.Function) {
+        if spot.deed != bleed_engine.project.Deed.Read || !spot.file.ends_with(".bleed") { continue }
+        if spot.file == file && spot.at >= from && spot.at < to { continue }
+        let .Some(k) = p.file(spot.file) else { continue }
+        // A file just changed keeps its old places until the index reads it again.
+        if !stands_at(p.files[k].text, spot.at, short) { continue }
+        if !means(p.files[k].text, spot.at, owner, spot.file == file) { continue }
+        let which: Option<u64> = .None
+        for i in 0..known.len() { if known[i] == spot.file { which = .Some(i) } }
+        if which is .None {
+            let .Ok(source) = (try Source.open(p.files[k].text)) else { continue }
+            known.push(spot.file.clone())
+            sources.push(source)
+            which = .Some(sources.len() - 1)
+        }
+        let .Some(i) = which else { continue }
+        add_link(mut out, sources[i].holder(spot.at, spot.file), spot.file, spot.at)
+    }
+    out
+}
+
+fn stands_at(text: str, at: u64, word: str) -> bool {
+    let b = std.bytes.of_str(text)
+    let w = std.bytes.of_str(word)
+    if at + w.len() > b.len() { return false }
+    for i in 0..w.len() { if b[at + i] != w[i] { return false } }
+    true
+}
+
+/// Whether the call at `at` is of the function of this object: `Door.open`, or `self.open` in its own file.
+fn means(text: str, at: u64, owner: str, same_file: bool) -> bool {
+    let b = std.bytes.of_str(text)
+    let dotted = at > 0 && b[at - 1] == '.'
+    if owner.len() == 0 { return !dotted }
+    if !dotted { return false }
+    let i = at - 1
+    while i > 0 && (bleed_engine.vm.is_name_char(b[i - 1]) || b[i - 1] == '.') { i -= 1 }
+    let before = text[i..at - 1]
+    before == owner || same_file && before == "self"
+}
+
+/// The name of the smallest function with a name around the place.
+fn Source.holder(s: Source, at: u64, file: str) -> str {
+    let best = bleed_engine.project.base_name(file)
+    let size = s.src.len() + 1
+    let owner = ""
+    for k in 1..s.pieces.len() {
+        let (from, to) = s.range(k)
+        let name = s.ast.funcs[s.pieces[k]].name
+        if from <= at && at < to && to - from < size && name != 0 { best = s.word(name); size = to - from }
+    }
+    best
+}

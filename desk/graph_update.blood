@@ -12,6 +12,8 @@ const ON_FOLD: u32 = 6u32
 const ON_PIN: u32 = 2u32
 const ON_VALUE: u32 = 3u32
 const ON_FRAME: u32 = 4u32
+/// A piece of a box of a function that does something.
+const ON_CHIP: u32 = 5u32
 
 fn App.hit(s: App, x: f64, y: f64) -> Hit {
     let count = s.boards[0].graph.nodes.len()
@@ -29,30 +31,28 @@ fn App.hit(s: App, x: f64, y: f64) -> Hit {
 }
 
 fn App.hit_node(s: App, i: u64, x: f64, y: f64) -> Option<Hit> {
+    if !s.boards[0].is_talk() { return s.hit_box(i, x, y) }
     let look = s.boards[0].looks[i].clone()
     let left = s.boards[0].graph.nodes[i].x
     let top = s.boards[0].graph.nodes[i].y
     if x < left - 10.0 || x > left + look.wide + 10.0 || y < top - 6.0 || y > top + look.high + 6.0 { return .None }
     let body = x >= left && x <= left + look.wide && y >= top && y <= top + look.high
-    if !look.row && y >= top && y < top + bleed_engine.graph.TITLE_HIGH && x >= left && x < left + 17.0 { return .Some(Hit { what: ON_FOLD, node: i, pin: 0, is_out: false }) }
+    if y >= top && y < top + bleed_engine.graph.TITLE_HIGH && x >= left && x < left + 17.0 { return .Some(Hit { what: ON_FOLD, node: i, pin: 0, is_out: false }) }
     if look.folded { return if body { .Some(Hit { what: ON_NODE, node: i, pin: 0, is_out: false }) } else { .None } }
     let dx = x - left
     let dy = y - top
-    // The ends of the white wire at the top and the foot, and the outputs at the right side.
     for is_out in [true, false] {
         let list = if is_out { look.outs.clone() } else { look.ins.clone() }
         for k in 0..list.len() {
             let p = list[k].clone()
             let .Some(at) = look.pin_at(p.name, is_out) else { continue }
-            let near = if p.on_edge(look.down) { (dx - at.0).abs() <= 10.0 && (dy - at.1).abs() <= 7.0 }
-                else if is_out { dx > look.wide - 14.0 && (dy - at.1).abs() <= bleed_engine.graph.ROW_HIGH / 2.0 }
-                else { dx < 12.0 && (dy - at.1).abs() <= bleed_engine.graph.ROW_HIGH / 2.0 && (!look.row || p.wired) }
+            let near = if is_out { dx > look.wide - 14.0 && (dy - at.1).abs() <= bleed_engine.graph.ROW_HIGH / 2.0 }
+                else { dx < 12.0 && (dy - at.1).abs() <= bleed_engine.graph.ROW_HIGH / 2.0 }
             if near { return .Some(Hit { what: ON_PIN, node: i, pin: k, is_out }) }
         }
     }
     for k in 0..look.ins.len() {
         let p = look.ins[k].clone()
-        if p.hidden || p.on_edge(look.down) { continue }
         let (_, from, mid) = look.in_place(k)
         if (dy - mid).abs() > bleed_engine.graph.ROW_HIGH / 2.0 { continue }
         if p.use_as == bleed_engine.graph.Use.More { if dx < 40.0 && dx >= 0.0 { return .Some(Hit { what: ON_VALUE, node: i, pin: k, is_out: false }) }; continue }
@@ -60,12 +60,11 @@ fn App.hit_node(s: App, i: u64, x: f64, y: f64) -> Option<Hit> {
         let typed = p.opens is .Some(_) || p.use_as == bleed_engine.graph.Use.Field || p.use_as == bleed_engine.graph.Use.Value && !p.wired
         if typed && dx >= from && dx <= from + bleed_engine.graph.value_wide(look.shown(p)) { return .Some(Hit { what: ON_VALUE, node: i, pin: k, is_out: false }) }
     }
-    // The lines of a function held by the node open it.
-    if body && look.inside.len() > 0 && dy >= look.inside_top() {
-        for k in 0..look.ins.len() { if look.ins[k].opens is .Some(_) { return .Some(Hit { what: ON_VALUE, node: i, pin: k, is_out: false }) } }
-    }
     if body { .Some(Hit { what: ON_NODE, node: i, pin: 0, is_out: false }) } else { .None }
 }
+
+/// The room for a title at the left of a frame on the board of a function.
+pub const FRAME_TITLE: f64 = 150.0
 
 /// Left, top, width and height of a frame.
 pub fn frame_rect(f: bleed_engine.data.Value) -> (f64, f64, f64, f64) {
@@ -153,10 +152,19 @@ pub fn App.open_graph(mut s: App, file: str, piece: u64) {
 pub fn App.see_start(mut s: App) {
     s.canvas.x = -40.0
     s.canvas.y = -80.0
-    for n in s.boards[0].graph.nodes {
-        if n.kind == "start" { s.canvas.x = n.x - 30.0; s.canvas.y = n.y - 80.0 }
-    }
     s.canvas.zoom = 1.0
+    s.canvas.dressed = ""
+    if !s.boards[0].is_talk() {
+        // The column of a function stands in the middle, from the top.
+        s.graph_refresh()
+        s.canvas.x = -(s.board_width().to_f64() / 2.0).round()
+        s.canvas.y = -14.0
+    }
+    for n in s.boards[0].graph.nodes {
+        if n.kind != "start" { continue }
+        if s.boards[0].is_talk() { s.canvas.x = n.x - 30.0; s.canvas.y = n.y - 80.0 }
+        else { let i = s.boards[0].graph.number_of(n.id) ?? 0; s.canvas.x = (n.x + s.boards[0].looks[i].wide / 2.0 - s.board_width().to_f64() / 2.0).round(); s.canvas.y = n.y - 14.0 }
+    }
 }
 
 /// The smallest scale at which the words on a node can still be read.
@@ -168,7 +176,7 @@ pub fn App.fit_graph(mut s: App) {
     if !s.graph_shown() { return }
     let (left, top, right, bottom) = (1.0e9f64, 1.0e9f64, -1.0e9f64, -1.0e9f64)
     for i in 0..s.boards[0].graph.nodes.len() {
-        if s.canvas.chosen.len() > 0 && !has_text(s.canvas.chosen, s.boards[0].graph.nodes[i].id) { continue }
+        if s.boards[0].is_tucked(i) || s.canvas.chosen.len() > 0 && !has_text(s.canvas.chosen, s.boards[0].graph.nodes[i].id) { continue }
         let x = s.boards[0].graph.nodes[i].x
         let y = s.boards[0].graph.nodes[i].y
         left = left.min(x)
@@ -212,6 +220,7 @@ pub fn App.board_down(mut s: App, button: u32, x: f32, y: f32, keep: bool, click
     s.canvas.at_y = y
     s.canvas.moved = false
     s.canvas.taken = ""
+    s.canvas.add_on = .None
     if button == 3u32 { s.canvas.grab = Grab.Cut; return }
     if button != 0u32 { s.canvas.grab = Grab.Pan; return }
     let (bx, by) = s.to_board(x, y)
@@ -221,7 +230,17 @@ pub fn App.board_down(mut s: App, button: u32, x: f32, y: f32, keep: bool, click
             if (bx - n.x).abs() <= 10.0 && (by - n.y).abs() <= 10.0 { let id = n.id.clone(); s.toggle_stop(id); return }
         }
     }
+    // The `+` on a white line opens the list of new nodes there.
+    if s.on_plus(bx, by) is .Some(k) {
+        let (px, py) = s.to_view(s.canvas.over_x, s.canvas.over_y)
+        s.open_palette(px, py)
+        s.canvas.add_on = .Some(k)
+        return
+    }
     let hit = s.hit(bx, by)
+    // Twice on a one-line `if` shows what it does in a box of its own, and twice on a step held by a box opens it.
+    if clicks >= 2u32 && !s.boards[0].is_talk() && hit.what == ON_NODE && s.open_box(hit.node, by) { return }
+    if hit.what == ON_CHIP { return s.chip_down(hit.node, hit.pin, hit.is_out) }
     if hit.what == ON_FOLD {
         s.boards[0].switch_folded([s.boards[0].graph.nodes[hit.node].id.clone()], s.catalog)
     } else if hit.what == ON_PIN {
@@ -308,11 +327,12 @@ fn App.more_pin(mut s: App, move id: str, node: u64) {
     }
 }
 
-/// Puts the typed value into its pin.
+/// Puts the typed value into its pin, or into its place in the text.
 pub fn App.finish_pin(mut s: App) {
     if s.canvas.pin_node.len() == 0 || s.boards.len() == 0 { return }
     let id = s.canvas.pin_node.clone()
     s.canvas.pin_node = ""
+    if s.canvas.pin_name.starts_with("@") { return s.put_chip() }
     let .Some(i) = s.boards[0].graph.number_of(id) else { return }
     for p in s.boards[0].looks[i].ins {
         if p.name != s.canvas.pin_name { continue }
@@ -343,6 +363,7 @@ pub fn App.board_move(mut s: App, x: f32, y: f32) {
     }
     s.canvas.at_x = x
     s.canvas.at_y = y
+    s.look_for_wire(x, y)
 }
 
 pub fn App.board_up(mut s: App, button: u32, x: f32, y: f32) {
@@ -363,7 +384,9 @@ pub fn App.board_up(mut s: App, button: u32, x: f32, y: f32) {
     if grab == Grab.Box && s.canvas.moved { s.choose_box() }
     if grab != Grab.Wire || s.canvas.taken.len() > 0 && !s.canvas.pulled { return }
     let hit = s.hit(bx, by)
-    if hit.what == ON_PIN || hit.what == ON_VALUE {
+    if !s.boards[0].is_talk() && (hit.what == ON_CHIP || hit.what == ON_NODE || hit.what == ON_VALUE) {
+        s.join_box(hit.node, by)
+    } else if hit.what == ON_PIN || hit.what == ON_VALUE {
         s.join(hit.node, hit.pin, hit.is_out)
     } else if hit.what == ON_NOTHING && s.canvas.moved {
         s.open_palette(x, y)
@@ -401,8 +424,8 @@ fn App.choose_box(mut s: App) {
     let (ax, ay) = s.to_board(s.canvas.down_x, s.canvas.down_y)
     let (bx, by) = s.to_board(s.canvas.at_x, s.canvas.at_y)
     for i in 0..s.boards[0].graph.nodes.len() {
-        let x = s.boards[0].graph.nodes[i].x
-        let y = s.boards[0].graph.nodes[i].y
+        if s.boards[0].is_tucked(i) { continue }
+        let (x, y) = s.boards[0].at(i)
         if x + s.boards[0].looks[i].wide < ax.min(bx) || x > ax.max(bx) || y + s.boards[0].looks[i].high < ay.min(by) || y > ay.max(by) { continue }
         let id = s.boards[0].graph.nodes[i].id.clone()
         if !has_text(s.canvas.chosen, id) { s.canvas.chosen.push(id) }
@@ -457,7 +480,9 @@ pub fn App.frame_chosen(mut s: App, title: str) {
         bottom = bottom.max(s.boards[0].graph.nodes[i].y + s.boards[0].looks[i].high)
     }
     if right < left { return }
-    s.boards[0].add_frame(title, left - 16.0, top - 46.0, right - left + 32.0, bottom - top + 62.0)
+    // A board of a talk has room above its nodes for the title; boxes in a column have it at their left.
+    let (side, above, below) = if s.boards[0].is_talk() { (16.0f64, 46.0f64, 16.0f64) } else { (FRAME_TITLE, 8.0f64, 8.0f64) }
+    s.boards[0].add_frame(title, left - side, top - above, right - left + side + 16.0, bottom - top + above + below)
     s.keep_places()
 }
 
@@ -512,6 +537,11 @@ pub fn App.add_node(mut s: App, k: u64) {
         refused = s.boards[0].join_new(id, w.node, w.pin, w.is_out, s.canvas.taken, s.catalog)
         s.boards[0].settle(id, s.catalog)
     }
+    if s.canvas.add_on is .Some(wire) {
+        if !s.boards[0].insert_on(id, wire, s.catalog) { refused = "This cannot stand between two steps: it is on the board, not joined." }
+        s.boards[0].settle(id, s.catalog)
+    }
+    s.canvas.add_on = .None
     s.canvas.waiting_wire = false
     s.canvas.taken = ""
     s.canvas.chosen = [id]
@@ -586,7 +616,16 @@ pub fn App.graph_delete(mut s: App) {
 
 pub fn App.graph_undo(mut s: App, again: bool) {
     let done = if again { s.boards[0].redo(s.catalog) } else { s.boards[0].undo(s.catalog) }
-    if done { s.graph_changed() }
+    if done { return s.graph_changed() }
+    // Nothing on the board itself: a value typed in place went straight to the file.
+    let file = s.boards[0].file.clone()
+    let (x, y, zoom) = (s.canvas.x, s.canvas.y, s.canvas.zoom)
+    if !s.step_in_past(file, again) { return s.nothing_to_undo() }
+    if s.boards.len() == 0 { return }
+    s.canvas.x = x
+    s.canvas.y = y
+    s.canvas.zoom = zoom
+    s.graph_refresh()
 }
 
 pub fn App.graph_copy(mut s: App) {
@@ -631,4 +670,244 @@ pub fn App.graph_tidy(mut s: App) {
     s.boards[0].tidy(s.catalog)
     s.graph_changed()
     s.fit_graph()
+}
+
+// ---- the boxes of a function ----
+
+/// What a press finds in a box of a function: a piece that does something, a pin, or the box. `is_out` with a chip says
+/// that the piece stands in a step held by the box, its number a thousand times higher.
+fn App.hit_box(s: App, i: u64, x: f64, y: f64) -> Option<Hit> {
+    if s.boards[0].is_tucked(i) { return .None }
+    let (left, top) = s.boards[0].at(i)
+    let face = s.boards[0].faces[i].clone()
+    let dx = x - left
+    let dy = y - top
+    if dx < -10.0 || dx > face.wide + 10.0 || dy < -8.0 - if face.kind == bleed_engine.steps.RowKind.Always { bleed_engine.graph.HEAD_HIGH } else { 0.0 } || dy > face.high + 8.0 { return .None }
+    for k in 0..face.chips.len() {
+        let c = face.chips[k].clone()
+        if c.act != bleed_engine.graph.Act.Nothing && dx >= c.x && dx <= c.x + c.wide && dy >= c.y + 1.0 && dy <= c.y + 21.0 {
+            return .Some(Hit { what: ON_CHIP, node: i, pin: k, is_out: false })
+        }
+    }
+    for n in 0..face.inner.len() {
+        let inner = face.inner[n].clone()
+        for k in 0..inner.chips.len() {
+            let c = inner.chips[k].clone()
+            let (cx, cy) = (inner.x + c.x, inner.y + c.y)
+            if c.act != bleed_engine.graph.Act.Nothing && dx >= cx && dx <= cx + c.wide && dy >= cy + 1.0 && dy <= cy + 21.0 {
+                return .Some(Hit { what: ON_CHIP, node: i, pin: n * 1000 + k, is_out: true })
+            }
+        }
+    }
+    let look = s.boards[0].looks[i].clone()
+    for spot in look.spots {
+        if (dx - spot.x).abs() > (if spot.x > 0.0 && spot.x < look.wide { 12.0 } else { 7.0 }) || (dy - spot.y).abs() > 5.0 { continue }
+        let list = if spot.is_out { look.outs.clone() } else { look.ins.clone() }
+        for k in 0..list.len() {
+            let p = list[k].clone()
+            if p.name != spot.name { continue }
+            // Branches are pulled from their own words; a value that isn't there has no pin.
+            if spot.is_out && p.use_as == bleed_engine.graph.Use.Flow && p.name != "next" { continue }
+            if p.use_as == bleed_engine.graph.Use.Value && !p.wired && !(s.canvas.grab == Grab.Wire || s.canvas.chosen.len() == 1 && s.has_value_nodes()) { continue }
+            return .Some(Hit { what: ON_PIN, node: i, pin: k, is_out: spot.is_out })
+        }
+    }
+    if dx >= 0.0 && dx <= face.wide && dy <= face.high && dy >= -if face.kind == bleed_engine.steps.RowKind.Always { bleed_engine.graph.HEAD_HIGH } else { 0.0 } {
+        return .Some(Hit { what: ON_NODE, node: i, pin: 0, is_out: false })
+    }
+    .None
+}
+
+fn App.chip_of(s: App, node: u64, number: u64, held: bool) -> Option<bleed_engine.graph.Chip> {
+    let face = s.boards[0].faces[node].clone()
+    if !held { return if number < face.chips.len() { .Some(face.chips[number].clone()) } else { .None } }
+    let n = number / 1000
+    if n >= face.inner.len() || number % 1000 >= face.inner[n].chips.len() { return .None }
+    .Some(face.inner[n].chips[number % 1000].clone())
+}
+
+/// A press on a piece of a box: the box is chosen and the piece does its work.
+fn App.chip_down(mut s: App, node: u64, number: u64, held: bool) {
+    let .Some(c) = s.chip_of(node, number, held) else { return }
+    let id = s.boards[0].graph.nodes[node].id.clone()
+    match c.act {
+        .Open => s.open_graph(s.boards[0].file.clone(), c.k)
+        .Add => { s.canvas.chosen = [id.clone()]; s.more_pin(id, node) }
+        .Out => {
+            if c.k >= s.boards[0].looks[node].outs.len() { return }
+            s.canvas.chosen = [id.clone()]
+            s.canvas.grab = Grab.Wire
+            s.canvas.wire = End { node: id, pin: s.boards[0].looks[node].outs[c.k].name.clone(), is_out: true }
+        }
+        .Pin => { s.canvas.chosen = [id]; s.value_down(node, c.k, 1u32) }
+        .Text => {
+            s.canvas.chosen = [id.clone()]
+            let text = s.script_source(s.boards[0].file)
+            if c.to > text.len() || c.from >= c.to { return }
+            s.canvas.pin_node = id
+            s.canvas.pin_name = "@${c.from}:${c.to}"
+            s.canvas.pin_text = text[c.from..c.to].clone()
+            s.canvas.grab = Grab.Nothing
+        }
+        .Nothing => ()
+    }
+}
+
+/// Where on the board the piece being typed into stands.
+pub fn App.typed_chip(s: App, node: u64) -> Option<(f64, f64)> {
+    let (x, y) = s.boards[0].at(node)
+    let face = s.boards[0].faces[node].clone()
+    let name = s.canvas.pin_name.clone()
+    for c in face.chips { if s.is_typed(node, c, name) { return .Some((x + c.x, y + c.y)) } }
+    for inner in face.inner { for c in inner.chips { if s.is_typed(node, c, name) { return .Some((x + inner.x + c.x, y + inner.y + c.y)) } } }
+    // A pin that was just added and has no piece yet.
+    .Some((x + 16.0, y + face.high - 24.0))
+}
+
+/// The piece that the field stands over.
+fn App.is_typed(s: App, node: u64, c: bleed_engine.graph.Chip, name: str) -> bool {
+    if c.act == bleed_engine.graph.Act.Text { return "@${c.from}:${c.to}" == name }
+    c.act == bleed_engine.graph.Act.Pin && c.k < s.boards[0].looks[node].ins.len() && s.boards[0].looks[node].ins[c.k].name == name
+}
+
+/// Changes the one place of the file that the piece stands for; the board is read again where it was seen.
+fn App.put_chip(mut s: App) {
+    let file = s.boards[0].file.clone()
+    let written = s.canvas.pin_name[1..s.canvas.pin_name.len()].clone()
+    let span = written.split(":")
+    if span.len() != 2 { return }
+    let .Some(from) = bleed_engine.data.index_of(span[0].clone()) else { return }
+    let .Some(to) = bleed_engine.data.index_of(span[1].clone()) else { return }
+    let text = s.script_source(file)
+    if to > text.len() || from >= to || text[from..to] == s.canvas.pin_text { return }
+    match (try bleed_engine.steps.set_text(text, from, to, s.canvas.pin_text)) {
+        .Err(e) => s.say(e.message.clone(), true)
+        .Ok(edit) => {
+            let (x, y, zoom) = (s.canvas.x, s.canvas.y, s.canvas.zoom)
+            let chosen = s.canvas.chosen.clone()
+            let placed: Vec<(str, f64, f64)> = if s.boards[0].hand { [(n.id.clone(), n.x, n.y) for n in s.boards[0].graph.nodes] } else { [] }
+            s.put_script(file, edit.text, "value")
+            if s.boards.len() == 0 { return }
+            s.boards[0].put_back(placed, s.catalog)
+            s.canvas.chosen = chosen
+            s.canvas.x = x
+            s.canvas.y = y
+            s.canvas.zoom = zoom
+            s.graph_refresh()
+        }
+    }
+}
+
+/// The pieces of a box that can be typed into: the number of each and whether it stands in a box inside.
+fn App.typeable(s: App, node: u64) -> Vec<(u64, bool)> {
+    let face = s.boards[0].faces[node].clone()
+    let found: Vec<(u64, bool)> = []
+    // A box that says its step has its values in the text; a new one only in its pins.
+    for k in 0..face.chips.len() { if face.chips[k].act == bleed_engine.graph.Act.Text || !face.from_text && face.chips[k].act == bleed_engine.graph.Act.Pin { found.push((k, false)) } }
+    for n in 0..face.inner.len() { for k in 0..face.inner[n].chips.len() { if face.inner[n].chips[k].act == bleed_engine.graph.Act.Text { found.push((n * 1000 + k, true)) } } }
+    found
+}
+
+/// The nearest box below (or above) this one that has something to type into.
+fn App.next_box(s: App, node: u64, forward: bool) -> Option<u64> {
+    let from = s.boards[0].at(node).1
+    let best: Option<u64> = .None
+    let nearest = 1.0e12f64
+    for i in 0..s.boards[0].graph.nodes.len() {
+        if s.boards[0].is_tucked(i) || s.typeable(i).len() == 0 { continue }
+        let way = if forward { s.boards[0].at(i).1 - from } else { from - s.boards[0].at(i).1 }
+        if way > 0.0 && way < nearest { best = .Some(i); nearest = way }
+    }
+    best
+}
+
+/// Tab: the next piece that can be typed into, in this box and then in the one below.
+pub fn App.next_chip(mut s: App, forward: bool) {
+    if s.boards.len() == 0 || s.boards[0].is_talk() || s.canvas.chosen.len() != 1 { return s.finish_pin() }
+    let .Some(before) = s.boards[0].graph.number_of(s.canvas.chosen[0]) else { return s.finish_pin() }
+    let name = s.canvas.pin_name.clone()
+    let at: u64 = 0
+    let found = s.typeable(before)
+    for k in 0..found.len() { if s.chip_of(before, found[k].0, found[k].1) is .Some(c) && s.is_typed(before, c, name) { at = k } }
+    s.finish_pin()
+    let .Some(i) = s.boards[0].graph.number_of(s.canvas.chosen[0]) else { return }
+    let here = s.typeable(i)
+    let inside = if forward { at + 1 < here.len() } else { at > 0 && at <= here.len() }
+    if inside {
+        let k = if forward { at + 1 } else { at - 1 }
+        return s.chip_down(i, here[k].0, here[k].1)
+    }
+    let .Some(other) = s.next_box(i, forward) else { return }
+    s.canvas.chosen = [s.boards[0].graph.nodes[other].id.clone()]
+    s.graph_refresh()
+    let there = s.typeable(other)
+    if there.len() == 0 { return }
+    let k = if forward { 0 } else { there.len() - 1 }
+    s.chip_down(other, there[k].0, there[k].1)
+}
+
+/// Twice on a box: a one-line `if` opens into two, a box with a function inside shows it.
+fn App.open_box(mut s: App, node: u64, y: f64) -> bool {
+    let id = s.boards[0].graph.nodes[node].id.clone()
+    let face = s.boards[0].faces[node].clone()
+    let (_, top) = s.boards[0].at(node)
+    if face.inner.len() > 0 && y - top >= face.inner[0].y {
+        for p in s.boards[0].looks[node].ins { if p.opens is .Some(k) { s.open_graph(s.boards[0].file.clone(), k); return true } }
+    }
+    s.boards[0].switch_unfolded(id, s.catalog)
+}
+
+/// A wire let go over a box: into its white wire, or into the value that stands nearest.
+fn App.join_box(mut s: App, node: u64, y: f64) {
+    let look = s.boards[0].looks[node].clone()
+    let end = s.canvas.wire
+    let id = s.boards[0].graph.nodes[node].id.clone()
+    if id == end.node { return }
+    let flow = end.pin == "in" || s.pin_leads(end.node, end.pin, end.is_out)
+    let (_, top) = s.boards[0].at(node)
+    let best: Option<u64> = .None
+    let near: f64 = 1.0e9
+    let list = if end.is_out { look.ins.clone() } else { look.outs.clone() }
+    for k in 0..list.len() {
+        let p = list[k].clone()
+        if (p.use_as == bleed_engine.graph.Use.Flow) != flow || p.use_as == bleed_engine.graph.Use.More || p.use_as == bleed_engine.graph.Use.Field { continue }
+        if flow && !end.is_out && p.name != "next" { continue }
+        let at = look.pin_at(p.name, !end.is_out) ?? (0.0, 0.0)
+        let far = (top + at.1 - y).abs()
+        if far < near { near = far; best = .Some(k) }
+    }
+    if best is .Some(k) { s.join(node, k, !end.is_out) }
+}
+
+fn App.pin_leads(s: App, node: str, pin: str, is_out: bool) -> bool {
+    let .Some(n) = s.boards[0].graph.number_of(node) else { return false }
+    let list = if is_out { s.boards[0].looks[n].outs.clone() } else { s.boards[0].looks[n].ins.clone() }
+    for p in list { if p.name == pin { return p.use_as == bleed_engine.graph.Use.Flow } }
+    false
+}
+
+/// Remembers the white wire under the mouse and where on it the `+` stands.
+fn App.look_for_wire(mut s: App, x: f32, y: f32) {
+    if s.boards[0].is_talk() || s.canvas.grab != Grab.Nothing || s.menu != Menu.Closed { s.canvas.over_wire = .None; return }
+    let (bx, by) = s.to_board(x, y)
+    // The mouse on the `+` itself keeps it.
+    if s.on_plus(bx, by) is .Some(_) { return }
+    s.canvas.over_wire = .None
+    for a in s.boards[0].between().arrows {
+        if a.wire is .None { continue }
+        for i in 1..a.points.len() {
+            let (p, q) = (a.points[i - 1], a.points[i])
+            if (p.0 - q.0).abs() > 1.0 || (bx - p.0).abs() > 24.0 || by < p.1.min(q.1) || by > p.1.max(q.1) || (q.1 - p.1).abs() < 8.0 { continue }
+            s.canvas.over_wire = a.wire
+            s.canvas.over_x = p.0
+            // A long line has its `+` where the mouse is.
+            s.canvas.over_y = if (q.1 - p.1).abs() > 40.0 { by.max(p.1.min(q.1) + 8.0).min(p.1.max(q.1) - 8.0) } else { (p.1 + q.1) / 2.0 }
+            return
+        }
+    }
+}
+
+fn App.on_plus(s: App, x: f64, y: f64) -> Option<u64> {
+    if (x - s.canvas.over_x).abs() > 10.0 || (y - s.canvas.over_y).abs() > 10.0 { return .None }
+    s.canvas.over_wire
 }

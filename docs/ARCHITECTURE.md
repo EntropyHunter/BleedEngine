@@ -37,6 +37,7 @@ Inside `engine/`:
 | `data/`, `pack/`, `space/` | data files, containers, vectors and boxes |
 | `importing/` | OBJ and glTF files read into model files |
 | `graph/`, `editor/`, `project/`, `picture/` | nodes, scene editing, the whole game as the editor knows it, the texture painter |
+| `steps/` | a function as rows of steps, the outline and card of a script, and changes to its text that touch only what they must |
 | `suggest/`, `textedit/` | suggestions and colours for a script being typed; the text, cursor and selection of the text editor |
 
 The layers, from the top:

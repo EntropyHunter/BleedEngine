@@ -1,0 +1,183 @@
+namespace bleed_engine.steps
+
+// The rows of a function while a game that stopped is looked at: which ones it passed, what they gave and where it is.
+// The machine wrote down every statement it passed from the stop on (`vm/trace.blood`), so one can walk both ways.
+
+/// A statement the machine passed: where it stands, how many calls deep, and the variables just before it.
+pub struct Passed { pub file: str, pub at: u64, pub depth: u64, pub values: Vec<(str, str)> }
+
+/// What the game did with a row.
+pub struct RowLive {
+    /// It was passed in this call, up to where the walk is.
+    pub ran: bool = false,
+    pub now: bool = false,
+    /// It lies in a branch that was not taken.
+    pub skipped: bool = false,
+    /// What it gave, "" when there is nothing to tell.
+    pub value: str = ""
+}
+
+/// The steps of the call that `now` belongs to, from its beginning up to `now`. The first may be the stop itself: what
+/// happened before it was not written down.
+pub fn same_call(steps: Vec<Passed>, now: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if now >= steps.len() { return out }
+    let k = now + 1
+    while k > 0 {
+        k -= 1
+        if steps[k].depth < steps[now].depth || (steps[k].depth == steps[now].depth && steps[k].file != steps[now].file) { break }
+        if steps[k].depth == steps[now].depth { out.push(k) }
+    }
+    out.reverse()
+    out
+}
+
+/// The innermost row around a place in the file.
+pub fn row_at(rows: Vec<Row>, at: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..rows.len() { if rows[i].from <= at && at < rows[i].to { found = .Some(i) } }
+    found
+}
+
+/// What every row shows at step `now`; nothing when the step is not in this function.
+pub fn live_rows(rows: Vec<Row>, steps: Vec<Passed>, now: u64) -> Vec<RowLive> {
+    let out: Vec<RowLive> = [RowLive {} for r in rows]
+    if now >= steps.len() { return out }
+    let .Some(here) = row_at(rows, steps[now].at) else { return out }
+    let call = same_call(steps, now)
+    for n in 0..call.len() {
+        let k = call[n]
+        let .Some(i) = row_at(rows, steps[k].at) else { continue }
+        // A loop comes by again: only its last round counts.
+        for j in i + 1..i + 1 + rows[i].holds { out[j] = RowLive {} }
+        out[i].ran = true
+        if n + 1 >= call.len() { break }
+        let next = steps[call[n + 1]].clone()
+        if rows[i].kind == RowKind.Branch || (rows[i].kind == RowKind.StopIf && rows[i].holds > 0) { tell_branch(rows, mut out, i, next.at) }
+        else if name_set(rows[i]) is .Some(name) { if value_of(next.values, name) is .Some(v) { out[i].value = v } }
+    }
+    out[here].now = true
+    out[here].ran = true
+    out
+}
+
+/// Whether the branch was taken shows in where the machine went next.
+fn tell_branch(rows: Vec<Row>, mut out: Vec<RowLive>, i: u64, next: u64) {
+    let end = i + rows[i].holds
+    let went = row_at(rows, next)
+    let inside = if went is .Some(k) { k > i && k <= end } else { false }
+    out[i].value = if inside { "true" } else { "false, skipped" }
+    if !inside { for j in i + 1..end + 1 { out[j].skipped = true } }
+}
+
+/// The name a row gives a value to: `player.yaw` in `player.yaw += 1`, `forward` in `new forward = …`.
+pub fn name_set(row: Row) -> Option<str> {
+    if row.kind != RowKind.Make && row.kind != RowKind.Set { return .None }
+    let name = ""
+    for p in row.parts {
+        match p.tone {
+            .Name | .Dim => name = "$name${p.text}"
+            .Sign => {
+                if p.text.trim().ends_with("=") && name.len() > 0 { return .Some(name) }
+                if p.text.trim() == "." { name = "$name." } else if name.len() > 0 { return .None }
+            }
+            _ => if name.len() > 0 { return .None }
+        }
+    }
+    .None
+}
+
+/// The value of `player.yaw` among variables told in a few words: `player` = `{x: 6.1, y: 0, yaw: 0}`.
+pub fn value_of(values: Vec<(str, str)>, name: str) -> Option<str> {
+    let way = name.split(".")
+    for (known, said) in values {
+        if known != way[0] { continue }
+        let v = said.clone()
+        for i in 1..way.len() {
+            let .Some(inner) = field_said(v, way[i]) else { return .None }
+            v = inner
+        }
+        return .Some(v)
+    }
+    .None
+}
+
+/// A field of `{x: 6.1, y: [2: 1, 2], z: 0}`; what was cut off can't be told.
+pub fn field_said(said: str, field: str) -> Option<str> {
+    if !said.starts_with("{") || !said.ends_with("}") { return .None }
+    for (name, value) in fields_said(said) { if name == field { return .Some(value.clone()) } }
+    .None
+}
+
+/// The fields of an object told in a few words.
+pub fn fields_said(said: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let b = std.bytes.of_str(said)
+    if b.len() < 2 || b[0] != '{' { return out }
+    let from: u64 = 1
+    let deep: u64 = 0
+    let quoted = false
+    for i in 1..b.len() {
+        let c = b[i]
+        if c == '"' { quoted = !quoted }
+        if quoted { continue }
+        if (c == ',' || c == '}') && deep == 0 {
+            let one = said[from..i].trim()
+            if (try one.find(": ")).ok() is .Some(k) { out.push((one[0..k].clone(), one[k + 2..one.len()].clone())) }
+            from = i + 1
+        } else if c == '{' || c == '[' { deep += 1 } else if (c == '}' || c == ']') && deep > 0 { deep -= 1 }
+    }
+    out
+}
+
+/// A value the way a person reads it: `x 6.1  y 0  z 5.2`, `“house”`, `3 of them`.
+pub fn plain_value(said: str, room: u64) -> str {
+    let fields = fields_said(said)
+    if fields.len() == 0 { return said.clone() }
+    let out = ""
+    for (name, value) in fields {
+        let more = "$name $value"
+        if out.len() + more.len() + 2 > room { return if out.len() == 0 { "{…}" } else { "$out  …" } }
+        out = if out.len() == 0 { more } else { "$out  $more" }
+    }
+    out
+}
+
+/// Where a walk goes from `now`.
+@derive(Copy, Eq)
+pub enum Walk { Back, Step, Into, Out }
+
+/// The step a walk leads to: `Step` passes over calls, `Into` goes into them, `Out` leaves this one.
+pub fn walked(steps: Vec<Passed>, now: u64, walk: Walk) -> u64 {
+    if now >= steps.len() { return now }
+    let deep = steps[now].depth
+    if walk == Walk.Into { return if now + 1 < steps.len() { now + 1 } else { now } }
+    if walk == Walk.Back {
+        let k = now
+        while k > 0 { k -= 1; if steps[k].depth <= deep { return k } }
+        return now
+    }
+    for k in now + 1..steps.len() { if steps[k].depth < deep || (walk == Walk.Step && steps[k].depth == deep) { return k } }
+    now
+}
+
+/// The calls around the one that `now` belongs to, the nearest first: the steps they were at.
+pub fn callers(steps: Vec<Passed>, now: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if now >= steps.len() { return out }
+    let deep = steps[now].depth
+    let k = now
+    while k > 0 { k -= 1; if steps[k].depth < deep { out.push(k); deep = steps[k].depth } }
+    out
+}
+
+/// A watched value over all steps: the number it had at each, where it could be told.
+pub fn watched(steps: Vec<Passed>, name: str) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = []
+    for k in 0..steps.len() {
+        let .Some(v) = value_of(steps[k].values, name) else { continue }
+        let n: Option<f64> = if v == "true" { .Some(1.0) } else if v == "false" { .Some(0.0) } else { (try std.num.parse_f64(v)).ok() }
+        if n is .Some(x) { out.push((k, x)) }
+    }
+    out
+}

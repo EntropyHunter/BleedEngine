@@ -1,0 +1,161 @@
+namespace bleed_engine.steps
+
+// The words of a row. A piece of the program is cut into parts token by token, so whatever is written there is shown.
+
+/// What the editor knows about the names of the game.
+pub struct Lore {
+    /// The files of talks and of texts, without folder and ending.
+    pub talks: Vec<str> = [],
+    pub texts: Vec<str> = [],
+    pub sounds: Vec<str> = [],
+    pub textures: Vec<str> = []
+}
+
+fn listed(list: [str], name: str) -> bool {
+    for i in 0..list.len() { if list[i] == name { return true } }
+    false
+}
+
+/// A function inside an expression that is shown as rows of its own; `label` stands in its place.
+pub struct Hole { pub from: u64, pub to: u64, pub label: str }
+
+struct Cutter { tokens: Vec<bleed_engine.vm.Token>, out: Vec<Part>, at: u64 }
+
+/// The parts of `from..to`.
+pub fn Source.parts(s: Source, from: u64, to: u64, holes: [Hole], lore: Lore, mut out: Vec<Part>) {
+    let c = Cutter { tokens: [], out: [], at: 0 }
+    let i = from
+    while i < to {
+        let t = match (try bleed_engine.vm.next_token(s.src, i)) { .Ok(t) => t, .Err(_) => { i += 1; continue } }
+        if t.kind == bleed_engine.vm.Tok.End || t.from >= to { break }
+        i = if t.kind == bleed_engine.vm.Tok.Str { bleed_engine.vm.skip_string(s.src, t.from) } else { t.to }
+        t.to = i
+        c.tokens.push(t)
+    }
+    while c.at < c.tokens.len() {
+        let t = c.tokens[c.at]
+        if hole_at(holes, t.from) is .Some(h) {
+            c.out.push(Part { text: holes[h].label.clone(), tone: Tone.Label, glued: s.is_glued(c, t.from) })
+            while c.at < c.tokens.len() && c.tokens[c.at].from < holes[h].to { c.at += 1 }
+            continue
+        }
+        s.one_part(mut c, lore)
+    }
+    for p in c.out { out.push(p.clone()) }
+}
+
+fn hole_at(holes: [Hole], at: u64) -> Option<u64> {
+    for i in 0..holes.len() { if holes[i].from <= at && at < holes[i].to { return .Some(i) } }
+    .None
+}
+
+/// Nothing stands between it and the token before; a line break inside a bracket counts as nothing.
+fn Source.is_glued(s: Source, c: Cutter, from: u64) -> bool {
+    if c.at == 0 { return false }
+    let before = c.tokens[c.at - 1].to
+    if before == from { return true }
+    let line = false
+    for i in before..from {
+        let x = s.src[i]
+        if x == '\n' { line = true } else if x != ' ' && x != '\t' && x != '\r' { return false }
+    }
+    if !line { return false }
+    let left = s.src[before - 1]
+    let right = s.src[from]
+    left == '(' || left == '[' || right == ')' || right == ']' || right == '.'
+}
+
+fn Source.is_op(s: Source, c: Cutter, k: u64, op: u32) -> bool {
+    k < c.tokens.len() && c.tokens[k].kind == bleed_engine.vm.Tok.Op && c.tokens[k].op == op
+}
+
+fn Source.is_dot(s: Source, c: Cutter, k: u64) -> bool { s.is_op(c, k, bleed_engine.vm.op1('.')) || s.is_op(c, k, bleed_engine.vm.op2('?', '.')) }
+
+fn starts_chain(k: bleed_engine.vm.Tok) -> bool { k == bleed_engine.vm.Tok.Name || k == bleed_engine.vm.Tok.KwSelf || k == bleed_engine.vm.Tok.KwSuper }
+
+/// Words of the language are fine as names after a dot.
+fn is_field(k: bleed_engine.vm.Tok) -> bool {
+    match k { .End | .Num | .Str | .RawStr | .Op => false, _ => true }
+}
+
+/// Text of one line: a text that goes over several lines is shown in one.
+fn flat(s: str) -> str { if s.contains("\n") { s.replace("\n", "⏎ ") } else { s.clone() } }
+
+fn Source.one_part(s: Source, mut c: Cutter, lore: Lore) {
+    let t = c.tokens[c.at]
+    let glued = s.is_glued(c, t.from)
+    let text = flat(s.slice(t.from, t.to))
+    if starts_chain(t.kind) { s.chain(mut c, lore, glued); return }
+    c.at += 1
+    match t.kind {
+        .Num => c.out.push(Part { text, tone: Tone.Number, from: t.from, to: t.to, can_type: true, glued })
+        .Str | .RawStr => c.out.push(s.text_part(t.from, t.to, lore, glued))
+        .KwTrue | .KwFalse | .KwNull | .KwNone => c.out.push(Part { text, tone: Tone.Truth, from: t.from, to: t.to, can_type: true, glued })
+        .Op => {
+            if s.minus_number(c) {
+                let n = c.tokens[c.at]
+                c.at += 1
+                c.out.push(Part { text: s.slice(t.from, n.to), tone: Tone.Number, from: t.from, to: n.to, can_type: true, glued })
+                return
+            }
+            c.out.push(Part { text, tone: Tone.Sign, from: t.from, to: t.to, glued })
+        }
+        _ => c.out.push(Part { text, tone: Tone.Word, from: t.from, to: t.to, glued })
+    }
+}
+
+/// The `-` just read belongs to the number after it.
+fn Source.minus_number(s: Source, c: Cutter) -> bool {
+    let k = c.at - 1
+    if !s.is_op(c, k, bleed_engine.vm.op1('-')) || c.at >= c.tokens.len() { return false }
+    if c.tokens[c.at].kind != bleed_engine.vm.Tok.Num || c.tokens[c.at].from != c.tokens[k].to { return false }
+    if k == 0 { return true }
+    let before = c.tokens[k - 1]
+    before.kind == bleed_engine.vm.Tok.Op && before.op != bleed_engine.vm.op1(')') && before.op != bleed_engine.vm.op1(']') && before.op != bleed_engine.vm.op1('}')
+}
+
+pub fn Source.text_part(s: Source, from: u64, to: u64, lore: Lore, glued: bool) -> Part {
+    let name = if to >= from + 2 { s.slice(from + 1, to - 1) } else { "" }
+    let sort: Option<bleed_engine.project.Sort> = if listed(lore.sounds, name) { .Some(bleed_engine.project.Sort.Sound) }
+        else if listed(lore.textures, name) { .Some(bleed_engine.project.Sort.Texture) }
+        else { .None }
+    Part { text: flat(s.slice(from, to)), tone: Tone.Text, from, to, can_type: true, sort, glued }
+}
+
+/// `a.b.c`: the part before the last dot is dim. A way into the data of the talks or texts is one reference.
+fn Source.chain(s: Source, mut c: Cutter, lore: Lore, glued: bool) {
+    let first = c.at
+    let names: Vec<u64> = [first]
+    let k = first + 1
+    while k + 1 < c.tokens.len() && s.is_dot(c, k) && is_field(c.tokens[k + 1].kind) {
+        names.push(k + 1)
+        k += 2
+    }
+    c.at = k
+    let from = c.tokens[first].from
+    let last = c.tokens[names[names.len() - 1]]
+    let words: Vec<str> = [s.slice(c.tokens[n].from, c.tokens[n].to) for n in names]
+    if words.len() >= 3 {
+        let head = words[0].lower()
+        let sort: Option<bleed_engine.project.Sort> = if head == "talks" && listed(lore.talks, words[1]) { .Some(bleed_engine.project.Sort.Talk) }
+            else if head == "texts" && listed(lore.texts, words[1]) { .Some(bleed_engine.project.Sort.Text) }
+            else { .None }
+        if sort is .Some(_) {
+            let way = words[1].clone()
+            for i in 2..words.len() { way = "$way › ${words[i]}" }
+            c.out.push(Part { text: way, tone: Tone.Reference, from, to: last.to, can_type: true, sort, glued })
+            return
+        }
+    }
+    if names.len() == 1 {
+        let tone = if c.tokens[first].kind == bleed_engine.vm.Tok.KwSelf { Tone.Dim } else { Tone.Name }
+        c.out.push(Part { text: words[0].clone(), tone, from, to: last.to, glued })
+        return
+    }
+    let owner = words[words.len() - 2].clone()
+    let sort: Option<bleed_engine.project.Sort> = if owner == "flags" { .Some(bleed_engine.project.Sort.Flag) }
+        else if owner == "stuff" { .Some(bleed_engine.project.Sort.Thing) }
+        else { .None }
+    c.out.push(Part { text: flat(s.slice(from, last.from)), tone: Tone.Dim, from, to: last.from, glued })
+    c.out.push(Part { text: words[words.len() - 1].clone(), tone: Tone.Name, from: last.from, to: last.to, sort, glued: true })
+}

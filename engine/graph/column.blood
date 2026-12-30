@@ -1,0 +1,367 @@
+namespace bleed_engine.graph
+
+// Where the boxes of a function stand: one column from the top down. What an `if` or a loop holds goes on in the same
+// column inside a dashed frame; only the ways of an either-or stand side by side. Positions of the nodes are kept in the
+// graph; frames, headers and arrows are worked out from where the nodes stand now.
+
+pub const DOWN_GAP: f64 = 20.0
+/// The room between a frame and what it holds, at the sides and above and below.
+pub const FRAME_SIDE: f64 = 26.0
+pub const FRAME_EDGE: f64 = 14.0
+/// The header of `when it fails` and `always, at the end`.
+pub const HEAD_HIGH: f64 = 29.0
+const BESIDE: f64 = 24.0
+/// Under the head of an either-or, where the ways part.
+const PART: f64 = 36.0
+/// The label of `try` stands this much above the first box inside.
+const TRY_EDGE: f64 = 30.0
+
+/// How what a node leads to is shown: in a frame under it, its `else` going on below that frame, side by side, as
+/// cases one under another, or as the sections of a `try`.
+@derive(Copy, Eq)
+pub enum Held { Nothing, Framed, Under, Sides, Cases, Sections }
+
+struct Flows {
+    /// The white wires out of every node: the name of the pin, the node and the number of the wire.
+    out: Vec<Vec<(str, u64, u64)>>,
+    kinds: Vec<str>,
+    notes: Vec<f64>,
+    faces: Vec<Face>,
+    /// Said in another box, so not placed.
+    tucked: Vec<bool>
+}
+
+fn flows_of(g: Graph, faces: [Face], tucked: [bool]) -> Flows {
+    let count = g.nodes.len()
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..count { let _ = by_id.insert(g.nodes[i].id.clone(), i) }
+    let f = Flows { out: [[] for _ in 0..count], kinds: [n.kind.clone() for n in g.nodes], notes: [note_high(n.note) for n in g.nodes], faces: [faces[i].clone() for i in 0..count], tucked: [tucked[i] for i in 0..count] }
+    for w in 0..g.wires.len() {
+        if g.wires[w].pin != "in" { continue }
+        let .Some(a) = (try by_id.get(g.wires[w].from)).ok() else { continue }
+        let .Some(b) = (try by_id.get(g.wires[w].to)).ok() else { continue }
+        f.out[a].push((g.wires[w].out.clone(), b, w))
+    }
+    f
+}
+
+fn Flows.follow(f: Flows, i: u64, name: str) -> Option<u64> {
+    for o in f.out[i] { if o.0 == name && !f.tucked[o.1] { return .Some(o.1) } }
+    .None
+}
+
+/// Where each way out of `i`, but the one that goes on, leads: `then` and `else`, the cases, the parts of a `try`.
+fn Flows.ways(f: Flows, i: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for name in ["then", "else", "body", "catch", "finally"] { if f.follow(i, name) is .Some(k) { out.push((name.clone(), k)) } }
+    let n: u64 = 0
+    let more = true
+    while more {
+        more = false
+        for o in f.out[i] { if o.0 == "case$n" { more = true; if !f.tucked[o.1] { out.push((o.0.clone(), o.1)) } } }
+        n += 1
+    }
+    out
+}
+
+fn Flows.held(f: Flows, i: u64) -> Held {
+    let ways = f.ways(i)
+    if f.kinds[i] == "try" { return Held.Sections }
+    if ways.len() == 0 { return Held.Nothing }
+    if f.kinds[i] == "match" { return if ways.len() > 2 { Held.Cases } else { Held.Sides } }
+    if ways.len() == 1 { return Held.Framed }
+    // An `else if`, and whatever follows a way that ends the function, goes on in the column.
+    if f.kinds[i] == "if" && (f.ends(ways[0].1) || f.kinds[ways[1].1] == "if" && f.follow(ways[1].1, "next") is .None) { Held.Under } else { Held.Sides }
+}
+
+/// The way from `first` does not come back.
+fn Flows.ends(f: Flows, first: u64) -> bool {
+    let chain = f.chain(first)
+    match f.kinds[chain[chain.len() - 1]] { "return" | "throw" | "break" | "continue" => true, _ => false }
+}
+
+/// How every node holds what it leads to.
+pub fn held_by(g: Graph, tucked: [bool]) -> Vec<Held> {
+    let none: Vec<Face> = [Face {} for _ in 0..g.nodes.len()]
+    let f = flows_of(g, none, tucked)
+    [f.held(i) for i in 0..g.nodes.len()]
+}
+
+/// The nodes one under another from `first`.
+fn Flows.chain(f: Flows, first: u64) -> Vec<u64> {
+    let out: Vec<u64> = [first]
+    let at = first
+    while f.follow(at, "next") is .Some(k) {
+        if out.len() > f.faces.len() { break }
+        out.push(k)
+        at = k
+    }
+    out
+}
+
+/// How wide the column from `first` is with all it holds.
+fn Flows.wide(f: Flows, first: u64, depth: u64) -> f64 {
+    let most: f64 = 0.0
+    if depth > 60 { return COLUMN }
+    for i in f.chain(first) {
+        let ways = f.ways(i)
+        let w = f.faces[i].wide
+        match f.held(i) {
+            .Nothing => ()
+            .Framed => w = w.max(f.wide(ways[0].1, depth + 1) + 2.0 * FRAME_SIDE)
+            .Under => w = w.max(f.wide(ways[0].1, depth + 1) + 2.0 * FRAME_SIDE).max(f.wide(ways[1].1, depth + 1))
+            .Cases => for way in ways { w = w.max(f.wide(way.1, depth + 1)) }
+            .Sections => for way in ways { w = w.max(f.wide(way.1, depth + 1) + if way.0 == "body" { 2.0 * FRAME_SIDE } else { 0.0 }) }
+            .Sides => {
+                let sum: f64 = 0.0
+                for way in ways { sum += f.wide(way.1, depth + 1) + BESIDE }
+                w = w.max(sum - BESIDE)
+            }
+        }
+        most = most.max(w)
+    }
+    most
+}
+
+struct Columns { x: Vec<f64>, y: Vec<f64>, placed: Vec<bool> }
+
+/// Nodes one under another around the middle `cx` from `top`; says where the last of them ends.
+fn Flows.column(f: Flows, first: u64, cx: f64, top: f64, mut c: Columns) -> f64 {
+    let y = top
+    let joined_before = false
+    let low = top
+    for i in f.chain(first) {
+        if c.placed[i] { break }
+        c.placed[i] = true
+        let face = f.faces[i].clone()
+        let ways = f.ways(i)
+        let joins = face.joins && f.notes[i] == 0.0
+        if joins && joined_before { y -= DOWN_GAP }
+        joined_before = joins
+        if f.held(i) == Held.Sections {
+            let body = f.follow(i, "body")
+            let inner = match body { .Some(k) => f.wide(k, 0), .None => COLUMN }
+            c.x[i] = cx - inner / 2.0 - FRAME_SIDE - face.wide - 8.0
+            c.y[i] = y + 6.0
+            low = y + face.high + 12.0
+            if body is .Some(k) { low = f.column(k, cx, y + TRY_EDGE, mut c) + FRAME_EDGE }
+            for way in ways {
+                if way.0 == "body" { continue }
+                low = f.column(way.1, cx, low + DOWN_GAP + HEAD_HIGH, mut c)
+            }
+            y = low + DOWN_GAP
+            continue
+        }
+        c.x[i] = cx - face.wide / 2.0
+        c.y[i] = y + f.notes[i]
+        low = y + f.notes[i] + face.high
+        match f.held(i) {
+            .Framed => low = f.column(ways[0].1, cx, low + DOWN_GAP + FRAME_EDGE, mut c) + FRAME_EDGE
+            .Under => {
+                low = f.column(ways[0].1, cx, low + DOWN_GAP + FRAME_EDGE, mut c) + FRAME_EDGE
+                low = f.column(ways[1].1, cx, low + DOWN_GAP, mut c)
+            }
+            .Cases => for way in ways { low = f.column(way.1, cx, low + DOWN_GAP + HEAD_HIGH, mut c) }
+            .Sides => {
+                let wide: Vec<f64> = [f.wide(way.1, 0) for way in ways]
+                let total: f64 = BESIDE * (ways.len() - 1).to_f64()
+                for w in wide { total += w }
+                let left = cx - total / 2.0
+                let from = low + PART
+                for k in 0..ways.len() {
+                    low = low.max(f.column(ways[k].1, left + wide[k] / 2.0, from, mut c))
+                    left += wide[k] + BESIDE
+                }
+            }
+            _ => ()
+        }
+        y = low + DOWN_GAP
+    }
+    low
+}
+
+/// Gives every node of a function its place. `faces` are of the same nodes.
+pub fn arrange_column(mut g: Graph, faces: [Face], tucked: [bool]) {
+    let count = g.nodes.len()
+    let f = flows_of(g, faces, tucked)
+    let c = Columns { x: Vec.filled(count, 0.0), y: Vec.filled(count, 0.0), placed: Vec.filled(count, false) }
+    for i in 0..count { if g.nodes[i].kind == "start" { let _ = f.column(i, 0.0, 0.0, mut c) } }
+    // What nothing leads to stands beside, column by column.
+    let led: Vec<bool> = Vec.filled(count, false)
+    for i in 0..count { for o in f.out[i] { led[o.1] = true } }
+    let edge: f64 = 0.0
+    for i in 0..count { if c.placed[i] { edge = edge.max(c.x[i] + f.faces[i].wide) } }
+    for i in 0..count {
+        if c.placed[i] || tucked[i] || led[i] || f.out[i].len() == 0 && !has_flow_end(g, i) { continue }
+        let wide = f.wide(i, 0)
+        let _ = f.column(i, edge + 40.0 + wide / 2.0, 0.0, mut c)
+        edge += 40.0 + wide
+    }
+    // Values stand to the left of what they are for.
+    let left: f64 = 0.0
+    for i in 0..count { if c.placed[i] { left = left.min(c.x[i]) } }
+    let taken: Vec<f64> = Vec.filled(count, 0.0)
+    let changed = true
+    let rounds: u64 = 0
+    while changed && rounds < count {
+        changed = false
+        rounds += 1
+        for w in g.wires {
+            if w.pin == "in" { continue }
+            let .Some(a) = g.number_of(w.from) else { continue }
+            let .Some(b) = g.number_of(w.to) else { continue }
+            if c.placed[a] || !c.placed[b] || tucked[a] { continue }
+            c.placed[a] = true
+            changed = true
+            c.x[a] = c.x[b] - faces[a].wide - 36.0
+            c.y[a] = c.y[b] + taken[b]
+            taken[b] += faces[a].high + 14.0
+        }
+    }
+    let low: f64 = 0.0
+    for i in 0..count { if c.placed[i] { low = low.max(c.y[i] + faces[i].high) } }
+    for i in 0..count { if !c.placed[i] && !tucked[i] { c.x[i] = edge + 40.0; c.y[i] = low; low += faces[i].high + DOWN_GAP } }
+    for i in 0..count { if !tucked[i] { g.nodes[i].x = c.x[i].round(); g.nodes[i].y = c.y[i].round() } }
+}
+
+/// A node that a white wire can lead to.
+fn has_flow_end(g: Graph, i: u64) -> bool {
+    match g.nodes[i].kind { "op" | "choose" | "list" | "record" | "field" | "item" | "formula" => false, _ => true }
+}
+
+// ---- what is drawn between the boxes ----
+
+/// A dashed frame round what a node holds.
+pub struct Dashed { pub x: f64, pub y: f64, pub wide: f64, pub high: f64 }
+
+/// The header of `when it fails` or `always, at the end`, part of the box under it.
+pub struct Heading { pub x: f64, pub y: f64, pub wide: f64, pub high: f64, pub text: str }
+
+/// A white line; `wire` is the number of its wire, none for the joining of ways.
+pub struct Arrow { pub points: Vec<(f64, f64)>, pub wire: Option<u64>, pub head: bool }
+
+pub struct Between { pub frames: Vec<Dashed>, pub headings: Vec<Heading>, pub arrows: Vec<Arrow> }
+
+/// Down, across at `turn` when the ends are not under one another, and down.
+fn elbow(x0: f64, y0: f64, x1: f64, y1: f64, turn: f64) -> Vec<(f64, f64)> {
+    if (x0 - x1).abs() < 1.0 || y1 <= y0 { return [(x0, y0), (x1, y1)] }
+    [(x0, y0), (x0, turn), (x1, turn), (x1, y1)]
+}
+
+struct Now { f: Flows, x: Vec<f64>, y: Vec<f64> }
+
+/// Where a node ends with all it holds.
+fn Now.bottom(n: Now, i: u64, depth: u64) -> f64 {
+    let low = n.y[i] + n.f.faces[i].high
+    if depth > 60 { return low }
+    let held = n.f.held(i)
+    for way in n.f.ways(i) {
+        for k in n.f.chain(way.1) {
+            let framed = held == Held.Framed || held == Held.Under && way.0 == "then" || way.0 == "body" && held == Held.Sections
+            let mine = n.bottom(k, depth + 1) + if framed { FRAME_EDGE } else { 0.0 }
+            low = low.max(mine)
+        }
+    }
+    low
+}
+
+fn Now.middle(n: Now, i: u64) -> f64 { n.x[i] + n.f.faces[i].wide / 2.0 }
+
+/// The middle of the column that a `try` stands beside.
+fn Now.try_middle(n: Now, i: u64) -> f64 {
+    for name in ["body", "catch", "finally", "next"] { if n.f.follow(i, name) is .Some(k) { return n.middle(k) } }
+    n.x[i] + n.f.faces[i].wide + 8.0 + FRAME_SIDE + COLUMN / 2.0
+}
+
+/// Where the white line into a node ends.
+fn Now.entry(n: Now, i: u64) -> (f64, f64) {
+    if n.f.kinds[i] == "try" { (n.try_middle(i), n.y[i] - 6.0) } else { (n.middle(i), n.y[i] - n.f.notes[i]) }
+}
+
+/// The frames, headers and white lines of the graph with its nodes at `x`, `y`.
+pub fn between(g: Graph, faces: [Face], tucked: [bool], move x: Vec<f64>, move y: Vec<f64>) -> Between {
+    let n = Now { f: flows_of(g, faces, tucked), x: move x, y: move y }
+    let out = Between { frames: [], headings: [], arrows: [] }
+    for i in 0..g.nodes.len() {
+        if tucked[i] { continue }
+        let held = n.f.held(i)
+        let ways = n.f.ways(i)
+        let cx = if held == Held.Sections { n.try_middle(i) } else { n.middle(i) }
+        let foot = n.y[i] + n.f.faces[i].high
+        if held == Held.Framed || held == Held.Under || held == Held.Sections {
+            for way in ways {
+                if held == Held.Sections && way.0 != "body" || held == Held.Under && way.0 != "then" { continue }
+                let wide = n.f.wide(way.1, 0) + 2.0 * FRAME_SIDE
+                let top = if held == Held.Sections { n.y[i] - 6.0 } else { n.y[way.1] - n.f.notes[way.1] - FRAME_EDGE }
+                let low = top
+                for k in n.f.chain(way.1) { low = low.max(n.bottom(k, 0)) }
+                out.frames.push(Dashed { x: cx - wide / 2.0, y: top, wide, high: low + FRAME_EDGE - top })
+            }
+        }
+        // The lines down into what is held.
+        let section_end = if held == Held.Cases { foot } else { n.y[i] - 6.0 }
+        for way in ways {
+            let k = way.1
+            let wire = wire_of(n.f, i, way.0)
+            let (tx, ty) = n.entry(k)
+            match held {
+                .Framed => out.arrows.push(Arrow { points: elbow(cx, foot, tx, ty, foot + 10.0), wire, head: true })
+                .Under => if way.0 == "then" { out.arrows.push(Arrow { points: elbow(cx, foot, tx, ty, foot + 10.0), wire, head: true }) } else {
+                    // Past the left side of the frame, down to what comes otherwise.
+                    let side = cx - n.f.wide(ways[0].1, 0) / 2.0 - FRAME_SIDE - 14.0
+                    let level = n.y[i] + n.f.faces[i].high / 2.0
+                    out.arrows.push(Arrow { points: [(n.x[i], level), (side, level), (side, ty - 10.0), (tx, ty - 10.0), (tx, ty)], wire, head: true })
+                }
+                .Cases => {
+                    let top = ty - HEAD_HIGH
+                    out.arrows.push(Arrow { points: [(cx, section_end), (tx, top)], wire, head: true })
+                    out.headings.push(Heading { x: n.x[k], y: top, wide: n.f.faces[k].wide, high: HEAD_HIGH, text: case_words(g.nodes[i], way.0) })
+                    for m in n.f.chain(k) { section_end = section_end.max(n.bottom(m, 0)) }
+                }
+                .Sides => out.arrows.push(Arrow { points: elbow(cx, foot, tx, ty, foot + 14.0), wire, head: true })
+                .Sections => if way.0 == "body" {
+                    out.arrows.push(Arrow { points: [(cx, n.y[i] - 6.0), (tx, ty)], wire, head: true })
+                    for m in n.f.chain(k) { section_end = section_end.max(n.bottom(m, 0) + FRAME_EDGE) }
+                } else {
+                    let top = ty - HEAD_HIGH
+                    out.arrows.push(Arrow { points: [(cx, section_end), (tx, top)], wire, head: true })
+                    let wide = n.f.faces[k].wide
+                    out.headings.push(Heading { x: n.x[k], y: top, wide, high: HEAD_HIGH, text: if way.0 == "catch" { "when it fails" } else { "always, at the end" } })
+                    for m in n.f.chain(k) { section_end = section_end.max(n.bottom(m, 0)) }
+                }
+                .Nothing => ()
+            }
+        }
+        let .Some(next) = n.f.follow(i, "next") else { continue }
+        let wire = wire_of(n.f, i, "next")
+        let low = n.bottom(i, 0)
+        let (tx, ty) = n.entry(next)
+        if held == Held.Sides {
+            // The ways join again.
+            for way in ways {
+                let chain = n.f.chain(way.1)
+                let last = chain[chain.len() - 1]
+                out.arrows.push(Arrow { points: elbow(n.middle(last), n.bottom(last, 0), cx, low + 10.0, low + 10.0), wire: .None, head: false })
+            }
+        }
+        let from = if held == Held.Sides { low + 10.0 } else { low }
+        // Boxes that share a border need no line.
+        // A `try` has its head at the first box inside.
+        if ty - from > 2.0 { out.arrows.push(Arrow { points: elbow(cx, from, tx, ty, ty - 10.0), wire, head: n.f.kinds[next] != "try" }) }
+        else if wire is .Some(_) { out.arrows.push(Arrow { points: [(cx, from), (tx, ty)], wire, head: false }) }
+    }
+    out
+}
+
+/// What the header of a case says.
+fn case_words(n: Node, way: str) -> str {
+    let cases = n.fields.find("cases").unwrap_or(bleed_engine.data.list([])).items
+    let k = bleed_engine.data.index_of(way[4..way.len()].clone()) ?? cases.len()
+    let values = if k < cases.len() { cases[k].text_or("values", "else") } else { "else" }
+    if values == "else" { "anything else" } else { "when ${cut_to(values, 44)}" }
+}
+
+fn wire_of(f: Flows, i: u64, name: str) -> Option<u64> {
+    for o in f.out[i] { if o.0 == name { return .Some(o.2) } }
+    .None
+}

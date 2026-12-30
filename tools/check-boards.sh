@@ -12,8 +12,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # A package of its own with the parts that read scripts and make boards; they don't touch the page.
 mkdir -p "$work/package/vm"
-cp -r "$engine/graph" "$engine/data" "$engine/space" "$work/package/"
-rm "$work"/package/graph/*tests*.blood
+cp -r "$engine/graph" "$engine/steps" "$engine/project" "$engine/suggest" "$engine/data" "$engine/space" "$work/package/"
+rm -f "$work"/package/*/*tests*.blood
 for file in ast lexer parser strings shapes value check; do cp "$engine/vm/$file.blood" "$work/package/vm/"; done
 cp "$tools/check-boards.blood" "$work/package/main.blood"
 echo 'Package { name: "bleed_engine", entry: "bleed_engine.main" }' > "$work/package/package.blood"

@@ -1,0 +1,113 @@
+namespace bleed_engine
+
+// The program of check-steps.sh: reads file names from its input and makes the rows of every function. Nothing that is
+// written in a function may be missing from its rows.
+
+struct Tally { pieces: u64, rows: u64, statements: u64, bad: u64 }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let listed = std.sys.Stdio.read_all_bytes(1000000)?
+    let names = std.text.from_utf8_lossy(listed.view_of())
+    let t = Tally { pieces: 0, rows: 0, statements: 0, bad: 0 }
+    for name in names.split("\n") {
+        if name.len() == 0 { continue }
+        let text = std.sys.Fs.read_text(name) catch { e => { t.bad += 1; continue } }
+        let s = bleed_engine.steps.Source.open(text) catch { e => { std.sys.Stdio.write_out("$name: cannot be read: ${e.message}\n")?; t.bad += 1; continue } }
+        let catalog = bleed_engine.graph.Catalog.new()
+        if (try bleed_engine.graph.Script.open(text)) is .Ok(script) { catalog.add_script(name, script) }
+        for k in 0..s.pieces.len() {
+            t.pieces += 1
+            let rows = s.rows(k, catalog, bleed_engine.steps.Lore {}, "")
+            t.rows += rows.len()
+            if k == 0 || t.pieces % 5 == 0 {
+                for complaint in edited(text, rows) { std.sys.Stdio.write_out("$name $k: $complaint\n")?; t.bad += 1 }
+            }
+            for complaint in complaints(s, k, rows, mut t) {
+                std.sys.Stdio.write_out("$name $k: $complaint\n")?
+                t.bad += 1
+            }
+        }
+    }
+    std.sys.Stdio.write_out("functions and files: ${t.pieces}, statements: ${t.statements}, rows: ${t.rows}, wrong: ${t.bad}\n")?
+}
+
+fn complaints(s: bleed_engine.steps.Source, piece: u64, rows: [bleed_engine.steps.Row], mut t: Tally) -> Vec<str> {
+    let out: Vec<str> = []
+    let (from, to) = s.range(piece)
+    for i in 0..rows.len() {
+        if rows[i].from > rows[i].to || rows[i].to > s.src.len() { out.push("a row outside the file: ${rows[i].line}") }
+        if rows[i].from < from || rows[i].to > to { out.push("a row outside its function: line ${rows[i].line}: ${rows[i].from}..${rows[i].to} of $from..$to ${bleed_engine.steps.line_of_parts(rows[i].parts)}") }
+    }
+    // Every name, text and number of the body stands in some row.
+    let f = s.ast.funcs[s.pieces[piece]]
+    let i = if piece == 0 { 0 } else { s.ast.at(f.body).from.to_u64() }
+    while i < to {
+        let tok = match (try bleed_engine.vm.next_token(s.src, i)) { .Ok(x) => x, .Err(_) => { i += 1; continue } }
+        if tok.kind == bleed_engine.vm.Tok.End || tok.from >= to { break }
+        i = if tok.kind == bleed_engine.vm.Tok.Str { bleed_engine.vm.skip_string(s.src, tok.from) } else { tok.to }
+        if tok.kind != bleed_engine.vm.Tok.Name && tok.kind != bleed_engine.vm.Tok.Str && tok.kind != bleed_engine.vm.Tok.Num { continue }
+        if !shown(rows, tok.from, i, s.slice(tok.from, i)) { out.push("not shown: line ${s.line_of(tok.from)}: ${s.slice(tok.from, i)}"); if out.len() > 3 { break } }
+    }
+    // No two rows stand for one statement.
+    for n in s.ast.nodes {
+        if n.k != bleed_engine.vm.Nk.Block { continue }
+        for k in 0..s.ast.count(n.a) {
+            let x = s.ast.at(s.ast.item(n.a, k))
+            let at = x.from.to_u64()
+            if at < from || at >= to || x.to == 0 || x.k == bleed_engine.vm.Nk.Let && x.flag == bleed_engine.vm.MADE { continue }
+            if piece != 0 && at < s.ast.at(f.body).from.to_u64() { continue }
+            t.statements += 1
+            let own: u64 = 0
+            let inside = false
+            for j in 0..rows.len() {
+                if rows[j].from == at && rows[j].role == bleed_engine.steps.Role.Step { own += 1 }
+                if rows[j].from <= at && at < rows[j].to { inside = true }
+            }
+            if own > 1 || !inside { out.push("statement of line ${s.line_of(at)} has $own rows") }
+        }
+    }
+    out
+}
+
+/// Changes made and taken back give the file back to the letter.
+fn edited(text: str, rows: [bleed_engine.steps.Row]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < rows.len() && out.len() < 2 {
+        let r = rows[i].clone()
+        i += 11
+        if (try bleed_engine.steps.toggle_mute(text, r)) is .Ok(off) {
+            let again = row_at(off.text, off.at)
+            match (try bleed_engine.steps.toggle_mute(off.text, again)) {
+                .Ok(back) => if !r.off && back.text != text { out.push("muting and back changes line ${r.line}") }
+                .Err(e) => if !r.off { out.push("cannot unmute line ${r.line}: ${e.message}") }
+            }
+        }
+        if (try bleed_engine.steps.set_text(text, r.from, r.from, " ")) is .Err(e) { out.push("line ${r.line}: ${e.message}") }
+        if (try bleed_engine.steps.delete_step(text, r)) is .Ok(gone) && gone.text.len() >= text.len() { out.push("deleting adds at line ${r.line}") }
+        if (try bleed_engine.steps.duplicate_step(text, r)) is .Ok(twice) && twice.text.len() <= text.len() { out.push("duplicating takes away at line ${r.line}") }
+    }
+    out
+}
+
+fn row_at(text: str, at: u64) -> bleed_engine.steps.Row {
+    let none = bleed_engine.steps.Row { kind: bleed_engine.steps.RowKind.Raw, depth: 0, parts: [], from: 0, to: 0, line: 0, key: "" }
+    let s = bleed_engine.steps.Source.open(text) catch { e => return none }
+    for r in s.rows(s.piece_at(at), bleed_engine.graph.Catalog.new(), bleed_engine.steps.Lore {}, "") { if r.from == at { return r.clone() } }
+    for r in s.rows(0, bleed_engine.graph.Catalog.new(), bleed_engine.steps.Lore {}, "") { if r.from == at { return r.clone() } }
+    none
+}
+
+fn shown(rows: [bleed_engine.steps.Row], from: u64, to: u64, word: str) -> bool {
+    for i in 0..rows.len() {
+        for p in rows[i].parts {
+            if p.to > p.from && p.from <= from && to <= p.to { return true }
+            if p.from == from && p.to == from { return true }
+        }
+    }
+    for i in 0..rows.len() {
+        if rows[i].from > from || from >= rows[i].to { continue }
+        for p in rows[i].parts { if p.text.contains(word) { return true } }
+    }
+    false
+}
