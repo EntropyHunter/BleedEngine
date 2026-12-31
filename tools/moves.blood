@@ -6,8 +6,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let listed = std.sys.Stdio.read_all_bytes(1000000)?
     let game = bleed_engine.moves.Game.new()
     let list = false
+    let check = false
     for path in std.text.from_utf8_lossy(listed.view_of()).split("\n") {
         if path == "--list" { list = true; continue }
+        if path == "--check" { check = true; continue }
         if path.len() == 0 { continue }
         let text = std.sys.Fs.read_text(path) catch { e => { std.sys.Stdio.write_out("cannot read $path\n")?; continue } }
         if path.ends_with(".bleed") {
@@ -26,6 +28,15 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     }
     let moves = bleed_engine.moves.moves_of(game)
     if list { for m in moves { std.sys.Stdio.write_out(line_of(m))? } }
+    if check {
+        let bad: u64 = 0
+        for said in said_in(game, moves) {
+            if !says_code(said.1) { continue }
+            std.sys.Stdio.write_out("${said.0}: ${said.1}\n")?
+            bad += 1
+        }
+        std.sys.Stdio.write_out("sentences with names of code or parts of a degree: $bad\n")?
+    }
     std.sys.Stdio.write_out(figures(moves))?
 }
 
@@ -77,3 +88,102 @@ fn figures(moves: Vec<bleed_engine.moves.Move>) -> str {
     }
     "movements: ${moves.len()}\nwith a name: $named\nwith a sentence: $said (of the file itself: $told)\nwith a known starter: $started (exactly one place: $one)\nwith a scene: $placed (file says: ${by[0]}, its targets: ${by[1]}, data: ${by[2]}, the script: ${by[3]})\nkinds: person ${kinds[0]}, player ${kinds[1]}, thing ${kinds[2]}, lamp ${kinds[3]}, camera ${kinds[4]}, other ${kinds[5]}\n"
 }
+
+/// Everything the list and the strip say of every movement, each with the file it is said of. The names the scenes give
+/// their things were written by people and are not here.
+fn said_in(game: bleed_engine.moves.Game, moves: Vec<bleed_engine.moves.Move>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in moves {
+        out.push((m.file.clone(), m.name.clone()))
+        out.push((m.file.clone(), m.sentence.clone()))
+    }
+    for q in game.sequences {
+        let file = bleed_engine.project.base_name(q.path)
+        let sequence = bleed_engine.timeline.read_sequence(q.value)
+        stand_in(mut sequence)
+        let rows = bleed_engine.timeline.strip_rows(sequence)
+        bleed_engine.timeline.name_tool(mut rows, q.value.text_or("label", ""))
+        for r in rows {
+            out.push((file.clone(), r.name.clone()))
+            out.push((file.clone(), r.sentence.clone()))
+            for b in r.blocks {
+                let said = b.said.clone()
+                if r.look == bleed_engine.timeline.StripLook.Words && sequence.tracks[r.track].clips[b.item].talk.len() > 0 {
+                    let line = line_said(game, sequence.tracks[r.track].clips[b.item].talk)
+                    if line.len() > 0 { said = "“$line”" }
+                }
+                if r.look == bleed_engine.timeline.StripLook.Steps { said = step_said(game, moves, file, sequence.tracks[r.track].events[b.item].call) }
+                out.push((file.clone(), said))
+            }
+        }
+    }
+    out
+}
+
+/// A key that names a place of a scene gets its numbers from the editor, which has the scene open. Here zeros stand
+/// in: the words of a row come out the same but for how far.
+fn stand_in(mut q: bleed_engine.timeline.Sequence) {
+    for t in 0..q.tracks.len() {
+        for c in 0..q.tracks[t].channels.len() {
+            let parts: u64 = 1
+            for key in q.tracks[t].channels[c].keys { if key.value.numbers.len() > parts { parts = key.value.numbers.len() } }
+            if q.tracks[t].channels[c].name == "at" || q.tracks[t].channels[c].name == "look" { if parts < 3 { parts = 3 } }
+            for k in 0..q.tracks[t].channels[c].keys.len() {
+                while q.tracks[t].channels[c].keys[k].value.numbers.len() < parts { q.tracks[t].channels[c].keys[k].value.numbers.push(0.0) }
+            }
+        }
+    }
+}
+
+fn line_said(game: bleed_engine.moves.Game, talk: str) -> str {
+    let file = "data/talks/${talk.split(".")[0]}.json"
+    for d in game.data { if d.path == file { return bleed_engine.moves.saying_of(d.value, talk).text } }
+    ""
+}
+
+/// What the strip says of a step: from the script that starts the movement, else the name as words.
+fn step_said(game: bleed_engine.moves.Game, moves: Vec<bleed_engine.moves.Move>, file: str, call: str) -> str {
+    for m in moves {
+        if m.file != file { continue }
+        for starter in m.starters {
+            for script in game.scripts {
+                if script.path != starter.file { continue }
+                let source = bleed_engine.steps.Source.open(script.text) catch { e => continue }
+                let catalog = bleed_engine.graph.Catalog.new()
+                if (try bleed_engine.graph.Script.open(script.text)) is .Ok(read) { catalog.add_script(script.path, read) }
+                let said = bleed_engine.steps.handler_said(source, catalog, bleed_engine.steps.Lore { talks: talk_names(game) }, file, call)
+                if said.talk.len() > 0 && line_said(game, said.talk).len() > 0 { return "Says: “${line_said(game, said.talk)}”" }
+                if said.text.len() > 0 { return said.text }
+            }
+        }
+    }
+    bleed_engine.timeline.called(call)
+}
+
+fn talk_names(game: bleed_engine.moves.Game) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in game.data { if d.path.starts_with("data/talks/") { out.push(bleed_engine.project.base_name(d.path)) } }
+    out
+}
+
+/// A name in camel case, a name with a dot, or a part of a degree. What is quoted is the game's own words.
+fn says_code(text: str) -> bool {
+    let bytes = std.bytes.of_str(text.split("“")[0])
+    for i in 1..bytes.len() {
+        let a = bytes[i - 1]
+        let c = bytes[i]
+        if small(a) && c >= 'A' && c <= 'Z' { return true }
+        if c == '.' && i + 1 < bytes.len() && letter(a) && letter(bytes[i + 1]) { return true }
+        if c == '.' && i + 1 < bytes.len() && a >= '0' && a <= '9' && bytes[i + 1] >= '0' && bytes[i + 1] <= '9' {
+            let k = i + 1
+            while k < bytes.len() && bytes[k] >= '0' && bytes[k] <= '9' { k += 1 }
+            // "°" is two bytes, C2 B0.
+            if k + 1 < bytes.len() && bytes[k] == 0xC2u8 && bytes[k + 1] == 0xB0u8 { return true }
+        }
+    }
+    false
+}
+
+fn small(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+fn letter(c: u8) -> bool { small(c) || c >= 'A' && c <= 'Z' }

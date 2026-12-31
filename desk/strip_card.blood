@@ -1,0 +1,355 @@
+namespace desk
+
+// The card of a moment on the right: when it is, its values, how it goes on to the next one, and what can be done
+// with it.
+
+/// The six ways of easing as they are offered; the last one opens the curve.
+const EASE_NAMES: [str; 6] = ["Even", "Slow start", "Slow end", "Slow both", "At once", "Own"]
+const TILE: f32 = 42.0
+
+fn ease_at(n: u64) -> bleed_engine.timeline.Ease {
+    match n {
+        0u64 => bleed_engine.timeline.Ease.Line
+        1u64 => bleed_engine.timeline.Ease.In
+        2u64 => bleed_engine.timeline.Ease.Out
+        3u64 => bleed_engine.timeline.Ease.InOut
+        4u64 => bleed_engine.timeline.Ease.Hold
+        _ => bleed_engine.timeline.Ease.Curve
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CardMsg {
+    Ease(u32), Copy, Paste, Delete, SameForAll, Softer, Places,
+    /// Of the card of a movement: the way of the lit row, and the first (0) or last (1) moment of its camera.
+    RowEase(u32), PickMoment(u32)
+}
+
+/// The moment the chosen keys stand for: their track and their time. Nothing when they are not keys of one moment.
+pub fn App.chosen_moment(s: App) -> Option<(u64, f64)> {
+    if !s.strip_shown() || s.line.picks.len() == 0 || !s.studio.has_file(s.line.file) { return .None }
+    let track = s.line.picks[0].track
+    let time: f64 = -1.0
+    for i in 0..s.line.picks.len() {
+        if s.line.picks[i].track != track || !s.line.picks[i].list.starts_with("channels/") { return .None }
+        let at = s.studio.value_at(s.line.file, "tracks/$track/${s.line.picks[i].list}/${s.line.picks[i].index}").number_or("time", -1.0)
+        if at < 0.0 || (time >= 0.0 && (at - time).abs() > 0.001) { return .None }
+        time = at
+    }
+    .Some((track, time))
+}
+
+/// Whether the card stands on the right in place of the card of the scene or of the thing.
+pub fn App.moment_card_shown(s: App) -> bool { s.moving_card_shown_at_all() && !s.line.strip.places && s.chosen_moment() is .Some(_) }
+
+fn App.moving_card_shown_at_all(s: App) -> bool { s.moving_tab() && !s.paint.open && !s.poses.on && !s.playing }
+
+/// The name of the channel of a pick.
+fn channel_of(pick: bleed_engine.timeline.Pick) -> str { pick.list[9..pick.list.len()].clone() }
+
+fn value_name(kind: str, channel: str, part: u64, parts: u64) -> str {
+    if parts == 3 && channel == "at" && kind == "actor" { return if part == 0 { "X" } else if part == 1 { "Height" } else { "Z" } }
+    // A place on a body, under the name of the part: to the side, up and ahead.
+    if parts == 3 && (kind == "body" || kind == "held") { return if part == 0 { "Side" } else if part == 1 { "Height" } else { "Forward" } }
+    if channel == "turn" { return "Turned" }
+    let name = if kind == "body" || kind == "held" { bleed_engine.timeline.part_name(channel) } else { channel_label(kind, channel) }
+    let name = bleed_engine.moves.readable_name(name)
+    if parts > 1 { "$name ${part + 1}" } else { name }
+}
+
+/// What a number of a key is written as: the field's number and its unit.
+fn shown_number(unit: bleed_engine.timeline.Unit, x: f64) -> (f64, str) {
+    match unit {
+        .Degrees => ((x * 10.0).round() / 10.0, "°")
+        .Radians => ((x * 572.9577951308232).round() / 10.0, "°")
+        .Metres => ((x * 1000.0).round() / 1000.0, " m")
+        _ => ((x * 1000.0).round() / 1000.0, "")
+    }
+}
+
+/// The value of a field of the card, "@line/when" and "@line/key/<channel>/<part>".
+pub fn App.card_number(s: App, path: str) -> f64 {
+    if path.starts_with("@line/row/") { return s.lit_number(path) }
+    let .Some((t, time)) = s.chosen_moment() else { return 0.0 }
+    if path == "@line/when" { return (time * 1000.0).round() / 1000.0 }
+    let (channel, part) = card_path(path)
+    let q = s.sequence()
+    let .Some(v) = q.tracks[t].at(channel, time) else { return 0.0 }
+    let x = if part < v.numbers.len() { v.numbers[part] } else { 0.0 }
+    for i in 0..s.line.picks.len() {
+        if channel_of(s.line.picks[i]) != channel { continue }
+        let node = s.studio.value_at(s.line.file, "tracks/$t/channels/$channel/${s.line.picks[i].index}/value")
+        if node.kind == bleed_engine.data.Kind.Number { x = node.x }
+        else if node.kind == bleed_engine.data.Kind.List && part < node.items.len() { x = node.items[part].x }
+    }
+    shown_number(bleed_engine.timeline.unit_of(q.tracks[t].kind, channel), x).0
+}
+
+fn card_path(path: str) -> (str, u64) {
+    let parts = path.split("/")
+    let part: u64 = if parts[3] == "1" { 1 } else if parts[3] == "2" { 2 } else { 0 }
+    (parts[2].clone(), part)
+}
+
+/// Writes a field of the card. A drag or the typing of one number is one step.
+pub fn App.set_card_number(mut s: App, path: str, x: f64) {
+    let .Some((t, time)) = s.chosen_moment() else { return }
+    if !s.line.strip.writing { s.studio.end_step(s.line.file) }
+    s.line.strip.writing = s.dragging == Dragging.Number || s.editing.len() > 0
+    s.line.focused = true
+    if path == "@line/when" {
+        let .Some(d) = s.studio.lend(s.line.file) else { return }
+        d.start("Move a moment", true)
+        s.line.picks = bleed_engine.timeline.move_picks(mut d, s.line.picks, x.max(0.0) - time)
+        s.studio.give_back(s.line.file, move d)
+        if !s.line.strip.writing { s.studio.end_step(s.line.file) }
+        return
+    }
+    let (channel, part) = card_path(path)
+    let unit = bleed_engine.timeline.unit_of(s.sequence().tracks[t].kind, channel)
+    let kept = if unit == bleed_engine.timeline.Unit.Radians { (x / 57.29577951308232 * 10000.0).round() / 10000.0 } else { x }
+    for i in 0..s.line.picks.len() {
+        if channel_of(s.line.picks[i]) != channel { continue }
+        let at = "tracks/$t/channels/$channel/${s.line.picks[i].index}/value"
+        let node = s.studio.value_at(s.line.file, at)
+        let number = bleed_engine.data.number(kept)
+        let to = if node.kind == bleed_engine.data.Kind.List { "$at/$part" } else { at }
+        let _ = s.studio.put(s.line.file, to, move number, "Change a moment", s.line.strip.writing)
+    }
+}
+
+pub fn App.moment_act(mut s: App, what: CardMsg) needs { bleed_engine.gl.Gl } {
+    if what is .RowEase(n) { s.ease_lit_row(n.to_u64()); return }
+    if what is .PickMoment(end) { s.pick_camera_moment(end); return }
+    let .Some((t, time)) = s.chosen_moment() else { return }
+    s.line.focused = true
+    match what {
+        .Ease(n) => {
+            s.ease_picks(s.line.picks, ease_at(n.to_u64()), "Easing")
+            // An own way is shaped on its curve.
+            if n == 5u32 { s.line.strip.mode = StripMode.Curves; s.line.strip.stamp = "" }
+        }
+        .Copy => s.line_update(.Copy)
+        .Paste => s.line_update(.Paste)
+        .Delete => s.line_update(.Delete)
+        .SameForAll => s.ease_row(t, s.moment_ease(t, time), "The same easing for all")
+        .Softer => s.ease_row(t, bleed_engine.timeline.Ease.InOut, "Softer")
+        .Places => s.line.strip.places = true
+        .RowEase(n) => {}
+        .PickMoment(end) => {}
+    }
+}
+
+/// Sets the way to the next moment of these keys, as one step.
+pub fn App.ease_picks(mut s: App, picks: Vec<bleed_engine.timeline.Pick>, ease: bleed_engine.timeline.Ease, title: str) {
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start(title, false)
+    for i in 0..picks.len() {
+        if !picks[i].list.starts_with("channels/") || bleed_engine.timeline.is_locked(d, picks[i].track) { continue }
+        let path = "tracks/${picks[i].track}/${picks[i].list}/${picks[i].index}"
+        let _ = d.put("$path/ease", bleed_engine.data.text(bleed_engine.timeline.ease_name(ease)))
+        if ease == bleed_engine.timeline.Ease.Curve && d.value.find("$path/handles") is .None {
+            let _ = d.put("$path/handles", bleed_engine.data.list([bleed_engine.data.number(0.42), bleed_engine.data.number(0.0), bleed_engine.data.number(0.58), bleed_engine.data.number(1.0)]))
+        }
+    }
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+/// Every key of the track gets the way; a way that is "at once" stays when everything is made softer.
+fn App.ease_row(mut s: App, track: u64, ease: bleed_engine.timeline.Ease, title: str) {
+    let q = s.sequence()
+    if track >= q.tracks.len() { return }
+    let picks: Vec<bleed_engine.timeline.Pick> = []
+    for c in 0..q.tracks[track].channels.len() {
+        let name = q.tracks[track].channels[c].name.clone()
+        for i in 0..q.tracks[track].channels[c].keys.len() {
+            if title == "Softer" && q.tracks[track].channels[c].keys[i].ease == bleed_engine.timeline.Ease.Hold { continue }
+            picks.push(bleed_engine.timeline.pick(track, "channels/$name", i))
+        }
+    }
+    s.ease_picks(picks, ease, title)
+}
+
+/// The way of the first chosen key.
+fn App.moment_ease(s: App, track: u64, time: f64) -> bleed_engine.timeline.Ease {
+    if s.line.picks.len() == 0 { return bleed_engine.timeline.Ease.Line }
+    bleed_engine.timeline.ease_of(s.studio.value_at(s.line.file, "tracks/$track/${s.line.picks[0].list}/${s.line.picks[0].index}").text_or("ease", "line"))
+}
+
+/// The card.
+pub fn moment_card(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let .Some((t, time)) = s.chosen_moment() else { return }
+    let q = s.sequence()
+    if t >= q.tracks.len() { return }
+    let kind = q.tracks[t].kind.clone()
+    let moments = bleed_engine.timeline.moments_of(q.tracks[t], "")
+    let number: u64 = 1
+    for m in moments { if m < time - 0.001 { number += 1 } }
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    v.scroll("moment-card", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let wide = width - 20.0
+        v.col("card", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, pad: ui.Insets.xy(10.0, 8.0), gap: 6.0 }) { mut v =>
+            let what = if kind == "camera" { "Camera at" } else { "Moment at" }
+            card_line(mut v, "head", "$what ${bleed_engine.timeline.seconds_said(time)}", "$number of ${moments.len()}", wide)
+            card_field(s, mut v, "when", "When", "@line/when", " s", wide)
+            if kind == "camera" { camera_rows(s, mut v, q, t, time, wide) }
+            else { value_rows(s, mut v, q, t, time, wide) }
+            card_words(mut v, "next", "From here to the next moment", wide)
+            let now = s.moment_ease(t, time)
+            v.row("eases", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: TILE + 18.0 }, gap: 2.0 }) { mut v =>
+                for n in 0..6u64 { ease_tile(mut v, n, now == ease_at(n), (wide - 10.0) / 6.0, .Ease(n.to_u32())) }
+            }
+            v.row("acts", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 5.0 }) { mut v =>
+                card_button(mut v, "copy", "Copy", 56.0, .Copy)
+                card_button(mut v, "paste", "Paste", 56.0, .Paste)
+                card_button(mut v, "delete", "Delete", 60.0, .Delete)
+            }
+            card_line(mut v, "between", "Between the moments", "", wide)
+            card_words(mut v, "told", bleed_engine.timeline.eases_told(q.tracks[t]), wide)
+            v.row("all", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 5.0 }) { mut v =>
+                card_button(mut v, "same", "The same for all", 122.0, .SameForAll)
+                card_button(mut v, "softer", "Make it softer", 112.0, .Softer)
+            }
+        }
+    }
+}
+
+fn card_line(mut v: ui.View<Msg>, key: str, title: str, right: str, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 5.0 })
+    v.stack(key, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 26.0 } }) { mut v =>
+        words(mut v, "▾ $title", 8.0, 5.0, width - 70.0, 12.5, rgb(INK), .Left, true)
+        words(mut v, right, width - 68.0, 6.0, 60.0, 11.5, rgb(DIM), .Right, false)
+    }
+}
+
+fn card_words(mut v: ui.View<Msg>, key: str, text: str, width: f32) {
+    v.col(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => paragraph(mut v, "words", text, width - 8.0, DIM) }
+}
+
+fn card_field(s: App, mut v: ui.View<Msg>, key: str, label: str, path: str, unit: str, width: f32) {
+    v.row(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: FIELD_ROW }, gap: 6.0 }) { mut v =>
+        v.stack("label", ui.Box { w: ui.Sizing.Fixed { pt: 78.0 }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v => words(mut v, label, 0.0, 5.0, 78.0, 12.0, rgb(DIM), .Right, false) }
+        let look = plain_number(width - 84.0)
+        look.unit = unit.clone()
+        number_field(s, mut v, "field", path, s.card_number(path), look)
+    }
+}
+
+/// A row of a value that is only said.
+fn card_said(mut v: ui.View<Msg>, key: str, label: str, said: str, width: f32) {
+    v.row(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+        v.stack("label", ui.Box { w: ui.Sizing.Fixed { pt: 78.0 }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v => words(mut v, label, 0.0, 4.0, 78.0, 12.0, rgb(DIM), .Right, false) }
+        v.col("said", ui.Box { w: ui.Sizing.Fixed { pt: width - 84.0 }, h: ui.Sizing.Hug, pad: ui.Insets.xy(2.0, 3.0) }) { mut v => paragraph(mut v, "words", said, width - 88.0, INK) }
+    }
+}
+
+fn value_rows(s: App, mut v: ui.View<Msg>, q: bleed_engine.timeline.Sequence, t: u64, time: f64, width: f32) {
+    let row: u64 = 0
+    for c in 0..q.tracks[t].channels.len() {
+        let channel = q.tracks[t].channels[c].name.clone()
+        let chosen = false
+        for i in 0..s.line.picks.len() { if channel_of(s.line.picks[i]) == channel { chosen = true } }
+        if !chosen { continue }
+        let .Some(value) = q.tracks[t].at(channel, time) else { continue }
+        let parts = value.numbers.len()
+        let unit = bleed_engine.timeline.unit_of(q.tracks[t].kind, channel)
+        if parts == 0 {
+            v.row_ix(row, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug }) { mut v => card_said(mut v, "word", value_name(q.tracks[t].kind, channel, 0, 1), value.word, width) }
+            row += 1
+            continue
+        }
+        if parts == 3 && (q.tracks[t].kind == "body" || q.tracks[t].kind == "held") {
+            v.row_ix(row, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug }) { mut v => card_words(mut v, "part", bleed_engine.timeline.part_name(channel), width) }
+            row += 1
+        }
+        for part in 0..parts {
+            let (_, mark) = shown_number(unit, 0.0)
+            v.row_ix(row, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug }) { mut v =>
+                card_field(s, mut v, "value", value_name(q.tracks[t].kind, channel, part, parts), "@line/key/$channel/$part", mark, width)
+            }
+            row += 1
+        }
+    }
+}
+
+/// Where the camera stands, what it looks at, its lens and its tilt.
+fn camera_rows(s: App, mut v: ui.View<Msg>, q: bleed_engine.timeline.Sequence, t: u64, time: f64, width: f32) {
+    for (channel, label, key) in [("at", "Stands", "stands"), ("lookAt", "Looks at", "looks")] {
+        if q.tracks[t].at(channel, time) is .None { continue }
+        card_said(mut v, key, label, s.camera_place(q, t, channel, time), width)
+    }
+    for (channel, label, key) in [("angle", "Lens", "lens"), ("roll", "Tilt", "tilt")] {
+        if q.tracks[t].at(channel, time) is .None { continue }
+        let has_key = false
+        for i in 0..s.line.picks.len() { if channel_of(s.line.picks[i]) == channel { has_key = true } }
+        let words = s.camera_place(q, t, channel, time)
+        if has_key && s.key_is_number(t, channel) { card_field(s, mut v, key, label, "@line/key/$channel/0", "°", width) }
+        else { card_said(mut v, key, label, words, width) }
+    }
+    v.row("places", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 24.0 }, pad: ui.Insets.xy(84.0, 0.0) }) { mut v => card_button(mut v, "button", "Choose places…", 112.0, .Places) }
+}
+
+fn App.key_is_number(s: App, t: u64, channel: str) -> bool {
+    for i in 0..s.line.picks.len() {
+        if channel_of(s.line.picks[i]) != channel { continue }
+        return s.studio.value_at(s.line.file, "tracks/$t/channels/$channel/${s.line.picks[i].index}/value").kind == bleed_engine.data.Kind.Number
+    }
+    false
+}
+
+/// A value of the camera at a time, as words: the place its key names, or its numbers.
+pub fn App.camera_place(s: App, q: bleed_engine.timeline.Sequence, t: u64, channel: str, time: f64) -> str {
+    for c in 0..q.tracks[t].channels.len() {
+        if q.tracks[t].channels[c].name != channel { continue }
+        // The last key up to the time is the one that speaks.
+        let words = ""
+        for i in 0..q.tracks[t].channels[c].keys.len() {
+            if q.tracks[t].channels[c].keys[i].time > time + 0.001 { break }
+            words = bleed_engine.timeline.place_words(q.tracks[t].channels[c].keys[i].place)
+        }
+        if words.len() > 0 { return words }
+    }
+    let .Some(v) = q.tracks[t].at(channel, time) else { return "" }
+    if channel == "angle" || channel == "roll" { return "${if v.numbers.len() > 0 { v.numbers[0].round().to_i64() } else { 0i64 }}°" }
+    if v.numbers.len() == 3 { return "${bleed_engine.timeline.said_number(v.numbers[0])}, ${bleed_engine.timeline.said_number(v.numbers[1])}, ${bleed_engine.timeline.said_number(v.numbers[2])} m" }
+    v.word.clone()
+}
+
+fn card_button(mut v: ui.View<Msg>, key: str, label: str, width: f32, what: CardMsg) {
+    let style = v.style(ui.Style { radius: 4.0, font: face(12.0, false), text_align: .Some(.Center), color: .Some(rgb(INK)), pad: ui.Insets.xy(0.0, 4.0), bg: .Some(rgb(0x4A4E57)), hover_bg: .Some(rgb(0x5A5F6A)) })
+    v.button_box(key, label, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 23.0 }, style, Msg.Line(LineMsg.Strip(StripMsg.Card(what))))
+}
+
+/// A point of the little curve of a way of easing; "own" is drawn with an overshoot.
+fn ease_point(n: u64, u: f32, width: f32) -> ui.canvas.Pt {
+    let share = bleed_engine.timeline.eased(ease_at(n), [0.3, 1.3, 0.7, -0.3], u.to_f64()).to_f32()
+    ui.canvas.Pt.new(8.0 + u * (width - 16.0), TILE - 9.0 - (TILE - 18.0) * share)
+}
+
+/// One way of easing, drawn as its curve.
+fn ease_tile(mut v: ui.View<Msg>, n: u64, on: bool, width: f32, what: CardMsg) {
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(0x3A3F48)), radius: 5.0 })
+    v.stack_ix(n, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TILE + 18.0 } }) { mut v =>
+        box_mark(mut v, 1.0, 0.0, width - 2.0, TILE, rgb(if on { BLUE } else { 0x1B1F24 }), 5.0)
+        words(mut v, EASE_NAMES[n], 0.0, TILE + 3.0, width, 10.0, rgb(if on { 0xFFFFFF } else { DIM }), .Center, false)
+        v.canvas("curve", ui.Size.new(width, TILE)) { mut c, t =>
+            let line = ui.canvas.StrokeStyle { width: 1.8, ink: rgb(if on { 0xFFFFFF } else { 0x9CC0F0 }) }
+            let left: f32 = 8.0
+            let across = width - 16.0
+            if n == 4 {
+                c.line(ease_point(n, 0.0, width), ui.canvas.Pt.new(left + across, TILE - 9.0), line)
+                c.line(ui.canvas.Pt.new(left + across, TILE - 9.0), ui.canvas.Pt.new(left + across, 9.0), line)
+                c.line(ui.canvas.Pt.new(left + across, 9.0), ui.canvas.Pt.new(left + across + 4.0, 9.0), line)
+            } else {
+                for k in 0..12 { c.line(ease_point(n, k.to_f32() / 12.0, width), ease_point(n, (k + 1).to_f32() / 12.0, width), line) }
+            }
+        }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.Line(LineMsg.Strip(StripMsg.Card(what))))
+            _ => .Pass
+        }
+    })
+}

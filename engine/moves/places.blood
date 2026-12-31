@@ -2,42 +2,42 @@ namespace bleed_engine.moves
 
 // Where in the scenes the targets of the tracks are.
 
-/// Where a name stands: the scene and the record.
-struct Target { scene: str, path: str }
-
-struct Targets { where_named: Map<str, u64>, lists: Vec<Vec<Target>> }
+/// Where a name stands: the record, and its room where the caller knows.
+struct Target { name: str, path: str, room: str }
 
 /// The names a scene gives to what can move: ids and names of records, people, lamps.
-fn targets_of(scene: Scene, mut out: Targets) {
-    let v = scene.value
+fn targets_of(v: bleed_engine.data.Value, rooms: Map<str, str>, mut out: Vec<Target>) {
+    // Looked at where they stand: the records of a scene are far too big to copy.
     for list in ["actors", "lights"] {
-        let found = field(v, list)
-        for i in 0..found.items.len() { note_records(scene, found.items[i], "$list/$i", mut out) }
+        let .Some(at) = v.where_is(list) else { continue }
+        for i in 0..v.items[at].items.len() { note_records(v.items[at].items[i], "$list/$i", rooms, mut out) }
     }
-    let persons = field(v, "persons")
+    if v.where_is("persons") is .Some(at) { note_persons(v.items[at], rooms, mut out) }
+}
+
+fn note_persons(persons: bleed_engine.data.Value, rooms: Map<str, str>, mut out: Vec<Target>) {
     for i in 0..persons.items.len() {
         let key = if i < persons.names.len() { persons.names[i].clone() } else { "$i" }
-        note(scene, key, "persons/$key", mut out)
+        note(key, "persons/$key", rooms, mut out)
         let called = persons.items[i].text_or("sceneName", "")
-        note(scene, called, "persons/$key", mut out)
+        note(called, "persons/$key", rooms, mut out)
     }
 }
 
-fn note(scene: Scene, name: str, path: str, mut out: Targets) {
+fn note(name: str, path: str, rooms: Map<str, str>, mut out: Vec<Target>) {
     if name.len() == 0 { return }
-    let at = Target { scene: scene.name.clone(), path: path.clone() }
-    let k = if (try out.where_named.get(name)).ok() is .Some(k) { k } else {
-        let _ = out.where_named.insert(name.clone(), out.lists.len())
-        out.lists.push([])
-        out.lists.len() - 1
-    }
-    out.lists[k].push(move at)
+    out.push(Target { name: name.clone(), path: path.clone(), room: (try rooms.get(path)).ok() ?? "" })
 }
 
-fn note_records(scene: Scene, node: bleed_engine.data.Value, path: str, mut out: Targets) {
-    for key in ["id", "name"] { note(scene, node.text_or(key, ""), path, mut out) }
-    let parts = field(node, "parts")
-    for i in 0..parts.items.len() { note_records(scene, parts.items[i], "$path/parts/$i", mut out) }
+fn note_records(node: bleed_engine.data.Value, path: str, rooms: Map<str, str>, mut out: Vec<Target>) {
+    for key in ["id", "name"] { note(node.text_or(key, ""), path, rooms, mut out) }
+    let .Some(at) = node.where_is("parts") else { return }
+    for i in 0..node.items[at].items.len() {
+        // Most parts have no name and no parts: their path is not even written out.
+        let part = node.items[at].items[i]
+        if part.where_is("id") is .None && part.where_is("name") is .None && part.where_is("parts") is .None { continue }
+        note_records(node.items[at].items[i], "$path/parts/$i", rooms, mut out)
+    }
 }
 
 fn add_place(mut places: Vec<Place>, scene: str, because: Because, room: str) {
@@ -49,19 +49,11 @@ fn add_place(mut places: Vec<Place>, scene: str, because: Because, room: str) {
     places.push(Place { scene: scene.clone(), because, room: room.clone() })
 }
 
-/// The scenes that hold what the tracks name.
-fn places_of_targets(v: bleed_engine.data.Value, targets: Targets, scenes: Vec<Scene>, mut places: Vec<Place>) {
-    for track in field(v, "tracks").items {
-        let kind = track.text_or("kind", "")
-        if kind != "actor" && kind != "lamp" && kind != "person" { continue }
-        let name = track.text_or("target", "")
-        let .Some(k) = (try targets.where_named.get(name)).ok() else { continue }
-        for t in targets.lists[k] {
-            let room = ""
-            for s in scenes { if s.name == t.scene { room = (try s.rooms.get(t.path)).ok() ?? "" } }
-            // The file's own scene goes before others that happen to use the name.
-            if places.len() > 0 && places[0].because == Because.File && places[0].scene != t.scene { continue }
-            add_place(mut places, t.scene, Because.Target, room)
-        }
-    }
+/// Name of a record of a scene → its path; the first record of a name stands.
+pub fn records_named(scene: bleed_engine.data.Value) -> Map<str, str> {
+    let found: Vec<Target> = []
+    targets_of(scene, Map.new(), mut found)
+    let out: Map<str, str> = Map.new()
+    for t in found { if !out.contains(t.name) { let _ = out.insert(t.name.clone(), t.path.clone()) } }
+    out
 }

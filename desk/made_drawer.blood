@@ -1,0 +1,174 @@
+namespace desk
+
+// The drawer under the view: what a thing can be given, as tiles with drawings. The pointer on a tile shows it in the
+// room; a click keeps it on trial, with its dials on the right.
+
+const DRAWER_HEAD: f32 = 34.0
+const SHELF_HIGH: f32 = 28.0
+const TILE_GAP: f32 = 10.0
+const TILE_SIDE: f32 = 10.0
+const HEAD_NAMES: [str; 6] = ["Movement", "Sound", "Line", "Lamp", "Camera", "Script step"]
+const GAME_ROW: f32 = 40.0
+
+/// Whether a drawer of this kind stands where the strip is.
+pub fn App.made_drawer_shown(s: App) -> bool { s.made_open() || s.lamps_shown() }
+
+pub fn made_drawer(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.lamps_shown() { lamp_drawer(s, mut v, width, height); return }
+    let ground = v.style(ui.Style { bg: .Some(rgb(0x25282D)), clip_children: true })
+    v.col("made-drawer", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        made_drawer_head(s, mut v, width)
+        made_shelves(s, mut v, width)
+        let room = height - DRAWER_HEAD - SHELF_HIGH
+        if s.made.shelf == 0u32 { made_tiles(s, mut v, width, room) }
+        else if s.made.shelf == 1u32 { made_mine(s, mut v, width, room) }
+        else { made_game(s, mut v, width, room) }
+    }
+}
+
+fn made_words(mut v: ui.View<Msg>, text: str, width: f32) {
+    v.col("words", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, pad: ui.Insets.xy(14.0, 14.0) }) { mut v => paragraph(mut v, "words", text, width - 28.0, DIM) }
+}
+
+/// A rounded button of the drawer's head or of its shelves.
+pub fn made_pill(mut v: ui.View<Msg>, key: str, label: str, on: bool, radius: f32, move msg: Msg) {
+    let style = v.style(ui.Style {
+        radius, font: face(12.5, false), text_align: .Some(.Center), color: .Some(rgb(if on { 0xFFFFFFu32 } else { INK })),
+        bg: .Some(rgb(if on { BLUE } else { 0x3A3E45 })), hover_bg: .Some(rgb(if on { BLUE } else { 0x4A4F58 }))
+    })
+    v.button_box(key, label, ui.Sizing.Fixed { pt: text_wide(label, 12.5, false) + 20.0 }, ui.Sizing.Fixed { pt: 23.0 }, style, move msg)
+}
+
+fn made_drawer_head(s: App, mut v: ui.View<Msg>, width: f32) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(HEAD)), clip_children: true })
+    v.row("head", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: DRAWER_HEAD }, gap: 4.0, align: ui.Align.Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let title = "Add a movement to ${the_thing(s.made.name)}"
+        let used: f32 = 0.0
+        for n in HEAD_NAMES { used += text_wide(n, 12.5, false) + 24.0 }
+        let room = (width - used - 30.0).max(40.0)
+        let bold = v.style(ui.Style { color: .Some(rgb(INK)), font: face(13.0, true), clip_children: true })
+        v.text_box("title", fitted_to(title, room, 13.0), ui.Sizing.Fixed { pt: room }, ui.Sizing.Hug, bold)
+        v.spacer("room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+        for k in 0..6u64 {
+            v.row_ix(k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => made_pill(mut v, "kind", HEAD_NAMES[k], k == 0, 5.0, Msg.Made(MadeMsg.Head(k.to_u32()))) }
+        }
+    }
+}
+
+/// "the football", but a name that has its own article keeps it.
+pub fn the_thing(name: str) -> str {
+    let low = name.lower()
+    if low.starts_with("the ") || low.starts_with("a ") { low } else { "the $low" }
+}
+
+fn made_shelves(s: App, mut v: ui.View<Msg>, width: f32) {
+    v.row("shelves", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: SHELF_HIGH }, gap: 4.0, align: ui.Align.Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let names = ["Ready-made ${bleed_engine.timeline.MADE_KINDS.len()}", "Mine ${s.made.mine.len()}", "From the game ${s.moving.moves.len()}"]
+        for k in 0..3u64 {
+            v.row_ix(k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => made_pill(mut v, "shelf", names[k], s.made.shelf.to_u64() == k, 11.0, Msg.Made(MadeMsg.Shelf(k.to_u32()))) }
+        }
+        v.spacer("room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+        let hint = "Hover: see it done at once. Click: it stays."
+        let wide_hint = text_wide(hint, 12.0, false) + 8.0
+        let dim = v.style(ui.Style { color: .Some(rgb(DIM)), font: face(12.0, false), clip_children: true })
+        if width > wide_hint + 360.0 { v.text_box("hint", hint, ui.Sizing.Fixed { pt: wide_hint }, ui.Sizing.Hug, dim) }
+    }
+}
+
+fn made_tiles(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let count = TILE_RECORD + 1
+    // Two rows when they fit, narrower tiles before a third row.
+    let fit = ((width - 2.0 * TILE_SIDE + TILE_GAP) / (96.0 + TILE_GAP)).floor().max(1.0).to_u64()
+    let columns = if fit >= 7 { 7u64 } else if fit > 1u64 { fit } else { 1u64 }
+    let rows = (count + columns - 1) / columns
+    let tile_w = ((width - 2.0 * TILE_SIDE - (columns - 1).to_f32() * TILE_GAP) / columns.to_f32()).min(112.0)
+    let tile_h = ((height - 8.0 - (rows - 1).to_f32() * TILE_GAP) / rows.to_f32()).max(92.0).min(121.0)
+    let all = rows.to_f32() * (tile_h + TILE_GAP)
+    let most = (all - height + 4.0).max(0.0)
+    let scroll = s.made.scroll.min(most)
+    v.stack("tiles", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        for i in 0..count {
+            let x = TILE_SIDE + (i % columns).to_f32() * (tile_w + TILE_GAP)
+            let y = 4.0 + (i / columns).to_f32() * (tile_h + TILE_GAP) - scroll
+            if y < -1.0 || y + tile_h * 0.6 > height { continue }
+            v.stack_at("tile", i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+                v.col("at", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: x, top: y.max(0.0), right: 0.0, bottom: 0.0 } }) { mut v => made_tile(s, mut v, i, tile_w, tile_h) }
+            }
+        }
+    }
+    if most > 0.0 {
+        v.on_input({ move ev => match ev.kind { .Wheel { dx, dy, precise } => .Send(Msg.Made(MadeMsg.Scroll(dy, most)))
+            _ => .Pass } })
+    }
+}
+
+fn made_tile_words(tile: u64) -> (str, str) {
+    if tile == TILE_NEW { return ("New animation", "step by step") }
+    if tile == TILE_RECORD { return ("Record it", "move it by hand") }
+    let .Some(kind) = tile_kind(tile) else { return ("", "") }
+    (bleed_engine.timeline.made_title(kind), bleed_engine.timeline.made_hint(kind))
+}
+
+fn made_tile(s: App, mut v: ui.View<Msg>, i: u64, width: f32, high: f32) {
+    let why = if tile_kind(i) is .Some(kind) { s.made_unfit(kind) } else if i == TILE_RECORD && s.made.thing.starts_with("persons/") { "things only" } else { "" }
+    let dead = why.len() > 0
+    let tried = s.made.draft is .Some(d) && tile_kind(i) is .Some(kind) && d.made.kind == kind
+    let taken = tried && s.made.draft is .Some(d) && d.taken
+    let (title, hint) = made_tile_words(i)
+    let below = if dead { why } else { hint }
+    let foot: f32 = 40.0
+    let picture = high - foot
+    v.stack_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        if tried { line_mark(mut v, 0.0, 0.0, width, high, rgb(0x34496B), 7.0, rgb(0x6D9BE0), if taken { 2.0 } else { 1.0 }) }
+        else { box_mark(mut v, 0.0, 0.0, width, high, rgb(if dead { 0x2C3036 } else { 0x3A3F47 }), 7.0) }
+        box_mark(mut v, 1.5, 1.5, width - 3.0, picture - 1.5, rgb(0x20242A), 6.0)
+        words(mut v, fitted_to(title, width - 8.0, 12.0), 8.0, picture + 4.0, width - 10.0, 12.0, rgb(if dead { 0x747A84u32 } else { 0xFFFFFFu32 }), .Left, true)
+        words(mut v, fitted_to(below, width - 8.0, 11.0), 8.0, picture + 21.0, width - 10.0, 11.0, rgb(if dead { 0x5C626Bu32 } else { 0x9CA3AEu32 }), .Left, false)
+        // The drawing comes last: what is painted after a canvas would be hidden by it.
+        let dim: f32 = if dead { 0.4 } else { 1.0 }
+        v.canvas("drawing", ui.Size.new(width, picture)) { mut c, t => made_picture(mut c, i, width / 2.0, picture / 2.0, (picture / 74.0).min(1.0), dim) }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.Made(MadeMsg.Take(i)))
+            .Move => .Send(Msg.Made(MadeMsg.Over(i.to_i64())))
+            .Leave => .Send(Msg.Made(MadeMsg.Over(-1)))
+            _ => .Pass
+        }
+    })
+}
+
+/// The movements the game already has, two or three to a line; a click opens one.
+fn made_game(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let n = s.moving.moves.len()
+    if n == 0 { made_words(mut v, "The project has no movements yet.", width); return }
+    let columns: u64 = if width >= 660.0 { 3 } else { 2 }
+    let cell = (width - 2.0 * TILE_SIDE - (columns - 1).to_f32() * 6.0) / columns.to_f32()
+    let shown = (height / GAME_ROW).floor().max(1.0).to_u64()
+    let lines = (n + columns - 1) / columns
+    let most = (lines.to_f32() - shown.to_f32()).max(0.0) * GAME_ROW
+    let first = (s.made.scroll.min(most) / GAME_ROW).floor().to_u64()
+    v.col("game", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, gap: 0.0, pad: ui.Insets.xy(TILE_SIDE, 0.0) }) { mut v =>
+        for line in first..first + shown {
+            if line >= lines { break }
+            v.row_ix(line, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: GAME_ROW }, gap: 6.0 }) { mut v =>
+                for c in 0..columns {
+                    let k = line * columns + c
+                    if k >= n { break }
+                    let name = s.moving.moves[k].name.clone()
+                    let sentence = s.moving.moves[k].sentence.clone()
+                    let file = s.moving.moves[k].file.clone()
+                    v.stack_ix(k, ui.Box { w: ui.Sizing.Fixed { pt: cell }, h: ui.Sizing.Fixed { pt: GAME_ROW - 4.0 } }) { mut v =>
+                        box_mark(mut v, 0.0, 0.0, cell, GAME_ROW - 4.0, rgb(0x3A3F47), 5.0)
+                        words(mut v, fitted_to(name, cell - 14.0, 12.0), 8.0, 3.0, cell - 12.0, 12.0, rgb(0xFFFFFF), .Left, false)
+                        words(mut v, fitted_to(sentence, cell - 14.0, 11.0), 8.0, 18.0, cell - 12.0, 11.0, rgb(0x9CA3AE), .Left, false)
+                    }
+                    v.on_input({ move ev => match ev.kind { .Down { button, clicks } => .Send(Msg.Made(MadeMsg.OpenFile(file.clone())))
+            _ => .Pass } })
+                }
+            }
+        }
+    }
+    v.on_input({ move ev => match ev.kind { .Wheel { dx, dy, precise } => .Send(Msg.Made(MadeMsg.Scroll(dy, most)))
+            _ => .Pass } })
+}

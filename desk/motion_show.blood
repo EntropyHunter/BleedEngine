@@ -1,0 +1,827 @@
+namespace desk
+
+// What the open sequence moves, shown in the view without the game: things and figures at the playhead, the way of
+// each thing with a dot for every moment, faint copies along it, and dots that are dragged to change the moments.
+
+/// A line of the picture through these points of the scene.
+pub struct Stroke { pub points: Vec<bleed_engine.space.Vec3>, pub colour: u32, pub wide: f32, pub dashed: bool }
+
+pub struct WaySpot { pub at: bleed_engine.space.Vec3, pub big: bool }
+
+pub struct Label { pub at: bleed_engine.space.Vec3, pub text: str, pub back: u32 }
+
+/// What a dot of the view stands for.
+pub struct WayDot {
+    pub track: u64,
+    pub channel: str,
+    pub key: u64,
+    /// The value shown at the dot: a place, or one angle in degrees.
+    pub value: Vec<f64>,
+    pub angle: bool,
+    pub at: bleed_engine.space.Vec3,
+    /// For an angle: what it turns around, the axis, and which way round the value grows.
+    pub pivot: bleed_engine.space.Vec3,
+    pub axis: bleed_engine.space.Vec3,
+    pub sign: f64,
+    /// The turn of the frame the thing stands in.
+    pub frame: bleed_engine.space.Rotation
+}
+
+/// A dot being dragged, as it was when it was taken.
+pub struct Pulling { pub grip: WayDot, pub turned: f64 }
+
+pub struct MotionShow {
+    pub strokes: Vec<Stroke> = [],
+    pub spots: Vec<WaySpot> = [],
+    pub labels: Vec<Label> = [],
+    pub grips: Vec<WayDot> = [],
+    pub pulling: Option<Pulling> = .None,
+    /// What the view cannot show, in a sentence.
+    pub note: str = "",
+    /// The file whose things the eye has already been taken to.
+    pub seen: str = "",
+    /// Where the playhead was before "Play here"; negative when nothing was started.
+    pub play_from: f64 = -1.0,
+    /// A file asked to be played here as soon as it is read.
+    pub play_wanted: bool = false,
+    /// Where the mannequin of the open file stands: place and turn in degrees.
+    pub mannequin: Option<[f64; 4]> = .None,
+    mannequin_of: str = "",
+    /// The mannequin stands for a movement that has no place in the scene.
+    placeless: bool = false
+}
+
+const WAY_COLOUR: u32 = 0xFFA726
+const PIVOT_COLOUR: u32 = 0x3FD0C9
+const HAND_COLOUR: u32 = 0xFFC45C
+const CAMERA_START: u32 = 0xD7DEE8
+const CAMERA_END: u32 = 0xF0963C
+const SEEN_FRAME: u32 = 0x8FD8CC
+const CAMERA_COLOUR: u32 = 0x56CCF2
+const WAY_STEPS: u64 = 48
+const MOST_GHOSTS: u64 = 4
+
+fn point(p: [f64; 3]) -> bleed_engine.space.Vec3 { bleed_engine.space.Vec3.new(p[0], p[1], p[2]) }
+
+/// A number as short as it can be said, to two places.
+fn way_number(x: f64) -> str { bleed_engine.moves.short_number(x) }
+
+/// The record of a thing as `now` reads it: a thing without a place of its own stands at none.
+fn stand_of(record: bleed_engine.data.Value) -> bleed_engine.data.Value {
+    let out = record.clone()
+    if !out.has("at") && !out.has("x") { let _ = out.put("at", bleed_engine.data.list([bleed_engine.data.number(0.0), bleed_engine.data.number(0.0), bleed_engine.data.number(0.0)])) }
+    out
+}
+
+/// Where a thing of the open scene is shown at a moment of a track.
+fn thing_pose(track: bleed_engine.timeline.Track, path: str, record: bleed_engine.data.Value, time: f64) -> bleed_engine.editor.ThingPose {
+    let at = record.point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+    let out = bleed_engine.editor.ThingPose { path: path.clone(), at: [at.x, at.y, at.z], turn: record.number_or("turn", 0.0), pitch: record.number_or("pitch", 0.0), roll: record.number_or("roll", 0.0) }
+    if track.at("at", time) is .Some(v) && v.numbers.len() == 3 { out.at = [v.numbers[0], v.numbers[1], v.numbers[2]] }
+    if track.at("turn", time) is .Some(v) && v.numbers.len() > 0 { out.turn = v.numbers[0] }
+    if track.at("pitch", time) is .Some(v) && v.numbers.len() > 0 { out.pitch = v.numbers[0] }
+    if track.at("roll", time) is .Some(v) && v.numbers.len() > 0 { out.roll = v.numbers[0] }
+    out
+}
+
+/// How far apart the values of a channel's keys are, at most.
+fn spread_of(channel: bleed_engine.timeline.Channel) -> f64 {
+    let most = 0.0
+    for a in channel.keys {
+        for i in 0..a.value.numbers.len() {
+            if i < channel.keys[0].value.numbers.len() { most = most.max((a.value.numbers[i] - channel.keys[0].value.numbers[i]).abs()) }
+        }
+    }
+    most
+}
+
+/// The channel whose moments are the dots: the place when it changes, otherwise the angle that changes the most.
+fn dotted_channel(track: bleed_engine.timeline.Track) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most = 0.001
+    for c in 0..track.channels.len() {
+        let name = track.channels[c].name.clone()
+        let spread = spread_of(track.channels[c])
+        if name == "at" && spread > 0.001 { return .Some(c) }
+        if (name == "turn" || name == "pitch" || name == "roll") && spread > most { most = spread; best = .Some(c) }
+    }
+    best
+}
+
+/// The axis an angle of a thing turns around, in the scene.
+fn axis_of(frame: bleed_engine.space.Rotation, pose: bleed_engine.editor.ThingPose, name: str) -> bleed_engine.space.Vec3 {
+    let k = 0.017453292519943295
+    if name == "pitch" { return frame.after(bleed_engine.space.Rotation.of(pose.turn * k, 0.0, 0.0)).way(bleed_engine.space.Vec3.new(1.0, 0.0, 0.0)) }
+    if name == "roll" { return frame.after(bleed_engine.space.Rotation.of(pose.turn * k, pose.pitch * k, 0.0)).way(bleed_engine.space.Vec3.new(0.0, 0.0, 1.0)) }
+    frame.way(bleed_engine.space.Vec3.new(0.0, 1.0, 0.0))
+}
+
+/// The point of the box farthest from the axis through the pivot, level with the middle of the box.
+fn outer_point(box: bleed_engine.space.Bounds, pivot: bleed_engine.space.Vec3, axis: bleed_engine.space.Vec3) -> bleed_engine.space.Vec3 {
+    let middle = box.middle()
+    let best = middle
+    let far = -1.0
+    for i in 0..8u64 {
+        let corner = bleed_engine.space.Vec3.new(if i % 2 == 0 { box.low.x } else { box.high.x }, if (i / 2) % 2 == 0 { box.low.y } else { box.high.y }, if i / 4 == 0 { box.low.z } else { box.high.z })
+        let level = corner.minus(axis.times(corner.minus(middle).dot(axis)))
+        let out = level.minus(pivot)
+        let distance = out.minus(axis.times(out.dot(axis))).length()
+        if distance > far { far = distance; best = level }
+    }
+    best
+}
+
+/// The line the thing turns around, as long as the thing; a hinge when it runs along a side of it.
+fn App.pivot_line(mut s: App, box: bleed_engine.space.Bounds, pivot: bleed_engine.space.Vec3, axis: bleed_engine.space.Vec3) {
+    let half = box.high.minus(box.low).times(0.5)
+    let long = (axis.x.abs() * half.x + axis.y.abs() * half.y + axis.z.abs() * half.z).max(0.15)
+    let middle = pivot.plus(axis.times(box.middle().minus(pivot).dot(axis)))
+    let from = middle.minus(axis.times(long))
+    let to = middle.plus(axis.times(long))
+    s.line.motion.strokes.push(Stroke { points: [from, to], colour: PIVOT_COLOUR, wide: 3.0, dashed: false })
+    // On a side: the pivot lies on a face of the box, across the axis.
+    let side = axis.x.abs() < 0.7 && ((pivot.x - box.low.x).abs() < 0.08 || (pivot.x - box.high.x).abs() < 0.08)
+        || axis.z.abs() < 0.7 && ((pivot.z - box.low.z).abs() < 0.08 || (pivot.z - box.high.z).abs() < 0.08)
+    // A flap turns about an edge above or below.
+    let flat = axis.y.abs() < 0.7 && ((pivot.y - box.low.y).abs() < 0.08 || (pivot.y - box.high.y).abs() < 0.08)
+    let text = if flat { if pivot.y > box.middle().y { "hinge, top edge" } else { "hinge, bottom edge" } }
+        else if side && axis.y.abs() > 0.7 {
+            // Left and right as the eye has them now.
+            let turn = s.studio.viewer.camera.turn
+            let right = bleed_engine.space.Vec3.new(std.f64.cos(turn), 0.0, std.f64.sin(turn))
+            if pivot.minus(box.middle()).dot(right) < 0.0 { "hinge, left edge" } else { "hinge, right edge" }
+        } else if side { "hinge" } else { "pivot" }
+    s.line.motion.labels.push(Label { at: from, text, back: PIVOT_COLOUR })
+}
+
+/// The number of the key picked on the timeline in this channel.
+fn App.picked_key(s: App, track: u64, channel: str) -> Option<u64> {
+    for p in s.line.picks { if p.track == track && p.list == "channels/$channel" { return .Some(p.index) } }
+    .None
+}
+
+/// The way, the dots, the faint copies and the pivot of one thing.
+fn App.thing_way(mut s: App, t: u64, track: bleed_engine.timeline.Track, path: str, record: bleed_engine.data.Value, mut ghosts: Vec<bleed_engine.editor.ThingPose>) {
+    let .Some(c) = dotted_channel(track) else { return }
+    let .Some(box) = s.studio.thing_box(path) else { return }
+    let name = track.channels[c].name.clone()
+    let keys = track.channels[c].keys.clone()
+    let angle = name != "at"
+    let first = thing_pose(track, path, record, keys[0].time)
+    let pivot = s.studio.thing_pivot(path, first.at)
+    let frame = s.studio.thing_frame(path)
+    let axis = axis_of(frame, first, name)
+    // The point of the thing that draws the way, where the scene has the thing.
+    let held = if angle { outer_point(box, s.studio.thing_pivot(path, scene_place(record)), axis) } else { box.middle() }
+    let from = keys[0].time
+    let to = keys[keys.len() - 1].time
+    let line: Vec<bleed_engine.space.Vec3> = []
+    for i in 0..WAY_STEPS + 1 {
+        line.push(s.studio.moved_point(thing_pose(track, path, record, from + (to - from) * i.to_f64() / WAY_STEPS.to_f64()), held))
+    }
+    s.line.motion.strokes.push(Stroke { points: move line, colour: WAY_COLOUR, wide: 2.5, dashed: false })
+    let chosen = s.picked_key(t, name) ?? farthest_key(keys)
+    for k in 0..keys.len() {
+        let pose = thing_pose(track, path, record, keys[k].time)
+        let at = s.studio.moved_point(pose, held)
+        s.line.motion.spots.push(WaySpot { at, big: k == chosen })
+        if k == chosen { s.line.motion.labels.push(Label { at, text: change_of(keys, k, angle), back: 0xFFD35C }) }
+        let value: Vec<f64> = if angle { [keys[k].value.numbers[0]] } else { [pose.at[0], pose.at[1], pose.at[2]] }
+        let grip = WayDot { track: t, channel: name.clone(), key: k, value: move value, angle, at, pivot, axis, sign: 1.0, frame }
+        if angle { grip.sign = s.way_round(pose, name, held, pivot, axis) }
+        s.line.motion.grips.push(move grip)
+    }
+    if angle { s.pivot_line(box, pivot, axis) }
+    let shown = [thing_pose(track, path, record, key.time) for key in keys]
+    for k in thinned(keys, shown, record) { ghosts.push(thing_pose(track, path, record, keys[k].time)) }
+}
+
+fn scene_place(record: bleed_engine.data.Value) -> [f64; 3] {
+    let at = record.point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+    [at.x, at.y, at.z]
+}
+
+/// +1 when a growing angle takes the point round the axis the right-handed way, else -1.
+fn App.way_round(s: App, pose: bleed_engine.editor.ThingPose, name: str, held: bleed_engine.space.Vec3, pivot: bleed_engine.space.Vec3, axis: bleed_engine.space.Vec3) -> f64 {
+    let before = s.studio.moved_point(pose.clone(), held)
+    let more = pose.clone()
+    if name == "turn" { more.turn += 2.0 } else if name == "pitch" { more.pitch += 2.0 } else { more.roll += 2.0 }
+    let after = s.studio.moved_point(more, held)
+    if before.minus(pivot).cross(after.minus(before)).dot(axis) < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// The key that is farthest from the first.
+fn farthest_key(keys: Vec<bleed_engine.timeline.Key>) -> u64 {
+    let best: u64 = 0
+    let most = 0.0
+    for k in 0..keys.len() {
+        let far = distance_of(keys, k)
+        if far > most + 0.0005 { most = far; best = k }
+    }
+    best
+}
+
+fn distance_of(keys: Vec<bleed_engine.timeline.Key>, k: u64) -> f64 {
+    let sum = 0.0
+    for i in 0..keys[k].value.numbers.len() {
+        if i >= keys[0].value.numbers.len() { continue }
+        let d = keys[k].value.numbers[i] - keys[0].value.numbers[i]
+        sum += d * d
+    }
+    sum.sqrt()
+}
+
+/// How much a key differs from where the movement begins: "92°", "0.42 m".
+fn change_of(keys: Vec<bleed_engine.timeline.Key>, k: u64, angle: bool) -> str {
+    let far = distance_of(keys, k)
+    if angle { "${way_number(far.round())}°" } else { "${way_number(far)} m" }
+}
+
+/// The moments worth a faint copy: not where the scene has the thing already, no two alike, and only a few.
+fn thinned(keys: Vec<bleed_engine.timeline.Key>, poses: Vec<bleed_engine.editor.ThingPose>, record: bleed_engine.data.Value) -> Vec<u64> {
+    let other: Vec<u64> = []
+    for k in 0..keys.len() {
+        if where_it_stands(poses[k], record) { continue }
+        let new = true
+        for j in other { if same_numbers(keys[j].value.numbers, keys[k].value.numbers) { new = false } }
+        if new { other.push(k) }
+    }
+    if other.len() <= MOST_GHOSTS { return other }
+    [other[i * (other.len() - 1) / (MOST_GHOSTS - 1)] for i in 0..MOST_GHOSTS]
+}
+
+fn where_it_stands(pose: bleed_engine.editor.ThingPose, record: bleed_engine.data.Value) -> bool {
+    let at = scene_place(record)
+    let off = (pose.at[0] - at[0]).abs() + (pose.at[1] - at[1]).abs() + (pose.at[2] - at[2]).abs()
+    let turned = (pose.turn - record.number_or("turn", 0.0)).abs() + (pose.pitch - record.number_or("pitch", 0.0)).abs() + (pose.roll - record.number_or("roll", 0.0)).abs()
+    off < 0.01 && turned < 0.5
+}
+
+fn same_numbers(a: Vec<f64>, b: Vec<f64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if (a[i] - b[i]).abs() > 0.01 { return false } }
+    true
+}
+
+// ---- people ----
+
+/// The path in the scene of who makes the movement here: the chosen person, or one whose record names it.
+fn App.mover_path(s: App) -> Option<str> {
+    for path in s.studio.chosen { if path.starts_with("persons/") { return .Some(path.clone()) } }
+    // Whose work a script makes it.
+    for known in s.moving.moves {
+        if movement_path(known.file) != s.line.file { continue }
+        for one in known.starters {
+            if one.owner.len() > 0 && s.studio.value_at(s.studio.scene, "persons/${one.owner}").has("x") { return .Some("persons/${one.owner}") }
+        }
+    }
+    let name = short_name(s.line.file)
+    let stem = if name.ends_with(".json") { name[0..name.len() - 5].clone() } else { name.clone() }
+    let persons = s.studio.value_at(s.studio.scene, "persons")
+    for i in 0..persons.names.len() {
+        if persons.items[i].write_short().contains("\"$stem\"") { return .Some("persons/${persons.names[i]}") }
+    }
+    .None
+}
+
+/// How far the eye stands to the side of the front of a mannequin, in radians.
+const THREE_QUARTERS: f64 = 0.6
+
+/// A mannequin on the floor, facing the view: by the scene's way in, else where the view looks or a few steps ahead
+/// of the eye.
+fn App.mannequin_place(mut s: App) -> [f64; 4] {
+    if s.line.motion.mannequin is .Some(place) && s.line.motion.mannequin_of == s.line.file { return place }
+    let camera = s.studio.viewer.camera
+    let way = [std.f64.sin(camera.turn), -std.f64.cos(camera.turn)]
+    let x = camera.at.x + way[0] * 2.4
+    let z = camera.at.z + way[1] * 2.4
+    let y: f64 = 0.0
+    if s.studio.named_place("player") is .Some(entrance) {
+        x = entrance[0]
+        y = entrance[1]
+        z = entrance[2]
+    } else {
+        for spot in [(0.5f64, 0.6f64), (0.5, 0.75), (0.35, 0.75), (0.65, 0.75), (0.5, 0.9)] {
+            let found = s.studio.pointed(spot.0, spot.1)
+            if !found.hit || found.normal.y < 0.7 || found.at.y > 0.5 { continue }
+            x = found.at.x
+            y = found.at.y
+            z = found.at.z
+            break
+        }
+    }
+    let place = [x, y, z, std.f64.atan2(-way[0], -way[1]) / 0.017453292519943295]
+    s.line.motion.mannequin = .Some(place)
+    s.line.motion.mannequin_of = s.line.file.clone()
+    place
+}
+
+/// A moment of the playhead inside a movement that goes round.
+fn inside(m: bleed_engine.people.Movement, time: f64) -> f64 {
+    if !m.looped || time <= m.length { return time.min(m.length) }
+    let round = m.length - m.again
+    if round <= 0.0 { return m.length }
+    let past = time - m.again
+    m.again + past - (past / round).floor() * round
+}
+
+/// The figure that makes a body's movement, the way of its busier hand and of the low end of its tool, and two faint
+/// figures at other moments.
+fn App.person_show(mut s: App, q: bleed_engine.timeline.Sequence, mut figures: Vec<bleed_engine.editor.Figure>) {
+    let has = false
+    for t in q.tracks { if (t.kind == "body" || t.kind == "held") && !t.mute { has = true } }
+    if !has { s.line.motion.placeless = false; return }
+    let m = bleed_engine.people.Movement.of(q)
+    let character = ""
+    let place: [f64; 4] = [0.0; 4]
+    if s.mover_path() is .Some(path) {
+        let person = s.studio.value_at(s.studio.scene, path)
+        character = person.text_or("character", "")
+        place = [person.number_or("x", 0.0), person.number_or("y", 0.0), person.number_or("z", 0.0), person.number_or("rotation", person.number_or("turn", 0.0))]
+        s.line.motion.placeless = false
+    } else {
+        place = s.mannequin_place()
+        s.line.motion.placeless = true
+    }
+    let at = [place[0], place[1], place[2]]
+    let now = inside(m, s.line.position)
+    let shown = s.studio.figure_of(character, at, place[3], m, now, false)
+    figures.push(shown)
+    for part in [0.33f64, 0.66f64] {
+        let time = m.length * part
+        if (time - now).abs() > m.length * 0.12 { figures.push(s.studio.figure_of(character, at, place[3], m, time, true)) }
+    }
+    s.hand_way(m, character, at, place[3])
+    s.tool_way(m, moments_of(q), at, place[3])
+}
+
+/// A dotted line through where the hand that travels more is during the movement.
+fn App.hand_way(mut s: App, m: bleed_engine.people.Movement, character: str, at: [f64; 3], turn: f64) {
+    let ways: Vec<Vec<bleed_engine.space.Vec3>> = [[], []]
+    for i in 0..WAY_STEPS + 1 {
+        let figure = s.studio.figure_of(character, at, turn, m, m.length * i.to_f64() / WAY_STEPS.to_f64(), false)
+        for side in 0..2 { ways[side].push(point(figure.body.arms[side].palm())) }
+    }
+    let side: u64 = if travelled(ways[1]) >= travelled(ways[0]) { 1 } else { 0 }
+    if travelled(ways[side]) < 0.08 { return }
+    s.line.motion.strokes.push(Stroke { points: ways[side].clone(), colour: HAND_COLOUR, wide: 2.0, dashed: true })
+}
+
+fn travelled(way: Vec<bleed_engine.space.Vec3>) -> f64 {
+    let sum = 0.0
+    for i in 1..way.len() { sum += way[i].minus(way[i - 1]).length() }
+    sum
+}
+
+/// A point counted from a person at `at` who is turned `k` radians.
+fn in_person_of(at: [f64; 3], k: f64, p: [f64; 3]) -> bleed_engine.space.Vec3 {
+    bleed_engine.space.Vec3.new(at[0] + std.f64.cos(k) * p[0] + std.f64.sin(k) * p[2], at[1] + p[1], at[2] - std.f64.sin(k) * p[0] + std.f64.cos(k) * p[2])
+}
+
+/// The moments of the channel of a body that has the most of them.
+fn moments_of(q: bleed_engine.timeline.Sequence) -> Vec<f64> {
+    let most: Vec<f64> = []
+    for t in q.tracks {
+        if t.kind != "body" && t.kind != "held" { continue }
+        for c in t.channels { if c.keys.len() > most.len() { most = [key.time for key in c.keys] } }
+    }
+    most
+}
+
+/// The line of a tool's handle now and the way of its low end, where the movement says where they are.
+fn App.tool_way(mut s: App, m: bleed_engine.people.Movement, moments: Vec<f64>, at: [f64; 3], turn: f64) {
+    let k = turn * 0.017453292519943295
+    let foot: Vec<bleed_engine.space.Vec3> = []
+    for i in 0..WAY_STEPS + 1 {
+        if m.at(9, m.length * i.to_f64() / WAY_STEPS.to_f64()) is .Some(w) && w.weight > 0.5 { foot.push(in_person_of(at, k, w.value)) }
+    }
+    if foot.len() == 0 { return }
+    let now = inside(m, s.line.position)
+    if m.at(9, now) is .Some(low) && m.at(10, now) is .Some(high) {
+        s.line.motion.strokes.push(Stroke { points: [in_person_of(at, k, low.value), in_person_of(at, k, high.value)], colour: 0xC9925A, wide: 4.0, dashed: false })
+        s.line.motion.spots.push(WaySpot { at: in_person_of(at, k, low.value), big: true })
+    }
+    if travelled(foot) < 0.08 { return }
+    let wide: f64 = 0.0
+    for p in foot { for r in foot { wide = wide.max(p.minus(r).length()) } }
+    s.line.motion.labels.push(Label { at: foot[0], text: "${way_number((wide * 100.0).round())} cm from side to side", back: 0xFFD35C })
+    s.line.motion.strokes.push(Stroke { points: move foot, colour: WAY_COLOUR, wide: 2.0, dashed: false })
+    for time in moments {
+        if m.at(9, time) is .Some(w) && w.weight > 0.5 { s.line.motion.spots.push(WaySpot { at: in_person_of(at, k, w.value), big: false }) }
+    }
+}
+
+// ---- the camera ----
+
+/// The pyramid of what the sequence's camera sees at the playhead.
+fn App.frustum(mut s: App, q: bleed_engine.timeline.Sequence) {
+    if s.line.through_camera { return }
+    let .Some(v) = bleed_engine.timeline.view_at(q, s.line.position) else { return }
+    let eye = bleed_engine.space.Vec3.new(v.x, v.y, v.z)
+    let camera = bleed_engine.draw.Camera { at: eye, turn: v.yaw, tilt: v.pitch }
+    let ahead = camera.ahead()
+    let right = bleed_engine.space.Vec3.new(std.f64.cos(v.yaw), 0.0, std.f64.sin(v.yaw))
+    let up = right.cross(ahead)
+    let tall = std.f64.tan((if v.fov > 0.0 { v.fov } else { 1.02 }) / 2.0) * 0.6
+    let corners: Vec<bleed_engine.space.Vec3> = []
+    let turns: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+    for c in turns { corners.push(eye.plus(ahead.times(0.6)).plus(right.times(c[0] * tall * 1.6)).plus(up.times(c[1] * tall))) }
+    for i in 0..4 {
+        s.line.motion.strokes.push(Stroke { points: [eye, corners[i], corners[(i + 1) % 4]], colour: CAMERA_COLOUR, wide: 2.0, dashed: false })
+    }
+}
+
+/// Words under the camera where the movement starts and where it ends.
+fn App.camera_labels(mut s: App, q: bleed_engine.timeline.Sequence) {
+    if s.line.through_camera { return }
+    for t in 0..q.tracks.len() {
+        if q.tracks[t].kind != "camera" || !bleed_engine.timeline.track_plays(q, t) { continue }
+        let times = bleed_engine.timeline.moments_of(q.tracks[t], "")
+        if times.len() == 0 { return }
+        s.camera_label(q, t, times[0], "Start", CAMERA_START)
+        if times.len() > 1 { s.camera_label(q, t, times[times.len() - 1], "End", CAMERA_END) }
+        return
+    }
+}
+
+fn App.camera_label(mut s: App, q: bleed_engine.timeline.Sequence, t: u64, time: f64, which: str, back: u32) {
+    let .Some(v) = bleed_engine.timeline.camera_at(q.tracks[t], time) else { return }
+    let said = s.camera_place(q, t, "at", time)
+    let text = if said.len() > 0 { "$which: $said" } else { which.clone() }
+    s.line.motion.labels.push(Label { at: bleed_engine.space.Vec3.new(v.x, v.y, v.z), text, back })
+}
+
+/// While a movement is open the view speaks of it alone.
+pub fn App.movement_open(s: App) -> bool { s.moving_tab() && s.line.file.len() > 0 && s.studio.has_file(s.line.file) }
+
+/// Whether the open movement goes through the room: a point of its way, or who makes it, stands over its floor.
+pub fn App.movement_in(s: App, room: bleed_engine.space.Bounds) -> bool {
+    for spot in s.line.motion.spots { if over_floor(room, spot.at) { return true } }
+    for label in s.line.motion.labels { if over_floor(room, label.at) { return true } }
+    for stroke in s.line.motion.strokes { for p in stroke.points { if over_floor(room, p) { return true } } }
+    if s.line.motion.placeless && s.line.motion.mannequin is .Some(place) { return over_floor(room, point([place[0], place[1], place[2]])) }
+    false
+}
+
+fn over_floor(room: bleed_engine.space.Bounds, p: bleed_engine.space.Vec3) -> bool {
+    p.x >= room.low.x && p.x <= room.high.x && p.z >= room.low.z && p.z <= room.high.z
+}
+
+/// Where the picture through the camera stands in a view of this size.
+pub fn seen_box(width: f32, height: f32) -> [f32; 4] {
+    let wide = width * bleed_engine.editor.INSET.to_f32()
+    let high = height * bleed_engine.editor.INSET.to_f32()
+    let x = width * bleed_engine.editor.INSET_LEFT.to_f32()
+    let y = height * (1.0 - bleed_engine.editor.INSET_BOTTOM.to_f32()) - high
+    [x, y, wide, high]
+}
+
+/// The frame and the words of the picture through the camera.
+pub fn camera_frame(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if !s.line_shown() || !s.studio.shows_inset() { return }
+    let at = seen_box(width, height)
+    let x = at[0]
+    let y = at[1]
+    let wide = at[2]
+    let high = at[3]
+    let text = "The player sees this at ${bleed_engine.timeline.seconds_said(s.line.position)}"
+    v.stack("seen", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        box_mark(mut v, x - 2.0, y - 2.0, wide + 4.0, 2.0, rgb(SEEN_FRAME), 0.0)
+        box_mark(mut v, x - 2.0, y + high, wide + 4.0, 2.0, rgb(SEEN_FRAME), 0.0)
+        box_mark(mut v, x - 2.0, y, 2.0, high, rgb(SEEN_FRAME), 0.0)
+        box_mark(mut v, x + wide, y, 2.0, high, rgb(SEEN_FRAME), 0.0)
+        let across = text_wide(text, 12.0, false) + 18.0
+        box_mark(mut v, x + 8.0, y + 7.0, across, 22.0, ui.Color.from_rgb(0x161616, 0.85), 11.0)
+        words(mut v, text, x + 8.0, y + 10.0, across, 12.0, rgb(0xE8E8E8), .Center, false)
+    }
+}
+
+// ---- the whole ----
+
+fn listed(names: Vec<str>) -> str {
+    let out = ""
+    for name in names { out = if out.len() == 0 { name.clone() } else { "$out, $name" } }
+    out
+}
+
+/// Shows what the sequence moves as it is at the playhead.
+pub fn App.motion_refresh(mut s: App, q: bleed_engine.timeline.Sequence) {
+    let stands: Vec<bleed_engine.timeline.Stands> = []
+    for t in q.tracks {
+        if t.kind != "actor" && t.kind != "person" { continue }
+        if s.studio.scene_path_of(t.target) is .Some(path) {
+            stands.push(bleed_engine.timeline.Stands { target: t.target.clone(), record: stand_of(s.studio.value_at(s.studio.scene, path)) })
+        }
+    }
+    let q = bleed_engine.timeline.placed(q, bleed_engine.timeline.now_marks(q, stands))
+    s.line.motion.strokes = []
+    s.line.motion.spots = []
+    s.line.motion.labels = []
+    s.line.motion.grips = []
+    let things: Vec<bleed_engine.editor.ThingPose> = []
+    let ghosts: Vec<bleed_engine.editor.ThingPose> = []
+    let figures: Vec<bleed_engine.editor.Figure> = []
+    let unseen: Vec<str> = []
+    // At rest everything is where the scene has it.
+    let rest = !s.line.playing && s.line.position < 0.000001
+    for t in 0..q.tracks.len() {
+        let kind = q.tracks[t].kind.clone()
+        if !bleed_engine.timeline.track_plays(q, t) || (kind != "actor" && kind != "person") { continue }
+        let target = q.tracks[t].target.clone()
+        let found = s.studio.scene_path_of(target)
+        // What no script names either is gone: its row says so.
+        if found is .None { if s.script_says(target) { unseen.push("“${bleed_engine.timeline.plain_words(target)}”") }; continue }
+        let path = found ?? ""
+        let record = s.studio.value_at(s.studio.scene, path)
+        if path.starts_with("persons/") { s.walking_person(q.tracks[t], record, mut figures); continue }
+        if s.studio.thing_box(path) is .None { unseen.push("“${bleed_engine.timeline.plain_words(target)}”"); continue }
+        if !rest { things.push(thing_pose(q.tracks[t], path, record, s.line.position)) }
+        s.thing_way(t, q.tracks[t], path, record, mut ghosts)
+    }
+    s.person_show(q, mut figures)
+    s.frustum(q)
+    s.camera_labels(q)
+    s.line.motion.note = if unseen.len() == 0 { "" } else { "${listed(unseen)}: built by a script, so it shows only in the game" }
+    let grips: Vec<bleed_engine.editor.DotHold> = [bleed_engine.editor.DotHold { at: g.at, axis: if g.angle { Option.Some(g.axis) } else { Option.None } } for g in s.line.motion.grips]
+    if s.line.through_camera { s.studio.show_motion(move things, [], move figures, []) }
+    else { s.studio.show_motion(move things, move ghosts, move figures, move grips) }
+}
+
+/// A person of the scene that a track moves about, turns or puts in a posture.
+fn App.walking_person(mut s: App, track: bleed_engine.timeline.Track, record: bleed_engine.data.Value, mut figures: Vec<bleed_engine.editor.Figure>) {
+    let at = [record.number_or("x", 0.0), record.number_or("y", 0.0), record.number_or("z", 0.0)]
+    let turn = record.number_or("rotation", record.number_or("turn", 0.0))
+    if track.at("at", s.line.position) is .Some(v) && v.numbers.len() == 3 { at = [v.numbers[0], v.numbers[1], v.numbers[2]] }
+    if track.at("turn", s.line.position) is .Some(v) && v.numbers.len() > 0 { turn = v.numbers[0] }
+    let still = bleed_engine.people.Movement.of(bleed_engine.timeline.read_sequence(bleed_engine.data.record()))
+    figures.push(s.studio.figure_of(record.text_or("character", ""), at, turn, still, 0.0, false))
+}
+
+/// Nothing of a sequence is shown any more.
+pub fn App.motion_clear(mut s: App) {
+    s.line.motion.strokes = []
+    s.line.motion.spots = []
+    s.line.motion.labels = []
+    s.line.motion.grips = []
+    s.line.motion.note = ""
+    s.studio.hide_motion()
+}
+
+/// Takes the eye to what the open file moves, once, and only when none of it is in view.
+pub fn App.motion_look(mut s: App) {
+    if s.line.motion.seen == s.line.file { return }
+    let wanted = s.studio.value_at(s.line.file, "").text_or("scene", "")
+    if wanted.len() > 0 && s.studio.scene != "scenes/$wanted.json" && s.file_number("scenes/$wanted.json") is .Some(_) { return }
+    let points: Vec<bleed_engine.space.Vec3> = [sp.at for sp in s.line.motion.spots]
+    for stroke in s.line.motion.strokes { for p in stroke.points { points.push(p) } }
+    if s.look_at_camera_way() { return }
+    // A movement of no place of its own is looked at where its mannequin stands, near enough to work on the pose.
+    if s.line.motion.placeless && s.line.motion.mannequin is .Some(place) {
+        s.line.motion.seen = s.line.file.clone()
+        let low = bleed_engine.space.Vec3.new(place[0] - 0.5, place[1], place[2] - 0.5)
+        // From the front, a little to one side.
+        s.studio.viewer.camera.turn = -place[3] * 0.017453292519943295 + THREE_QUARTERS
+        s.studio.viewer.camera.tilt = -0.2
+        s.studio.look_to(bleed_engine.space.Bounds { low, high: low.plus(bleed_engine.space.Vec3.new(1.0, 1.75, 1.0)) })
+        s.view_changed = true
+        return
+    }
+    if points.len() == 0 { return }
+    s.line.motion.seen = s.line.file.clone()
+    let box = bleed_engine.space.Bounds.nothing()
+    for p in points { box.add(p) }
+    // A story may set its camera far from anything that stands in the scene; the eye stays with the scene then.
+    if !s.studio.near_scene(box.middle()) || s.well_seen(points, box) { return }
+    let around = bleed_engine.space.Vec3.new(0.8, 0.8, 0.8)
+    s.studio.look_to(bleed_engine.space.Bounds { low: box.low.minus(around), high: box.high.plus(around) })
+    s.view_changed = true
+}
+
+/// A movement of the camera is looked at from where its whole way fits, from above when the eye does not have it so.
+fn App.look_at_camera_way(mut s: App) -> bool {
+    if s.line.through_camera { return false }
+    let q = s.sequence()
+    let points: Vec<bleed_engine.space.Vec3> = []
+    for t in q.tracks {
+        if t.kind != "camera" { continue }
+        for time in bleed_engine.timeline.moments_of(t, "") {
+            if bleed_engine.timeline.camera_at(t, time) is .Some(v) { points.push(bleed_engine.space.Vec3.new(v.x, v.y, v.z)) }
+        }
+    }
+    if points.len() == 0 { return false }
+    s.line.motion.seen = s.line.file.clone()
+    let box = bleed_engine.space.Bounds.nothing()
+    for p in points { box.add(p) }
+    if !s.studio.near_scene(box.middle()) || s.whole_way_seen(points) { return true }
+    let around = bleed_engine.space.Vec3.new(2.2, 0.5, 2.2)
+    s.studio.viewer.camera.tilt = -1.15
+    s.studio.viewer.show(bleed_engine.space.Bounds { low: box.low.minus(around), high: box.high.plus(around) })
+    s.view_changed = true
+    true
+}
+
+/// All these places are inside the picture, seen from far enough that the eye does not stand in the way of the camera.
+fn App.whole_way_seen(s: App, points: Vec<bleed_engine.space.Vec3>) -> bool {
+    for p in points {
+        if p.minus(s.studio.viewer.camera.at).length() < 2.5 { return false }
+        let .Some(on) = s.studio.seen_at(p) else { return false }
+        if on[0] < 0.08 || on[0] > 0.92 || on[1] < 0.08 || on[1] > 0.6 { return false }
+    }
+    true
+}
+
+/// Whether some of these places is in the picture and they are near enough to work on.
+fn App.well_seen(s: App, points: Vec<bleed_engine.space.Vec3>, box: bleed_engine.space.Bounds) -> bool {
+    let near = box.middle().minus(s.studio.viewer.camera.at).length() < 6.0 + box.high.minus(box.low).length()
+    if !near { return false }
+    for p in points {
+        if s.studio.seen_at(p) is .Some(on) && on[0] > 0.05 && on[0] < 0.95 && on[1] > 0.05 && on[1] < 0.95 { return true }
+    }
+    false
+}
+
+// ---- the mouse ----
+
+/// What the mouse did to the dots of the view.
+pub fn App.motion_take(mut s: App) needs { bleed_engine.gl.Gl } {
+    if s.made_open() { s.made_dots(); return }
+    while s.studio.take_motion_news() is .Some(news) {
+        match news {
+            .Grabbed { dot } => s.grab_dot(dot)
+            .Moved { dot, to, fine } => s.pull_dot(to, fine)
+            .Released => s.drop_dot()
+        }
+    }
+}
+
+fn App.grab_dot(mut s: App, dot: u64) needs { bleed_engine.gl.Gl } {
+    if dot >= s.line.motion.grips.len() || s.line.file.len() == 0 { return }
+    let g = s.line.motion.grips[dot].clone()
+    s.open_dock(Dock.Timeline)
+    // Ctrl+Z after this undoes it, though the mouse was in the 3D view.
+    s.line.focused = true
+    let time = s.sequence().tracks[g.track].channels
+    for c in time { if c.name == g.channel && g.key < c.keys.len() { s.line.position = c.keys[g.key].time } }
+    s.line.picks = [bleed_engine.timeline.Pick { track: g.track, list: "channels/${g.channel}", index: g.key }]
+    s.line.motion.pulling = .Some(Pulling { grip: move g, turned: 0.0 })
+}
+
+/// The whole pull is one step of the history.
+fn App.drop_dot(mut s: App) needs { bleed_engine.gl.Gl } {
+    s.line.motion.pulling = .None
+    s.line.shown = ""
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+/// A number rounded to steps of this size.
+fn in_steps(x: f64, step: f64) -> f64 { (x / step).round() * step }
+
+fn App.pull_dot(mut s: App, to: bleed_engine.space.Vec3, fine: bool) {
+    let .Some(p) = s.line.motion.pulling.clone() else { return }
+    let g = p.grip.clone()
+    let at = "tracks/${g.track}/channels/${g.channel}/${g.key}/value"
+    let was = s.studio.value_at(s.line.file, at)
+    let turned = p.turned
+    let value = if g.angle {
+        turned = angle_round(g, to, p.turned)
+        let degrees = g.value[0] + turned * g.sign
+        angle_value(was, g.value[0], if fine { in_steps(degrees, 15.0) } else { in_steps(degrees, 0.1) })
+    } else {
+        // The way of the mouse, counted in the frame of the thing.
+        let by = g.frame.back().way(to.minus(g.at))
+        let target = [g.value[0] + by.x, g.value[1] + by.y, g.value[2] + by.z]
+        if fine { for i in 0..3 { target[i] = in_steps(target[i], 0.05) } }
+        bleed_engine.timeline.dragged_value(was, [g.value[0], g.value[1], g.value[2]], target)
+    }
+    let _ = s.studio.put(s.line.file, at, move value, "Drag a moment in the view", true)
+    s.line.motion.pulling = .Some(Pulling { grip: move g, turned })
+    s.line.shown = ""
+}
+
+fn across_axis(v: bleed_engine.space.Vec3, axis: bleed_engine.space.Vec3) -> bleed_engine.space.Vec3 { v.minus(axis.times(v.dot(axis))) }
+
+/// How many degrees the mouse has gone round the axis since it took the dot, going on past half a turn.
+fn angle_round(g: WayDot, to: bleed_engine.space.Vec3, before: f64) -> f64 {
+    let a = across_axis(g.at.minus(g.pivot), g.axis)
+    let b = across_axis(to.minus(g.pivot), g.axis)
+    let degrees = std.f64.atan2(a.cross(b).dot(g.axis), a.dot(b)) / 0.017453292519943295
+    degrees + ((before - degrees) / 360.0).round() * 360.0
+}
+
+/// An angle for a key; one that names a place keeps the name and moves its offset.
+fn angle_value(was: bleed_engine.data.Value, shown: f64, to: f64) -> bleed_engine.data.Value {
+    let number = bleed_engine.data.number((to * 1000.0).round() / 1000.0)
+    if was.kind != bleed_engine.data.Kind.Record { return number }
+    let old = was.clone()
+    let _ = old.put("shown", bleed_engine.data.list([bleed_engine.data.number(shown)]))
+    bleed_engine.timeline.keep_place(old, number)
+}
+
+// ---- over the picture ----
+
+/// A filled circle.
+fn dot_mark(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, colour: ui.Color) { box_mark(mut v, x - r, y - r, r * 2.0, r * 2.0, colour, r) }
+
+/// Segments of a stroke as they are seen; a dashed one is drawn as short pieces.
+fn draw_way_stroke(mut c: ui.canvas.Ctx, seen: Vec<Option<(f32, f32)>>, colour: u32, wide: f32, dashed: bool) {
+    for i in 1..seen.len() {
+        let .Some(a) = seen[i - 1] else { continue }
+        let .Some(b) = seen[i] else { continue }
+        if dashed {
+            // Every piece of the way is drawn half, which reads as dots when the pieces are short.
+            c.line(ui.canvas.Pt.new(a.0, a.1), ui.canvas.Pt.new(a.0 + (b.0 - a.0) * 0.45, a.1 + (b.1 - a.1) * 0.45), ui.canvas.StrokeStyle { width: wide, ink: rgb(colour) })
+            continue
+        }
+        c.line(ui.canvas.Pt.new(a.0, a.1), ui.canvas.Pt.new(b.0, b.1), ui.canvas.StrokeStyle { width: wide, ink: rgb(colour) })
+    }
+}
+
+fn App.way_on_view(s: App, p: bleed_engine.space.Vec3, width: f32, height: f32) -> Option<(f32, f32)> {
+    let on = s.studio.seen_at(p)?
+    .Some((on[0].to_f32() * width, on[1].to_f32() * height))
+}
+
+/// Where the words of a dot at `x` stand so that they do not cover the way: their left edge, and how far above the dot
+/// their top is. A way too short to have sides is left below them.
+fn label_side(dots: Vec<(f32, f32, bool)>, x: f32, wide: f32) -> (f32, f32) {
+    let low = x
+    let high = x
+    let sum: f32 = 0.0
+    for d in dots {
+        low = low.min(d.0)
+        high = high.max(d.0)
+        sum += d.0
+    }
+    if high - low < 40.0 { return (x - wide / 2.0, 40.0) }
+    if sum / dots.len().to_f32() < x { (x + 14.0, 11.0) } else { (x - wide - 14.0, 11.0) }
+}
+
+/// The ways, the dots, their words and the hint, over the picture of the view.
+pub fn motion_overlay(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.record_on() { record_marks(s, mut v, width, height) }
+    if s.lamps_shown() { lamp_marks(s, mut v, width, height) }
+    if !s.line_shown() || s.line.through_camera || !s.studio.shown.overlays { return }
+    if s.line.motion.strokes.len() == 0 && s.line.motion.spots.len() == 0 && s.line.motion.note.len() == 0 { return }
+    v.stack("motion", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let lines: Vec<(Vec<Option<(f32, f32)>>, u32, f32, bool)> = []
+        for stroke in s.line.motion.strokes { lines.push(([s.way_on_view(p, width, height) for p in stroke.points], stroke.colour, stroke.wide, stroke.dashed)) }
+        let dots: Vec<(f32, f32, bool)> = []
+        for spot in s.line.motion.spots { if s.way_on_view(spot.at, width, height) is .Some(on) { dots.push((on.0, on.1, spot.big)) } }
+        v.canvas("ways", ui.Size.new(width, height)) { mut c, t =>
+            for i in 0..lines.len() { draw_way_stroke(mut c, lines[i].0, lines[i].1, lines[i].2, lines[i].3) }
+        }
+        for i in 0..dots.len() {
+            let d = dots[i]
+            v.stack_at("dot", i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+                dot_mark(mut v, d.0, d.1, if d.2 { 9.0 } else { 5.0 }, rgb(if d.2 { 0xFFFFFFu32 } else { 0x333333u32 }))
+                dot_mark(mut v, d.0, d.1, if d.2 { 6.5 } else { 3.8 }, rgb(if d.2 { 0xFFA726u32 } else { 0xFFFFFFu32 }))
+            }
+        }
+        for i in 0..s.line.motion.labels.len() {
+            let .Some(on) = s.way_on_view(s.line.motion.labels[i].at, width, height) else { continue }
+            let text = s.line.motion.labels[i].text.clone()
+            let wide = text_wide(text, 12.0, true) + 14.0
+            // Beside its place: at a dot on the side away from the way, under the end of a pivot.
+            let (beside, up) = label_side(dots, on.0, wide)
+            let x: f32 = if s.line.motion.labels[i].back == 0xFFD35C { beside } else { on.0 - wide / 2.0 }
+            // The start of the camera is named over its place, so the end under it does not cover it.
+            let y = if s.line.motion.labels[i].back == 0xFFD35C { on.1 - up } else if s.line.motion.labels[i].back == CAMERA_START { on.1 - 34.0 } else { on.1 + 8.0 }
+            // Never over the picture through the camera: beside it instead.
+            if s.studio.shows_inset() { x = beside_box(seen_box(width, height), x, y, wide) }
+            v.stack_at("word", i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+                box_mark(mut v, x, y, wide, 22.0, rgb(s.line.motion.labels[i].back), 4.0)
+                words(mut v, text, x, y + 3.0, wide, 12.0, rgb(0x141414), .Center, true)
+            }
+        }
+        if s.line.motion.grips.len() > 0 {
+            let first = "Pull a dot"
+            let second = if s.line.motion.grips[0].angle { "to turn more or less · Ctrl: every 15°" } else { "to move that moment · Ctrl: every 5 cm" }
+            v.stack("hint", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => way_hint(mut v, first, second, width, height) }
+        }
+        if s.line.motion.note.len() > 0 {
+            let note = s.line.motion.note.clone()
+            let wide = text_wide(note, 12.0, false) + 20.0
+            v.stack("note", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+                box_mark(mut v, (width - wide) / 2.0, 40.0, wide, 24.0, ui.Color.from_rgb(0x161616, 0.85), 6.0)
+                words(mut v, note, (width - wide) / 2.0, 44.0, wide, 12.0, rgb(0xFFD35C), .Center, false)
+            }
+        }
+    }
+}
+
+/// `x`, moved to the right of the box when a word at `x`, `y` would lie over it.
+fn beside_box(box: [f32; 4], x: f32, y: f32, wide: f32) -> f32 {
+    let over = x < box[0] + box[2] && x + wide > box[0] && y < box[1] + box[3] && y + 22.0 > box[1]
+    if over { box[0] + box[2] + 8.0 } else { x }
+}
+
+fn way_hint(mut v: ui.View<Msg>, first: str, second: str, width: f32, height: f32) {
+    let wide = text_wide(second, 12.0, false).max(text_wide(first, 12.0, true)) + 24.0
+    let x = width - wide - 14.0
+    let y = height - 116.0
+    box_mark(mut v, x, y, wide, 48.0, ui.Color.from_rgb(0x1C1C1C, 0.9), 6.0)
+    words(mut v, first, x + 12.0, y + 7.0, wide - 24.0, 12.0, rgb(0xF0F0F0), .Left, true)
+    words(mut v, second, x + 12.0, y + 26.0, wide - 24.0, 12.0, rgb(0xB4B4B4), .Left, false)
+}

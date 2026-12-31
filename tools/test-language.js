@@ -29,6 +29,9 @@ function stride(person, x, z, speed, dt, turnSpeed) {
 /** The block that brings in what a scene file marks as coming by itself. */
 const PLACED = fs.readFileSync(path.join(__dirname, '../library/scripts/placed.bleed'), 'utf8');
 
+/** The block that moves things by the list `movements` of a scene. */
+const MOVEMENTS = fs.readFileSync(path.join(__dirname, '../library/scripts/movements.bleed'), 'utf8');
+
 /** The rhythms of lamps of the script library, as code. */
 const RHYTHMS = JSON.stringify(JSON.parse(fs.readFileSync(path.join(__dirname, '../library/data/lampRhythms.json'), 'utf8')));
 
@@ -43,6 +46,54 @@ const TESTS = {
             Placed.bring({}, { person: (name) => got.push(name), spot: (name) => got.push(name) })
             log(got.join(" "))`,
         expect: ['ann bell'],
+    },
+    'a movement that goes all the time begins again at its end, and its sounds are heard each round': {
+        code: MOVEMENTS + `
+            const files = { slides: { length: 1, loop: true, tracks: [
+                { kind: "actor", target: "lid", channels: { at: [{ time: 0, value: [0, 0, 0] }, { time: 1, value: [0, 0, 2] }] } },
+                { kind: "sound", clips: [{ start: 0.5, sound: "tick" }] },
+            ] } }
+            let lid = { x: 0, y: 0, z: 0 }
+            let heard = 0
+            let moving = Movements.of({ movements: [{ thing: "lid", sequence: "slides", starts: "always" }] }, {
+                sequence: (name) => files[name], thing: (name) => lid, sound: () => (heard += 1),
+            })
+            for i in 0..9 { moving.step(0.25, { x: 0, z: 0 }) }
+            log(lid.z)
+            log(heard)`,
+        expect: [0.5, 2],
+    },
+    'the movements of a scene start by a press or by coming near, turn round halfway and keep the place of the thing': {
+        code: MOVEMENTS + `
+            const files = { opens: { length: 1, tracks: [{ kind: "actor", target: "lid", channels: { at: [{ time: 0, value: [1, 0, 0] }, { time: 1, value: [1, 0, 2] }] } }] } }
+            let lid = { x: 5, y: 0, z: 5 }
+            let box = { x: 0, y: 0, z: 0 }
+            let pressed = null
+            let moving = Movements.of({ movements: [{ thing: "lid", sequence: "opens", starts: "press", back: true }] }, {
+                sequence: (name) => files[name], thing: (name) => lid, spot: (one) => (pressed = one),
+            })
+            let frame = (dt, player) => { Glides.step(dt); moving.step(dt, player) }
+            pressed.press()
+            frame(0.25)
+            log(lid.z)
+            pressed.press()
+            frame(0.125)
+            log(lid.z)
+            frame(1)
+            log(lid.z)
+            let near = Movements.of({ movements: [{ thing: "lid", sequence: "opens", starts: "near", within: 2, back: true }] }, {
+                sequence: (name) => files[name], thing: (name) => lid,
+            })
+            moving = near
+            frame(0.5, { x: 0, z: 0 })
+            frame(0.5, { x: 5, z: 6 })
+            frame(0.5, { x: 5, z: 6 })
+            frame(0.5, { x: 5, z: 6 })
+            log(lid.z)
+            frame(2, { x: 0, z: 0 })
+            frame(2, { x: 0, z: 0 })
+            log(lid.z)`,
+        expect: [5.5, 5.25, 5, 7, 5],
     },
     'conditions written as data hold, or not, by what the game told their fields mean': {
         code: `let facts = { stage: 3, money: 0, stuff: { key: 1, torch: 0 }, flags: { rang: true, met: 2, name: "ola" } }

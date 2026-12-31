@@ -1,0 +1,130 @@
+namespace bleed_engine.steps
+
+// What one step a sequence calls does, said in a few words: for the strip of the Animation tab, where a script hands
+// the sequence its functions as `calls: { name: task () => { … } }`.
+
+/// The words, or the talk whose first line says it best.
+pub struct HandlerSaid {
+    pub text: str = "",
+    pub talk: str = ""
+}
+
+/// How far behind its name a function of a call may begin.
+const NEAR_NAME: u64 = 40
+
+/// What the function handed over as `call` to the sequence `name` does: its comment if it has one, else the first
+/// sentence of its steps. Nothing when the script has no such function.
+pub fn handler_said(s: Source, c: bleed_engine.graph.Catalog, lore: Lore, name: str, call: str) -> HandlerSaid {
+    let .Some(started) = s.find("\"$name\"", 0) else { return HandlerSaid {} }
+    let .Some(at) = s.find("$call:", started) else { return HandlerSaid {} }
+    let told = s.comment_over(at)
+    if told.len() > 0 { return HandlerSaid { text: told } }
+    let .Some(piece) = s.piece_after(at) else { return HandlerSaid {} }
+    said_of_rows(s.rows(piece, c, lore, ""))
+}
+
+fn Source.find(s: Source, text: str, from: u64) -> Option<u64> {
+    let wanted = std.bytes.of_str(text)
+    if wanted.len() == 0 || s.src.len() < wanted.len() { return .None }
+    for i in from..s.src.len() - wanted.len() + 1 {
+        let same = true
+        for k in 0..wanted.len() { if s.src[i + k] != wanted[k] { same = false; break } }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+/// The comment on the lines right above the byte.
+fn Source.comment_over(s: Source, at: u64) -> str {
+    let line = s.line_of(at)
+    let words = ""
+    for back in 0..s.remarks.len() {
+        let i = s.remarks.len() - 1 - back
+        let r = s.remarks[i]
+        if !r.own_line || s.line_of(r.from) + 1 != line { continue }
+        let part = s.slice(r.from + 2, r.to).trim()
+        words = if words.len() > 0 { "$part $words" } else { part }
+        line -= 1
+    }
+    if words.len() > 0 { first_sentence(words) } else { "" }
+}
+
+fn Source.piece_after(s: Source, at: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let start = at + NEAR_NAME
+    for k in 1..s.pieces.len() {
+        let (from, _) = s.range(k)
+        if from >= at && from < start { best = .Some(k); start = from }
+    }
+    best
+}
+
+/// A talk says most; else the first thing that is done, not a condition and not a change of a value.
+pub fn said_of_rows(rows: Vec<Row>) -> HandlerSaid {
+    for r in rows {
+        if r.kind != RowKind.Talk { continue }
+        for p in r.parts { if p.text.contains(" › ") { return HandlerSaid { talk: p.text.replace(" › ", ".") } } }
+    }
+    for r in rows {
+        match r.kind {
+            .Run | .Wait | .Sound | .Effect | .Make | .Sequence | .Give | .Talk => {
+                let text = plain_step(line_of_parts(r.parts))
+                if text.len() > 0 { return HandlerSaid { text } }
+            }
+            _ => {}
+        }
+    }
+    HandlerSaid {}
+}
+
+/// "wait for self. nightKnocking" is "Night knocking"; values given to a function are left out.
+pub fn plain_step(line: str) -> str {
+    let rest = line.replace("self. ", "").replace("self.", "")
+    if rest.starts_with("wait for ") { rest = rest[9..rest.len()].clone() }
+    let out = ""
+    let timed = rest.starts_with("wait ")
+    for word in rest.split(" ") {
+        if word.len() == 0 { continue }
+        let c = word.byte(0)
+        if !timed && out.len() > 0 && !is_word_start(c) { break }
+        let parts = word.split(".")
+        let said = if is_word_start(c) { spaced(parts[parts.len() - 1]) } else { word.clone() }
+        out = if out.len() == 0 { said } else { "$out $said" }
+    }
+    if out.len() > 0 && out.byte(0) >= 'a' && out.byte(0) <= 'z' {
+        let bytes: Vec<u8> = []
+        for b in std.bytes.of_str(out) { bytes.push(b.clone()) }
+        bytes[0] -= 32
+        return std.text.from_utf8_lossy(bytes)
+    }
+    out
+}
+
+/// A letter, also one outside ASCII: not a number, a bracket or a sign.
+fn is_word_start(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 128 }
+
+/// "nightKnocking" → "night knocking".
+fn spaced(word: str) -> str {
+    let bytes = std.bytes.of_str(word)
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let capital = c >= 'A' && c <= 'Z'
+        if capital && i > 0 && bytes[i - 1] >= 'a' && bytes[i - 1] <= 'z' { out.push(' ') }
+        out.push(if c == '_' { ' ' } else if capital && i > 0 { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The comment over the function that holds a line, or over one around it.
+pub fn told_around(s: Source, line: u64) -> str {
+    let best = ""
+    let size = s.src.len() + 1
+    for k in 1..s.pieces.len() {
+        let (from, to) = s.range(k)
+        if s.line_of(from) > line || s.line_of(to) < line || to - from >= size { continue }
+        let told = s.comment_over(from)
+        if told.len() > 0 { best = told; size = to - from }
+    }
+    best
+}

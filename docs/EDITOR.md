@@ -427,11 +427,116 @@ makes, and an object that was never made are underlined, and listed in **Problem
 is wrong; **Change to …** (or **Alt+Enter**) replaces just that name. Only what can be told for certain is reported:
 names put together while the game runs are left alone, and members are reported only when a similar name exists.
 
+## What moves here (the Animation tab)
+
+While the **Animation** workspace is shown, its list, panel and bottom are about movement.
+
+- **On the left**, *What moves here* lists what moves in the scene on view, by rooms: a thing or a person, a short
+  sentence and who starts it (the player, a script, the data, or "always"). Movements of the camera and of the
+  player stand in a group of their own, with their length. The chips narrow the list, the field searches it, and
+  *All things* shows the list of the Layout workspace instead. What the scene itself sets moving (`motion` of a
+  record, `rhythm` of a light) is listed too.
+- **In the view**, the things that move carry their names. Point at one for a card with *Play here* and *Open*.
+- **A click on a thing** that moves opens its movement in the timeline; **Space** plays it, **Esc** lets go of the
+  thing and closes it. The panel on the right has a card for each way the thing moves, who starts it (a script's line
+  opens on a click), *Try in the game*, the other places that use the same file, and the closed parts *Place*,
+  *Moments* and *Technical*. A thing that does not move has **+ Add a movement**, which starts a new sequence with a
+  row for it; its name has to be its own, because a sequence finds a thing by name.
+- **While a movement is open** the view is its own: the names of other movers and of rooms that are not where it
+  moves go away, and come back when it is closed. The card on the right says **What happens here** (the script line
+  that starts it, its comment, **Open steps**, **Try in the game**, **Used in N places**) and the values of the lit
+  row: **How far** and **How long** (**How wide** and **One stroke** for what goes to and fro) with six ways of
+  softness, or, for the camera, where it stands at the start and at the end, what it looks at, the lens and the tilt,
+  with **Change this moment**. Opening lights the first row that moves; a click on a row's name lights another. One
+  drag of a value is one step of the history.
+- **With nothing chosen** the panel tells of the scene: what moves on its own, what the player starts, what scripts
+  start.
+- **Under the view**, while no movement is open, stand all movements of the game, those of this scene first, with
+  chips and a search. A card opens its movement. **+ New animation** makes an empty sequence.
+
+### Ready movements
+
+**+ Add a movement** on a thing (or the wheel, *Add movement*) puts a drawer under the view. **Ready-made** has
+*Opens*, *Slides*, *Swings*, *Spins*, *Bounces*, *Shakes*, *Falls over*, *Floats*, *Follows a path*, *Breathes* and
+*Nods* (the last two for people only); a tile that does not fit the thing is grey and says why. Pointing at a tile
+moves the thing at once, a click (or the keys **1–9**) takes the movement: its dials are on the right, the hinge and
+the way are drawn in the view and their dots can be dragged, and *Follows a path* takes clicks on the floor.
+**Keep it** writes the sequence, lists it in the scene and gives the thing an `id` if it had none; one **Ctrl+Z**
+takes it back, the new file too (a file already saved to disk stays), and redo brings both back. **Cancel** or
+**Esc** leaves everything as it was. **Goes with it** adds a recording to the movement, on a Bounces at every
+landing. *Stops at walls and furniture* ends a movement where the thing would run into a collider.
+The first tile, **New animation**, starts an empty sequence; **Record it** is below. *From the game* lists the
+project's own movements. **Keep it in Mine**, on the card of a kept movement, names it and puts it on the drawer's
+shelf **Mine**, from which it is opened and changed.
+
+A kept movement still has its dials (*Movement: …*). Turning one writes the keys again. If the keys were edited by
+hand, the card says so and offers to make them from the dials again; **Turn into moments** forgets the dials.
+
+**When does it start?** is *The player presses E at …* (with the words offered, and whether the next press plays it
+back), *A script says so*, *The player comes near* (how near, and whether it goes back after) or *It moves all the
+time*. It is written in the scene's list `movements` (docs/SCENES.md), which the game runs with
+`library/scripts/movements.bleed`.
+
+### Recording
+
+**Record** (the drawer's last tile, or the wheel) draws a red frame round the view. Move the thing: every time you
+let go, a moment is added, and dots with their times show the way. *While recording* keeps things on the floor or
+above it, or follows the mouse in real time instead. **Ctrl+Z** takes back the last move; **Stop** (or **Esc**) puts
+the thing back where the scene has it, with the movement left on the strip.
+
+### Lamps
+
+With a lamp chosen, the bottom asks **How does the lamp shine?**: a tile for every rhythm of the project's
+`lampRhythms.json`, with eight seconds of it drawn, chips by what the names speak of, a search and *Most used*.
+Pointing at a tile makes the lamp in the view shine so, with sixteen seconds of it floating over the view;
+**Space** stops the light, a click (or **1–9**) keeps the rhythm. On the right are how strongly it wavers, its
+number (two lamps of one rhythm with different numbers do not blink together), its colour, the condition under
+which it shines if it has one, the movements it takes part in, the script lines that name it (**+ Script**), power,
+reach and, folded, its place and technical name. A tile's words come from the rhythm's `says`.
+
+### The wheel of a thing
+
+In this tab the wheel of a thing or a person holds *Play here*, *Add movement* (*New…*, *Opens*, *Slides*,
+*Bounces*, *All…*), *Who starts it*, *Record*, *Try in game* and *More*. *Play here* and *Who starts it* are there
+only for what has a movement.
+
+The player is called by the name of the speaker marked `"player": true` in `speakers.json`, else "Player". A scene
+read only from a script around the line that starts a movement is a guess, and the card says so.
+
+What moves is read when the tab is first shown, a part with every frame, and again only for files that changed.
+Lists, rows and cards speak in words and whole degrees. A thing with no name of its own is called by its id, taken
+apart ("matchStick" is "Match stick").
+
+The logic is in `engine/moves/` and `engine/things/moving.blood`; `tools/moves.sh <game>` prints what it finds, and
+with `--check` the names and sentences that still say a name of code or a part of a degree.
+
 ## Timeline
 
-The header has the sequence, the menus **Playback**, **Keying**, **View** and **Marker**, the transport buttons and the
-fields **Time** and **End**. **+** makes a new sequence or sound cue, converts a cut scene or adds a track. Tracks can
-move the camera, people, objects and lamps, fade the picture and hold sounds, talks, music, subtitles and events.
+While a sequence is open the panel under the view is its **strip**. The header has the movement's name and what starts
+it, **back to the start**, **Play here**, **Repeat**, the time of the playhead and the length, **Fit**, and **…** with
+everything else: the list of sequences, a new sequence or sound cue, a cut scene turned into a sequence, a new track,
+looking through the camera, **Play in game**, the steps, **Auto key**, **Snapping**, the channels **Rotation X** and
+**Rotation Z**, the commands on keys and clips, markers and the fields of the sequence.
+
+- A **row** is what moves or is heard: its picture, its name and a sentence about it. Between two moments lies a
+  **block** with the way of getting there drawn inside it; a **dot** is a moment. Drag a dot to move it in time, or the
+  edge of a sound or a line to change how long it lasts. Sounds show their wave and the name of their recording, and
+  a person's **Whole body** row small figures of the poses.
+- A talk's row is called by who speaks, and its block says the first line. Every step of a script has a row of its
+  own with its time; the block says what the step does: a line it says, the comment above it, or the first thing its
+  code does. The camera's row shows small pictures of what the camera sees at its moments.
+- Moments too close to tell apart are named at the bottom, with a button that spreads the first second.
+- A row whose thing is no longer in the scene (and that no script builds) is red; a click on its name offers another.
+- **Blocks** (**Poses** for a person), **Moments** (the single keys of every channel) and **Curves** (every changing
+  number with a scale and unit of its own; drag its dots and handles) are the three looks, at the bottom right.
+- **+ Add** puts a movement, sound, line, lamp, camera moment or script step at the playhead.
+- **A click on a moment** puts its card on the right: **When**, the values with their units (for the camera where it
+  stands, what it looks at, the lens and the tilt), six ways from here to the next moment (**Own** opens the curve),
+  **Copy**, **Paste**, **Delete**, **The same for all** and **Make it softer**.
+- **The right button** opens a wheel: over a block **Duplicate**, **Later or sooner**, **Softness**, **How long** and
+  **How far**; over a dot **Duplicate**, **Later or sooner**, **Softness**, **Wait here** and, for the camera, **From
+  the view**; over an empty place **Movement**, **Sound**, **Line**, **Script step** and **Camera**. **More** below has
+  the rest, searched by typing. One turn of a dial is one step of the history.
 
 While a sequence is open, the letters belong to what the pointer was over last: over the timeline they work on keys,
 over the view on the things of the scene. **I** or **K** insert a key from either. **Space** and the arrows go to the
@@ -452,12 +557,26 @@ timeline after a click in it.
 | **Tab** | curves |
 | **Home** | show the whole sequence |
 
-**Keying** also has **Auto key**, **Snapping** and the channels **Rotation X** and **Rotation Z**. A solid, group or
+A solid, group or
 model that gets its first key is switched to **Animatable in sequences** by itself.
 
-**Playback → Play in game** shows the file as it is now in the running game, started in the scene the file names (else
+**… → Play in game** shows the file as it is now in the running game, started in the scene the file names (else
 the one on view). A sequence with a camera plays as a cut scene; a movement of things plays where they stand; a
 movement of a body is given to somebody who is there. When the game cannot try it, the bottom line says why.
+
+**Space** also plays the sequence in the 3D view, without the game: moved things, people and the camera's pyramid show
+in the room. A movement with nobody and nowhere of its own shows a plain figure on the floor.
+Afterwards everything is back where the scene has it, the playhead too; the scene itself is never changed.
+
+A movement of the camera is looked at from where its whole way fits, from above if need be. Its first and last
+moments are named beside their cameras, and the framed picture at the lower left is what the player sees at the
+playhead. A figure that stands for a movement with no person is put where the person whose script starts it stands,
+else by the way into the scene, and is seen from the front.
+
+A moved thing draws its way as an orange line with a dot at each moment, faint copies of the thing where else it goes,
+and the chosen moment's value beside its dot. Drag a dot to write that key (**Ctrl** snaps to 15° or 5 cm); one
+**Ctrl+Z** takes the whole drag back. A teal line marks the hinge or pivot it turns on. A movement of a body shows the
+way of the hand and faint figures before and after. A thing that a script builds cannot be shown here; the view says so.
 
 Pinching (or **Ctrl** with the wheel) zooms the timeline by how far the fingers go. In the list of files the sequences
 come before the sound cues, and a file with a description shows it.
@@ -595,4 +714,4 @@ When a new version of the game is published, your changes are laid over it. A fi
 ## Known limits
 
 - **Save files to a folder…** does not delete files you removed; delete those by hand.
-- There is no heightmap terrain, material node editor or particle editor, and no editing by several people at once.
+- There is no heightmap terrain and no material node editor, and no editing by several people at once.

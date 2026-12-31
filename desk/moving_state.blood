@@ -1,0 +1,326 @@
+namespace desk
+
+// The Animation tab: what it knows of the game's movements, what is looked at and what its presses do. Nothing is
+// read while another tab is shown.
+
+/// Scripts searched for names in one frame, in bytes, and other files read in one frame.
+const SCRIPT_BYTES: u64 = 40000
+const FILES_A_FRAME: u64 = 40
+/// Scenes and data files are far longer than files of movement.
+const DATA_A_FRAME: u64 = 20
+
+/// The parts of one reading, in order: the files of movement give the names that the rest is searched for.
+const READ_MOVEMENTS: u32 = 0
+const READ_SCRIPTS: u32 = 1
+const READ_OTHERS: u32 = 2
+const READ_TOGETHER: u32 = 3
+const READ_ROWS: u32 = 4
+
+pub struct MovingState {
+    pub known: bleed_engine.moves.Knowledge,
+    pub moves: Vec<bleed_engine.moves.Move>,
+    /// What moves in the scene on view.
+    pub rows: Vec<bleed_engine.things.Moving>,
+    pub rows_scene: str = "",
+    pub rows_things: u64 = 0,
+    pub reading: bool = false,
+    pub ready: bool = false,
+    pub part: u32 = 0,
+    pub cursor: u64 = 0,
+    pub mark: u64 = 0,
+    pub all_things: bool = false,
+    pub filter: u32 = 0,
+    pub search: str = "",
+    pub gallery_filter: u32 = 0,
+    pub gallery_search: str = "",
+    /// Groups that are closed, groups shown whole and sections that are open.
+    pub shut: Vec<str> = [],
+    pub whole: Vec<str> = [],
+    pub open: Vec<str> = [],
+    pub names_off: bool = false,
+    pub hover: str = "",
+    /// Where the pointer keeps that card: left, top, right, bottom in parts of the picture.
+    pub hover_over: [f32; 4] = [0.0; 4],
+    /// The row chosen that stands for no record of the scene.
+    pub focus: str = "",
+    /// The file of movement this tab opened; it is closed again when something else is chosen.
+    pub opened: str = "",
+    pub chosen_seen: str = "",
+    /// Left list, right panel, gallery.
+    pub scroll: [f32; 3] = [0.0; 3]
+}
+
+pub fn MovingState.new() -> MovingState { MovingState { known: bleed_engine.moves.Knowledge.new(), moves: [], rows: [] } }
+
+pub fn App.moving_tab(s: App) -> bool { !s.playing && s.space < s.spaces.len() && s.spaces[s.space].name == "Animation" }
+
+/// The bottom of the tab shows every movement of the game while none is open.
+pub fn App.moving_sheet_shown(s: App) -> bool { s.moving_tab() && s.line.file.len() == 0 }
+
+/// The right side of the tab is the card of what moves, unless keys or a pose are being edited.
+pub fn App.moving_card_shown(s: App) -> bool { s.moving_tab() && !s.paint.open && !s.poses.on && s.place_key() is .None && s.in_scene() }
+
+fn App.scripts_mark(s: App) -> u64 {
+    let out: u64 = 0
+    for i in 0..s.scripts.len() { out += s.scripts[i].version + 7919 + s.scripts[i].text.len() }
+    out
+}
+
+/// Starts a reading when a file changed, and puts the rows of the scene together when the scene did.
+pub fn App.moving_look(mut s: App) {
+    if !s.moving_tab() || s.waiting > 0 || s.studio.shaping() { return }
+    let mark = s.studio.moves_mark() + s.scripts_mark()
+    if mark != s.moving.mark && !s.moving.reading {
+        s.moving.mark = mark
+        s.moving.reading = true
+        s.moving.part = READ_MOVEMENTS
+        s.moving.cursor = 0
+        s.moving.known.begin_pass()
+    }
+    if s.moving.ready && !s.moving.reading && (s.moving.rows_scene != s.studio.scene || s.moving.rows_things != s.studio.things.all.len()) { s.moving_rows() }
+}
+
+fn App.moving_rows(mut s: App) {
+    s.moving.rows = s.studio.moving_rows(s.moving.moves)
+    s.moving.rows_scene = s.studio.scene.clone()
+    s.moving.rows_things = s.studio.things.all.len()
+}
+
+/// One frame's share of the reading; true when it read something.
+pub fn App.moving_work(mut s: App) -> bool {
+    if !s.moving_tab() || !s.moving.reading { return false }
+    match s.moving.part {
+        READ_MOVEMENTS => {
+            s.moving.cursor = s.studio.feed_moves(mut s.moving.known, true, s.moving.cursor, FILES_A_FRAME)
+            if s.moving.cursor >= s.studio.file_count() { s.moving.part = READ_SCRIPTS; s.moving.cursor = 0 }
+        }
+        READ_SCRIPTS => s.read_scripts()
+        READ_OTHERS => {
+            s.moving.cursor = s.studio.feed_moves(mut s.moving.known, false, s.moving.cursor, DATA_A_FRAME)
+            if s.moving.cursor >= s.studio.file_count() { s.moving.part = READ_TOGETHER }
+        }
+        // Each of the two last steps has a frame of its own.
+        READ_TOGETHER => {
+            s.moving.known.end_pass()
+            s.moving.moves = s.moving.known.moves()
+            s.moving.part = READ_ROWS
+        }
+        _ => s.end_reading()
+    }
+    true
+}
+
+fn App.read_scripts(mut s: App) {
+    let scenes = s.studio.scene_names()
+    let bytes: u64 = 0
+    while s.moving.cursor < s.scripts.len() && bytes < SCRIPT_BYTES {
+        let i = s.moving.cursor
+        let stamp = s.scripts[i].version + s.scripts[i].text.len()
+        let name = s.scripts[i].name.clone()
+        if s.moving.known.wants_script(name, stamp, s.scripts[i].text) {
+            s.moving.known.read_script(name, stamp, s.scripts[i].text, scenes)
+            bytes += s.scripts[i].text.len()
+        }
+        s.moving.cursor += 1
+    }
+    if s.moving.cursor >= s.scripts.len() { s.moving.part = READ_OTHERS; s.moving.cursor = 0 }
+}
+
+fn App.end_reading(mut s: App) {
+    s.moving.reading = false
+    s.moving.ready = true
+    s.moving_rows()
+    // A quoted talk is asked for; when it comes, the reading starts again.
+    for file in s.moving.known.missing_talks() {
+        if !s.studio.has(file) && s.file_number(file) is .Some(_) { s.order(file_deed("read", file)) }
+    }
+}
+
+/// What the one who plays is called.
+pub fn App.player_name(s: App) -> str { if s.moving.known.player.len() > 0 { s.moving.known.player.clone() } else { "Player" } }
+
+pub fn App.scene_title(s: App) -> str { bleed_engine.things.readable(short_name(s.studio.scene)) }
+
+/// The path of the file of a movement.
+pub fn movement_path(name: str) -> str { "sequences/$name.json" }
+
+/// The number of the row of the chosen thing, or of the movement pointed at.
+pub fn App.moving_chosen(s: App) -> Option<u64> {
+    if s.studio.chosen.len() > 0 {
+        let chosen = s.studio.chosen[0].clone()
+        let record = if s.studio.things.of(chosen) is .Some(t) { s.studio.things.all[t].path.clone() } else { chosen }
+        for i in 0..s.moving.rows.len() { if s.moving.rows[i].path == record { return .Some(i) } }
+        return .None
+    }
+    for i in 0..s.moving.rows.len() { if s.moving.rows[i].key == s.moving.focus { return .Some(i) } }
+    .None
+}
+
+/// Follows the choice: a thing that moves opens its movement at once, anything else closes what the tab opened.
+pub fn App.moving_after(mut s: App) needs { bleed_engine.gl.Gl } {
+    if !s.moving_tab() { return }
+    s.moving_look()
+    let chosen = if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }
+    if chosen == s.moving.chosen_seen { return }
+    s.moving.chosen_seen = chosen.clone()
+    s.moving.scroll[1] = 0.0
+    if chosen.len() > 0 {
+        s.moving.focus = ""
+        if s.moving_chosen() is .Some(i) && s.moving.rows[i].moves.len() > 0 {
+            for m in s.moving.rows[i].moves.clone() { if movement_path(s.moving.moves[m].file) == s.line.file { return } }
+            let file = s.moving.moves[s.moving.rows[i].moves[0]].file.clone()
+            s.open_movement(file)
+            return
+        }
+    }
+    if s.moving.focus.len() == 0 { s.close_movement() }
+}
+
+pub fn App.open_movement(mut s: App, name: str) needs { bleed_engine.gl.Gl } {
+    let path = movement_path(name)
+    s.moving.opened = path.clone()
+    if s.line.file != path { s.line_open(path) }
+    // The keys stay with the scene: the strip takes them when it is pressed.
+    s.line.focused = false
+}
+
+fn App.close_movement(mut s: App) {
+    if s.line.file.len() == 0 || s.line.file != s.moving.opened { return }
+    s.line_stop()
+    s.line.file = ""
+    s.line.picks = []
+    s.moving.opened = ""
+}
+
+/// Plays it in the view, from where it stands.
+pub fn App.play_here(mut s: App, name: str) needs { bleed_engine.gl.Gl } {
+    s.open_movement(name)
+    if s.line.playing { return }
+    // A file that is still on its way plays when it comes.
+    s.line.motion.play_wanted = true
+}
+
+/// Escape first lets go of a movement that stands for no thing.
+pub fn App.moving_escape(mut s: App) -> bool {
+    if !s.moving_tab() || s.studio.chosen.len() > 0 || s.line.file.len() == 0 { return false }
+    s.moving.focus = ""
+    s.close_movement()
+    true
+}
+
+/// Chooses the record of a row, or opens the movement of one without a record.
+fn App.press_row(mut s: App, key: str) needs { bleed_engine.gl.Gl } {
+    for i in 0..s.moving.rows.len() {
+        if s.moving.rows[i].key != key { continue }
+        let path = s.moving.rows[i].path.clone()
+        s.moving.scroll[1] = 0.0
+        if path.len() > 0 {
+            s.studio.choose([path])
+            s.view_changed = true
+            // Chosen again, it opens again.
+            s.moving.chosen_seen = ""
+            return
+        }
+        s.studio.choose([])
+        s.moving.chosen_seen = ""
+        s.moving.focus = key.clone()
+        if s.moving.rows[i].moves.len() > 0 {
+            let file = s.moving.moves[s.moving.rows[i].moves[0]].file.clone()
+            s.open_movement(file)
+        }
+        return
+    }
+}
+
+/// Shows the card of what the movement belongs to, when that is in this scene and nothing else is chosen.
+fn App.show_card_of(mut s: App, name: str) {
+    if s.studio.chosen.len() > 0 { return }
+    for i in 0..s.moving.rows.len() {
+        for k in s.moving.rows[i].moves {
+            if s.moving.moves[k].file == name { s.moving.focus = s.moving.rows[i].key.clone(); s.moving.scroll[1] = 0.0; return }
+        }
+    }
+}
+
+/// A new movement of this scene with a row for the thing.
+fn App.movement_for(mut s: App, path: str) needs { bleed_engine.gl.Gl } {
+    let scene = short_name(s.studio.scene)
+    let node = s.studio.value_at(s.studio.scene, path)
+    let person = path.starts_with("persons/")
+    let target = if person { bleed_engine.data.last_step(path) } else { node.text_or("id", node.text_or("name", "")) }
+    let lamp = path.starts_with("lights/")
+    if target.len() == 0 { s.say("Name this thing first: a movement finds it by its name", true); return }
+    // A movement finds the first record of the name: it has to be this one.
+    let found = (try bleed_engine.moves.records_named(s.studio.value_at(s.studio.scene, "")).get(target)).ok() ?? ""
+    if found != path { s.say("Another thing is called “$target” too: give this one a name of its own first", true); return }
+    let n: u64 = 1
+    while s.file_number("sequences/$scene-$n.json") is .Some(_) { n += 1 }
+    let file = "sequences/$scene-$n.json"
+    let kind = if person { "person" } else if lamp { "lamp" } else { "actor" }
+    let track = bleed_engine.data.record().with("kind", bleed_engine.data.text(kind)).with("name", bleed_engine.data.text(target.clone())).with("target", bleed_engine.data.text(target.clone()))
+    let value = bleed_engine.data.record().with("scene", bleed_engine.data.text(scene)).with("length", bleed_engine.data.number(2.0)).with("tracks", bleed_engine.data.list([track]))
+    s.studio.create(file, move value)
+    s.files.push(File { name: file.clone(), size: 0, loaded: true })
+    s.moving.opened = file.clone()
+    s.line_open(file)
+}
+
+/// Keeps a word in the list, or takes it out when it is there.
+fn flip(mut list: Vec<str>, word: str) {
+    for i in 0..list.len() { if list[i] == word { let _ = (try list.remove(i)).ok(); return } }
+    list.push(word.clone())
+}
+
+/// A press in the tab, written as "verb:rest".
+pub fn App.moves_act(mut s: App, what: str) needs { bleed_engine.gl.Gl } {
+    let (verb, rest) = cut_at_colon(what)
+    match verb {
+        "moving" => { s.moving.all_things = false; s.moving.scroll[0] = 0.0 }
+        "things" => { s.moving.all_things = true; s.scroll[0] = 0.0 }
+        "filter" => { s.moving.filter = number_said(rest).to_u32(); s.moving.scroll[0] = 0.0 }
+        "gfilter" => { s.moving.gallery_filter = number_said(rest).to_u32(); s.moving.scroll[2] = 0.0 }
+        "group" => flip(mut s.moving.shut, rest)
+        "whole" => flip(mut s.moving.whole, rest)
+        "section" => flip(mut s.moving.open, rest)
+        "names" => s.moving.names_off = !s.moving.names_off
+        "row" => s.press_row(rest)
+        // The view may change under the card over a name: it goes with the press.
+        "open" => { s.moving.hover = ""; s.show_card_of(rest); s.open_movement(rest) }
+        "play" => { s.moving.hover = ""; s.show_card_of(rest); s.play_here(rest) }
+        "toggle" => if s.studio.has_file(s.line.file) { s.play_or_stop() }
+        "script" => {
+            let (line, file) = cut_at_colon(rest)
+            s.open_line(file, number_said(line))
+        }
+        "choose" => {
+            let paths = [s.moving.rows[i].path.clone() for i in 0..s.moving.rows.len() if s.moving.rows[i].starts == bleed_engine.things.Starts.Press && s.moving.rows[i].path.len() > 0]
+            s.studio.choose(paths)
+            s.view_changed = true
+        }
+        "try" => if rest.len() > 0 { s.try_here(rest) } else { s.start_play(false, 1000000) }
+        "add" => s.made_open_for(rest)
+        _ => {}
+    }
+}
+
+fn cut_at_colon(what: str) -> (str, str) {
+    for i in 0..what.len() { if what.byte(i) == ':' { return (what[0..i].clone(), what[i + 1..what.len()].clone()) } }
+    (what.clone(), "")
+}
+
+fn number_said(what: str) -> u64 {
+    let out: u64 = 0
+    for i in 0..what.len() {
+        let c = what.byte(i)
+        if c < '0' || c > '9' { break }
+        out = out * 10 + (c - '0').to_u64()
+    }
+    out
+}
+
+pub fn App.moving_scrolled(mut s: App, side: u32, by: f32, most: f32) {
+    let k = side.to_u64()
+    if k >= 3 { return }
+    let now = s.moving.scroll[k] + by
+    s.moving.scroll[k] = if now > most { most } else if now < 0.0 { 0.0 } else { now }
+}

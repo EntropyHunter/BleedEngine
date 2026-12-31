@@ -11,22 +11,26 @@ scripts, the timeline and a Play button. No account, no server, nothing to insta
 
 BleedEngine is made for moody, low-resolution first-person games: brick, lamplight and long shadows, in the spirit of the
 first PlayStation. The engine and the editor are both written in [Blood](https://github.com/anomalyco/blood) and
-compiled to WebAssembly. The engine is 3 MB, the editor 7 MB, and neither uses a JavaScript framework or any npm package.
+compiled to WebAssembly. The engine is 3.4 MB, the editor 9 MB, and neither uses a JavaScript framework or any npm package.
 
 | | |
 |---|---|
-| ![The example running inside the editor](docs/pictures/play.png) | ![A script as a board of nodes](docs/pictures/nodes.png) |
-| Play inside the editor. This example is five short scripts and one scene file | Every function is also a board of nodes |
-| ![Fire in the editor of particles](docs/pictures/particles.png) | ![Imported and ready models in a scene](docs/pictures/models.png) |
-| Particles change while you drag their numbers | Models: ready basics, your own from the editor, or glTF and OBJ files |
+| ![The example running inside the editor](docs/pictures/play.png) | ![A script as a list of steps](docs/pictures/steps.png) |
+| Play inside the editor. This example is five short scripts and one scene file | A script reads as a list of steps, in sentences |
+| ![A wheel of tools around a crate](docs/pictures/wheel.png) | ![The same script as a board of nodes](docs/pictures/nodes.png) |
+| Right click: the five things you do most with what is under the mouse | The same script as a board of nodes |
+| ![Fire in the editor of particles](docs/pictures/particles.png) | ![A drawer of things to add under the view](docs/pictures/drawer.png) |
+| Particles change while you drag their numbers | A drawer of things to add: your own, ready basics, or glTF and OBJ files |
 
 ## Why you might like it
 
 - **The editor is part of the page.** It ships beside your game. Open `editor.html`, move a lamp, press **F5** and walk
   up to it.
 - **Scenes are text.** Walls, lamps, people and movements are readable JSON, so a change of a scene is a readable diff.
-- **Nodes and code are the same thing.** A board of nodes is saved as an ordinary `.bleed` script. Edit either one, and
-  the other follows.
+- **A script has three looks.** Steps, a board of nodes and coloured text show one and the same `.bleed` file. Change it
+  in any of them and the others follow.
+- **It tells you what happens.** Click a thing and the panel says what the player sees, hears and starts there, with the
+  line of the script behind it.
 - **Scripts stay short.** Light, shadows, walking, ropes, snow and sound are counted by the engine. A script says *what*:
 
   ```js
@@ -55,13 +59,21 @@ friction; ropes, hinges and sledges; wind, falling and lying snow with footprint
 same timeline; hearing that knows about walls and distance.
 
 **Editor.**
-- a 3D view with move, rotate and scale handles, areas you can split and join, and workspaces
-- outliner, properties, undo history and search across the whole project
-- scripts as nodes, with breakpoints, glowing wires and values on the pins while the game runs
+- a 3D view where a click picks the whole thing and a drag moves it along the floor, with snapping and distances to its
+  neighbours
+- a wheel of tools under the right button, with a palette of everything else that you can search and pin
+- the scene as a list of rooms with the things in them, and a panel that says what happens at each
+- a drawer of things to add: furniture, people, lamps, action spots, sounds, effects. With one block from `library/` even
+  a new person with a talk comes into the game without a script of its own
+- tools that build rooms and cut doors and windows, also in walls that are already there
+- scripts as steps, nodes or text, with suggestions while you type and names checked before you play
+- a live view of a running script: values in the rows, glowing wires, stops, and a slider that goes back over the last steps
+- textures you can drag onto anything, and see large with Space; a texture painter
 - an editor of particles with a live preview and ready smoke, fire, sparks, dust, drops, debris, fireflies and birds
 - import of glTF and OBJ models, pictures and sounds by dropping them on the window, and a set of basics to start from
-- talks as boards, a timeline with curves, a sound editor with filters, a texture painter
-- a list of problems that takes you to each one
+- talks as boards, a timeline with curves, a sound editor with filters
+- areas you can split and join, workspaces, undo history, search across the project and a list of problems that takes you
+  to each one
 - Play from the entrance or from the camera, with pause, single steps, slow motion, a free camera and a profiler
 
 **Files.** Textures, sounds, scripts and data travel in `.pak` containers of at most 16 MB, so a game with thousands of

@@ -1,0 +1,299 @@
+namespace desk
+
+// The card on the right while a movement is open and no moment of it is chosen: what starts it and the values of the
+// row that is lit in the strip.
+
+/// "@line/row/far" and "@line/row/long" are the fields of the card.
+const ROW_FAR: str = "@line/row/far"
+const ROW_LONG: str = "@line/row/long"
+
+/// Whether this card stands on the right: a movement is open, and what is chosen in the scene, if anything, is moved
+/// by it.
+pub fn App.movement_card_shown(s: App) -> bool {
+    if !s.strip_shown() || s.paint.open || s.poses.on || s.playing || s.line.strip.places || !s.studio.has_file(s.line.file) { return false }
+    if s.chosen_moment() is .Some(_) { return false }
+    if s.studio.chosen.len() == 0 { return true }
+    let .Some(i) = s.moving_chosen() else { return false }
+    s.row_moves_by(i, s.line.file)
+}
+
+/// The row whose values are shown: the one pressed last, else the first that goes somewhere.
+pub fn App.lit_row(s: App) -> Option<u64> {
+    let n = s.line.strip.rows.len()
+    if n == 0 { return .None }
+    if s.line.strip.lit is .Some(i) && i < n { return .Some(i) }
+    for i in 0..n { if s.line.strip.rows[i].row.moments.len() > 1 { return .Some(i) } }
+    .Some(0u64)
+}
+
+/// The track of the lit row as the file has it: as it was before the drag while a field of the card is dragged.
+fn App.row_track(s: App, t: u64) -> bleed_engine.data.Value {
+    if s.line.strip.writing && s.line.strip.row_before is .Some(before) { return before.clone() }
+    s.studio.value_at(s.line.file, "tracks/$t")
+}
+
+/// The number a field of the card shows.
+pub fn App.lit_number(s: App, path: str) -> f64 {
+    let .Some(i) = s.lit_row() else { return 0.0 }
+    let t = s.line.strip.rows[i].row.track
+    let channel = s.line.strip.rows[i].row.channel.clone()
+    let now = s.studio.value_at(s.line.file, "tracks/$t")
+    if path == ROW_LONG {
+        let (first, last) = bleed_engine.timeline.row_span(now, channel)
+        return ((last - first) * 1000.0).round() / 1000.0
+    }
+    let far_name = bleed_engine.timeline.far_channel(s.row_track(t), channel)
+    let .Some(far) = bleed_engine.timeline.reach_of(now, far_name) else { return 0.0 }
+    let (shown, mark) = shown_number(bleed_engine.timeline.unit_of(s.line.strip.rows[i].kind, far_name), far)
+    // An angle is said in whole degrees here, as in the row's sentence; the card of a moment has the tenths.
+    if mark == "°" { shown.round() } else { shown }
+}
+
+/// Writes a field of the card. A drag or the typing of one number is one step.
+pub fn App.set_lit_number(mut s: App, path: str, x: f64) {
+    let .Some(i) = s.lit_row() else { return }
+    let t = s.line.strip.rows[i].row.track
+    let channel = s.line.strip.rows[i].row.channel.clone()
+    if !s.line.strip.writing {
+        s.studio.end_step(s.line.file)
+        s.line.strip.row_before = .Some(s.studio.value_at(s.line.file, "tracks/$t"))
+    }
+    let held = s.dragging == Dragging.Number || s.editing.len() > 0
+    s.line.strip.writing = held
+    s.line.focused = true
+    let .Some(before) = s.line.strip.row_before.clone() else { return }
+    let edits: Vec<(str, f64)> = []
+    if path == ROW_LONG { edits = bleed_engine.timeline.longer(before, channel, x.max(0.02)) }
+    else {
+        let far_name = bleed_engine.timeline.far_channel(before, channel)
+        let .Some(far) = bleed_engine.timeline.reach_of(before, far_name) else { return }
+        let unit = bleed_engine.timeline.unit_of(s.line.strip.rows[i].kind, far_name)
+        let shown = shown_number(unit, far).0
+        if shown.abs() < 0.0001 { return }
+        // Never to nothing: from nothing no number could bring it back.
+        edits = bleed_engine.timeline.farther(before, far_name, x.abs().max(0.001) / shown)
+    }
+    let old_end = s.studio.value_at(s.line.file, "length").x
+    for edit in edits {
+        let _ = s.studio.put(s.line.file, "tracks/$t/${edit.0}", bleed_engine.data.number(edit.1), "Change a movement", true)
+    }
+    // A movement that ended where the row ended still does.
+    if path == ROW_LONG && old_end > 0.0 {
+        let (_, was) = bleed_engine.timeline.row_span(before, channel)
+        if (was - old_end).abs() < 0.001 {
+            let (_, now) = bleed_engine.timeline.row_span(s.studio.value_at(s.line.file, "tracks/$t"), channel)
+            let _ = s.studio.put(s.line.file, "length", bleed_engine.data.number(now), "Change a movement", true)
+        }
+    }
+    if !held { s.studio.end_step(s.line.file) }
+}
+
+/// The way every key of the lit row goes on to the next one, as one step.
+pub fn App.ease_lit_row(mut s: App, n: u64) needs { bleed_engine.gl.Gl } {
+    let .Some(i) = s.lit_row() else { return }
+    let t = s.line.strip.rows[i].row.track
+    let channel = s.line.strip.rows[i].row.channel.clone()
+    let q = s.sequence()
+    if t >= q.tracks.len() { return }
+    let picks: Vec<bleed_engine.timeline.Pick> = []
+    for c in 0..q.tracks[t].channels.len() {
+        let name = q.tracks[t].channels[c].name.clone()
+        if channel.len() > 0 && name != channel { continue }
+        for k in 0..q.tracks[t].channels[c].keys.len() { picks.push(bleed_engine.timeline.pick(t, "channels/$name", k)) }
+    }
+    s.line.focused = true
+    s.ease_picks(picks, ease_at(n), "Easing")
+}
+
+/// The keys of the lit row at a time are chosen, so that their card opens.
+pub fn App.pick_lit_moment(mut s: App, time: f64) {
+    let .Some(i) = s.lit_row() else { return }
+    let t = s.line.strip.rows[i].row.track
+    let q = s.sequence()
+    if t >= q.tracks.len() { return }
+    let picks: Vec<bleed_engine.timeline.Pick> = []
+    for c in 0..q.tracks[t].channels.len() {
+        let name = q.tracks[t].channels[c].name.clone()
+        for k in 0..q.tracks[t].channels[c].keys.len() {
+            if (q.tracks[t].channels[c].keys[k].time - time).abs() < 0.001 { picks.push(bleed_engine.timeline.pick(t, "channels/$name", k)) }
+        }
+    }
+    s.line.picks = picks
+    s.line.position = time
+    s.line.focused = true
+}
+
+fn App.pick_camera_moment(mut s: App, end: u32) {
+    let .Some(i) = s.lit_row() else { return }
+    let moments = s.line.strip.rows[i].row.moments.clone()
+    if moments.len() == 0 { return }
+    s.pick_lit_moment(if end == 0 { moments[0] } else { moments[moments.len() - 1] })
+}
+
+/// What starts the open movement: where, and what the script says of it.
+struct Started { pub place: str, pub act: str, pub how: str, pub told: str, pub used: u64 }
+
+fn App.started_by(s: App) -> Started {
+    let out = Started { place: "", act: "", how: "Nothing starts it yet.", told: "", used: 0 }
+    for i in 0..s.moving.moves.len() {
+        if movement_path(s.moving.moves[i].file) != s.line.file { continue }
+        out.used = s.moving.moves[i].starters.len()
+        let first: u64 = 0
+        let found = false
+        for k in 0..s.moving.moves[i].starters.len() {
+            let one = s.moving.moves[i].starters[k].clone()
+            if one.path.len() > 0 {
+                out.how = if one.how == bleed_engine.moves.How.Always { "It goes all the time." } else { "Something in the scene starts it." }
+                continue
+            }
+            // The same one the head of the strip names.
+            if !found { first = k; found = true }
+        }
+        if !found { continue }
+        let one = s.moving.moves[i].starters[first].clone()
+        out.how = if one.pressed { "When the player presses E." } else { "A script starts it." }
+        out.place = "${bleed_engine.project.base_name(one.file)}, line ${one.line}"
+        out.act = "script:${one.line}:${one.file}"
+        out.told = s.told_at(one.file, one.line)
+        return out
+    }
+    out
+}
+
+/// What the comment of the function around a line of a script says.
+fn App.told_at(s: App, script: str, line: u64) -> str {
+    for i in 0..s.scripts.len() {
+        if s.scripts[i].name != script { continue }
+        let source = bleed_engine.steps.Source.open(s.scripts[i].text) catch { e => return "" }
+        return bleed_engine.steps.told_around(source, line)
+    }
+    ""
+}
+
+// ---- the card ----
+
+pub fn movement_card(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    v.scroll("movement-card", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let row = s.moving_chosen()
+        let rest: Vec<MovingItem> = []
+        if row is .Some(i) {
+            let head = s.thing_items(i)
+            if head.len() > 0 { item_view(mut v, 0, head[0], width) }
+            let m = s.moving.rows[i].clone()
+            if m.path.len() > 0 { s.elsewhere_block(i, mut rest); s.place_block(m.path, mut rest) }
+            s.moments_block(m, mut rest)
+            s.technical_block(m, mut rest)
+        }
+        v.col("values", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, pad: ui.Insets.xy(10.0, 4.0), gap: 6.0 }) { mut v =>
+            let wide = width - 20.0
+            happens(s, mut v, if row is .Some(i) { s.moving.rows[i].path.clone() } else { "" }, wide)
+            lit_values(s, mut v, wide)
+        }
+        for n in 0..rest.len() {
+            v.row_ix(n, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+                item_view(mut v, n, rest[n], width)
+                if rest[n].act.len() > 0 { press(mut v, rest[n].act) }
+            }
+        }
+    }
+}
+
+fn press(mut v: ui.View<Msg>, act: str) {
+    let what = act.clone()
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.Moves(what.clone()))
+            _ => .Pass
+        }
+    })
+}
+
+/// "What happens here": the script that starts the movement, its sentence, and the two ways to go on.
+fn happens(s: App, mut v: ui.View<Msg>, path: str, width: f32) {
+    let by = s.started_by()
+    card_line(mut v, "happens", "What happens here", "", width)
+    if by.place.len() > 0 { card_words(mut v, "place", by.place, width) }
+    let told = if by.told.len() > 0 { "${by.how} ${by.told}" } else { by.how.clone() }
+    v.col("told", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => paragraph(mut v, "words", told, width - 8.0, INK) }
+    v.row("go", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 25.0 }, gap: 6.0 }) { mut v =>
+        if by.act.len() > 0 { story_button(mut v, "steps", "Open steps", 90.0, by.act, 0x4A4E57) }
+        story_button(mut v, "try", "▶ Try in the game", 130.0, "try:$path", 0x2E7D4F)
+    }
+    if by.used > 1 { card_words(mut v, "used", "Used in ${by.used} places", width) }
+}
+
+fn story_button(mut v: ui.View<Msg>, key: str, label: str, width: f32, act: str, colour: u32) {
+    let style = v.style(ui.Style { radius: 4.0, font: face(12.0, false), text_align: .Some(.Center), color: .Some(rgb(0xFFFFFF)), pad: ui.Insets.xy(0.0, 4.0), bg: .Some(rgb(colour)), hover_bg: .Some(rgb(0x5A5F6A)) })
+    v.button_box(key, label, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 24.0 }, style, Msg.Moves(act.clone()))
+}
+
+fn lit_values(s: App, mut v: ui.View<Msg>, width: f32) {
+    let .Some(i) = s.lit_row() else { return }
+    let row = s.line.strip.rows[i].row.clone()
+    match row.look {
+        .Camera => camera_values(s, mut v, row.track, width)
+        .Words | .Steps | .Sound | .Music => {
+            card_line(mut v, "row", s.line.strip.rows[i].title, "", width)
+            card_words(mut v, "sentence", s.line.strip.rows[i].sentence, width)
+            for b in 0..row.blocks.len() { if b < 4 {
+                v.row_ix(b, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => card_words(mut v, "said", row.blocks[b].said, width) }
+            } }
+        }
+        _ => keyed_values(s, mut v, i, width)
+    }
+}
+
+fn keyed_values(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let row = s.line.strip.rows[i].row.clone()
+    let t = row.track
+    card_line(mut v, "row", s.line.strip.rows[i].title, "", width)
+    card_words(mut v, "sentence", s.line.strip.rows[i].sentence, width)
+    if row.moments.len() < 2 { return }
+    let often = row.moments.len() > 2
+    let far_name = bleed_engine.timeline.far_channel(s.row_track(t), row.channel)
+    if far_name.len() > 0 {
+        let (_, mark) = shown_number(bleed_engine.timeline.unit_of(s.line.strip.rows[i].kind, far_name), 0.0)
+        card_field(s, mut v, "far", if often { "How wide" } else { "How far" }, ROW_FAR, mark, width)
+    }
+    card_field(s, mut v, "long", if often { "One stroke" } else { "How long" }, ROW_LONG, " s", width)
+    let now = s.lit_ease(i)
+    v.row("eases", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TILE + 18.0 }, gap: 2.0 }) { mut v =>
+        for n in 0..6u64 { ease_tile(mut v, n, now == ease_at(n), (width - 10.0) / 6.0, .RowEase(n.to_u32())) }
+    }
+}
+
+/// The way of the first key of the lit row.
+fn App.lit_ease(s: App, i: u64) -> bleed_engine.timeline.Ease {
+    let q = s.sequence()
+    let t = s.line.strip.rows[i].row.track
+    let channel = s.line.strip.rows[i].row.channel.clone()
+    if t >= q.tracks.len() { return bleed_engine.timeline.Ease.Line }
+    for c in 0..q.tracks[t].channels.len() {
+        if (channel.len() == 0 || q.tracks[t].channels[c].name == channel) && q.tracks[t].channels[c].keys.len() > 0 { return q.tracks[t].channels[c].keys[0].ease }
+    }
+    bleed_engine.timeline.Ease.Line
+}
+
+/// The camera at its first moment and at its last.
+fn camera_values(s: App, mut v: ui.View<Msg>, t: u64, width: f32) {
+    let q = s.sequence()
+    if t >= q.tracks.len() { return }
+    let moments = bleed_engine.timeline.moments_of(q.tracks[t], "")
+    let n = moments.len()
+    if n == 0 { return }
+    for (end, time) in [(0u64, moments[0]), (1u64, moments[n - 1])] {
+        if end == 1 && n == 1 { break }
+        v.col_at("camera", end, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+            let title = if end == 0 { "Camera at ${bleed_engine.timeline.seconds_said(time)}" } else { "Camera at the end" }
+            card_line(mut v, "head", title, "${if end == 0 { 1u64 } else { n }} of $n", width)
+            for (channel, label, key) in [("at", "Stands", "stands"), ("lookAt", "Looks at", "looks"), ("angle", "Lens", "lens"), ("roll", "Tilt", "tilt")] {
+                if q.tracks[t].at(channel, time) is .None { continue }
+                card_said(mut v, key, label, s.camera_place(q, t, channel, time), width)
+            }
+            v.row("pick", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 24.0 }, pad: ui.Insets.xy(84.0, 0.0) }) { mut v =>
+                card_button(mut v, "button", "Change this moment", 140.0, .PickMoment(end.to_u32()))
+            }
+        }
+    }
+}

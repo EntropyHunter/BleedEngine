@@ -1,0 +1,337 @@
+namespace desk
+
+// The right side of the Animation tab: the card of the scene while nothing is chosen, else of what is chosen.
+
+/// Boxes of a section shown before the rest are folded into "n more".
+const BOXES_SHOWN: u64 = 2
+const OWN_SHOWN: u64 = 4
+
+/// Gives the rows added since `from` their places in the card they close.
+fn end_block(mut out: Vec<MovingItem>, from: u64) {
+    // A line of words at the foot of a card needs a little air under it.
+    if out.len() > from && out[out.len() - 1].look == Look.Words { out[out.len() - 1].high += 4.0 }
+    for i in from..out.len() {
+        out[i].card = if from + 1 == out.len() { CARD_ONE } else if i == from { CARD_FIRST } else if i + 1 == out.len() { CARD_LAST } else { CARD_BODY }
+    }
+    out.push(item(Look.Gap, 4.0))
+}
+
+/// The head of a card that can be opened; says whether it is open.
+fn App.moving_section(s: App, name: str, title: str, right: str, shut_at_first: bool, mut out: Vec<MovingItem>) -> bool {
+    let open = s.moving.open.contains(name) == shut_at_first
+    let head = item(Look.Head, 34.0).named(title).does("section:$name")
+    head.on = open
+    head.right = right.clone()
+    out.push(move head)
+    open
+}
+
+fn box_of(m: bleed_engine.things.Moving, room: str, said: str, act: str) -> MovingItem {
+    let out = item(Look.Box, 50.0).named(m.title).said(said).does(act)
+    out.right = room.clone()
+    out.icon = moving_icon_of(m)
+    out
+}
+
+fn App.room_word(s: App, m: bleed_engine.things.Moving) -> str {
+    if m.room is .Some(r) && r < s.studio.things.rooms.len() { s.studio.things.rooms[r].name.lower() } else { "" }
+}
+
+/// "pipe, line 132", or "" when no script starts it.
+fn App.script_place(s: App, m: bleed_engine.things.Moving) -> (str, str) {
+    for k in m.moves {
+        for i in 0..s.moving.moves[k].starters.len() {
+            let one = s.moving.moves[k].starters[i].clone()
+            if one.path.len() > 0 { continue }
+            return ("${bleed_engine.project.base_name(one.file)}, line ${one.line}", "script:${one.line}:${one.file}")
+        }
+    }
+    ("", "")
+}
+
+fn App.scene_items(s: App) -> Vec<MovingItem> {
+    let out: Vec<MovingItem> = []
+    let head = item(Look.Title, 84.0).named(s.scene_title()).said("Scene · ${how_many(s.moving.rows.len(), "movement")}")
+    head.icon = MOVES_ROOM
+    out.push(move head)
+    if !s.moving.ready { out.push(item(Look.Note, 26.0).named("Reading what moves…")); return out }
+    s.own_block(mut out)
+    s.press_block(mut out)
+    s.script_block(mut out)
+    s.look_block(mut out)
+    s.files_block(mut out)
+    out
+}
+
+fn App.script_count(s: App) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.scripts.len() { if s.scripts[i].name.ends_with(".bleed") { n += 1 } }
+    n
+}
+
+pub fn how_many(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
+
+fn App.own_block(s: App, mut out: Vec<MovingItem>) {
+    let found = [i for i in 0..s.moving.rows.len() if s.moving.rows[i].starts == bleed_engine.things.Starts.Always || s.moving.rows[i].own.len() > 0]
+    if found.len() == 0 { return }
+    let from = out.len()
+    if s.moving_section("own", "Moves on its own", "${found.len()}", false, mut out) {
+        let all = s.moving.whole.contains("@own") || found.len() <= OWN_SHOWN + 1
+        let shown = if all { found.len() } else { OWN_SHOWN }
+        for n in 0..shown {
+            let m = s.moving.rows[found[n]].clone()
+            let said = "${without_dot(if m.own.len() > 0 { m.own[0] } else { m.said })}, all the time."
+            out.push(box_of(m, s.room_word(m), said, "row:${m.key}"))
+        }
+        if !all {
+            let more = item(Look.Buttons, 34.0)
+            more.buttons = [("${found.len() - shown} more ▸", "whole:@own", false)]
+            out.push(move more)
+        }
+    }
+    end_block(mut out, from)
+}
+
+fn App.press_block(s: App, mut out: Vec<MovingItem>) {
+    let found = [i for i in 0..s.moving.rows.len() if s.moving.rows[i].starts == bleed_engine.things.Starts.Press]
+    if found.len() == 0 { return }
+    let from = out.len()
+    if s.moving_section("press", "When the player presses it", "${found.len()}", false, mut out) {
+        let line = ""
+        for i in found {
+            let name = s.moving.rows[i].title.clone()
+            let longer = if line.len() == 0 { name.clone() } else { "$line · $name" }
+            if line.len() > 0 && text_wide(longer, 12.5, false) > s.right_width - 40.0 {
+                let said = item(Look.Words, 22.0).named(line)
+                said.on = true
+                out.push(move said)
+                line = name
+            } else { line = longer }
+        }
+        let said = item(Look.Words, 22.0).named(line)
+        said.on = true
+        out.push(move said)
+        // Only what stands in the scene as a record can be chosen.
+        let records: u64 = 0
+        for i in found { if s.moving.rows[i].path.len() > 0 { records += 1 } }
+        if records > 1 {
+            let choose = item(Look.Buttons, 34.0)
+            choose.buttons = [("Choose all $records", "choose:", false)]
+            out.push(move choose)
+        }
+    }
+    end_block(mut out, from)
+}
+
+fn App.script_block(s: App, mut out: Vec<MovingItem>) {
+    let found = [i for i in 0..s.moving.rows.len() if s.moving.rows[i].starts == bleed_engine.things.Starts.Script]
+    if found.len() == 0 { return }
+    let from = out.len()
+    if s.moving_section("script", "When a script says so", "${found.len()}", false, mut out) {
+        let all = s.moving.whole.contains("@script") || found.len() <= BOXES_SHOWN + 1
+        let shown = if all { found.len() } else { BOXES_SHOWN }
+        for n in 0..shown {
+            let m = s.moving.rows[found[n]].clone()
+            let (place, act) = s.script_place(m)
+            let said = if m.guessed { "$place · probably in this scene" } else { place }
+            out.push(box_of(m, s.room_word(m), said, act))
+        }
+        if !all {
+            let more = item(Look.Buttons, 34.0)
+            more.buttons = [("${found.len() - shown} more ▸", "whole:@script", false)]
+            out.push(move more)
+        }
+    }
+    end_block(mut out, from)
+}
+
+fn App.look_block(s: App, mut out: Vec<MovingItem>) {
+    let from = out.len()
+    if s.moving_section("look", "Look at", "", false, mut out) {
+        let check = item(Look.Check, 28.0).named("Names of what moves").does("names:")
+        check.on = !s.moving.names_off
+        out.push(move check)
+    }
+    end_block(mut out, from)
+}
+
+fn App.files_block(s: App, mut out: Vec<MovingItem>) {
+    let files: Vec<str> = []
+    for i in 0..s.moving.rows.len() {
+        for k in s.moving.rows[i].moves { if !files.contains(s.moving.moves[k].file) { files.push(s.moving.moves[k].file.clone()) } }
+    }
+    let from = out.len()
+    if s.moving_section("files", "Technical", "files, ${s.moving.moves.len()} + ${s.script_count()}", true, mut out) {
+        out.push(item(Look.Note, 20.0).named("Movements of this scene, in sequences/:"))
+        for f in files { out.push(item(Look.Note, 20.0).named("$f.json").does("open:$f")) }
+        out.push(item(Look.Note, 8.0))
+    }
+    end_block(mut out, from)
+}
+
+/// Who starts one movement, a line for each place; a script's line opens it.
+fn App.starter_lines(s: App, k: u64, mut out: Vec<MovingItem>) {
+    let n = s.moving.moves[k].starters.len()
+    if n == 0 { out.push(item(Look.Words, 20.0).named("Nothing starts it yet.")); return }
+    for i in 0..if n > 3 { 3u64 } else { n } {
+        let one = s.moving.moves[k].starters[i].clone()
+        if one.path.len() > 0 {
+            let how = if one.how == bleed_engine.moves.How.Always { "Always" } else { "Named" }
+            out.push(item(Look.Words, 20.0).named("$how in ${bleed_engine.project.base_name(one.file)}"))
+        } else {
+            let how = if one.pressed { "When the player presses it" } else { "Started by a script" }
+            out.push(item(Look.Words, 20.0).named("$how · ${bleed_engine.project.base_name(one.file)}, line ${one.line} ›").does("script:${one.line}:${one.file}"))
+        }
+    }
+    if n > 3 { out.push(item(Look.Words, 20.0).named("and ${n - 3} more places")) }
+}
+
+fn App.movement_block(s: App, k: u64, guessed: bool, mut out: Vec<MovingItem>) {
+    let file = s.moving.moves[k].file.clone()
+    let length = s.moving.moves[k].length
+    let from = out.len()
+    let head = item(Look.Head, 34.0).named(s.moving.moves[k].name)
+    head.on = true
+    head.right = if length > 0.0 { "${bleed_engine.moves.short_number((length * 10.0).round() / 10.0)} s" } else { "" }
+    out.push(move head)
+    let told = s.moving.moves[k].sentence.clone()
+    let said = item(Look.Words, 22.0).named(if told.len() > 0 { told } else { "No moments in it yet.".clone() })
+    said.on = true
+    out.push(move said)
+    s.starter_lines(k, mut out)
+    if guessed { out.push(item(Look.Note, 20.0).named("Probably in this scene.")) }
+    let buttons = item(Look.Buttons, 36.0)
+    let playing = s.line.playing && s.line.file == movement_path(file)
+    buttons.buttons = [(if playing { "■ Stop" } else { "▶ Play here" }, if playing { "toggle:" } else { "play:$file" }, true), ("Open", "open:$file", false)]
+    out.push(move buttons)
+    end_block(mut out, from)
+}
+
+fn App.thing_items(s: App, i: u64) -> Vec<MovingItem> {
+    let out: Vec<MovingItem> = []
+    let m = s.moving.rows[i].clone()
+    let room = s.room_word(m)
+    let ways = if m.moves.len() + m.own.len() == 0 { "does not move" } else { "moves in ${how_many(m.moves.len() + m.own.len(), "way")}" }
+    let what = match m.kind { .Camera => "a movement of the camera", .Player => "a movement of ${s.player_name()}", .Person => "a movement of a person", _ => "a movement" }
+    let head = item(Look.Title, 84.0).named(m.title).said(if m.path.len() == 0 { what } else if room.len() > 0 { "$room · $ways" } else { ways })
+    head.icon = moving_icon_of(m)
+    out.push(move head)
+    for line in m.own {
+        let from = out.len()
+        let own_head = item(Look.Head, 34.0).named("Moves on its own")
+        own_head.on = true
+        out.push(move own_head)
+        let said = item(Look.Words, 22.0).named("${without_dot(line)}, all the time.")
+        said.on = true
+        out.push(move said)
+        out.push(item(Look.Words, 24.0).named("From the scene itself"))
+        end_block(mut out, from)
+    }
+    for k in m.moves { s.movement_block(k, m.guessed, mut out) }
+    if m.path.len() > 0 {
+        let row = item(Look.Buttons, 34.0)
+        row.buttons = [("Try in the game", "try:${m.path}", false)]
+        out.push(move row)
+        s.elsewhere_block(i, mut out)
+        s.place_block(m.path, mut out)
+    }
+    s.moments_block(m, mut out)
+    s.technical_block(m, mut out)
+    out
+}
+
+/// A chosen thing that nothing moves.
+fn App.still_items(s: App, path: str) -> Vec<MovingItem> {
+    let out: Vec<MovingItem> = []
+    let thing = s.studio.things.of(path)
+    let record = if thing is .Some(t) { s.studio.things.all[t].path.clone() } else { path.clone() }
+    let name = if thing is .Some(t) { if s.studio.things.all[t].label.len() > 0 { s.studio.things.all[t].label.clone() } else { bleed_engine.things.thing_name(s.studio.things.all[t].name) } }
+        else { bleed_engine.things.readable(bleed_engine.data.last_step(path)) }
+    let head = item(Look.Title, 84.0).named(name).said("does not move")
+    head.icon = MOVES_PATH
+    out.push(move head)
+    let add = item(Look.Buttons, 34.0)
+    add.buttons = [("+ Add a movement", "add:$record", false), ("Try in the game", "try:$record", false)]
+    out.push(move add)
+    s.place_block(record, mut out)
+    out
+}
+
+/// The other things that the same files move.
+fn App.elsewhere_block(s: App, i: u64, mut out: Vec<MovingItem>) {
+    let others: Vec<u64> = []
+    for j in 0..s.moving.rows.len() {
+        if j == i { continue }
+        for k in s.moving.rows[i].moves { if s.moving.rows[j].moves.contains(k) && !others.contains(j) { others.push(j) } }
+    }
+    let scenes: Vec<str> = []
+    for k in s.moving.rows[i].moves {
+        for p in s.moving.moves[k].places {
+            let name = bleed_engine.things.readable(p.scene)
+            if p.scene != bleed_engine.project.base_name(s.studio.scene) && !scenes.contains(name) { scenes.push(name) }
+        }
+    }
+    if others.len() == 0 && scenes.len() == 0 { return }
+    let from = out.len()
+    if s.moving_section("elsewhere", "Same movement elsewhere", "${others.len() + scenes.len()}", false, mut out) {
+        for j in others { out.push(item(Look.Words, 22.0).named("${s.moving.rows[j].title} ›").does("row:${s.moving.rows[j].key}")) }
+        for name in scenes { out.push(item(Look.Words, 22.0).named("in the scene $name")) }
+    }
+    end_block(mut out, from)
+}
+
+fn App.place_block(s: App, path: str, mut out: Vec<MovingItem>) {
+    let node = s.studio.value_at(s.studio.scene, path)
+    let at = s.studio.middle_of(path)
+    let from = out.len()
+    if s.moving_section("place", "Place", "", true, mut out) {
+        out.push(item(Look.Words, 20.0).named("x ${place_number(at.x)}   y ${place_number(at.y)}   z ${place_number(at.z)} m"))
+        out.push(item(Look.Note, 22.0).named("It is moved in the Layout tab."))
+    }
+    end_block(mut out, from)
+}
+
+fn place_number(x: f64) -> str { bleed_engine.moves.short_number((x * 100.0).round() / 100.0) }
+
+fn App.moments_block(s: App, m: bleed_engine.things.Moving, mut out: Vec<MovingItem>) {
+    if m.moves.len() == 0 { return }
+    let from = out.len()
+    if s.moving_section("moments", "Moments", "", true, mut out) {
+        for k in m.moves {
+            for i in 0..s.moving.moves[k].tracks.len() {
+                let kind = s.moving.moves[k].tracks[i].kind.clone()
+                let what = ""
+                for c in s.moving.moves[k].tracks[i].channels { what = if what.len() == 0 { c.clone() } else { "$what, $c" } }
+                let n = s.moving.moves[k].tracks[i].moments
+                out.push(item(Look.Words, 20.0).named("$kind${if what.len() > 0 { ": $what" } else { "" }} · ${how_many(n, "moment")}"))
+            }
+        }
+    }
+    end_block(mut out, from)
+}
+
+fn App.technical_block(s: App, m: bleed_engine.things.Moving, mut out: Vec<MovingItem>) {
+    let from = out.len()
+    if s.moving_section("technical", "Technical", "", true, mut out) {
+        if m.path.len() > 0 { out.push(item(Look.Words, 20.0).named("record ${m.path}")) }
+        for k in m.moves {
+            out.push(item(Look.Words, 20.0).named("sequences/${s.moving.moves[k].file}.json"))
+            for i in 0..s.moving.moves[k].tracks.len() {
+                if s.moving.moves[k].tracks[i].kind != "property" { continue }
+                out.push(item(Look.Words, 20.0).named("changes ${s.moving.moves[k].tracks[i].target}"))
+            }
+        }
+    }
+    end_block(mut out, from)
+}
+
+pub fn moving_right(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    v.col("moving-right", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let chosen = s.moving_chosen()
+        let items = if chosen is .Some(i) { s.thing_items(i) }
+            else if s.studio.chosen.len() == 1 { s.still_items(s.studio.chosen[0]) }
+            else { s.scene_items() }
+        moving_list(s, mut v, "moving-card", 1u32, items, width, height)
+    }
+}

@@ -1,0 +1,202 @@
+namespace bleed_engine.things
+
+// What moves in one scene, as rows of a list: things and people by the record they are, with every file of movement
+// that moves them and what they do by themselves (`motion`, `rhythm`), and then the files that move the camera, the
+// player or somebody the files don't name.
+
+/// How what is listed gets going, the strongest first.
+@derive(Copy, Eq, Show)
+pub enum Starts { Press, Near, Always, Script, Data, Nothing }
+
+pub struct Moving {
+    /// The record's path, or "move:<file>" for a movement that stands for no record.
+    pub key: str,
+    pub path: str = "",
+    pub title: str,
+    /// What happens, in a few words.
+    pub said: str,
+    pub kind: bleed_engine.moves.Kind,
+    pub starts: Starts = Starts.Nothing,
+    /// The number of its room in `Things.rooms`.
+    pub room: Option<u64> = .None,
+    /// Of the first movement; 0 when it has none.
+    pub length: f64 = 0.0,
+    /// Only a script speaks of this scene around the place: it may well be another one.
+    pub guessed: bool = false,
+    /// Its first movement only turns it where it stands.
+    pub swings: bool = false,
+    /// Numbers of the movements in the list given.
+    pub moves: Vec<u64> = [],
+    /// What it does by itself, one line for each way; from the scene, not from a file of movement.
+    pub own: Vec<str> = []
+}
+
+/// The strongest way any of the movement's places starts it.
+pub fn starts_of(m: bleed_engine.moves.Move) -> Starts {
+    let out = Starts.Nothing
+    for i in 0..m.starters.len() {
+        let one = if m.starters[i].pressed || m.starters[i].starts == "press" { Starts.Press }
+            else if m.starters[i].starts == "near" { Starts.Near }
+            else if m.starters[i].starts == "always" { Starts.Always }
+            else if m.starters[i].starts == "script" { Starts.Script }
+            else if m.starters[i].how == bleed_engine.moves.How.Always { Starts.Always }
+            else if m.starters[i].path.len() == 0 { Starts.Script }
+            else { Starts.Data }
+        out = stronger(out, one)
+    }
+    out
+}
+
+fn strength(s: Starts) -> u64 { match s { .Press => 5, .Near => 4, .Always => 3, .Script => 2, .Data => 1, .Nothing => 0 } }
+
+fn stronger(a: Starts, b: Starts) -> Starts { if strength(b) > strength(a) { b } else { a } }
+
+/// The rooms first, in their order, then what stands in none; `scene` is the scene's name, `rhythms` the data file
+/// of the ways a lamp blinks.
+pub fn moving_in(t: Things, value: bleed_engine.data.Value, scene: str, moves: Vec<bleed_engine.moves.Move>, rhythms: bleed_engine.data.Value) -> Vec<Moving> {
+    let out: Vec<Moving> = []
+    let at: Map<str, u64> = Map.new()
+    let records = bleed_engine.moves.records_named(value)
+    for m in 0..moves.len() {
+        let .Some(guessed) = in_scene(moves[m], scene) else { continue }
+        let paths = moved_records(t, moves[m], scene, value, records)
+        if paths.len() == 0 {
+            let row = Moving { key: "move:${moves[m].file}", title: moves[m].name.clone(), said: moves[m].sentence.clone(), kind: moves[m].kind, guessed }
+            add_movement(mut row, m, moves[m])
+            out.push(move row)
+            continue
+        }
+        for path in paths {
+            let k = row_of(t, path, mut at, mut out)
+            add_movement(mut out[k], m, moves[m])
+            if out[k].moves.len() == 1 && out[k].own.len() == 0 { out[k].said = moves[m].sentence.clone(); out[k].guessed = guessed }
+        }
+    }
+    for i in 0..t.all.len() {
+        let lines: Vec<str> = []
+        by_itself_at(value, bleed_engine.data.steps(t.all[i].path), 0, rhythms, mut lines)
+        if lines.len() == 0 { continue }
+        let path = t.all[i].path.clone()
+        let k = row_of(t, path, mut at, mut out)
+        if out[k].own.len() == 0 { out[k].said = lines[0].clone() }
+        for line in lines { if !out[k].own.contains(line) { out[k].own.push(line.clone()) } }
+        out[k].starts = stronger(out[k].starts, Starts.Always)
+    }
+    by_rooms(t, move out)
+}
+
+fn add_movement(mut row: Moving, number: u64, m: bleed_engine.moves.Move) {
+    if row.moves.len() == 0 { row.length = m.length; row.swings = bleed_engine.moves.swings(m.tracks) }
+    row.moves.push(number)
+    row.starts = stronger(row.starts, starts_of(m))
+}
+
+/// Whether the movement belongs to the scene, and then whether that is only guessed.
+fn in_scene(m: bleed_engine.moves.Move, scene: str) -> Option<bool> {
+    for i in 0..m.places.len() { if m.places[i].scene == scene { return .Some(m.places[i].because == bleed_engine.moves.Because.Script) } }
+    .None
+}
+
+/// The number of the row of the thing around this record, made when there is none yet.
+fn row_of(t: Things, path: str, mut at: Map<str, u64>, mut out: Vec<Moving>) -> u64 {
+    let thing = t.of(path)
+    let own = if thing is .Some(i) { t.all[i].path.clone() } else { path.clone() }
+    if (try at.get(own)).ok() is .Some(k) { return k }
+    let title = readable(bleed_engine.data.last_step(own))
+    let kind = if own.starts_with("persons/") { bleed_engine.moves.Kind.Person } else { bleed_engine.moves.Kind.Thing }
+    let row = Moving { key: own.clone(), path: own.clone(), title, said: "", kind }
+    if thing is .Some(i) {
+        row.title = if t.all[i].label.len() > 0 { t.all[i].label.clone() } else { thing_name(t.all[i].name) }
+        row.room = t.all[i].room
+        row.kind = match t.all[i].kind {
+            .Person => bleed_engine.moves.Kind.Person
+            .Lamp | .Glow => bleed_engine.moves.Kind.Lamp
+            _ => bleed_engine.moves.Kind.Thing
+        }
+    }
+    let _ = at.insert(own, out.len())
+    out.push(move row)
+    out.len() - 1
+}
+
+/// The records of the scene that the movement is about: what its rows name, or the people it is given to.
+fn moved_records(t: Things, m: bleed_engine.moves.Move, scene: str, value: bleed_engine.data.Value, records: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.kind == bleed_engine.moves.Kind.Camera || m.kind == bleed_engine.moves.Kind.Player { return out }
+    for i in 0..m.tracks.len() {
+        let kind = m.tracks[i].kind.clone()
+        if kind != "actor" && kind != "lamp" && kind != "person" { continue }
+        if (try records.get(m.tracks[i].target)).ok() is .Some(path) && !out.contains(path) { out.push(path) }
+    }
+    if m.kind != bleed_engine.moves.Kind.Person { return out }
+    for i in 0..m.starters.len() {
+        let key = if m.starters[i].owner.len() > 0 { m.starters[i].owner.clone() }
+            else if m.starters[i].file == "scenes/$scene.json" && m.starters[i].path.starts_with("persons/") { second_step(m.starters[i].path) }
+            else { "" }
+        if key.len() == 0 { continue }
+        if (try records.get(key)).ok() is .Some(path) && path.starts_with("persons/") && !out.contains(path) { out.push(path) }
+    }
+    out
+}
+
+/// "cook" of "persons/cook/work".
+fn second_step(path: str) -> str {
+    let steps = bleed_engine.data.steps(path)
+    if steps.len() > 1 { steps[1].clone() } else { "" }
+}
+
+fn by_rooms(t: Things, move rows: Vec<Moving>) -> Vec<Moving> {
+    let order: Vec<u64> = []
+    for r in 0..t.rooms.len() {
+        for i in 0..rows.len() { if rows[i].room is .Some(at) && at == r { order.push(i) } }
+    }
+    for i in 0..rows.len() { if rows[i].room is .None { order.push(i) } }
+    [copy_moving(rows[i]) for i in order]
+}
+
+fn copy_moving(m: Moving) -> Moving {
+    Moving { key: m.key.clone(), path: m.path.clone(), title: m.title.clone(), said: m.said.clone(), kind: m.kind, starts: m.starts, room: m.room, length: m.length, guessed: m.guessed, swings: m.swings, moves: m.moves.clone(), own: [line.clone() for line in m.own] }
+}
+
+// ---- what moves by itself ----
+
+/// What the scene itself says a record does without any file: the ways of `motion` and the `rhythm` of a light.
+pub fn by_itself(node: bleed_engine.data.Value, rhythms: bleed_engine.data.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if node.where_is("motion") is .Some(i) {
+        for one in node.items[i].items { out.push(motion_words(one)) }
+    }
+    let rhythm = node.text_or("rhythm", "")
+    if rhythm == "script" { out.push("Lights the way a script says") }
+    else if rhythm.len() > 0 && rhythm != "steady" {
+        let label = (rhythms.find(rhythm) ?? bleed_engine.data.nothing()).text_or("label", "")
+        out.push(if label.len() > 0 { label } else { "Blinks: ${readable(rhythm).lower()}" })
+    }
+    out
+}
+
+/// The same for the record at the end of the way, without copying the records it lies in.
+fn by_itself_at(v: bleed_engine.data.Value, way: Vec<str>, k: u64, rhythms: bleed_engine.data.Value, mut out: Vec<str>) {
+    if k == way.len() { for line in by_itself(v, rhythms) { out.push(line.clone()) }; return }
+    if v.where_is(way[k]) is .Some(i) { by_itself_at(v.items[i], way, k + 1, rhythms, mut out) }
+}
+
+/// "Sways by 2°", "Moves 5 cm on and on".
+pub fn motion_words(m: bleed_engine.data.Value) -> str {
+    let kind = m.text_or("kind", "")
+    let field = m.text_or("field", "")
+    let by = std.f64.abs(m.number_or("by", 0.0))
+    let amount = if field.starts_with("turn") { "${bleed_engine.moves.short_number((by * 180.0 / 3.141592653589793).round())}°" }
+        else if field == "x" || field == "y" || field == "z" || field == "width" || field == "height" { "${bleed_engine.moves.short_number((by * 100.0).round())} cm" }
+        else { "${bleed_engine.moves.short_number((by * 100.0).round())}%" }
+    let what = if field == "size" { " in size" } else if field == "transparency" { " in how it shows" } else { "" }
+    match kind {
+        "sway" => "Sways by $amount$what"
+        "nod" => "Nods by $amount$what"
+        "twitch" => "Twitches now and then"
+        "burst" => "Shakes now and then"
+        "spin" => "Spins round"
+        "repeat" => "Moves $amount$what over and over"
+        _ => "Moves by itself"
+    }
+}

@@ -1,0 +1,328 @@
+namespace desk
+
+// The wheel over a movement, over a moment and over an empty place of the strip. It is the wheel of the view
+// (`engine/pie`); what its places do to the open file is here.
+
+/// What the wheel of the strip was opened over, and what its dials started from.
+pub struct StripAim {
+    track: u64 = 0,
+    channel: str = "",
+    /// The moments of the movement; `to` is `from` over a single moment.
+    from: f64 = 0.0,
+    to: f64 = 0.0,
+    /// How much of a dial has been written so far.
+    done: f64 = 0.0,
+    /// The values at both ends before "How far" was turned, by channel: path of the end key, start, end.
+    ends: Vec<(str, Vec<f64>, Vec<f64>)> = []
+}
+
+fn strip_wheel_kind(kind: bleed_engine.pie.PieKind) -> bool {
+    kind == bleed_engine.pie.PieKind.Movement || kind == bleed_engine.pie.PieKind.Moment || kind == bleed_engine.pie.PieKind.Strip
+}
+
+/// A right press on a row: over a block the wheel of the movement, elsewhere the wheel that adds.
+fn App.strip_row_wheel(mut s: App, i: u64, time: f64, on_block: bool) needs { bleed_engine.gl.Gl } {
+    let track = s.line.strip.rows[i].row.track
+    let title = s.line.strip.rows[i].title.clone()
+    if !on_block { s.strip_empty_wheel(time); return }
+    let from = time
+    let to = time
+    for b in s.line.strip.rows[i].row.blocks {
+        if time >= b.from - 0.001 && time <= b.to + 0.001 { from = b.from; to = b.to }
+    }
+    let channel = s.line.strip.rows[i].row.channel.clone()
+    s.line.strip.aim = StripAim { track, channel, from, to }
+    // Both ends of the movement are chosen; a sound or a line already is.
+    if s.line.picks.len() > 0 && s.line.picks[0].list.starts_with("channels/") {
+        s.pick_moment(i, from, false)
+        s.pick_moment(i, to, true)
+    }
+    s.open_strip_wheel(bleed_engine.pie.PieKind.Movement, title, "movement", "move")
+}
+
+/// The wheel of a single moment.
+fn App.strip_moment_wheel(mut s: App, i: u64, time: f64) needs { bleed_engine.gl.Gl } {
+    let track = s.line.strip.rows[i].row.track
+    let channel = s.line.strip.rows[i].row.channel.clone()
+    s.line.strip.aim = StripAim { track, channel, from: time, to: time }
+    s.open_strip_wheel(bleed_engine.pie.PieKind.Moment, s.line.strip.rows[i].title.clone(), bleed_engine.timeline.seconds_said(time), "reach")
+}
+
+/// Adding, at the time under the mouse.
+fn App.strip_empty_wheel(mut s: App, time: f64) needs { bleed_engine.gl.Gl } {
+    s.seek((time.max(0.0) * 20.0).round() / 20.0)
+    s.open_strip_wheel(bleed_engine.pie.PieKind.Strip, "Add here", bleed_engine.timeline.seconds_said(s.line.position), "plus")
+}
+
+fn App.open_strip_wheel(mut s: App, kind: bleed_engine.pie.PieKind, title: str, word: str, icon: str) {
+    let z: f32 = 0.9
+    let reach = 200.0 * z
+    let x = s.pointer_x.max(reach).min(s.width - reach)
+    let y = s.pointer_y.max(reach).min(s.height - reach * 0.75)
+    let items = bleed_engine.pie.places(kind)
+    let shown: Vec<Option<bleed_engine.pie.Item>> = []
+    let slots: Vec<Option<bleed_engine.pie.Slot>> = []
+    let subs: Vec<Vec<PieSub>> = []
+    for k in 0..items.len() {
+        let pieces: Vec<PieSub> = []
+        let dial: Option<bleed_engine.pie.Dial> = .None
+        let offered = false
+        if items[k] is .Some(item) {
+            offered = s.strip_offers(item.does)
+            dial = s.strip_dial(item.does)
+            if item.does == bleed_engine.pie.Does.Softness {
+                for n in 0..5u32 { pieces.push(PieSub { name: EASE_NAMES[n.to_u64()], icon: "reach", pick: .Soft(n) }) }
+            }
+        }
+        if items[k] is .Some(item) && offered {
+            shown.push(.Some(bleed_engine.pie.Item { does: item.does, name: item.name.clone(), icon: item.icon.clone() }))
+            slots.push(.Some(bleed_engine.pie.Slot { pieces: pieces.len(), dial }))
+        } else {
+            shown.push(.None)
+            slots.push(.None)
+        }
+        subs.push(move pieces)
+    }
+    s.menu = Menu.Closed
+    s.line.menu = []
+    s.pie.open = .Some(PieMenu {
+        kind, wheel: bleed_engine.pie.Wheel.new(move slots), items: shown, subs, x, y, z,
+        view: [0.0, 0.0, s.width, s.height], at_x: 0.5, at_y: 0.5, title: title.clone(), word: word.clone(), icon: icon.clone(), path: ""
+    })
+}
+
+/// Whether a place has something to do with what is aimed at: keys can be eased and measured, sounds and lines only
+/// moved and copied.
+fn App.strip_offers(s: App, does: bleed_engine.pie.Does) -> bool {
+    let keys = s.line.picks.len() > 0 && s.line.picks[0].list.starts_with("channels/")
+    match does {
+        .Softness | .Wait => keys
+        .Far => keys && s.strip_far() > 0.0001
+        .Long => keys && s.line.strip.aim.to > s.line.strip.aim.from
+        .FromView => keys && s.sequence().tracks[s.line.strip.aim.track].kind == "camera"
+        .Duplicate | .Later => s.line.picks.len() > 0
+        _ => true
+    }
+}
+
+/// The dial of a place, from what the movement has now.
+fn App.strip_dial(s: App, does: bleed_engine.pie.Does) -> Option<bleed_engine.pie.Dial> {
+    let aim = s.line.strip.aim.from
+    let long = s.line.strip.aim.to - s.line.strip.aim.from
+    match does {
+        .Later => .Some(bleed_engine.pie.Dial { from: 0.0, step: 0.1, least: -s.strip_first_pick(), most: 3.0, unit: .Seconds })
+        .Long => .Some(spanned(long, 0.1, 0.1, (long * 2.0).max(3.0), .Seconds))
+        .Wait => .Some(bleed_engine.pie.Dial { from: 0.0, step: 0.1, least: 0.0, most: (aim + 3.0).min(5.0).max(3.0), unit: .Seconds })
+        .Far => {
+            let far = s.strip_far()
+            let (mark, unit) = s.far_unit()
+            let step: f64 = if unit == bleed_engine.pie.Unit.Degrees { 5.0 } else if unit == bleed_engine.pie.Unit.Metres { 0.05 } else { 0.1 }
+            if far <= 0.0001 { .None }
+            else if unit == bleed_engine.pie.Unit.Times { .Some(bleed_engine.pie.Dial { from: 1.0, step, least: 0.1, most: 3.0, unit }) }
+            else { .Some(spanned(far * mark, step, 0.0, far * mark * 2.0, unit)) }
+        }
+        _ => .None
+    }
+}
+
+/// The time of the earliest chosen key or clip: how much sooner it can go.
+fn App.strip_first_pick(s: App) -> f64 {
+    let first: f64 = 1.0e9
+    for pick in s.line.picks {
+        let node = s.studio.value_at(s.line.file, "tracks/${pick.track}/${pick.list}/${pick.index}")
+        first = first.min(node.number_or(bleed_engine.timeline.time_field(pick.list), 0.0))
+    }
+    if first > 1.0e8 { 0.0 } else { first }
+}
+
+/// How far the first changing channel of the movement goes, in the numbers of the file.
+fn App.strip_far(s: App) -> f64 {
+    for end in s.strip_ends() { return distance(end.1, end.2) }
+    0.0
+}
+
+fn distance(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { if i < b.len() { sum += (b[i] - a[i]) * (b[i] - a[i]) } }
+    sum.sqrt()
+}
+
+/// What a number of the file is multiplied by on the dial, and the unit of the dial.
+fn App.far_unit(s: App) -> (f64, bleed_engine.pie.Unit) {
+    let ends = s.strip_ends()
+    if ends.len() == 0 { return (1.0, bleed_engine.pie.Unit.Times) }
+    let parts = ends[0].0.split("/")
+    let kind = s.sequence().tracks[s.line.strip.aim.track].kind.clone()
+    match bleed_engine.timeline.unit_of(kind, parts[3]) {
+        .Degrees => (1.0, bleed_engine.pie.Unit.Degrees)
+        .Radians => (57.29577951308232, bleed_engine.pie.Unit.Degrees)
+        .Metres => (1.0, bleed_engine.pie.Unit.Metres)
+        _ => (1.0, bleed_engine.pie.Unit.Times)
+    }
+}
+
+/// The changing channels of the aimed movement: the path of the key at its end, the values at its start and at its end.
+fn App.strip_ends(s: App) -> Vec<(str, Vec<f64>, Vec<f64>)> {
+    let out: Vec<(str, Vec<f64>, Vec<f64>)> = []
+    let q = s.sequence()
+    let t = s.line.strip.aim.track
+    if t >= q.tracks.len() { return out }
+    for c in q.tracks[t].channels {
+        if s.line.strip.aim.channel.len() > 0 && c.name != s.line.strip.aim.channel { continue }
+        for i in 0..c.keys.len() {
+            if (c.keys[i].time - s.line.strip.aim.to).abs() > 0.001 { continue }
+            let .Some(start) = q.tracks[t].at(c.name, s.line.strip.aim.from) else { continue }
+            let from = [x for x in start.numbers]
+            let to = [x for x in c.keys[i].value.numbers]
+            if distance(from, to) > 0.0001 { out.push(("tracks/$t/channels/${c.name}/$i/value", from, to)) }
+        }
+    }
+    out
+}
+
+/// A dial is turning: the file shows it, as one step of the history.
+fn App.strip_turn(mut s: App, mut m: PieMenu) {
+    if !m.wheel.held || m.wheel.on < 0i64 { return }
+    let .Some(item) = m.items[m.wheel.on.to_u64()] else { return }
+    let .Some(d) = m.wheel.lit_dial() else { return }
+    let value = (m.wheel.value * 100.0).round() / 100.0
+    match item.does {
+        .Later => s.strip_shift(mut m, value, false)
+        .Long => s.strip_shift(mut m, value - d.from, true)
+        .Far => s.strip_scale(mut m, if d.unit == bleed_engine.pie.Unit.Times { value } else { value / d.from })
+        _ => return
+    }
+    s.view_changed = true
+}
+
+/// Moves the chosen keys, or only those at the end of the movement, so that they stand `by` from where they began.
+fn App.strip_shift(mut s: App, mut m: PieMenu, by: f64, end_only: bool) {
+    let step = by - s.line.strip.aim.done
+    if step.abs() < 0.0005 { return }
+    let moved: Vec<bleed_engine.timeline.Pick> = []
+    let rest: Vec<bleed_engine.timeline.Pick> = []
+    let end = s.line.strip.aim.to + s.line.strip.aim.done
+    for pick in s.line.picks {
+        let time = s.studio.value_at(s.line.file, "tracks/${pick.track}/${pick.list}/${pick.index}").number_or(bleed_engine.timeline.time_field(pick.list), 0.0)
+        let one = bleed_engine.timeline.pick(pick.track, pick.list, pick.index)
+        if !end_only || (time - end).abs() < 0.001 { moved.push(one) } else { rest.push(one) }
+    }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start(if end_only { "How long" } else { "Later or sooner" }, true)
+    let picks = bleed_engine.timeline.move_picks(mut d, moved, step)
+    for one in rest { picks.push(bleed_engine.timeline.pick(one.track, one.list, one.index)) }
+    s.studio.give_back(s.line.file, move d)
+    s.line.picks = move picks
+    s.line.strip.aim.done = by
+    m.changed = true
+}
+
+/// Makes the movement go `k` times as far from where it starts.
+fn App.strip_scale(mut s: App, mut m: PieMenu, k: f64) {
+    if s.line.strip.aim.ends.len() == 0 {
+        if (k - 1.0).abs() < 0.0005 { return }
+        s.line.strip.aim.ends = s.strip_ends()
+    }
+    for i in 0..s.line.strip.aim.ends.len() {
+        let path = s.line.strip.aim.ends[i].0.clone()
+        let values: Vec<bleed_engine.data.Value> = []
+        for n in 0..s.line.strip.aim.ends[i].2.len() {
+            let start = s.line.strip.aim.ends[i].1[n]
+            let x = start + (s.line.strip.aim.ends[i].2[n] - start) * k
+            values.push(bleed_engine.data.number((x * 10000.0).round() / 10000.0))
+        }
+        let old = s.studio.value_at(s.line.file, path)
+        let to = if old.kind == bleed_engine.data.Kind.Number { values[0].clone() } else { bleed_engine.data.list(move values) }
+        if s.studio.put(s.line.file, path, to, "How far", true) { m.changed = true }
+    }
+}
+
+/// A dial was left at this value.
+fn App.strip_dial_set(mut s: App, mut m: PieMenu, does: bleed_engine.pie.Does) {
+    s.strip_turn(mut m)
+    if does == bleed_engine.pie.Does.Wait && m.wheel.value > 0.04 { s.strip_wait((m.wheel.value * 100.0).round() / 100.0) }
+    s.studio.end_step(s.line.file)
+    s.view_changed = true
+}
+
+/// The movement rests at this moment: what comes after goes later and the moment is repeated at the end of the rest.
+fn App.strip_wait(mut s: App, rest: f64) {
+    let q = s.sequence()
+    let t = s.line.strip.aim.track
+    let time = s.line.strip.aim.from
+    if t >= q.tracks.len() { return }
+    let after: Vec<bleed_engine.timeline.Pick> = []
+    let here: Vec<bleed_engine.timeline.Pick> = []
+    for c in q.tracks[t].channels {
+        for i in 0..c.keys.len() {
+            if c.keys[i].time > time + 0.001 { after.push(bleed_engine.timeline.pick(t, "channels/${c.name}", i)) }
+            else if (c.keys[i].time - time).abs() <= 0.001 { here.push(bleed_engine.timeline.pick(t, "channels/${c.name}", i)) }
+        }
+    }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Wait here", false)
+    let _ = bleed_engine.timeline.move_picks(mut d, after, rest)
+    let kept = bleed_engine.timeline.copy_picks(d, here)
+    s.line.picks = bleed_engine.timeline.paste(mut d, kept, time + rest, .Some(t))
+    let _ = d.put("length", bleed_engine.data.number(q.length + rest))
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+/// The chosen keys or clips once more, after the movement.
+fn App.strip_repeat_after(mut s: App) {
+    let q = s.sequence()
+    let t = s.line.strip.aim.track
+    let long = s.line.strip.aim.to - s.line.strip.aim.from
+    let at = s.line.strip.aim.to + 0.2
+    if s.line.picks.len() == 0 { return }
+    let picks: Vec<bleed_engine.timeline.Pick> = [bleed_engine.timeline.pick(p.track, p.list, p.index) for p in s.line.picks]
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Duplicate", false)
+    let kept = bleed_engine.timeline.copy_picks(d, picks)
+    s.line.picks = bleed_engine.timeline.paste(mut d, kept, at, .Some(t))
+    if at + long > q.length { let _ = d.put("length", bleed_engine.data.number(at + long)) }
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+/// The moment of the camera takes what the view shows now.
+fn App.strip_from_view(mut s: App) {
+    let eye = s.studio.viewer.camera.at
+    let ahead = s.studio.viewer.camera.ahead()
+    let look = eye.plus(ahead.times(2.0))
+    let angle = s.studio.viewer.camera.angle
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Take the view", false)
+    for pick in s.line.picks {
+        let channel = pick.list[9..pick.list.len()].clone()
+        let value = if channel == "at" { bleed_engine.data.list([tidy(eye.x), tidy(eye.y), tidy(eye.z)]) }
+            else if channel == "lookAt" { bleed_engine.data.list([tidy(look.x), tidy(look.y), tidy(look.z)]) }
+            else if channel == "angle" { tidy(angle) }
+            else { continue }
+        let _ = d.put("tracks/${pick.track}/${pick.list}/${pick.index}/value", move value)
+    }
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+fn tidy(x: f64) -> bleed_engine.data.Value { bleed_engine.data.number((x * 1000.0).round() / 1000.0) }
+
+/// A place or a row of the wheel of the strip was chosen.
+fn App.strip_do(mut s: App, does: bleed_engine.pie.Does) needs { bleed_engine.gl.Gl } {
+    s.line.focused = true
+    match does {
+        .Duplicate => s.strip_repeat_after()
+        .FromView => s.strip_from_view()
+        .CopyKeys => s.line_update(.Copy)
+        .PasteKeys => s.line_update(.Paste)
+        .DeleteKeys => s.line_update(.Delete)
+        .AddMovement => s.strip_add(0u32)
+        .AddSound => s.strip_add(1u32)
+        .AddLine => s.strip_add(2u32)
+        .AddLampKey => s.strip_add(3u32)
+        .AddCameraKey => s.strip_add(4u32)
+        .AddStep => s.strip_add(5u32)
+        _ => ()
+    }
+}

@@ -1,0 +1,293 @@
+namespace bleed_engine.moves
+
+// What was read of each file, kept so that only a changed file is read again. A reader gives every file with a number
+// that changes with its text, in a pass; what a pass did not give is forgotten at its end. Sequences come first:
+// their names are what the scripts and the data are searched for.
+
+struct SequenceKnown {
+    path: str,
+    file: str,
+    stamp: u64,
+    seen: u64,
+    name: str,
+    sentence: str,
+    told: bool,
+    length: f64,
+    kind: Kind,
+    scene: str,
+    tracks: Vec<Track>,
+    /// The talk whose first line stands in the sentence, "" none.
+    talk: str
+}
+
+/// A script, a data file or a scene.
+struct FileKnown {
+    path: str,
+    /// The scene it is, "" for a script or other data.
+    scene: str,
+    script: bool,
+    stamp: u64,
+    seen: u64,
+    /// How many names of `Knowledge.names` it was searched for.
+    asked: u64,
+    found: Vec<Found>,
+    presses: Vec<str>,
+    targets: Vec<Target>
+}
+
+pub struct Knowledge {
+    sequences: Vec<SequenceKnown>,
+    sequence_at: Map<str, u64>,
+    files: Vec<FileKnown>,
+    file_at: Map<str, u64>,
+    /// Every name a sequence ever had, in the order met.
+    names: Vec<str>,
+    named: Map<str, bool>,
+    pass: u64,
+    /// Talks that sentences quote → the first line, once the data with it was read.
+    talks: Map<str, str>,
+    wanted_talks: Vec<str>,
+    /// What the data calls the one who plays; "" when it says nothing.
+    pub player: str
+}
+
+pub fn Knowledge.new() -> Knowledge {
+    Knowledge { sequences: [], sequence_at: Map.new(), files: [], file_at: Map.new(), names: [], named: Map.new(), pass: 0, talks: Map.new(), wanted_talks: [], player: "" }
+}
+
+pub fn Knowledge.begin_pass(mut k: Knowledge) { k.pass += 1 }
+
+/// Whether the file has to be given again; one that does not is kept for this pass.
+pub fn Knowledge.wants_sequence(mut k: Knowledge, path: str, stamp: u64) -> bool {
+    let .Some(i) = (try k.sequence_at.get(path)).ok() else { return true }
+    k.sequences[i].seen = k.pass
+    k.sequences[i].stamp != stamp
+}
+
+/// The same for a script, whose text is searched again when a movement it may name has appeared.
+pub fn Knowledge.wants_script(mut k: Knowledge, path: str, stamp: u64, text: str) -> bool {
+    let .Some(i) = (try k.file_at.get(path)).ok() else { return true }
+    k.files[i].seen = k.pass
+    if k.files[i].stamp != stamp { return true }
+    for n in k.files[i].asked..k.names.len() { if text.contains(k.names[n]) { return true } }
+    k.files[i].asked = k.names.len()
+    false
+}
+
+pub fn Knowledge.wants_data(mut k: Knowledge, path: str, stamp: u64) -> bool {
+    let .Some(i) = (try k.file_at.get(path)).ok() else { return true }
+    k.files[i].seen = k.pass
+    k.files[i].stamp != stamp || k.files[i].asked != k.names.len() || k.lacks_talk(path)
+}
+
+/// Whether a quoted talk of this file of talks has no line yet.
+fn Knowledge.lacks_talk(k: Knowledge, path: str) -> bool {
+    let .Some(group) = talk_group(path) else { return false }
+    for talk in k.wanted_talks { if talk.starts_with("$group.") && !k.talks.contains(talk) { return true } }
+    false
+}
+
+/// The files of talks that are quoted and were not given yet.
+pub fn Knowledge.missing_talks(k: Knowledge) -> Vec<str> {
+    let out: Vec<str> = []
+    for talk in k.wanted_talks {
+        if k.talks.contains(talk) { continue }
+        let file = "talks/${talk.split(".")[0]}.json"
+        if !out.contains(file) { out.push(file) }
+    }
+    out
+}
+
+/// "talks/pipe.json" holds the talks "pipe.…".
+fn talk_group(path: str) -> Option<str> {
+    if !path.starts_with("talks/") { return .None }
+    .Some(bleed_engine.project.base_name(path))
+}
+
+/// The first lines of the quoted talks that stand in this file.
+fn Knowledge.note_talks(mut k: Knowledge, path: str, v: bleed_engine.data.Value) {
+    let .Some(group) = talk_group(path) else { return }
+    for i in 0..k.wanted_talks.len() {
+        let talk = k.wanted_talks[i].clone()
+        if !talk.starts_with("$group.") { continue }
+        // An entry that is empty still stands: the file has been asked.
+        let way = talk.split(".")
+        let line = first_line_at(v, way, 1)
+        let _ = k.talks.insert(talk, line)
+    }
+}
+
+/// The first thing said at the end of the way, walked in place.
+fn first_line_at(v: bleed_engine.data.Value, way: Vec<str>, k: u64) -> str {
+    if k < way.len() {
+        return match v.where_is(way[k]) { .Some(i) => first_line_at(v.items[i], way, k + 1), .None => "" }
+    }
+    first_words(v)
+}
+
+/// A talk may wrap its lines in variants and steps: the first thing said is looked for however deep.
+fn first_words(v: bleed_engine.data.Value) -> str {
+    for key in ["text", "question", "narration", "subtitle"] {
+        let said = v.text_or(key, "")
+        if said.len() > 0 { return said }
+    }
+    for i in 0..v.items.len() {
+        let said = first_words(v.items[i])
+        if said.len() > 0 { return said }
+    }
+    ""
+}
+
+/// What a talk says first: the words, who says them ("" the data names nobody), whether they are only thought, and
+/// in how many wordings.
+pub struct Saying {
+    pub text: str = "",
+    pub who: str = "",
+    pub thought: bool = false,
+    pub wordings: u64 = 1
+}
+
+/// The first thing said in the talk "pipe.putEar.x" of the file of talks "pipe".
+pub fn saying_of(v: bleed_engine.data.Value, talk: str) -> Saying { saying_at(v, talk.split("."), 1) }
+
+fn saying_at(v: bleed_engine.data.Value, way: Vec<str>, k: u64) -> Saying {
+    if k < way.len() {
+        return match v.where_is(way[k]) { .Some(i) => saying_at(v.items[i], way, k + 1), .None => Saying {} }
+    }
+    first_saying(v)
+}
+
+fn first_saying(v: bleed_engine.data.Value) -> Saying {
+    for key in ["text", "question", "narration", "subtitle"] {
+        let text = v.text_or(key, "")
+        if text.len() == 0 { continue }
+        let others: u64 = match v.where_is("rephrased") { .Some(i) => v.items[i].items.len(), .None => 0 }
+        return Saying { text, who: v.text_or("who", ""), thought: key == "narration", wordings: 1 + others }
+    }
+    for i in 0..v.items.len() {
+        let found = first_saying(v.items[i])
+        if found.text.len() > 0 { return found }
+    }
+    Saying {}
+}
+
+pub fn Knowledge.read_sequence(mut k: Knowledge, path: str, stamp: u64, v: bleed_engine.data.Value) {
+    let file = bleed_engine.project.base_name(path)
+    if !k.named.contains(file) {
+        let _ = k.named.insert(file.clone(), true)
+        k.names.push(file.clone())
+    }
+    let own = v.text_or("label", "")
+    let talk = if own.len() > 0 { "" } else { talk_of(v) }
+    if talk.len() > 0 && !k.wanted_talks.contains(talk) { k.wanted_talks.push(talk.clone()) }
+    let known = SequenceKnown {
+        path: path.clone(), file: file.clone(), stamp, seen: k.pass, name: readable_name(file), told: own.len() > 0,
+        sentence: if own.len() > 0 { own.clone() } else { sentence_from_rows(v) }, length: length_of(v), kind: kind_of(v),
+        scene: v.text_or("scene", ""), tracks: tracks_of(v), talk
+    }
+    if (try k.sequence_at.get(path)).ok() is .Some(i) { k.sequences[i] = move known; return }
+    let _ = k.sequence_at.insert(path.clone(), k.sequences.len())
+    k.sequences.push(move known)
+}
+
+fn Knowledge.keep_file(mut k: Knowledge, move known: FileKnown) {
+    if (try k.file_at.get(known.path)).ok() is .Some(i) { k.files[i] = move known; return }
+    let _ = k.file_at.insert(known.path.clone(), k.files.len())
+    k.files.push(move known)
+}
+
+pub fn Knowledge.read_script(mut k: Knowledge, path: str, stamp: u64, text: str, scenes: Map<str, bool>) {
+    let presses: Vec<str> = []
+    let found = found_in_script(path, text, k.named, scenes, mut presses)
+    k.keep_file(FileKnown { path: path.clone(), scene: "", script: true, stamp, seen: k.pass, asked: k.names.len(), found: move found, presses: move presses, targets: [] })
+}
+
+pub fn Knowledge.read_data(mut k: Knowledge, path: str, stamp: u64, v: bleed_engine.data.Value) {
+    let found: Vec<Found> = []
+    found_in_data(v, path, k.named, "", mut found)
+    if bleed_engine.project.base_name(path) == "speakers" { k.player = player_of(v) }
+    k.note_talks(path, v)
+    k.keep_file(FileKnown { path: path.clone(), scene: "", script: false, stamp, seen: k.pass, asked: k.names.len(), found: move found, presses: [], targets: [] })
+}
+
+/// `rooms` gives the room of a record by its path, where the caller knows.
+pub fn Knowledge.read_scene(mut k: Knowledge, path: str, stamp: u64, v: bleed_engine.data.Value, rooms: Map<str, str>) {
+    let scene = bleed_engine.project.base_name(path)
+    let found: Vec<Found> = []
+    found_in_data(v, path, k.named, scene, mut found)
+    listed_starts(v, mut found)
+    let targets: Vec<Target> = []
+    targets_of(v, rooms, mut targets)
+    let presses: Vec<str> = []
+    presses_in_data(v, mut presses)
+    k.keep_file(FileKnown { path: path.clone(), scene, script: false, stamp, seen: k.pass, asked: k.names.len(), found: move found, presses: move presses, targets: move targets })
+}
+
+/// What the list `movements` of a scene says of the names found in it.
+fn listed_starts(v: bleed_engine.data.Value, mut found: Vec<Found>) {
+    let listed = listed_in(v)
+    for i in 0..found.len() {
+        for n in 0..listed.len() {
+            if found[i].starter.path == "movements/$n/sequence" { found[i].starter.starts = listed[n].starts.clone() }
+        }
+    }
+}
+
+/// The functions that the action spots of a scene run.
+fn presses_in_data(v: bleed_engine.data.Value, mut out: Vec<str>) {
+    let .Some(at) = v.where_is("places") else { return }
+    for one in v.items[at].items {
+        let run = one.text_or("run", "")
+        if run.len() > 0 { out.push(run.clone()) }
+    }
+}
+
+/// The speaker the data marks as the one who plays: `"Name": { "player": true }`.
+fn player_of(v: bleed_engine.data.Value) -> str {
+    for i in 0..v.items.len() {
+        if i < v.names.len() && v.items[i].truth_or("player", false) { return v.names[i].clone() }
+    }
+    ""
+}
+
+/// Forgets what the pass did not give.
+pub fn Knowledge.end_pass(mut k: Knowledge) {
+    let sequences: Vec<SequenceKnown> = []
+    let files: Vec<FileKnown> = []
+    std.mem.swap(mut sequences, mut k.sequences)
+    std.mem.swap(mut files, mut k.files)
+    k.sequence_at = Map.new()
+    k.file_at = Map.new()
+    // Turned twice, so that the sequences keep their order.
+    let back: Vec<SequenceKnown> = []
+    while (try sequences.pop()).ok() is .Some(s) { back.push(move s) }
+    while (try back.pop()).ok() is .Some(s) {
+        if s.seen != k.pass { continue }
+        let _ = k.sequence_at.insert(s.path.clone(), k.sequences.len())
+        k.sequences.push(move s)
+    }
+    while (try files.pop()).ok() is .Some(f) {
+        if f.seen != k.pass { continue }
+        let _ = k.file_at.insert(f.path.clone(), k.files.len())
+        k.files.push(move f)
+    }
+}
+
+/// What one row moves, and at how many moments it has something.
+fn tracks_of(v: bleed_engine.data.Value) -> Vec<Track> {
+    let out: Vec<Track> = []
+    for track in field(v, "tracks").items {
+        let times: Vec<f64> = []
+        let channels = field(track, "channels")
+        for keys in channels.items { for key in keys.items { note_time(mut times, key.number_or("time", 0.0)) } }
+        for clip in field(track, "clips").items { note_time(mut times, clip.number_or("start", 0.0)) }
+        for event in field(track, "events").items { note_time(mut times, event.number_or("time", 0.0)) }
+        out.push(Track { kind: track.text_or("kind", ""), target: track.text_or("target", ""), channels: [c.clone() for c in channels.names], moments: times.len() })
+    }
+    out
+}
+
+fn note_time(mut times: Vec<f64>, t: f64) {
+    for i in 0..times.len() { if std.f64.abs(times[i] - t) < 0.0001 { return } }
+    times.push(t)
+}

@@ -1,0 +1,112 @@
+namespace bleed_engine.timeline
+
+fn panel() -> Made { Made { kind: MadeKind.Opens, shape: Shape { at: [2.0, 0.0, 3.0], low: [-0.4, 0.0, -0.02], high: [0.4, 2.0, 0.02] } } }
+
+fn played(m: Made) -> Sequence {
+    let tree = bleed_engine.data.record()
+    write_made(mut tree, m, "door")
+    read_sequence(tree)
+}
+
+fn at_of(s: Sequence, channel: str, time: f64) -> Vec<f64> {
+    let .Some(v) = s.tracks[0].at(channel, time) else { return [0.0, 0.0, 0.0] }
+    v.numbers.clone()
+}
+
+fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.01 }
+
+test "a door opens around its left edge, towards its front" {
+    let s = played(panel())
+    assert near(s.length, 0.6)
+    assert near(at_of(s, "turn", 0.6)[0], -90.0)
+    // The left edge stays: the middle of the door goes to the front of it.
+    let at = at_of(s, "at", 0.6)
+    assert near(at[0], 1.6 + 0.02) && near(at[2], 3.02 + 0.4)
+}
+
+test "a thing hung on its own edge only turns" {
+    let m = panel()
+    m.shape.low = [0.0, 0.0, -0.02]
+    m.shape.high = [0.8, 2.0, 0.0]
+    let plan = plan_of(m)
+    assert plan.channels.len() == 1 && plan.channels[0].name == "turn" && plan.channels[0].keys.len() == 2
+    assert plan.channels[0].keys[0].ease == "out"
+}
+
+test "a door stops at what is in its way" {
+    let m = panel()
+    stop_at(mut m, [[1.5, 0.0, 3.4, 2.5, 2.0, 3.6]])
+    assert m.reached > 5.0 && m.reached < 70.0
+    stop_at(mut m, [[1.5, 0.0, 5.0, 2.5, 2.0, 5.2]])
+    assert m.reached < 0.0
+}
+
+test "a drawer slides its own way and stops at a wall" {
+    let m = Made { kind: MadeKind.Slides, shape: Shape { turn: 90.0 } }
+    m.set("far", 1.0)
+    assert near(at_of(played(m), "at", 0.6)[0], 1.0)
+    stop_at(mut m, [[0.75, 0.0, -1.0, 1.0, 1.0, 1.0]])
+    assert near(m.reached, 0.51)
+    assert near(at_of(played(m), "at", 0.6)[0], m.reached)
+}
+
+test "bounces get lower, spins go all the way round" {
+    let m = Made { kind: MadeKind.Bounces }
+    let s = played(m)
+    assert s.tracks[0].channels[0].keys.len() == 7
+    let first = s.tracks[0].channels[0].keys[1].value.numbers[1]
+    let second = s.tracks[0].channels[0].keys[3].value.numbers[1]
+    assert near(first, 0.4) && near(second, 0.2)
+    let spin = Made { kind: MadeKind.Spins }
+    let turned = played(spin)
+    let .Some(v) = value_at(turned.tracks[0].channels[0].keys, 1.0, true) else { assert false; return }
+    assert near((v.numbers[0] + 360.0) % 360.0, 180.0)
+}
+
+test "coming back ends where it began" {
+    let m = Made { kind: MadeKind.Falls }
+    m.set("back", 1.0)
+    let s = played(m)
+    assert near(at_of(s, "pitch", s.length)[0], 0.0) && near(at_of(s, "at", s.length)[2], 0.0)
+    assert s.length > 1.8
+}
+
+test "every kind writes keys that a sequence plays, and reads itself back" {
+    for k in MADE_KINDS {
+        let m = Made { kind: k }
+        if k == MadeKind.Follows { m.path = [[1.0, 0.0, 0.0], [1.0, 0.0, 1.0]] }
+        let tree = bleed_engine.data.record()
+        write_made(mut tree, m, "it")
+        let s = read_sequence(tree)
+        assert s.tracks.len() == 1 && s.tracks[0].channels.len() > 0 && s.length > 0.0
+        assert made_loops(k) == (s.loop_to > 0.0)
+        let .Some((who, back)) = read_made(tree) else { assert false; return }
+        assert who == "it" && back.kind == k
+        assert still_made(tree)
+    }
+}
+
+test "a key changed by hand is noticed, and other tracks stay" {
+    let tree = bleed_engine.data.parse(std.bytes.of_str("{\"scene\":\"a\",\"tracks\":[{\"kind\":\"sound\",\"clips\":[{\"start\":1,\"length\":1,\"sound\":\"creak\"}]}]}"))?
+    write_made(mut tree, panel(), "door")
+    assert tree.find("tracks/0/kind") is .Some(_) && still_made(tree)
+    assert tree.number_or("length", 0.0) == 2.0
+    let _ = tree.put("tracks/1/channels/turn/0/value", bleed_engine.data.number(10.0))
+    assert !still_made(tree)
+}
+
+test "a sound goes with a bounce at each landing and leaves with the dial" {
+    let m = Made { kind: MadeKind.Bounces, shape: panel().shape, sound: "sounds/thud.mp3" }
+    let times = sound_times(m)
+    assert times.len() == 3 && near(times[2], m.get("seconds"))
+    let tree = bleed_engine.data.record()
+    write_made(mut tree, m, "it")
+    write_made(mut tree, m, "it")
+    let read = read_sequence(tree)
+    assert read.tracks.len() == 2 && read.tracks[1].clips.len() == 3 && read.tracks[1].clips[0].sounds[0] == "sounds/thud.mp3"
+    assert still_made(tree)
+    assert read_made(tree) is .Some(back) && back.1.sound == "sounds/thud.mp3"
+    m.sound = ""
+    write_made(mut tree, m, "it")
+    assert read_sequence(tree).tracks.len() == 1
+}

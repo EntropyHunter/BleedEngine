@@ -4,63 +4,99 @@ namespace bleed_engine.moves
 
 /// Every file of movement of the game, in the order given.
 pub fn moves_of(game: Game) -> Vec<Move> {
-    let names: Map<str, bool> = Map.new()
-    for s in game.sequences { let _ = names.insert(bleed_engine.project.base_name(s.path), true) }
+    let k = Knowledge.new()
     let scene_names: Map<str, bool> = Map.new()
-    let targets = Targets { where_named: Map.new(), lists: [] }
-    for s in game.scenes {
-        let _ = scene_names.insert(s.name.clone(), true)
-        targets_of(s, mut targets)
-    }
-    let found: Vec<Found> = []
-    for script in game.scripts {
-        let here = found_in_script(script, names, scene_names)
-        if !is_index(here, game.sequences.len()) { for f in here { found.push(Found { name: f.name.clone(), starter: copy_of(f.starter), scenes: f.scenes.clone() }) } }
-    }
-    for d in game.data { found_in_data(d.value, d.path, "", "", names, "", mut found) }
-    for s in game.scenes { found_in_data(s.value, "scenes/${s.name}.json", "", "", names, s.name, mut found) }
-    let by_name: Map<str, u64> = Map.new()
-    let lists: Vec<Vec<u64>> = []
-    for i in 0..found.len() {
-        let name = found[i].name.clone()
-        let k = if (try by_name.get(name)).ok() is .Some(k) { k } else {
-            let _ = by_name.insert(name, lists.len())
-            lists.push([])
-            lists.len() - 1
+    for s in game.scenes { let _ = scene_names.insert(s.name.clone(), true) }
+    for s in game.sequences { k.read_sequence(s.path, 0, s.value) }
+    for s in game.scripts { k.read_script(s.path, 0, s.text, scene_names) }
+    for d in game.data { k.read_data(d.path, 0, d.value) }
+    for s in game.scenes { k.read_scene("scenes/${s.name}.json", 0, s.value, s.rooms) }
+    k.moves()
+}
+
+/// Every place that names a movement, by its name, and the functions that answer to the player.
+struct Naming { places: Vec<(u64, u64)>, at: Map<str, u64>, lists: Vec<Vec<(u64, u64)>>, presses: Map<str, bool> }
+
+fn Knowledge.naming(k: Knowledge) -> Naming {
+    let out = Naming { places: [], at: Map.new(), lists: [], presses: Map.new() }
+    for f in 0..k.files.len() {
+        for p in k.files[f].presses { let _ = out.presses.insert(p.clone(), true) }
+        if k.files[f].script && is_index(k.files[f].found, k.sequences.len()) { continue }
+        for i in 0..k.files[f].found.len() {
+            let name = k.files[f].found[i].name.clone()
+            let n = if (try out.at.get(name)).ok() is .Some(n) { n } else {
+                let _ = out.at.insert(name, out.lists.len())
+                out.lists.push([])
+                out.lists.len() - 1
+            }
+            out.lists[n].push((f, i))
         }
-        lists[k].push(i)
+    }
+    out
+}
+
+/// What is known, put together; nothing is read again.
+pub fn Knowledge.moves(k: Knowledge) -> Vec<Move> {
+    let naming = k.naming()
+    let scenes: Map<str, bool> = Map.new()
+    let targets: Map<str, u64> = Map.new()
+    let lists: Vec<Vec<(u64, u64)>> = []
+    for f in 0..k.files.len() {
+        if k.files[f].scene.len() > 0 { let _ = scenes.insert(k.files[f].scene.clone(), true) }
+        for i in 0..k.files[f].targets.len() {
+            let name = k.files[f].targets[i].name.clone()
+            let n = if (try targets.get(name)).ok() is .Some(n) { n } else {
+                let _ = targets.insert(name, lists.len())
+                lists.push([])
+                lists.len() - 1
+            }
+            lists[n].push((f, i))
+        }
     }
     let out: Vec<Move> = []
-    for s in game.sequences {
-        let file = bleed_engine.project.base_name(s.path)
-        let v = s.value
-        let own = v.text_or("label", "")
-        let starters: Vec<Starter> = []
+    for s in 0..k.sequences.len() {
         let places: Vec<Place> = []
-        let scene = v.text_or("scene", "")
         // A file may name a scene the game no longer has.
-        if names_scene(game.scenes, scene) { places.push(Place { scene: scene.clone(), because: Because.File }) }
-        places_of_targets(v, targets, game.scenes, mut places)
+        let own = k.sequences[s].scene.clone()
+        if scenes.contains(own) { places.push(Place { scene: own, because: Because.File }) }
+        for track in k.sequences[s].tracks {
+            if track.kind != "actor" && track.kind != "lamp" && track.kind != "person" { continue }
+            let .Some(n) = (try targets.get(track.target)).ok() else { continue }
+            for at in lists[n] {
+                let scene = k.files[at.0].scene.clone()
+                // The file's own scene goes before others that happen to use the name.
+                if places.len() > 0 && places[0].because == Because.File && places[0].scene != scene { continue }
+                add_place(mut places, scene, Because.Target, k.files[at.0].targets[at.1].room)
+            }
+        }
         // What the file or its targets say stands; else every place that speaks of one scene adds it.
         let fixed = places.len() > 0
-        let mine: Vec<u64> = if (try by_name.get(file)).ok() is .Some(k) { lists[k].clone() } else { [] }
-        for i in mine {
-            starters.push(copy_of(found[i].starter))
-            // Only one scene spoken of around the place says where it happens.
-            if !fixed && found[i].scenes.len() == 1 {
-                let because = if found[i].starter.path.len() > 0 { Because.Data } else { Because.Script }
-                add_place(mut places, found[i].scenes[0], because, "")
+        let starters: Vec<Starter> = []
+        if (try naming.at.get(k.sequences[s].file)).ok() is .Some(n) {
+            for at in naming.lists[n] {
+                let starter = copy_of(k.files[at.0].found[at.1].starter)
+                if starter.function.len() > 0 && naming.presses.contains(starter.function) { starter.pressed = true }
+                // Only one scene spoken of around the place says where it happens.
+                let spoken = k.files[at.0].found[at.1].scenes.len()
+                if !fixed && spoken == 1 {
+                    let because = if starter.path.len() > 0 { Because.Data } else { Because.Script }
+                    add_place(mut places, k.files[at.0].found[at.1].scenes[0], because, "")
+                }
+                starters.push(move starter)
             }
         }
         out.push(Move {
-            file: file.clone(), name: readable_name(file), sentence: if own.len() > 0 { own.clone() } else { sentence_from_rows(v) },
-            told: own.len() > 0, length: length_of(v), kind: kind_of(v), starters: move starters, places: move places
+            file: k.sequences[s].file.clone(), name: k.sequences[s].name.clone(), sentence: with_talk_line(k.sequences[s].sentence, (try k.talks.get(k.sequences[s].talk)).ok() ?? ""),
+            told: k.sequences[s].told, length: k.sequences[s].length, kind: k.sequences[s].kind, starters: move starters, places: move places,
+            tracks: [copy_track(t) for t in k.sequences[s].tracks]
         })
     }
     out
 }
 
-fn copy_of(s: Starter) -> Starter { Starter { file: s.file.clone(), how: s.how, function: s.function.clone(), line: s.line, path: s.path.clone() } }
+fn copy_of(s: Starter) -> Starter { Starter { file: s.file.clone(), how: s.how, function: s.function.clone(), line: s.line, path: s.path.clone(), owner: s.owner.clone(), pressed: s.pressed, starts: s.starts.clone() } }
+
+fn copy_track(t: Track) -> Track { Track { kind: t.kind.clone(), target: t.target.clone(), channels: [c.clone() for c in t.channels], moments: t.moments } }
 
 /// What moves in one scene.
 pub fn moves_in(moves: Vec<Move>, scene: str) -> Vec<u64> {
@@ -69,9 +105,4 @@ pub fn moves_in(moves: Vec<Move>, scene: str) -> Vec<u64> {
         for p in moves[i].places { if p.scene == scene { out.push(i); break } }
     }
     out
-}
-
-fn names_scene(scenes: Vec<Scene>, name: str) -> bool {
-    for i in 0..scenes.len() { if scenes[i].name == name { return true } }
-    false
 }

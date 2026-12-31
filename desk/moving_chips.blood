@@ -1,0 +1,154 @@
+namespace desk
+
+// Over the picture of the scene: the names of what moves, tied to it by a dot and a line, and the card of the one
+// pointed at.
+
+const NAME_HIGH: f32 = 22.0
+const HOVER_WIDE: f32 = 270.0
+const HOVER_HIGH: f32 = 104.0
+/// The card of a thing that only moves by itself has nothing to press.
+const HOVER_LOW: f32 = 68.0
+
+/// Where one name stands: its row, the point of the thing and the chip.
+struct Name { row: u64, x: f32, y: f32, at: [f32; 4], label: str }
+
+fn App.name_points(s: App, width: f32, height: f32) -> Vec<Name> {
+    let out: Vec<Name> = []
+    // Names step aside from the room names and from each other.
+    let taken: Vec<[f32; 4]> = [n.at for n in s.name_places(width, height)]
+    // And from the picture through the camera.
+    if s.line_shown() && s.studio.shows_inset() { taken.push(seen_box(width, height)) }
+    for i in 0..s.moving.rows.len() {
+        let path = s.moving.rows[i].path.clone()
+        if path.len() == 0 || s.studio.is_hidden(path) { continue }
+        if s.movement_open() && !s.row_moves_by(i, s.line.file) { continue }
+        let .Some(t) = s.studio.things.of(path) else { continue }
+        let bounds = s.studio.things.all[t].bounds
+        if bounds.is_nothing() { continue }
+        let .Some(p) = s.studio.seen_at(bounds.middle()) else { continue }
+        let x = p[0].to_f32() * width
+        let y = p[1].to_f32() * height
+        if x < 0.0 || y < 0.0 || x > width || y > height { continue }
+        let more = s.moving.rows[i].moves.len()
+        let label = if more > 1 { "${s.moving.rows[i].title} +${more - 1}" } else { s.moving.rows[i].title.clone() }
+        let w = text_wide(label, 12.0, false) + 36.0
+        // At the right of the point, or at its left near the edge.
+        let left = if x + 16.0 + w < width - 90.0 { x + 16.0 } else { x - 16.0 - w }
+        let at = aside(taken, [left.max(0.0), (y - NAME_HIGH / 2.0).max(0.0), w, NAME_HIGH])
+        taken.push(at)
+        out.push(Name { row: i, x, y, at, label })
+    }
+    out
+}
+
+fn App.row_moves_by(s: App, row: u64, file: str) -> bool {
+    for k in s.moving.rows[row].moves { if movement_path(s.moving.moves[k].file) == file { return true } }
+    false
+}
+
+fn lead(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, colour: ui.Color) {
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle { width: 1.5, ink: colour })
+}
+
+pub fn moving_names(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.playing || s.moving.names_off { return }
+    let names = s.name_points(width, height)
+    if names.len() == 0 { return }
+    let chosen = s.moving_chosen()
+    v.stack("moving-names", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let lines = [(n.x, n.y, if n.at[0] > n.x { n.at[0] } else { n.at[0] + n.at[2] }, n.at[1] + NAME_HIGH / 2.0, chosen is .Some(c) && c == n.row) for n in names]
+        v.canvas("leads", ui.Size.new(width, height)) { mut c, t =>
+            for l in lines {
+                let colour = rgb(if l.4 { AMBER } else { 0xE8C9A0 })
+                lead(mut c, l.0, l.1, l.2, l.3, colour)
+                c.arc(ui.canvas.Pt.new(l.0, l.1), 4.0, 0.0, 6.28318, ui.canvas.StrokeStyle { width: 2.5, ink: colour })
+            }
+        }
+        for k in 0..names.len() {
+            let lit = chosen is .Some(c) && c == names[k].row
+            v.col_at("moving-name", names[k].row, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad: ui.Insets { left: names[k].at[0], top: names[k].at[1], right: 0.0, bottom: 0.0 } }) { mut v =>
+                let over = kept_over(names[k].at, card_high(s.moving.rows[names[k].row].moves.len()), width, height)
+                name_chip(s, mut v, names[k].row, names[k].label, names[k].at[2], over, lit)
+            }
+        }
+        for k in 0..names.len() {
+            if s.moving.rows[names[k].row].key != s.moving.hover { continue }
+            hover_card(s, mut v, names[k].row, names[k].at, width, height)
+        }
+    }
+}
+
+fn card_high(moves: u64) -> f32 { if moves > 0 { HOVER_HIGH } else { HOVER_LOW } }
+
+/// Where the card of a name stands: against its chip, so the pointer goes from one to the other without passing
+/// over the scene.
+fn card_place(chip: [f32; 4], high: f32, width: f32, height: f32) -> [f32; 4] {
+    let left = chip[0].min(width - HOVER_WIDE - 6.0).max(6.0)
+    let top = if chip[1] + NAME_HIGH + high < height { chip[1] + NAME_HIGH } else { (chip[1] - high).max(0.0) }
+    [left, top, HOVER_WIDE, high]
+}
+
+/// The part of the picture, in parts of its size, over which a chip and its card keep each other shown.
+fn kept_over(chip: [f32; 4], high: f32, width: f32, height: f32) -> [f32; 4] {
+    let card = card_place(chip, high, width, height)
+    let x0 = chip[0].min(card[0])
+    let y0 = chip[1].min(card[1])
+    let x1 = (chip[0] + chip[2]).max(card[0] + card[2])
+    let y1 = (chip[1] + chip[3]).max(card[1] + card[3])
+    [x0 / width, y0 / height, x1 / width, y1 / height]
+}
+
+fn name_chip(s: App, mut v: ui.View<Msg>, i: u64, label: str, w: f32, over: [f32; 4], lit: bool) {
+    let style = v.style(ui.Style { bg: .Some(if lit { rgb(0xE08A1E) } else { ui.Color.from_rgb(0x16181D, 0.88) }), radius: 11.0, hover_bg: .Some(rgb(if lit { 0xE08A1E } else { 0x32363F })) })
+    let key = s.moving.rows[i].key.clone()
+    let hovered = key == s.moving.hover
+    let icon = moving_icon_of(s.moving.rows[i])
+    v.stack("chip", ui.Box { style, w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: NAME_HIGH } }) { mut v =>
+        words(mut v, label, 28.0, 4.0, w - 32.0, 12.0, rgb(0xFFFFFF), .Left, false)
+        v.canvas("icon", ui.Size.new(24.0, NAME_HIGH)) { mut c, t => moving_mark(mut c, icon, 15.0, NAME_HIGH / 2.0, 0.75, rgb(if lit { 0xFFFFFF } else { moving_colour(icon) })) }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.Moves("row:$key"))
+            .Move => if hovered { .Pass } else { .Send(Msg.MovesHover(key.clone(), over)) }
+            _ => .Pass
+        }
+    })
+}
+
+/// Name, sentence, who starts it, and the two things to do with it.
+fn hover_card(s: App, mut v: ui.View<Msg>, i: u64, chip: [f32; 4], width: f32, height: f32) {
+    let m = s.moving.rows[i].clone()
+    let high = card_high(m.moves.len())
+    let place = card_place(chip, high, width, height)
+    let left = place[0]
+    let top = place[1]
+    let said = without_dot(m.said)
+    let started = match m.starts { .Press => "starts when the player presses it", .Near => "starts when the player comes near", .Always => "always on", .Script => "started by a script", .Data => "named in the data", .Nothing => "nothing starts it" }
+    let started = if m.guessed { "$started · probably in this scene" } else { started.clone() }
+    v.col_at("moving-hover", 0u64, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(rgb(0x1B1D22)), radius: 8.0, clip_children: true })
+        v.stack("card", ui.Box { style, w: ui.Sizing.Fixed { pt: HOVER_WIDE }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+            words(mut v, fitted_to(m.title, HOVER_WIDE - 20.0, 13.0), 10.0, 8.0, HOVER_WIDE - 20.0, 13.0, rgb(0xFFFFFF), .Left, true)
+            words(mut v, fitted_to(said, HOVER_WIDE - 20.0, 12.5), 10.0, 29.0, HOVER_WIDE - 20.0, 12.5, rgb(0xE0E0E0), .Left, false)
+            words(mut v, fitted_to(started, HOVER_WIDE - 20.0, 11.5), 10.0, 49.0, HOVER_WIDE - 20.0, 11.5, rgb(DIM), .Left, false)
+            if m.moves.len() > 0 {
+                let file = s.moving.moves[m.moves[0]].file.clone()
+                v.row("buttons", ui.Box { w: ui.Sizing.Fixed { pt: HOVER_WIDE }, h: ui.Sizing.Fixed { pt: HOVER_HIGH }, gap: 6.0, align: ui.Align.End, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
+                    move_button(mut v, 0, "▶ Play here", "play:$file", true)
+                    move_button(mut v, 1, "Open", "open:$file", false)
+                }
+            }
+        }
+        // The card takes the pointer: nothing under it is pressed.
+        let same = m.key.clone()
+        let over = kept_over(chip, high, width, height)
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Move => .Send(Msg.MovesHover(same.clone(), over))
+                .Down { button, clicks } => .Send(Msg.MovesHover(same.clone(), over))
+                _ => .Pass
+            }
+        })
+    }
+}

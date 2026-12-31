@@ -1,0 +1,224 @@
+namespace desk
+
+// The tried movement in the room: the thing does it again and again, with the way it goes, what it turns on and a dot
+// that is pulled to change it. Nothing of this is in any file.
+
+const HINGE_COLOUR: u32 = 0x3FD0C9
+const MADE_WAY: u32 = 0xFFA726
+const MADE_LABEL: u32 = 0xFFD35C
+
+fn made_vec(p: [f64; 3]) -> bleed_engine.space.Vec3 { bleed_engine.space.Vec3.new(p[0], p[1], p[2]) }
+
+/// A length as it is said on a label.
+pub fn said_length(m: f64) -> str {
+    if m.abs() < 0.995 { "${(m * 100.0).round().to_i64()} cm" } else { "${bleed_engine.moves.short_number((m * 100.0).round() / 100.0)} m" }
+}
+
+/// Where the thing has its sides and its place in the room.
+struct Ground {
+    path: str,
+    record: bleed_engine.data.Value,
+    pivot: bleed_engine.space.Vec3,
+    frame: bleed_engine.space.Rotation,
+    own: bleed_engine.space.Rotation,
+    box: bleed_engine.space.Bounds
+}
+
+fn App.made_ground(s: App) -> Option<Ground> {
+    let path = s.made.thing.clone()
+    let box = s.studio.thing_box(path)?
+    let record = s.studio.value_at(s.studio.scene, path)
+    let at = record.point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+    let k = 0.017453292519943295
+    let own = bleed_engine.space.Rotation.of(record.number_or("turn", 0.0) * k, record.number_or("pitch", 0.0) * k, record.number_or("roll", 0.0) * k)
+    .Some(Ground { path: path.clone(), record: move record, pivot: s.studio.thing_pivot(path, [at.x, at.y, at.z]), frame: s.studio.thing_frame(path), own, box })
+}
+
+/// A way along the thing's own sides, in the room.
+fn world_way(g: Ground, way: bleed_engine.space.Vec3) -> bleed_engine.space.Vec3 { g.frame.way(g.own.way(way)) }
+
+fn way_word(n: f64) -> bleed_engine.space.Vec3 {
+    let i = n.to_u64()
+    made_vec(if i == 1 { [0.0, 0.0, -1.0] } else if i == 2 { [-1.0, 0.0, 0.0] } else if i == 3 { [1.0, 0.0, 0.0] } else if i == 4 { [0.0, 1.0, 0.0] } else if i == 5 { [0.0, -1.0, 0.0] } else { [0.0, 0.0, 1.0] })
+}
+
+/// Shows the tried movement at its playhead.
+pub fn App.made_preview(mut s: App) {
+    let .Some(d) = s.made.draft else { s.made_unshow(); return }
+    if s.made.thing.starts_with("persons/") { s.made_figure(d.sequence); return }
+    let .Some(g) = s.made_ground() else { return }
+    if d.sequence.tracks.len() == 0 { return }
+    let made = d.made.duplicate()
+    let length = d.sequence.length
+    s.line.motion.strokes = []
+    s.line.motion.spots = []
+    s.line.motion.labels = []
+    s.line.motion.grips = []
+    s.line.motion.note = ""
+    let time = if s.made.pulling is .Some(_) { length } else { s.made.clock.min(length) }
+    let pose = thing_pose(d.sequence.tracks[0], g.path, g.record, time)
+    s.made_way(d.sequence.tracks[0], made, g, length)
+    let ghosts: Vec<bleed_engine.editor.ThingPose> = []
+    if d.taken && !bleed_engine.timeline.made_loops(made.kind) {
+        let shares: Vec<f64> = if made.kind == bleed_engine.timeline.MadeKind.Bounces || made.kind == bleed_engine.timeline.MadeKind.Follows { [0.33, 0.66, 1.0] } else { [1.0] }
+        for share in shares { ghosts.push(thing_pose(d.sequence.tracks[0], g.path, g.record, length * share)) }
+    }
+    let grips: Vec<bleed_engine.editor.DotHold> = [bleed_engine.editor.DotHold { at: w.at, axis: if w.angle { Option.Some(w.axis) } else { Option.None } } for w in s.line.motion.grips]
+    s.studio.show_motion([move pose], move ghosts, [], move grips)
+    s.made.shown = true
+    s.view_changed = true
+}
+
+/// A person does the tried movement as a figure where the scene has them.
+fn App.made_figure(mut s: App, q: bleed_engine.timeline.Sequence) {
+    let person = s.studio.value_at(s.studio.scene, s.made.thing)
+    let at = [person.number_or("x", 0.0), person.number_or("y", 0.0), person.number_or("z", 0.0)]
+    let turn = person.number_or("rotation", person.number_or("turn", 0.0))
+    let m = bleed_engine.people.Movement.of(q)
+    let shown = s.studio.figure_of(person.text_or("character", ""), at, turn, m, s.made.clock.min(q.length), false)
+    s.studio.show_motion([], [], [shown], [])
+    s.made.shown = true
+    s.view_changed = true
+}
+
+/// The way of one point of the thing, what it turns on and the dots.
+fn App.made_way(mut s: App, track: bleed_engine.timeline.Track, made: bleed_engine.timeline.Made, g: Ground, length: f64) {
+    let kind = made.kind
+    let held = g.box.middle()
+    let pivot = g.pivot
+    let axis = bleed_engine.space.Vec3.new(0.0, 1.0, 0.0)
+    let sign = 1.0
+    let hinged = kind == bleed_engine.timeline.MadeKind.Opens
+    if hinged {
+        let (local, which, way) = bleed_engine.timeline.hinge_of(made.shape, made.get("hinge"))
+        pivot = g.pivot.plus(world_way(g, made_vec(local)))
+        axis = world_way(g, if which == 0 { bleed_engine.space.Vec3.new(0.0, 1.0, 0.0) } else { bleed_engine.space.Vec3.new(1.0, 0.0, 0.0) })
+        held = outer_point(g.box, pivot, axis)
+        sign = way
+    }
+    if kind == bleed_engine.timeline.MadeKind.Swings { held = bleed_engine.space.Vec3.new(held.x, g.box.low.y, held.z) }
+    if kind == bleed_engine.timeline.MadeKind.Falls { held = bleed_engine.space.Vec3.new(held.x, g.box.high.y, held.z) }
+    let line: Vec<bleed_engine.space.Vec3> = []
+    let steps: u64 = 96
+    for i in 0..steps + 1 { line.push(s.studio.moved_point(thing_pose(track, g.path, g.record, length * i.to_f64() / steps.to_f64()), held)) }
+    if kind != bleed_engine.timeline.MadeKind.Spins { s.line.motion.strokes.push(Stroke { points: move line, colour: MADE_WAY, wide: 2.5, dashed: false }) }
+    match kind {
+        .Opens => {
+            let amount = made_value(made)
+            s.made_dot(track, g, length, held, "angle", amount, "${amount.round().to_i64()}°", true, pivot, axis, sign)
+            let long = (axis.y.abs() * (g.box.high.y - g.box.low.y) + axis.x.abs() * (g.box.high.x - g.box.low.x) + axis.z.abs() * (g.box.high.z - g.box.low.z)) / 2.0
+            let middle = pivot.plus(axis.times(g.box.middle().minus(pivot).dot(axis)))
+            let from = middle.minus(axis.times(long.max(0.15)))
+            s.line.motion.strokes.push(Stroke { points: [from, middle.plus(axis.times(long.max(0.15)))], colour: HINGE_COLOUR, wide: 4.0, dashed: false })
+            let n = made.get("hinge").to_u64()
+            s.line.motion.labels.push(Label { at: from, text: "hinge, ${bleed_engine.timeline.HINGES[n].lower()} edge", back: HINGE_COLOUR })
+        }
+        .Slides => {
+            let amount = made_value(made)
+            let dir = world_way(g, way_word(made.get("way")))
+            s.made_dot(track, g, length, held, "far", amount, said_length(amount), false, pivot, dir, 1.0)
+        }
+        .Falls => { let amount = made_value(made); s.made_dot(track, g, length, held, "", amount, "${amount.round().to_i64()}°", false, pivot, axis, 1.0) }
+        .Bounces => {
+            // The top of the first bounce is where the thing is highest.
+            let best = 0.0
+            let top = -1.0e9
+            for i in 0..steps + 1 {
+                let t = length * i.to_f64() / steps.to_f64()
+                let y = s.studio.moved_point(thing_pose(track, g.path, g.record, t), held).y
+                if y > top { top = y; best = t }
+            }
+            s.made_dot(track, g, best, held, "height", made.get("height"), said_length(made.get("height")), false, pivot, axis, 1.0)
+            let away = made_value(made)
+            s.made_dot(track, g, length, held, "away", away, if away > 0.005 { "${said_length(away)} away" } else { "" }, false, pivot, axis, 1.0)
+        }
+        .Swings => { let amount = made.get("angle"); s.made_dot(track, g, made.get("seconds") / 4.0, held, "", amount, "${amount.round().to_i64()}°", false, pivot, axis, 1.0) }
+        .Floats => s.made_dot(track, g, length / 2.0, held, "height", made.get("height"), said_length(made.get("height")), false, pivot, axis, 1.0)
+        .Follows => for i in 0..made.path.len() {
+            let at = g.box.middle().plus(g.frame.way(made_vec(made.path[i])))
+            s.line.motion.spots.push(WaySpot { at, big: true })
+            s.line.motion.grips.push(WayDot { track: 0, channel: "point", key: i, value: [0.0], angle: false, at, pivot, axis, sign: 1.0, frame: g.frame })
+        }
+        _ => {}
+    }
+}
+
+/// How far a made movement really goes: the amount asked for, or where something stands in the way.
+pub fn made_value(made: bleed_engine.timeline.Made) -> f64 {
+    let name = bleed_engine.timeline.made_amount(made.kind)
+    let asked = made.get(name)
+    if made.reached >= 0.0 && made.reached < asked { made.reached } else { asked }
+}
+
+/// A dot of the way with its words; with a dial's name it can be pulled.
+fn App.made_dot(mut s: App, track: bleed_engine.timeline.Track, g: Ground, time: f64, held: bleed_engine.space.Vec3, dial: str, value: f64, text: str, angle: bool, pivot: bleed_engine.space.Vec3, axis: bleed_engine.space.Vec3, sign: f64) {
+    let at = s.studio.moved_point(thing_pose(track, g.path, g.record, time), held)
+    s.line.motion.spots.push(WaySpot { at, big: dial.len() > 0 })
+    if text.len() > 0 { s.line.motion.labels.push(Label { at, text: text.clone(), back: MADE_LABEL }) }
+    if dial.len() > 0 {
+        s.line.motion.grips.push(WayDot { track: 0, channel: dial.clone(), key: 0, value: [value], angle, at, pivot, axis, sign, frame: g.frame })
+    }
+}
+
+// ---- the mouse ----
+
+/// What the mouse did to the dots of the tried movement.
+pub fn App.made_dots(mut s: App) needs { bleed_engine.gl.Gl } {
+    while s.studio.take_motion_news() is .Some(news) {
+        match news {
+            .Grabbed { dot } => if dot < s.line.motion.grips.len() && s.made.draft is .Some(d) && d.taken { s.made.pulling = .Some(Pulling { grip: s.line.motion.grips[dot].clone(), turned: 0.0 }) }
+            .Moved { dot, to, fine } => s.made_pull(to, fine)
+            .Released => { s.made.pulling = .None; s.made.clock = 0.0 }
+        }
+    }
+}
+
+fn App.made_pull(mut s: App, to: bleed_engine.space.Vec3, fine: bool) {
+    let .Some(p) = s.made.pulling.clone() else { return }
+    let .Some(made) = s.made_now() else { return }
+    let grip = p.grip.clone()
+    let turned = p.turned
+    let name = grip.channel.clone()
+    if grip.angle {
+        turned = angle_round(grip, to, p.turned)
+        let degrees = grip.value[0] + turned * grip.sign
+        made.set(name, if fine { in_steps(degrees, 15.0) } else { degrees.round() })
+    } else {
+        let by = to.minus(grip.at)
+        if name == "height" { made.set(name, in_steps(grip.value[0] + by.y, if fine { 0.05 } else { 0.01 })) }
+        else if name == "far" { made.set(name, in_steps(grip.value[0] + by.dot(grip.axis), if fine { 0.05 } else { 0.01 })) }
+        else if name == "point" {
+            let .Some(g) = s.made_ground() else { return }
+            let start = g.box.middle()
+            let d = grip.frame.back().way(bleed_engine.space.Vec3.new(to.x - start.x, 0.0, to.z - start.z))
+            let step = if fine { 0.05 } else { 0.001 }
+            if grip.key < made.path.len() { made.path[grip.key] = [in_steps(d.x, step), 0.0, in_steps(d.z, step)] }
+        }
+        else if name == "away" {
+            let .Some(g) = s.made_ground() else { return }
+            let start = g.box.middle()
+            let d = grip.frame.back().way(bleed_engine.space.Vec3.new(to.x - start.x, 0.0, to.z - start.z))
+            made.set("away", in_steps((d.x * d.x + d.z * d.z).sqrt(), if fine { 0.25 } else { 0.05 }))
+            made.set("towards", in_steps(std.f64.atan2(d.x, d.z) / 0.017453292519943295, 5.0))
+        }
+    }
+    s.made_changed(move made)
+    s.made.pulling = .Some(Pulling { grip: move grip, turned })
+}
+
+/// Whether clicks on the floor draw the way the thing follows.
+pub fn App.made_draws_path(s: App) -> bool {
+    s.made_open() && s.made.draft is .Some(d) && d.taken && d.made.kind == bleed_engine.timeline.MadeKind.Follows
+}
+
+/// One more point of the way, where the floor was clicked.
+pub fn App.made_point(mut s: App, x: f64, y: f64) {
+    let pointed = s.studio.pointed(x, y)
+    if !pointed.hit { return }
+    let .Some(g) = s.made_ground() else { return }
+    let .Some(made) = s.made_now() else { return }
+    let start = g.box.middle()
+    let d = g.frame.back().way(bleed_engine.space.Vec3.new(pointed.at.x - start.x, 0.0, pointed.at.z - start.z))
+    made.path.push([(d.x * 1000.0).round() / 1000.0, 0.0, (d.z * 1000.0).round() / 1000.0])
+    s.made_changed(move made)
+}

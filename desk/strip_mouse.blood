@@ -1,0 +1,270 @@
+namespace desk
+
+// The mouse on the strip and what its buttons ask for. Where the dope sheet already knows how to drag a thing (keys,
+// clips, the playhead), its drag is taken over, with the place across moved by `STRIP_SHIFT`.
+
+/// A request of the strip.
+pub enum StripMsg {
+    Down(u32, f32, f32, bool, bool),
+    Move(f32, f32),
+    Up,
+    Wheel(f32, f32, f32, bool),
+    Mode(StripMode),
+    /// Opens the list of what can be added.
+    Add,
+    /// Widens the time axis around moments that stand too close.
+    Spread,
+    /// A button of the card of a moment.
+    Card(CardMsg)
+}
+
+pub fn App.strip_update(mut s: App, msg: StripMsg) needs { bleed_engine.gl.Gl } {
+    match msg {
+        .Down(button, x, y, shift, ctrl) => s.strip_down(button, x.to_f64(), y.to_f64(), shift || ctrl)
+        .Move(x, y) => s.strip_move(x.to_f64(), y.to_f64())
+        .Up => { if s.line.held.what != LineGrab.Nothing || s.line.strip.curve_held is .Some(_) { s.studio.end_step(s.line.file) }; s.line.strip.curve_held = .None; s.line_up() }
+        .Wheel(x, dx, dy, ctrl) => s.strip_wheel(x.to_f64(), dx.to_f64(), dy.to_f64(), ctrl)
+        .Mode(mode) => { s.line.strip.mode = mode; s.line.curves = false; s.line.trimming = false; s.line.scroll = 0.0; s.line.strip.stamp = "" }
+        .Add => s.strip_add_menu()
+        .Spread => s.strip_spread()
+        .Card(what) => s.moment_act(what)
+    }
+}
+
+/// Whether the moment of a row is among what is chosen.
+pub fn App.moment_picked(s: App, track: u64, channel: str, time: f64) -> bool {
+    for i in 0..s.line.picks.len() {
+        if s.line.picks[i].track != track || !s.line.picks[i].list.starts_with("channels/") { continue }
+        if channel.len() > 0 && s.line.picks[i].list != "channels/$channel" { continue }
+        let at = s.studio.value_at(s.line.file, "tracks/$track/${s.line.picks[i].list}/${s.line.picks[i].index}").number_or("time", -1.0)
+        if (at - time).abs() < 0.001 { return true }
+    }
+    false
+}
+
+/// Chooses all keys of a row at a time.
+fn App.pick_moment(mut s: App, i: u64, time: f64, more: bool) {
+    let q = s.sequence()
+    let t = s.line.strip.rows[i].row.track
+    let channel = s.line.strip.rows[i].row.channel.clone()
+    let kind = if channel.len() > 0 { bleed_engine.timeline.RowKind.Channel } else { bleed_engine.timeline.RowKind.Keys }
+    let row = bleed_engine.timeline.Row { track: t, kind, channel: channel.clone(), top: 0.0, high: 0.0, first: false }
+    let found = bleed_engine.timeline.keys_at(q, row, time)
+    if !more && !s.moment_picked(t, channel, time) { s.line.picks = [] }
+    for p in found { bleed_engine.timeline.add_pick(mut s.line.picks, bleed_engine.timeline.pick(p.track, p.list, p.index)) }
+}
+
+fn App.strip_hold(mut s: App, what: LineGrab, x: f64, y: f64) {
+    s.line.held = Held { what, x0: x, y0: y, x, y, time: s.line.span.time(x), picks: [] }
+    for i in 0..s.line.picks.len() {
+        s.line.held.picks.push(bleed_engine.timeline.pick(s.line.picks[i].track, s.line.picks[i].list, s.line.picks[i].index))
+    }
+}
+
+/// How near the mouse has to be to an end of a block or to a dot.
+const NEAR: f64 = 7.0
+
+/// The row under a height, when there is one.
+pub fn App.strip_row_at(s: App, y: f64) -> Option<u64> {
+    for i in 0..s.line.strip.rows.len() {
+        let top = s.line.strip.rows[i].top - s.line.scroll
+        if y >= top && y < top + s.line.strip.rows[i].high { return .Some(i) }
+    }
+    .None
+}
+
+fn App.strip_down(mut s: App, button: u32, x: f64, y: f64, more: bool) needs { bleed_engine.gl.Gl } {
+    s.line.strip.places = false
+    if s.line.grabbed { s.end_grab(button == 0u32); return }
+    if s.line.menu.len() > 0 { s.strip_menu_press(x, y); return }
+    if !s.studio.has_file(s.line.file) { return }
+    // The engine's line starts further left than the strip's.
+    let along = x - STRIP_SHIFT
+    if button == 1u32 { s.strip_hold(LineGrab.Pan, along, y); return }
+    if y < STRIP_RULER {
+        if button == 0u32 && x >= STRIP_NAMES { s.strip_hold(LineGrab.Playhead, along, y); s.line_move(along, y) }
+        return
+    }
+    if s.line.strip.mode == StripMode.Curves && s.lane_down(button, x, y, more) { return }
+    let .Some(i) = s.strip_row_at(y) else {
+        s.line.picks = []
+        if button == 2u32 && x >= STRIP_NAMES { s.strip_empty_wheel(s.strip_time(x)) }
+        return
+    }
+    let t = s.line.strip.rows[i].row.track
+    s.line.curve_track = t
+    s.line.menu_track = t
+    if x < STRIP_NAMES {
+        if s.line.strip.rows[i].gone { s.strip_choose_target(i, x, y); return }
+        s.line.strip.lit = .Some(i)
+        s.line.picks = []
+        s.choose_rows_thing(t)
+        if button == 2u32 { s.strip_row_wheel(i, 0.0, false) }
+        return
+    }
+    let time = s.strip_time(x)
+    // A figure shows its moment.
+    let figures = s.line.strip.rows[i].figures.len()
+    if figures > 0 {
+        let at = 0.0
+        for f in 0..figures { if s.line.strip.rows[i].figures[f].time <= time { at = s.line.strip.rows[i].figures[f].time } }
+        s.seek(at)
+        return
+    }
+    let dot: Option<f64> = .None
+    for m in s.line.strip.rows[i].row.moments { if (s.strip_x(m) - x).abs() <= NEAR { dot = .Some(m) } }
+    if dot is .Some(m) {
+        s.pick_moment(i, m, more)
+        if button == 2u32 { s.strip_moment_wheel(i, m); return }
+        s.strip_hold(LineGrab.Items, along, y)
+        s.line.held.time = m
+        return
+    }
+    for b in 0..s.line.strip.rows[i].row.blocks.len() {
+        let from = s.line.strip.rows[i].row.blocks[b].from
+        let to = s.line.strip.rows[i].row.blocks[b].to
+        let item = s.line.strip.rows[i].row.blocks[b].item
+        if x < s.strip_x(from) - NEAR || x > s.strip_x(to) + NEAR { continue }
+        let look = s.line.strip.rows[i].row.look
+        if look == bleed_engine.timeline.StripLook.Sound || look == bleed_engine.timeline.StripLook.Music || look == bleed_engine.timeline.StripLook.Words {
+            s.line.picks = [bleed_engine.timeline.pick(t, "clips", item)]
+            if button == 2u32 { s.strip_row_wheel(i, time, true); return }
+            let what = if x < s.strip_x(from) + NEAR { LineGrab.LeftEdge } else if x > s.strip_x(to) - NEAR { LineGrab.RightEdge } else { LineGrab.Items }
+            s.strip_hold(what, along, y)
+            s.line.held.track = t
+            s.line.held.index = item
+            s.line.held.time = from
+            return
+        }
+        if look == bleed_engine.timeline.StripLook.Steps {
+            s.line.picks = [bleed_engine.timeline.pick(t, "events", item)]
+            if button == 2u32 { s.strip_row_wheel(i, time, true); return }
+            s.strip_hold(LineGrab.Items, along, y)
+            s.line.held.time = from
+            return
+        }
+        // The body of a block: the moment it starts from, whose way to the next one the card shows.
+        s.pick_moment(i, from, more)
+        if button == 2u32 { s.strip_row_wheel(i, time, true) }
+        return
+    }
+    s.line.picks = []
+    if button == 2u32 { s.strip_row_wheel(i, time.max(0.0), false) }
+    else { s.strip_hold(LineGrab.Playhead, along, y); s.line_move(along, y) }
+}
+
+/// A press on a row's name chooses the thing it moves.
+fn App.choose_rows_thing(mut s: App, track: u64) {
+    let q = s.sequence()
+    if track >= q.tracks.len() { return }
+    let scene = s.studio.value_at(s.studio.scene, "")
+    if bleed_engine.editor.path_of_id(scene, q.tracks[track].target) is .Some(path) {
+        // The open movement stays: the thing is one it moves.
+        s.moving.chosen_seen = path.clone()
+        s.studio.choose([path])
+        s.view_changed = true
+    }
+}
+
+fn App.strip_move(mut s: App, x: f64, y: f64) {
+    if s.line.strip.curve_held is .Some(held) { s.lane_drag(held, x, y); return }
+    s.line_move(x - STRIP_SHIFT, y)
+}
+
+fn App.strip_wheel(mut s: App, x: f64, dx: f64, dy: f64, ctrl: bool) {
+    if ctrl { s.line_wheel(x - STRIP_SHIFT, dx, dy, true); return }
+    if dx.abs() > 0.0 { s.line.span.from = (s.line.span.from + dx / s.line.span.zoom).max(0.0) }
+    let end = STRIP_RULER
+    for i in 0..s.line.strip.rows.len() { end = end.max(s.line.strip.rows[i].top + s.line.strip.rows[i].high) }
+    for i in 0..s.line.strip.curves.len() { end = end.max(s.line.strip.curves[i].top + 84.0) }
+    s.line.scroll = (s.line.scroll + dy).min(end - s.line.height + STRIP_BAR).max(0.0)
+}
+
+// ---- curves ----
+
+/// The handles of an own curve next to a dot: where they stand and which they are (1 leaving the key, 2 arriving).
+pub fn App.lane_handles(s: App, i: u64, n: u64) -> Vec<(f64, f64, u64)> {
+    let out: Vec<(f64, f64, u64)> = []
+    if n + 1 >= s.line.strip.curves[i].dots.len() { return out }
+    let t = s.line.strip.curves[i].track
+    let (t0, a, key) = s.line.strip.curves[i].dots[n]
+    let (t1, b, _) = s.line.strip.curves[i].dots[n + 1]
+    let node = s.studio.value_at(s.line.file, "tracks/$t/channels/${s.line.strip.curves[i].channel}/$key")
+    if node.text_or("ease", "") != "curve" { return out }
+    let h = node.find("handles") ?? bleed_engine.data.list([])
+    if h.items.len() != 4 { return out }
+    for n in 0..2u64 {
+        let u = h.items[n * 2].x
+        let w = h.items[n * 2 + 1].x
+        out.push((s.strip_x(t0 + (t1 - t0) * u), s.lane_y(i, a + (b - a) * w), n + 1))
+    }
+    out
+}
+
+fn App.lane_down(mut s: App, button: u32, x: f64, y: f64, more: bool) -> bool {
+    for i in 0..s.line.strip.curves.len() {
+        let top = s.line.strip.curves[i].top - s.line.scroll
+        if y < top || y >= top + 84.0 { continue }
+        let t = s.line.strip.curves[i].track
+        let list = "channels/${s.line.strip.curves[i].channel}"
+        s.line.curve_track = t
+        for n in 0..s.line.strip.curves[i].dots.len() {
+            let (time, value, key) = s.line.strip.curves[i].dots[n]
+            if bleed_engine.timeline.holds(s.line.picks, bleed_engine.timeline.pick(t, list, key)) {
+                for (hx, hy, which) in s.lane_handles(i, n) {
+                    if (hx - x).abs() <= NEAR && (hy - y).abs() <= NEAR { s.line.strip.curve_held = .Some((i, n, which)); return true }
+                }
+            }
+        }
+        for n in 0..s.line.strip.curves[i].dots.len() {
+            let (time, value, key) = s.line.strip.curves[i].dots[n]
+            if (s.strip_x(time) - x).abs() > NEAR || (s.lane_y(i, value) - y).abs() > NEAR { continue }
+            if !more { s.line.picks = [] }
+            bleed_engine.timeline.add_pick(mut s.line.picks, bleed_engine.timeline.pick(t, list, key))
+            if button == 0u32 { s.studio.end_step(s.line.file); s.line.strip.curve_held = .Some((i, n, 0u64)) }
+            return true
+        }
+        s.line.picks = []
+        return true
+    }
+    false
+}
+
+/// A dot moves in time between its neighbours and up or down; a handle shapes the way to the next key.
+fn App.lane_drag(mut s: App, held: (u64, u64, u64), x: f64, y: f64) {
+    let (i, n, which) = held
+    if i >= s.line.strip.curves.len() || n >= s.line.strip.curves[i].dots.len() { return }
+    let t = s.line.strip.curves[i].track
+    if bleed_engine.timeline.is_locked_track(s.sequence(), t) { return }
+    let channel = s.line.strip.curves[i].channel.clone()
+    let part = s.line.strip.curves[i].part
+    let (time, value, key) = s.line.strip.curves[i].dots[n]
+    let low = s.line.strip.curves[i].low
+    let high = s.line.strip.curves[i].high
+    let top = s.line.strip.curves[i].top - s.line.scroll
+    let to = low + (top + 82.0 - y) / 74.0 * (high - low)
+    let path = "tracks/$t/channels/$channel/$key"
+    let node = s.studio.value_at(s.line.file, path)
+    if which == 0u64 {
+        let before = if n > 0 { s.line.strip.curves[i].dots[n - 1].0 + 0.01 } else { 0.0 }
+        let after = if n + 1 < s.line.strip.curves[i].dots.len() { s.line.strip.curves[i].dots[n + 1].0 - 0.01 } else { s.line.strip.length }
+        let moved = (s.strip_time(x).max(before).min(after) * 100.0).round() / 100.0
+        let number = bleed_engine.data.number((to * 1000.0).round() / 1000.0)
+        let was = node.find("value") ?? bleed_engine.data.nothing()
+        if was.kind == bleed_engine.data.Kind.List {
+            if part < was.items.len() { was.items[part] = number; let _ = node.put("value", move was) }
+        } else if was.kind == bleed_engine.data.Kind.Number { let _ = node.put("value", move number) }
+        let _ = node.put("time", bleed_engine.data.number(moved))
+        s.line.strip.curves[i].dots[n] = (moved, to, key)
+    } else {
+        if n + 1 >= s.line.strip.curves[i].dots.len() { return }
+        let (t1, b, _) = s.line.strip.curves[i].dots[n + 1]
+        let h = node.find("handles") ?? bleed_engine.data.list([])
+        if h.items.len() != 4 || (b - value).abs() < 0.000001 { return }
+        let u = ((s.strip_time(x) - time) / (t1 - time).max(0.001)).max(0.0).min(1.0)
+        h.items[(which - 1) * 2] = bleed_engine.data.number((u * 100.0).round() / 100.0)
+        h.items[(which - 1) * 2 + 1] = bleed_engine.data.number(((to - value) / (b - value) * 100.0).round() / 100.0)
+        let _ = node.put("handles", move h)
+    }
+    let _ = s.studio.put(s.line.file, path, move node, "Drag a curve", true)
+}

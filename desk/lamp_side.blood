@@ -1,0 +1,182 @@
+namespace desk
+
+// The card of a lamp at the right, while its drawer is open: how it shines, what happens with it, its light, where it
+// is and what the files call it.
+
+/// The lines of scripts that name this lamp of this scene, read once when the lamp is chosen.
+fn App.lamp_mentions(mut s: App) {
+    let scene = bleed_engine.project.base_name(s.studio.scene)
+    let key = "$scene/${s.made.lamps.lamp}"
+    if s.made.lamps.mentions_of == key { return }
+    let name = s.studio.value_at(s.studio.scene, s.made.lamps.lamp).text_or("name", "")
+    let found: Vec<Mention> = []
+    if name.len() > 0 {
+        let named = "\"$name\""
+        let here = "\"$scene\""
+        for k in 0..s.whole.index.files.len() {
+            if !s.whole.index.files[k].is_script() || !s.whole.index.files[k].text.contains(named) { continue }
+            // Names like "lamp-1" are in every scene: the file has to speak of this one too.
+            if !s.whole.index.files[k].text.contains(here) && !s.whole.index.files[k].path.contains(scene) { continue }
+            let lines = s.whole.index.files[k].text.split("\n")
+            for i in 0..lines.len() {
+                if lines[i].contains(named) && found.len() < 4 { found.push(Mention { file: s.whole.index.files[k].path.clone(), line: i + 1 }) }
+            }
+        }
+    }
+    s.made.lamps.mentions = move found
+    if !s.whole.busy { s.made.lamps.mentions_of = key }
+}
+
+/// The movements of this scene, by number in the list of movements.
+fn App.lamp_movements(s: App) -> Vec<u64> {
+    let scene = bleed_engine.project.base_name(s.studio.scene)
+    [k for k in 0..s.moving.moves.len() if s.studio.value_at(movement_path(s.moving.moves[k].file), "").text_or("scene", "") == scene]
+}
+
+/// The lamp gets a row of its own in a movement, and the strip shows it.
+pub fn App.lamp_into(mut s: App, k: i64) needs { bleed_engine.gl.Gl } {
+    let lamp = s.made.lamps.lamp.clone()
+    if lamp.len() == 0 { return }
+    s.made.lamps.picking = false
+    s.made.lamps.closed = lamp.clone()
+    if k < 0 { s.movement_for(lamp); return }
+    if k.to_u64() >= s.moving.moves.len() { return }
+    s.open_movement(s.moving.moves[k.to_u64()].file.clone())
+    s.key_thing(lamp)
+}
+
+fn lamp_card(mut v: ui.View<Msg>, key: str, title: str, width: f32, body: |mut ui.View<Msg>| -> ()) {
+    let card = v.style(ui.Style { bg: .Some(rgb(0x3A3A3A)), radius: 6.0 })
+    v.col(key, ui.Box { style: card, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 5.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        if title.len() > 0 {
+            let bold = v.style(ui.Style { color: .Some(rgb(INK)), font: face(12.5, true), clip_children: true })
+            v.text_box("head", title, ui.Sizing.Fixed { pt: width - 20.0 }, ui.Sizing.Hug, bold)
+        }
+        body(mut v)
+    }
+}
+
+/// A head that opens and shuts what is under it.
+fn lamp_fold(mut v: ui.View<Msg>, key: str, title: str, right: str, open: bool, which: u32, width: f32) {
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
+        box_mark(mut v, 0.0, 0.0, width, 24.0, rgb(0x3A3A3A), 6.0)
+        words(mut v, "${if open { "▾" } else { "▸" }} $title", 10.0, 4.0, width - 20.0, 12.5, rgb(INK), .Left, true)
+        if right.len() > 0 { words(mut v, fitted_to(right, width - 120.0, 11.5), 110.0, 5.0, width - 120.0, 11.5, rgb(DIM), .Right, false) }
+    }
+    v.on_input({ move ev => match ev.kind { .Down { button, clicks } => .Send(Msg.Made(MadeMsg.LampShow(which)))
+            _ => .Pass } })
+}
+
+/// "How strongly" as a bar that is pressed or pulled.
+fn lamp_bar(mut v: ui.View<Msg>, share: f64, said: str, held: bool, width: f32) {
+    let w = width
+    v.stack("bar", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: 22.0 } }) { mut v =>
+        box_mark(mut v, 0.0, 0.0, w, 22.0, rgb(0x565656), 4.0)
+        box_mark(mut v, 0.0, 0.0, (w * share.max(0.0).min(1.0).to_f32()).max(4.0), 22.0, rgb(BLUE), 4.0)
+        words(mut v, said, 0.0, 3.0, w, 12.0, rgb(0xFFFFFF), .Center, false)
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button, clicks } => .Send(Msg.Made(MadeMsg.LampPull((ev.x / ev.rect.w.max(1.0)).to_f64())))
+                .Move => if held { .Send(Msg.Made(MadeMsg.LampPull((ev.x / ev.rect.w.max(1.0)).to_f64()))) } else { .Pass }
+                .Up { button } => .Send(Msg.Made(MadeMsg.LampPulled))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+/// The right side while a lamp's drawer is open.
+pub fn lamp_side(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let node = s.studio.value_at(s.studio.scene, s.made.lamps.lamp)
+    let (number, by, tint) = s.lamp_record()
+    let has = s.lamp_has()
+    let title = has.clone()
+    let said = ""
+    for e in s.made.lamps.entries { if e.name == has { title = e.title.clone(); said = e.said.clone() } }
+    let name = bleed_engine.things.readable(node.text_or("name", "lamp"))
+    let power = node.number_or("power", 1.0)
+    let range = node.number_or("range", 6.0)
+    let inner = width - 16.0
+    let body = inner - 20.0
+    let ground = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
+    v.col("lamp-side", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        v.scroll("lamp-scroll", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+            v.col("lamp-all", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 8.0, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+                made_title_block_for(s, mut v, s.made.lamps.lamp, name, inner)
+                lamp_card(mut v, "shines", "Shines: ${title.lower()}", inner) { mut v =>
+                    if said.len() > 0 { paragraph(mut v, "said", said, body, DIM) }
+                    if has != "steady" {
+                        let usual = s.studio.value_at(RHYTHMS, has).number_or("strength", 1.0)
+                        let strength = if by < 0.0 { usual } else { by }
+                        paragraph(mut v, "how", "How strongly", body, 0xB8B8B8)
+                        v.row("bar-row", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => lamp_bar(mut v, strength, if strength >= 0.999 { "fully" } else { "${(strength * 100.0).round().to_i64()} %" }, s.made.held == "lamp", body) }
+                        v.row_ix(1, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => lamp_steps(mut v, "Different from", "other lamps: ${number.round().to_i64()}", body, Msg.Made(MadeMsg.LampNumber(-1.0)), Msg.Made(MadeMsg.LampNumber(1.0))) }
+                    }
+                    v.row("colour-row", ui.Box { w: ui.Sizing.Fixed { pt: body }, h: ui.Sizing.Fixed { pt: FIELD_ROW }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+                        v.stack("label", ui.Box { w: ui.Sizing.Fixed { pt: 84.0 }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v => words(mut v, "Colour", 0.0, 2.0, 84.0, 12.0, rgb(0xB8B8B8), .Right, false) }
+                        colour_bar(s, mut v, "${s.made.lamps.lamp}/tint", tint, body - 90.0)
+                    }
+                    // A lamp with a condition of the project shines only while it holds.
+                    if node.find("when") is .Some(when) { paragraph(mut v, "when", "Only when: ${bleed_engine.graph.condition_text(when)}", body, AMBER) }
+                }
+                lamp_card(mut v, "moment", "Only at one moment?", inner) { mut v =>
+                    paragraph(mut v, "why", "For a lamp that goes out in a story, put it in a movement: the lamp gets its own row.", body, DIM)
+                    v.row("to", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 28.0 }, align: ui.Align.Center }) { mut v =>
+                        small(mut v, "to-movement", "+ To a movement...", s.made.lamps.picking, Msg.Made(MadeMsg.LampShow(2u32)))
+                    }
+                    if s.made.lamps.picking {
+                        let found = s.lamp_movements()
+                        for n in 0..(if found.len() < 8 { found.len() } else { 8 }) {
+                            let k = found[n]
+                            v.row_ix(n, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
+                                small(mut v, "one", fitted_to(s.moving.moves[k].file.clone(), body - 20.0, 12.0), false, Msg.Made(MadeMsg.LampInto(k.to_i64())))
+                            }
+                        }
+                        v.row("new", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v => small(mut v, "new", "+ A new movement", false, Msg.Made(MadeMsg.LampInto(-1))) }
+                    }
+                }
+                let count = s.made.lamps.mentions.len()
+                lamp_card(mut v, "happens", if count > 0 { "What happens here ($count)" } else { "What happens here" }, inner) { mut v =>
+                    if count == 0 { paragraph(mut v, "none", "No script changes this lamp.", body, DIM) }
+                    for n in 0..count {
+                        let file = s.made.lamps.mentions[n].file.clone()
+                        let line = s.made.lamps.mentions[n].line
+                        v.row_ix(n, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v =>
+                            small(mut v, "open", fitted_to("${short_name(file)}, line $line", body - 20.0, 12.0), false, Msg.Moves("script:$line:$file"))
+                        }
+                    }
+                    v.row("do", ui.Box { w: ui.Sizing.Fixed { pt: body }, h: ui.Sizing.Fixed { pt: 30.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+                        made_big(mut v, "try", "▶ Try in the game", 130.0, 0x3E7D5A, Msg.Moves("try:${s.made.lamps.lamp}"))
+                        made_big(mut v, "script", "+ Script", 80.0, 0x4A4A4A, Msg.Made(MadeMsg.LampScript))
+                    }
+                }
+                lamp_card(mut v, "light", "Light", inner) { mut v =>
+                    v.row_ix(0, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => lamp_steps(mut v, "Power", bleed_engine.moves.short_number((power * 100.0).round() / 100.0), body, Msg.Made(MadeMsg.LampDial("power", (power - 0.1).max(0.0))), Msg.Made(MadeMsg.LampDial("power", power + 0.1))) }
+                    v.row_ix(1, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => lamp_steps(mut v, "Reach", "${bleed_engine.moves.short_number((range * 10.0).round() / 10.0)} m", body, Msg.Made(MadeMsg.LampDial("range", (range - 0.5).max(0.5))), Msg.Made(MadeMsg.LampDial("range", range + 0.5))) }
+                }
+                let at = node.point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+                let where_said = "${place_number(at.x)}, ${place_number(at.y)}, ${place_number(at.z)} m"
+                lamp_fold(mut v, "place", "Place", where_said, s.made.lamps.place, 0u32, inner)
+                if s.made.lamps.place { paragraph(mut v, "place-why", "x ${place_number(at.x)}   y ${place_number(at.y)}   z ${place_number(at.z)} m. It is moved in the Layout tab.", inner, DIM) }
+                lamp_fold(mut v, "technical", "Technical", "rhythm: $has", s.made.lamps.technical, 1u32, inner)
+                if s.made.lamps.technical {
+                    let buddy = node.text_or("blinksWith", "")
+                    paragraph(mut v, "tech", "record ${s.made.lamps.lamp} · number ${number.round().to_i64()}${if by >= 0.0 { " · by ${bleed_engine.moves.short_number(by)}" } else { "" }}${if buddy.len() > 0 { " · blinksWith $buddy" } else { "" }}", inner, DIM)
+                }
+            }
+        }
+    }
+}
+
+fn lamp_steps(mut v: ui.View<Msg>, label: str, value: str, width: f32, move less: Msg, move more: Msg) {
+    let room = (width - 150.0).max(40.0)
+    v.row("step", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 25.0 }, gap: 4.0, align: ui.Align.Center }) { mut v =>
+        v.stack("label", ui.Box { w: ui.Sizing.Fixed { pt: 84.0 }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v => words(mut v, label, 0.0, 2.0, 84.0, 12.0, rgb(0xB8B8B8), .Right, false) }
+        small(mut v, "less", "−", false, less)
+        v.stack("value", ui.Box { w: ui.Sizing.Fixed { pt: room }, h: ui.Sizing.Fixed { pt: 22.0 } }) { mut v =>
+            box_mark(mut v, 0.0, 0.0, room, 22.0, rgb(0x565656), 4.0)
+            words(mut v, fitted_to(value, room - 6.0, 11.5), 0.0, 3.0, room, 11.5, rgb(0xFFFFFF), .Center, false)
+        }
+        small(mut v, "more", "+", false, more)
+    }
+}

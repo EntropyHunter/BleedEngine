@@ -164,6 +164,30 @@ own middle, with its place, and the script keeps it as an object that scripts, s
 obstacles, floors and light blockers stay in the scene where the file puts them. The settings handed on with it are
 `motion`, `when`, `highlight`, `large` and `glowing`.
 
+### `movements`
+
+A scene can say itself which sequence a thing makes and what starts it; the editor writes this where it asks "When
+does it start?". The game runs it with `Movements.of` (`library/scripts/movements.bleed`), and loads the sequences
+the list names.
+
+```json
+"movements": [{"thing": "lonelyCrate", "sequence": "cellar-crate-slides", "starts": "press", "label": "Push the crate", "back": true}]
+```
+
+| Field | Meaning |
+|---|---|
+| `thing` | the `id` of a node with `"moving": true` |
+| `sequence` | the file `sequences/<sequence>.json`; the track whose `target` is the thing moves it |
+| `starts` | `press` (the player, at the thing), `near`, `always`, or `script` (waits for `moving.start(…)`) |
+| `label` | with `press`: what is offered at the thing |
+| `within` | with `near`: how near, in metres (1.5) |
+| `back` | the next press plays it backwards, also from halfway; with `near`, it goes back when the player leaves |
+
+The thing keeps its place in the scene and moves from there as the keys do from their first one.
+
+A sequence made from a ready movement also has `made` (its kind, dials and thing), which only the editor reads: the
+keys are what plays.
+
 ### `motion`
 
 `motion` is a list of movements that the engine computes for any thing that has it. All of them are added to where
@@ -384,6 +408,8 @@ calls `Air.paint` once a frame with the amounts and the wind. The same file can 
 "blink": {"label": "Steady blinking", "cycle": {"turns": 1.3}, "parts": [{"to": 0.5, "level": 1}, {"level": 0}]}
 ```
 
+- `label` is the name and sentence shown in the editor (`"Loose bulb: shines, stutters…"`); `says`, when given,
+  is the short line under the name on the editor's tile.
 - `cycle`: `turns` a second (places run from 0 to 1) or `seconds` a round; `turnsByNumber`, `secondsByNumber`,
   `every` and `shiftByNumber` make lamps with different numbers differ.
 - `parts`: the first whose end `to` has not been reached, and whose `when` holds, gives the brightness: `level`,

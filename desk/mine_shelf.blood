@@ -1,0 +1,97 @@
+namespace desk
+
+// Movements of one's own: "Keep it in Mine" marks the file (`mine: true` with a name and a sentence), and the drawer's
+// shelf "Mine" lists the marked ones. The list is read when the drawer opens and after keeping, never while drawing.
+
+pub struct MineRow {
+    pub file: str,
+    pub name: str,
+    pub says: str
+}
+
+pub fn App.mine_read(mut s: App) {
+    let rows: Vec<MineRow> = []
+    for k in 0..s.moving.moves.len() {
+        let file = movement_path(s.moving.moves[k].file)
+        if !s.studio.has_file(file) || !s.studio.value_at(file, "").truth_or("mine", false) { continue }
+        rows.push(MineRow { file, name: s.moving.moves[k].name.clone(), says: s.moving.moves[k].sentence.clone() })
+    }
+    s.made.mine = move rows
+}
+
+/// Whether the movement of the open card is one of one's own already.
+pub fn App.is_mine(s: App, file: str) -> bool {
+    for i in 0..s.made.mine.len() { if s.made.mine[i].file == file { return true } }
+    false
+}
+
+/// One undo step: the mark, a name and a sentence.
+pub fn App.keep_in_mine(mut s: App) needs { bleed_engine.gl.Gl } {
+    let file = s.line.file.clone()
+    let .Some(o) = s.made.opened else { return }
+    if file.len() == 0 || !s.studio.has_file(file) { return }
+    let kind = if o.made is .Some(made) { made.kind } else { return }
+    let thing = if o.listed is .Some(l) { l.thing.clone() } else { s.studio.value_at(file, "made").text_or("who", "") }
+    let title = if thing.len() > 0 && s.studio.scene_path_of(thing) is .Some(path) { s.thing_title(path) } else { thing.clone() }
+    if s.studio.value_at(file, "").text_or("label", "").len() == 0 {
+        let _ = s.studio.put(file, "label", bleed_engine.data.text("$title ${made_done(kind)}"), "Keep it in Mine", true)
+    }
+    let _ = s.studio.put(file, "says", bleed_engine.data.text("${bleed_engine.timeline.made_title(kind)}, made on ${title.lower()}."), "Keep it in Mine", true)
+    let _ = s.studio.put(file, "mine", bleed_engine.data.truth(true), "Keep it in Mine", true)
+    s.studio.end_step(file)
+    s.moving_after()
+    s.mine_read()
+    s.say("Kept in Mine: the drawer's shelf “Mine” has it.", false)
+}
+
+/// The shelf: a row for each, pressed to open and change it.
+pub fn made_mine(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.made.mine.len() == 0 {
+        made_words(mut v, "Nothing of your own yet: “Keep it in Mine” on a movement's card puts it here.", width)
+        return
+    }
+    let columns: u64 = if width >= 660.0 { 3 } else { 2 }
+    let cell = (width - 2.0 * TILE_SIDE - (columns - 1).to_f32() * 6.0) / columns.to_f32()
+    let shown = (height / GAME_ROW).floor().max(1.0).to_u64()
+    let lines = (s.made.mine.len() + columns - 1) / columns
+    let most = (lines.to_f32() - shown.to_f32()).max(0.0) * GAME_ROW
+    let first = (s.made.scroll.min(most) / GAME_ROW).floor().to_u64()
+    v.col("mine", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, gap: 0.0, pad: ui.Insets.xy(TILE_SIDE, 0.0) }) { mut v =>
+        for line in first..first + shown {
+            if line >= lines { break }
+            v.row_ix(line, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: GAME_ROW }, gap: 6.0 }) { mut v =>
+                for c in 0..columns {
+                    let k = line * columns + c
+                    if k >= s.made.mine.len() { break }
+                    let file = s.made.mine[k].file.clone()
+                    v.stack_ix(k, ui.Box { w: ui.Sizing.Fixed { pt: cell }, h: ui.Sizing.Fixed { pt: GAME_ROW - 4.0 } }) { mut v =>
+                        box_mark(mut v, 0.0, 0.0, cell, GAME_ROW - 4.0, rgb(0x3A3F47), 5.0)
+                        words(mut v, fitted_to(s.made.mine[k].name.clone(), cell - 14.0, 12.0), 8.0, 3.0, cell - 12.0, 12.0, rgb(0xFFFFFF), .Left, false)
+                        words(mut v, fitted_to(s.made.mine[k].says.clone(), cell - 14.0, 11.0), 8.0, 18.0, cell - 12.0, 11.0, rgb(0x9CA3AE), .Left, false)
+                    }
+                    v.on_input({ move ev => match ev.kind { .Down { button, clicks } => .Send(Msg.Made(MadeMsg.OpenFile(bleed_engine.project.base_name(file))))
+            _ => .Pass } })
+                }
+            }
+        }
+    }
+    v.on_input({ move ev => match ev.kind { .Wheel { dx, dy, precise } => .Send(Msg.Made(MadeMsg.Scroll(dy, most)))
+            _ => .Pass } })
+}
+
+/// Opens a movement and chooses what it moves, so that the card speaks of that and not of what was chosen before.
+pub fn App.open_with_its_thing(mut s: App, name: str) needs { bleed_engine.gl.Gl } {
+    let file = movement_path(name)
+    if s.studio.has_file(file) {
+        let tracks = s.studio.value_at(file, "tracks")
+        for t in tracks.items {
+            let target = t.text_or("target", "")
+            if target.len() > 0 && s.studio.scene_path_of(target) is .Some(path) {
+                s.studio.choose([path.clone()])
+                s.moving.chosen_seen = path.clone()
+                break
+            }
+        }
+    }
+    s.open_movement(name)
+}

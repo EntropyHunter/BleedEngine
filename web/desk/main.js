@@ -46,7 +46,6 @@ async function start() {
   await SoundEdits.open(module);
   await SoundEdits.load();
   const ui = await openWindow(editor.surface(), innerWidth, innerHeight, false);
-  editor.countApart(module, () => look());
   const [, draw] = await renderer(byId('back'), (error) => console.error(error), overlayBack);
   const places = new Places(files, view3d, byId('game'), byId('thumbs'), byId('long'));
   const long = byId('long');
@@ -70,7 +69,9 @@ async function start() {
   let paintedAt = 0;
   let painting = 0;
   let putOff = 0;
-  const stats = { steps: 0, step: 0, views: 0, view: 0, paints: 0, pace };
+  const stats = { steps: 0, step: 0, views: 0, view: 0, paints: 0, pace, moving: { frames: 0, all: 0, longest: 0 } };
+  // Only here: its first answer draws, and drawing needs everything above.
+  editor.countApart(module, () => look());
 
   const resizeView = (w, h) => editor.wasm.desk_view(editor.handle, w, h);
   function fit() {
@@ -123,10 +124,20 @@ async function start() {
       viewing = 0;
       // Pictures of the catalogue are drawn in the same view and copied before the scene is drawn over them.
       let pictured = 0;
-      for (let slot; pictured < 4 && (slot = editor.wasm.desk_portrait(editor.handle)); pictured++) places.portrait(slot);
+      let shot = false;
+      for (let slot; pictured < 4 && (slot = editor.wasm.desk_portrait(editor.handle)); pictured++) shot = places.portrait(slot) || shot;
       places.drawViews(editor);
       fit();
       const passed = last ? Math.min((now - last) / 1000, 0.1) : 0.016;
+      // What the Animation tab reads of the movements, measured: all of it and its longest frame, in ms.
+      const began = performance.now();
+      const moving = editor.wasm.desk_moving(editor.handle);
+      if (moving) {
+        const took = performance.now() - began;
+        stats.moving.frames++;
+        stats.moving.all += took;
+        stats.moving.longest = Math.max(stats.moving.longest, took);
+      }
       const from = performance.now();
       const state = editor.wasm.desk_frame(editor.handle, passed);
       editor.sendLight();
@@ -136,7 +147,7 @@ async function start() {
         pace.drew((state & 8) !== 0);
       }
       last = state & 1 ? now : 0;
-      if (state & 2) step();
+      if (state & 2 || moving === 2 || shot) step();
       if (state & 1 || pictured) look();
     });
   }

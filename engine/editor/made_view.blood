@@ -1,0 +1,97 @@
+namespace bleed_engine.editor
+
+// What the ready movements need to know of the open scene: the size of a thing along its own sides and what stands
+// around it, both counted as its record counts places.
+
+fn record_turn(node: bleed_engine.data.Value) -> bleed_engine.space.Rotation {
+    let k = 0.017453292519943295
+    bleed_engine.space.Rotation.of(node.number_or("turn", 0.0) * k, node.number_or("pitch", 0.0) * k, node.number_or("roll", 0.0) * k)
+}
+
+fn to_thousandths(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+
+/// The place, turn and box of a thing of the scene; nothing when it is not in the picture.
+pub fn Studio.made_shape(s: Studio, path: str) -> Option<bleed_engine.timeline.Shape> {
+    let node = s.node(path)?
+    let box = s.thing_box(path)?
+    let at = node.point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+    let pivot = s.thing_pivot(path, [at.x, at.y, at.z])
+    let frame = s.thing_frame(path).back()
+    let own = record_turn(node).back()
+    let all = bleed_engine.space.Bounds.nothing()
+    for i in 0..8u64 { all.add(own.way(frame.way(box.corner(i).minus(pivot)))) }
+    .Some(bleed_engine.timeline.Shape {
+        at: [at.x, at.y, at.z], turn: node.number_or("turn", 0.0), pitch: node.number_or("pitch", 0.0), roll: node.number_or("roll", 0.0),
+        low: [to_thousandths(all.low.x), to_thousandths(all.low.y), to_thousandths(all.low.z)], high: [to_thousandths(all.high.x), to_thousandths(all.high.y), to_thousandths(all.high.z)]
+    })
+}
+
+/// The solid boxes of the scene but the thing's own, [x0, y0, z0, x1, y1, z1] as its record counts.
+pub fn Studio.made_walls(s: Studio, path: str) -> Vec<[f64; 6]> {
+    let out: Vec<[f64; 6]> = []
+    let .Some(node) = s.node(path) else { return out }
+    let at = node.point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+    let pivot = s.thing_pivot(path, [at.x, at.y, at.z])
+    let frame = s.thing_frame(path).back()
+    // The thing's own parts, what is kept with it and what stands on it go along: none of them is in the way. Nor is
+    // what it stands on, the floor or a rug.
+    let own = s.thing_bounds(path)
+    let along: Vec<str> = [path.clone()]
+    if s.things.of(path) is .Some(i) { for other in s.things.all[i].with { along.push(other.clone()) } }
+    let spans: Vec<(u64, u64)> = []
+    for i in 0..s.built.pieces.len() {
+        let p = s.built.pieces[i].path
+        let goes = false
+        for a in along { if p == a || p.starts_with("$a/") { goes = true } }
+        if !goes && !own.is_nothing() {
+            let b = s.built.pieces[i].bounds
+            goes = !b.is_nothing() && b.low.y >= own.high.y - 0.06 && b.low.y <= own.high.y + 0.06 && b.low.x < own.high.x && b.high.x > own.low.x && b.low.z < own.high.z && b.high.z > own.low.z
+        }
+        if goes { spans.push((s.built.pieces[i].solids_from, s.built.pieces[i].solids_to)) }
+    }
+    for k in 0..s.built.mesh.solids.len() {
+        let mine = false
+        for span in spans { if k >= span.0 && k < span.1 { mine = true } }
+        if mine { continue }
+        let b = s.built.mesh.solids[k]
+        if b.limit { continue }
+        if !own.is_nothing() && b.y1 <= own.low.y + 0.06 { continue }
+        let solid = bleed_engine.space.Bounds { low: bleed_engine.space.Vec3.new(b.x0, b.y0, b.z0), high: bleed_engine.space.Vec3.new(b.x1, b.y1, b.z1) }
+        let all = bleed_engine.space.Bounds.nothing()
+        for i in 0..8u64 { all.add(at.plus(frame.way(solid.corner(i).minus(pivot)))) }
+        out.push([all.low.x, all.low.y, all.low.z, all.high.x, all.high.y, all.high.z])
+    }
+    out
+}
+
+/// How many steps of undo a file has.
+pub fn Studio.steps_of(s: Studio, file: str) -> u64 {
+    if s.number_of(file) is .Some(i) { s.documents[i].past.len() } else { 0 }
+}
+
+/// Makes one step of all the steps a file got since there were `from` of them.
+pub fn Studio.join_file_steps(mut s: Studio, file: str, from: u64) {
+    if s.number_of(file) is .Some(i) { s.documents[i].join_since(from) }
+}
+
+/// The number a tried lamp flickers by: the last one, which scripts do not use.
+const TRIED_NUMBER: u64 = 15
+
+/// Builds the view with this lamp on a number of its own, so that its light can be changed from frame to frame.
+/// Nothing is written; `lamp_shine` then sets how bright it is, `lamp_rest` puts the view back.
+pub fn Studio.lamp_apart(mut s: Studio, path: str) needs { bleed_engine.gl.Gl } {
+    let .Some(i) = s.number_of(s.scene) else { return }
+    let kept = s.documents[i].value.clone()
+    let _ = s.documents[i].value.take("$path/rhythm")
+    let _ = s.documents[i].value.put("$path/number", bleed_engine.data.number(TRIED_NUMBER.to_f64()))
+    s.rebuild()
+    s.documents[i].value = move kept
+}
+
+pub fn Studio.lamp_shine(mut s: Studio, colour: [f64; 3]) { s.shine = .Some((TRIED_NUMBER, colour)) }
+
+pub fn Studio.lamp_rest(mut s: Studio) needs { bleed_engine.gl.Gl } {
+    if s.shine is .None { return }
+    s.shine = .None
+    s.rebuild()
+}

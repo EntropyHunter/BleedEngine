@@ -1,0 +1,683 @@
+namespace desk
+
+// Ready-made movements: the drawer under the view, what is being tried there, keeping it, and the dials of a movement
+// that was made this way. Nothing is written until "Keep it".
+
+/// The pause at the end before the tried movement starts again.
+const REST: f64 = 0.7
+
+/// Messages of the drawer, of its card and of recording.
+pub enum MadeMsg {
+    /// The drawer of ready movements, for the chosen thing.
+    Open,
+    Close,
+    Shelf(u32),
+    /// A button of the drawer's header: Movement, Sound, Line, Lamp, Camera, Script step.
+    Head(u32),
+    /// The pointer came onto a tile or left it (below 0).
+    Over(i64),
+    Take(u64),
+    /// A dial pressed or pulled: its name and the place as a share of its width.
+    DialDown(str, f64),
+    DialMove(str, f64),
+    DialUp,
+    Choose(str, f64),
+    Starts(str),
+    Within(f64),
+    Back(bool),
+    Label(str),
+    Keep,
+    /// The keys stop being ready-made: the dials go.
+    Plain,
+    /// Keys changed by hand give way to the dials again.
+    Remake,
+    Scroll(f32, f32),
+    /// The card of "When does it start?" for a movement that is open.
+    Card(bool),
+    Record,
+    StopRecord,
+    RecordOption(u32),
+    Lamp(u64),
+    LampOver(i64),
+    LampGroup(u64),
+    LampFind(str),
+    LampScroll(f32, f32),
+    LampStill(bool),
+    LampNth(u64),
+    LampNumber(f64),
+    LampDial(str, f64),
+    LampClose,
+    /// "Goes with it": the list of recordings, the chosen one heard again, taken out.
+    SoundPick,
+    SoundHear,
+    SoundOff,
+    /// A softness drawn by hand is not a dial: the movement becomes moments, whose curve can be drawn.
+    OwnEase,
+    /// "Keep it in Mine".
+    KeepMine,
+    /// A row of "Mine" or of "From the game": the drawer shuts and the movement opens.
+    OpenFile(str),
+    /// The bar of "How strongly" held and let go; a part of the lamp's card opened or shut.
+    LampPull(f64),
+    LampPulled,
+    LampShow(u32),
+    LampScript,
+    /// The lamp gets its row in this movement; below 0 in a new one.
+    LampInto(i64)
+}
+
+/// What is being tried in the room.
+pub struct MadeTry {
+    pub made: bleed_engine.timeline.Made,
+    /// Taken with a click: the pointer leaving the tile keeps it.
+    pub taken: bool,
+    /// The keys it gives, made again when a dial changes.
+    pub sequence: bleed_engine.timeline.Sequence
+}
+
+/// What the card knows of the open movement, read again only when a file changes.
+pub struct Opened {
+    pub file: str,
+    pub version: u64,
+    pub scene_version: u64,
+    pub made: Option<bleed_engine.timeline.Made>,
+    /// Keys were changed by hand: the dials would undo that.
+    pub hand: bool,
+    pub listed: Option<bleed_engine.moves.Listed>,
+    /// Something is moved, so that it can have a start.
+    pub can_start: bool
+}
+
+/// A movement kept in this session. Taking the keeping back takes its file away too; redoing brings it back.
+pub struct KeptFile {
+    pub file: str,
+    pub scene: str,
+    /// Steps of the scene's undo once the movement was kept.
+    pub step: u64,
+    /// What the file held, while it is taken away.
+    pub away: Option<bleed_engine.data.Value> = .None
+}
+
+pub struct MadeState {
+    pub open: bool = false,
+    /// The record of the thing the drawer is for, "" none.
+    pub thing: str = "",
+    pub name: str = "",
+    pub shelf: u32 = 0,
+    pub draft: Option<MadeTry> = .None,
+    /// The box of the thing and what stands around it, taken when the drawer opened.
+    pub shape: bleed_engine.timeline.Shape = bleed_engine.timeline.Shape {},
+    pub walls: Vec<[f64; 6]> = [],
+    /// The playhead of the tried movement.
+    pub clock: f64 = 0.0,
+    pub starts: str = "press",
+    pub label: str = "",
+    pub within: f64 = 1.5,
+    pub back: bool = true,
+    /// The dial the mouse holds.
+    pub held: str = "",
+    /// The dot of the view the mouse holds.
+    pub pulling: Option<Pulling> = .None,
+    /// The card of "When does it start?" is asked for.
+    pub card: bool = false,
+    pub keeps: Vec<KeptFile> = [],
+    /// The movements of one's own, for the shelf "Mine".
+    pub mine: Vec<MineRow> = [],
+    /// The list of recordings is open for the movement, not for the strip.
+    pub picking_sound: bool = false,
+    pub opened: Option<Opened> = .None,
+    /// Whether something tried is shown in the view.
+    pub shown: bool = false,
+    pub scroll: f32 = 0.0,
+    pub record: Recording = Recording {},
+    pub lamps: LampDrawer = LampDrawer {}
+}
+
+/// The tiles of the drawer: 0 is "New animation", then the ready movements, then "Record it".
+pub const TILE_NEW: u64 = 0
+pub const TILE_RECORD: u64 = 12
+
+pub fn tile_kind(tile: u64) -> Option<bleed_engine.timeline.MadeKind> {
+    if tile == TILE_NEW || tile >= TILE_RECORD { return .None }
+    .Some(bleed_engine.timeline.MADE_KINDS[tile - 1])
+}
+
+fn App.thing_record(s: App, path: str) -> str {
+    if s.studio.things.of(path) is .Some(t) { s.studio.things.all[t].path.clone() } else { path.clone() }
+}
+
+/// The name a thing is shown by.
+pub fn App.thing_title(s: App, path: str) -> str {
+    if s.studio.things.of(path) is .Some(t) {
+        if s.studio.things.all[t].label.len() > 0 { return s.studio.things.all[t].label.clone() }
+        return bleed_engine.things.thing_name(s.studio.things.all[t].name)
+    }
+    bleed_engine.things.readable(bleed_engine.data.last_step(path))
+}
+
+pub fn App.made_open(s: App) -> bool { s.made.open && s.moving_tab() }
+
+pub fn App.made_update(mut s: App, msg: MadeMsg) needs { bleed_engine.gl.Gl } {
+    match msg {
+        .Open => s.made_open_for(if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" })
+        .Close => s.made_close()
+        .Shelf(n) => { s.made.shelf = n; s.made.scroll = 0.0; s.mine_read() }
+        .Head(n) => s.made_head_press(n)
+        .Over(n) => s.made_over(n)
+        .Take(n) => s.made_take(n)
+        .DialDown(name, share) => { s.made.held = name.clone(); s.dial_to(name, share) }
+        .DialMove(name, share) => if s.made.held == name { s.dial_to(name, share) }
+        .DialUp => s.dial_end()
+        .Choose(name, value) => { s.dial_set(name, value); s.dial_end() }
+        .Starts(word) => s.start_set(word)
+        .Within(by) => s.within_step(by)
+        .Back(on) => s.back_set(on)
+        .Label(word) => s.label_set(word)
+        .Keep => s.made_keep()
+        .Plain => s.made_plain()
+        .KeepMine => s.keep_in_mine()
+        .OpenFile(name) => {
+            s.made_close()
+            s.open_with_its_thing(name)
+        }
+        .Remake => s.made_remake()
+        .Scroll(by, most) => s.made.scroll = (s.made.scroll + by).max(0.0).min(most)
+        .Card(on) => s.made.card = on
+        .Record => s.record_start()
+        .StopRecord => s.record_stop()
+        .RecordOption(n) => s.record_option(n)
+        .SoundPick => s.made_sound_pick()
+        .SoundHear => if s.made_now() is .Some(made) { s.order(file_deed("sound", made.sound.clone())) }
+        .SoundOff => s.made_sound_set("")
+        .OwnEase => if s.made_open() { s.say("Keep the movement first: its own curve is then drawn on the strip.", false) } else { s.made_plain(); s.say("It is plain moments now: draw its curve on the strip with “Curve” of a moment.", false) }
+        .LampInto(k) => s.lamp_into(k)
+        _ => s.lamp_update(msg)
+    }
+}
+
+/// The first movement of a thing of the scene, by the name of its file.
+pub fn App.movement_of(s: App, path: str) -> Option<str> {
+    let record = s.thing_record(path)
+    for i in 0..s.moving.rows.len() {
+        if s.moving.rows[i].path != record && s.moving.rows[i].path != path { continue }
+        if s.moving.rows[i].moves.len() > 0 { return .Some(s.moving.moves[s.moving.rows[i].moves[0]].file.clone()) }
+    }
+    .None
+}
+
+/// Opens the drawer for a thing of the scene; a lamp has a drawer of its own, which shows itself.
+pub fn App.made_open_for(mut s: App, path: str) needs { bleed_engine.gl.Gl } {
+    if path.len() == 0 { s.say("Click a thing in the view first: then choose how it moves.", false); return }
+    if path.starts_with("lights/") { s.say("A lamp does not move: choose how it shines in the drawer below.", false); return }
+    s.record_stop()
+    let record = if path.starts_with("persons/") { path.clone() } else { s.thing_record(path) }
+    s.open_dock(Dock.Timeline)
+    s.line_stop()
+    s.line.file = ""
+    s.line.picks = []
+    s.moving.opened = ""
+    if s.studio.chosen.len() != 1 || s.studio.chosen[0] != record { s.studio.choose([record.clone()]) }
+    s.moving.chosen_seen = record.clone()
+    let shape = s.studio.made_shape(record) ?? bleed_engine.timeline.Shape {}
+    let walls = s.studio.made_walls(record)
+    let keeps = std.mem.replace(mut s.made.keeps, [])
+    s.made = MadeState {
+        keeps: move keeps,
+        open: true, thing: record.clone(), name: s.thing_title(record), shape: move shape, walls: move walls,
+        record: Recording {}, lamps: LampDrawer {}
+    }
+    s.mine_read()
+    s.view_changed = true
+}
+
+/// Leaves everything as it was.
+pub fn App.made_close(mut s: App) {
+    s.made.open = false
+    s.made.draft = .None
+    s.made.held = ""
+    s.made_unshow()
+    // The strip opens the thing's movement again.
+    s.moving.chosen_seen = ""
+}
+
+fn App.made_unshow(mut s: App) {
+    if !s.made.shown { return }
+    s.made.shown = false
+    s.motion_clear()
+    s.line.shown = ""
+    s.view_changed = true
+}
+
+fn App.made_head_press(mut s: App, n: u32) needs { bleed_engine.gl.Gl } {
+    if n == 0u32 { return }
+    let what = if n == 1u32 { "a sound" } else if n == 2u32 { "a line" } else if n == 3u32 { "a lamp" } else if n == 4u32 { "a camera" } else { "a script step" }
+    // A movement on trial stays: a sound goes with it straight away, the rest is put on the strip once it is kept.
+    if s.made.draft is .Some(d) && d.taken {
+        if n == 1u32 { s.made_sound_pick() } else { s.say("Keep the movement first: then $what is added to it on the strip.", false) }
+        return
+    }
+    let record = s.made.thing.clone()
+    s.made_close()
+    s.moving_after()
+    if s.line.file.len() > 0 { s.line_update(.Add); return }
+    s.made_open_for(record)
+    s.say("Keep a movement first: then $what is added to it on the strip.", false)
+}
+
+/// Whether the thing can do this, else why not.
+pub fn App.made_unfit(s: App, kind: bleed_engine.timeline.MadeKind) -> str {
+    let person = s.made.thing.starts_with("persons/")
+    if bleed_engine.timeline.made_for_people(kind) { return if person { "" } else { "people only" } }
+    if person { return "things only" }
+    if !s.can_move(s.made.thing) { return "solids only" }
+    ""
+}
+
+/// The dials a fresh try begins with.
+fn App.fresh_made(s: App, kind: bleed_engine.timeline.MadeKind) -> bleed_engine.timeline.Made {
+    bleed_engine.timeline.Made { kind, shape: s.made.shape.duplicate() }
+}
+
+fn App.try_of(s: App, move made: bleed_engine.timeline.Made, taken: bool) -> MadeTry {
+    if bleed_engine.timeline.made_amount(made.kind).len() > 0 { bleed_engine.timeline.stop_at(mut made, s.made.walls) }
+    let tree = bleed_engine.data.record()
+    bleed_engine.timeline.write_made(mut tree, made, "it")
+    MadeTry { made: move made, taken, sequence: bleed_engine.timeline.read_sequence(tree) }
+}
+
+fn App.try_kind(mut s: App, kind: bleed_engine.timeline.MadeKind, taken: bool) {
+    let made = s.fresh_made(kind)
+    s.made.draft = .Some(s.try_of(move made, taken))
+    s.made.clock = 0.0
+    if taken {
+        s.made.starts = if bleed_engine.timeline.made_loops(kind) { "always" } else { "press" }
+        s.made.back = bleed_engine.timeline.made_to_a_goal(kind)
+        s.made.label = if kind == bleed_engine.timeline.MadeKind.Opens { "Open" } else if kind == bleed_engine.timeline.MadeKind.Slides { "Pull" } else { "Use" }
+    }
+}
+
+/// Hovering a tile: the thing does it at once.
+fn App.made_over(mut s: App, tile: i64) {
+    if s.made.draft is .Some(d) && d.taken { return }
+    if tile < 0 { s.made.draft = .None; return }
+    let .Some(kind) = tile_kind(tile.to_u64()) else { s.made.draft = .None; return }
+    if s.made_unfit(kind).len() > 0 { s.made.draft = .None; return }
+    if s.made.draft is .Some(d) && d.made.kind == kind { return }
+    s.try_kind(kind, false)
+}
+
+fn App.made_take(mut s: App, tile: u64) needs { bleed_engine.gl.Gl } {
+    if tile == TILE_NEW { let record = s.made.thing.clone(); s.made_close(); s.movement_for(record); return }
+    if tile == TILE_RECORD { let record = s.made.thing.clone(); s.made_close(); s.studio.choose([record]); s.record_start(); return }
+    let .Some(kind) = tile_kind(tile) else { return }
+    let why = s.made_unfit(kind)
+    if why.len() > 0 { s.say("${bleed_engine.timeline.made_title(kind)}: $why.", false); return }
+    s.try_kind(kind, true)
+    if kind == bleed_engine.timeline.MadeKind.Follows { s.say("Click on the floor where it should go, one point after another.", false) }
+}
+
+// ---- dials ----
+
+/// The movement whose dials are shown: the one tried, else the open file's.
+pub fn App.made_now(s: App) -> Option<bleed_engine.timeline.Made> {
+    if s.made_open() {
+        let .Some(d) = s.made.draft else { return .None }
+        if !d.taken { return .None }
+        return .Some(d.made.duplicate())
+    }
+    let (_, made) = s.open_made()?
+    .Some(made.duplicate())
+}
+
+/// What the open file says it is made of, and who moves.
+pub fn App.open_made(s: App) -> Option<(str, bleed_engine.timeline.Made)> {
+    if s.line.file.len() == 0 || !s.studio.has_file(s.line.file) { return .None }
+    let value = s.studio.value_at(s.line.file, "")
+    if !bleed_engine.timeline.still_made(value) { return .None }
+    bleed_engine.timeline.read_made(value)
+}
+
+/// Reads again what the card says of the open movement, when a file changed.
+fn App.made_read(mut s: App) {
+    let file = s.line.file.clone()
+    if file.len() == 0 || !s.studio.has_file(file) { s.made.opened = .None; return }
+    let version = s.studio.version_of(file)
+    let scene_version = s.studio.version_of(s.studio.scene)
+    if s.made.opened is .Some(o) && o.file == file && o.version == version && o.scene_version == scene_version { return }
+    let was_made = s.made.opened is .Some(o) && o.file == file && o.made is .Some(_) && !o.hand
+    let value = s.studio.value_at(file, "")
+    let made: Option<bleed_engine.timeline.Made> = if bleed_engine.timeline.read_made(value) is .Some(found) { .Some(found.1.duplicate()) } else { Option.None }
+    let hand = made is .Some(_) && !bleed_engine.timeline.still_made(value)
+    if hand && was_made { s.say("Changed by hand: it is plain moments now, without the dials.", false) }
+    let listed = s.listed_now()
+    let can_start = s.listed_pair() is .Some(_)
+    s.made.opened = .Some(Opened { file, version, scene_version, made, hand, listed, can_start })
+    s.mine_read()
+}
+
+/// Whether the right side shows the card of this file instead of the one of the scene's movements.
+pub fn App.made_card_shown(s: App) -> bool {
+    if !s.moving_card_shown() { return false }
+    if s.made_open() || s.record_on() { return true }
+    if s.lamps_shown() { return true }
+    let .Some(o) = s.made.opened else { return false }
+    o.file == s.line.file && (o.made is .Some(_) || o.listed is .Some(_) || s.made.card)
+}
+
+fn App.dial_to(mut s: App, name: str, share: f64) {
+    let .Some(made) = s.made_now() else { return }
+    for d in bleed_engine.timeline.dials_of(made.kind, made.shape) {
+        if d.name != name { continue }
+        let raw = d.low + (d.high - d.low) * share.max(0.0).min(1.0)
+        s.dial_set(name, (raw / d.step).round() * d.step)
+    }
+}
+
+/// A dial or a dot changed the movement.
+pub fn App.dial_set(mut s: App, name: str, value: f64) {
+    let .Some(made) = s.made_now() else { return }
+    if (made.get(name) - value).abs() < 0.00001 { return }
+    made.set(name, value)
+    s.made_changed(move made)
+}
+
+/// Writes a changed movement where it lives: into the try, or into the open file as part of one step.
+pub fn App.made_changed(mut s: App, move made: bleed_engine.timeline.Made) {
+    if s.made_open() {
+        s.made.draft = .Some(s.try_of(move made, true))
+        return
+    }
+    let .Some((who, _)) = s.open_made() else { return }
+    s.made_write(who, move made)
+}
+
+/// Writes the keys of the open file again from what it is made of.
+fn App.made_write(mut s: App, who: str, move made: bleed_engine.timeline.Made) {
+    if bleed_engine.timeline.made_amount(made.kind).len() > 0 {
+        if s.scene_record(who) is .Some(path) { bleed_engine.timeline.stop_at(mut made, s.studio.made_walls(path)) }
+    }
+    let tree = s.studio.value_at(s.line.file, "")
+    bleed_engine.timeline.write_made(mut tree, made, who)
+    for name in ["tracks", "made", "length", "label", "loop"] {
+        if tree.find(name) is .Some(v) { let _ = s.studio.put(s.line.file, name, move v, "Turn a dial", true) }
+    }
+    s.line.focused = true
+    s.line.shown = ""
+}
+
+/// The record in the scene on view of who a movement moves.
+pub fn App.scene_record(s: App, who: str) -> Option<str> { bleed_engine.editor.path_of_id(s.studio.value_at(s.studio.scene, ""), who) }
+
+fn App.dial_end(mut s: App) {
+    s.made.held = ""
+    if !s.made_open() && s.line.file.len() > 0 { s.studio.end_step(s.line.file) }
+}
+
+fn App.made_plain(mut s: App) {
+    if s.line.file.len() == 0 { return }
+    let _ = s.studio.take(s.line.file.clone(), ["made"])
+    s.say("It is plain moments now: move them on the strip.", false)
+}
+
+fn App.made_remake(mut s: App) {
+    // Not `open_made`: it gives nothing for keys changed by hand, and those are the ones to make again.
+    if s.line.file.len() == 0 || !s.studio.has_file(s.line.file) { return }
+    let .Some((who, made)) = bleed_engine.timeline.read_made(s.studio.value_at(s.line.file, "")) else { return }
+    s.made_write(who.clone(), made.duplicate())
+    s.studio.end_step(s.line.file)
+}
+
+// ---- when does it start ----
+
+/// The movement of the card: who moves, by the name the scene finds them by, and the name of the file.
+pub fn App.listed_pair(s: App) -> Option<(str, str)> {
+    if s.line.file.len() == 0 || !s.studio.has_file(s.line.file) { return .None }
+    let sequence = bleed_engine.project.base_name(s.line.file)
+    if s.open_made() is .Some(found) { return .Some((found.0, sequence)) }
+    let q = s.sequence()
+    for t in q.tracks {
+        if (t.kind == "actor" || t.kind == "person" || t.kind == "body") && t.target.len() > 0 { return .Some((t.target.clone(), sequence)) }
+    }
+    .None
+}
+
+/// What the scene says starts the open movement.
+pub fn App.listed_now(s: App) -> Option<bleed_engine.moves.Listed> {
+    let (thing, sequence) = s.listed_pair()?
+    bleed_engine.moves.listed_for(s.studio.value_at(s.studio.scene, ""), thing, sequence)
+}
+
+fn App.put_listed(mut s: App, move entry: bleed_engine.moves.Listed) {
+    let list = bleed_engine.moves.listed_with(s.studio.value_at(s.studio.scene, ""), entry)
+    let _ = s.studio.put(s.studio.scene.clone(), "movements", move list, "When does it start", false)
+}
+
+/// The entry to change: the one of the scene, else a new one.
+fn App.entry_to_change(s: App) -> Option<bleed_engine.moves.Listed> {
+    let (thing, sequence) = s.listed_pair()?
+    if s.listed_now() is .Some(found) { return .Some(found) }
+    .Some(bleed_engine.moves.Listed { thing: thing.clone(), sequence: sequence.clone(), starts: "script" })
+}
+
+fn App.start_set(mut s: App, word: str) {
+    if s.made_open() {
+        s.made.starts = word.clone()
+        return
+    }
+    let .Some(entry) = s.entry_to_change() else { return }
+    let new = s.listed_now() is .None
+    entry.starts = word.clone()
+    if word == "press" && entry.label.len() == 0 { entry.label = "Use" }
+    if new && word == "press" { entry.back = true }
+    s.put_listed(move entry)
+}
+
+fn App.within_step(mut s: App, by: f64) {
+    if s.made_open() { s.made.within = (s.made.within + by).max(0.5).min(8.0); return }
+    let .Some(entry) = s.entry_to_change() else { return }
+    entry.within = (entry.within + by).max(0.5).min(8.0)
+    s.put_listed(move entry)
+}
+
+fn App.back_set(mut s: App, on: bool) {
+    if s.made_open() { s.made.back = on; return }
+    let .Some(entry) = s.entry_to_change() else { return }
+    entry.back = on
+    s.put_listed(move entry)
+}
+
+fn App.label_set(mut s: App, word: str) {
+    if s.made_open() { s.made.label = word.clone(); return }
+    let .Some(entry) = s.entry_to_change() else { return }
+    entry.label = word.clone()
+    s.put_listed(move entry)
+}
+
+// ---- keeping ----
+
+/// A name made of words and dashes.
+fn slug(what: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(what.lower()) {
+        if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' { out.push(b) }
+        else if out.len() > 0 && out[out.len() - 1] != '-' { out.push('-') }
+    }
+    while out.len() > 0 && out[out.len() - 1] == '-' { let _ = out.try_pop() }
+    let text = ""
+    for b in out { text = "$text${char_said(b)}" }
+    text
+}
+
+fn char_said(b: u8) -> str {
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789-"
+    for i in 0..letters.len() { if letters.byte(i) == b { return letters[i..i + 1].clone() } }
+    ""
+}
+
+/// The name a movement will find the thing by, given to it when it has none, and the thing set to moving. All of it is
+/// part of the step "Keep".
+fn App.loosen(mut s: App, path: str) -> str {
+    if path.starts_with("persons/") { return bleed_engine.data.last_step(path) }
+    let scene = s.studio.scene.clone()
+    let id = bleed_engine.editor.track_id(s.studio.value_at(scene, path))
+    if id.len() == 0 {
+        let n: u64 = 1
+        while bleed_engine.editor.path_of_id(s.studio.value_at(scene, ""), "thing$n") is .Some(_) { n += 1 }
+        id = "thing$n"
+        let _ = s.studio.put(scene, "$path/id", bleed_engine.data.text(id.clone()), "Add a movement", true)
+    }
+    if !s.moves(path) { let _ = s.studio.put(scene, "$path/moving", bleed_engine.data.truth(true), "Add a movement", true) }
+    id
+}
+
+fn App.fresh_file(s: App, stem: str) -> str {
+    let file = "sequences/$stem.json"
+    let n: u64 = 2
+    while s.file_number(file) is .Some(_) || s.studio.has_file(file) { file = "sequences/$stem-$n.json"; n += 1 }
+    file
+}
+
+/// Writes the tried movement: a sequence, the thing set to moving and the scene's line of when it starts.
+fn App.made_keep(mut s: App) needs { bleed_engine.gl.Gl } {
+    let .Some(d) = s.made.draft else { return }
+    if !d.taken { return }
+    let made = d.made.duplicate()
+    let kind = made.kind
+    let path = s.made.thing.clone()
+    let scene = short_name(s.studio.scene)
+    let scene_name = bleed_engine.project.base_name(s.studio.scene)
+    let thing_word = slug(s.made.name)
+    let file = s.fresh_file("$scene_name-${if thing_word.len() > 0 { thing_word.clone() } else { "thing" }}-${bleed_engine.timeline.made_word(kind)}")
+    let who = s.loosen(path)
+    let tree = bleed_engine.data.record().with("scene", bleed_engine.data.text(scene_name))
+    bleed_engine.timeline.write_made(mut tree, made, who)
+    s.studio.create(file, move tree)
+    s.files.push(File { name: file.clone(), size: 0, loaded: true })
+    let entry = bleed_engine.moves.Listed {
+        thing: who.clone(), sequence: bleed_engine.project.base_name(file), starts: s.made.starts.clone(), label: s.made.label.clone(),
+        within: s.made.within, back: s.made.back
+    }
+    let list = bleed_engine.moves.listed_with(s.studio.value_at(s.studio.scene, ""), entry)
+    let _ = s.studio.put(s.studio.scene.clone(), "movements", move list, "Add a movement", true)
+    s.studio.end_step(s.studio.scene.clone())
+    s.made_close()
+    let step = s.studio.steps_of(s.studio.scene)
+    let keeps: Vec<KeptFile> = []
+    let old = std.mem.replace(mut s.made.keeps, [])
+    while old.try_pop() is .Some(k) { if k.file != file { keeps.push(k) } }
+    keeps.push(KeptFile { file: file.clone(), scene: s.studio.scene.clone(), step })
+    s.made.keeps = move keeps
+    s.studio.choose([path.clone()])
+    s.moving.chosen_seen = path.clone()
+    s.open_movement(bleed_engine.project.base_name(file))
+    s.say("Kept: ${s.thing_title(path)} ${made_done(kind)}. Space plays it here.", false)
+}
+
+pub fn made_done(kind: bleed_engine.timeline.MadeKind) -> str { bleed_engine.timeline.made_title(kind).lower() }
+
+// ---- what the view and the keys do ----
+
+/// After any message: the drawer follows what is chosen.
+pub fn App.made_after(mut s: App) needs { bleed_engine.gl.Gl } {
+    if s.menu != Menu.PickSound { s.made.picking_sound = false }
+    if !s.moving_tab() {
+        if s.made.open { s.made_close() }
+        s.record_stop()
+        return
+    }
+    s.lamps_after()
+    s.made_taken_back()
+    if s.record_on() { s.record_after(); return }
+    if !s.made.open { s.made_unshow(); s.made_read(); return }
+    let chosen = if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }
+    if chosen != s.made.thing {
+        s.made_close()
+        if chosen.len() > 0 && !chosen.starts_with("lights/") { s.moving_after() }
+        return
+    }
+    // The strip must not take over while the drawer is open.
+    if s.line.file.len() > 0 { s.line_stop(); s.line.file = ""; s.moving.opened = "" }
+    s.made_preview()
+}
+
+/// Undo took a keeping back: the file it made goes too, so that nothing unused stays behind; redo brings both back. A
+/// file already written to disk stays.
+fn App.made_taken_back(mut s: App) needs { bleed_engine.gl.Gl } {
+    for i in 0..s.made.keeps.len() {
+        if s.made.keeps[i].scene != s.studio.scene { continue }
+        let file = s.made.keeps[i].file.clone()
+        let undone = s.studio.steps_of(s.studio.scene) < s.made.keeps[i].step
+        let away = s.made.keeps[i].away is .Some(_)
+        if undone && !away && !s.scene_lists(file) && s.studio.never_saved(file) {
+            if s.line.file == file { s.made_let_go() }
+            s.made.keeps[i].away = .Some(s.studio.value_at(file, ""))
+            s.drop_file(file)
+        } else if !undone && away && s.scene_lists(file) && s.file_number(file) is .None {
+            if std.mem.replace(mut s.made.keeps[i].away, .None) is .Some(value) {
+                s.studio.create(file, move value)
+                s.files.push(File { name: file.clone(), size: 0, loaded: true })
+            }
+        }
+    }
+}
+
+fn App.scene_lists(s: App, file: str) -> bool {
+    let name = bleed_engine.project.base_name(file)
+    for l in bleed_engine.moves.listed_in(s.studio.value_at(s.studio.scene, "")) { if l.sequence == name { return true } }
+    false
+}
+
+/// A file made in this session and never written goes without a trace.
+pub fn App.drop_file(mut s: App, file: str) {
+    s.studio.close(file)
+    let files: Vec<File> = []
+    for f in s.files { if f.name != file { files.push(File { name: f.name.clone(), size: f.size, loaded: f.loaded }) } }
+    s.files = move files
+}
+
+/// The strip lets go of the movement it shows.
+pub fn App.made_let_go(mut s: App) {
+    s.line_stop()
+    s.line.file = ""
+    s.line.picks = []
+    s.moving.opened = ""
+    s.studio.hide_motion()
+    s.line.motion.strokes = []
+    s.line.motion.spots = []
+    s.line.motion.labels = []
+    s.line.motion.grips = []
+    s.line.motion.note = ""
+}
+
+/// Escape lets go of the drawer, of a recording or of the card.
+pub fn App.made_escape(mut s: App) -> bool {
+    if !s.moving_tab() { return false }
+    if s.record_on() { s.record_stop(); return true }
+    if s.made.open { s.made_close(); return true }
+    // Esc in the search field clears the search before it closes anything.
+    if s.lamps_shown() && s.made.lamps.find.len() > 0 { s.made.lamps.find = ""; s.made.lamps.scroll = 0.0; return true }
+    if s.lamps_shown() { s.made.lamps.closed = s.made.lamps.lamp.clone(); return true }
+    if s.made.card { s.made.card = false; return true }
+    false
+}
+
+/// A frame of the tried movement; true while it moves.
+pub fn App.made_frame(mut s: App, passed: f64) -> bool needs { bleed_engine.gl.Gl } {
+    if s.lamp_frame(passed) { return true }
+    if s.record_frame(passed) { return true }
+    if !s.made_open() || s.made.pulling is .Some(_) { return false }
+    let length = if s.made.draft is .Some(d) { d.sequence.length } else { return false }
+    s.made.clock += passed
+    if s.made.clock > length + REST { s.made.clock = 0.0 }
+    s.made_preview()
+    true
+}
+
+/// What the mouse and the keys do while the drawer or a recording is open.
+pub fn App.made_hints(s: App) -> Option<Vec<(u32, str, str)>> {
+    if !s.moving_tab() { return .None }
+    if s.record_on() { return .Some([(1u32, "", "Drag the thing: new moment"), (1u32, "", "Drag a dot: its place"), (0u32, "Ctrl+Z", "Last move"), (0u32, "Esc", "Stop")]) }
+    if s.lamps_shown() { return .Some(s.lamp_hints()) }
+    if !s.made_open() { return .None }
+    .Some([(1u32, "", "Take the movement"), (1u32, "", "Drag the dots"), (0u32, "1–9", "Tile"), (0u32, "Esc", "Leave as it was · nothing is saved yet")])
+}

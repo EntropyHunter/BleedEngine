@@ -1,0 +1,103 @@
+namespace bleed_engine.timeline
+
+// The two numbers a row of the strip can be asked for without choosing a moment: how far it goes and how long it
+// takes; and the changes to the file that another number brings. Pure: a change is a path below the track and the
+// number to write there.
+
+/// The keys of one channel of a track of a file.
+fn keys_of(track: bleed_engine.data.Value, channel: str) -> bleed_engine.data.Value {
+    let channels = track.find("channels") ?? bleed_engine.data.nothing()
+    channels.find(channel) ?? bleed_engine.data.nothing()
+}
+
+fn plain_numbers(v: bleed_engine.data.Value) -> Vec<f64> {
+    if v.kind == bleed_engine.data.Kind.Number { return [v.x] }
+    let out: Vec<f64> = []
+    for item in v.items { if item.kind == bleed_engine.data.Kind.Number { out.push(item.x) } }
+    if out.len() == v.items.len() { out } else { [] }
+}
+
+/// How far the values get from the first one, in the units of the file. Nothing when a key is not numbers: a place
+/// that is named depends on the scene.
+pub fn reach_of(track: bleed_engine.data.Value, channel: str) -> Option<f64> {
+    let keys = keys_of(track, channel)
+    let first: Vec<f64> = []
+    let far: f64 = 0.0
+    for k in 0..keys.items.len() {
+        let now = plain_numbers(keys.items[k].find("value") ?? bleed_engine.data.nothing())
+        if now.len() == 0 || k > 0 && now.len() != first.len() { return .None }
+        if k == 0 { first = now.clone() }
+        let square: f64 = 0.0
+        for i in 0..now.len() { square += (now[i] - first[i]) * (now[i] - first[i]) }
+        far = far.max(square.sqrt())
+    }
+    .Some(far)
+}
+
+/// The channel of a row that says how far it goes: a turn before a way, then whatever changes. "" when none does.
+/// `only` is the channel of the row, "" for a row of all of them.
+pub fn far_channel(track: bleed_engine.data.Value, only: str) -> str {
+    if only.len() > 0 { return if reach_of(track, only) is .Some(far) && far > 0.0001 { only.clone() } else { "" } }
+    let channels = track.find("channels") ?? bleed_engine.data.nothing()
+    for wanted in ["turn", "at", ""] {
+        for i in 0..channels.items.len() {
+            if wanted.len() > 0 && channels.names[i] != wanted { continue }
+            if reach_of(track, channels.names[i]) is .Some(far) && far > 0.0001 { return channels.names[i].clone() }
+        }
+    }
+    ""
+}
+
+/// Every value moved toward or away from the first one, `by` times as far.
+pub fn farther(track: bleed_engine.data.Value, channel: str, by: f64) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    let keys = keys_of(track, channel)
+    if keys.items.len() < 2 { return out }
+    let first = plain_numbers(keys.items[0].find("value") ?? bleed_engine.data.nothing())
+    for k in 1..keys.items.len() {
+        let value = keys.items[k].find("value") ?? bleed_engine.data.nothing()
+        let now = plain_numbers(value)
+        if now.len() != first.len() { continue }
+        for i in 0..now.len() {
+            if (now[i] - first[i]).abs() < 0.0000001 { continue }
+            let path = if value.kind == bleed_engine.data.Kind.Number { "channels/$channel/$k/value" } else { "channels/$channel/$k/value/$i" }
+            out.push((path, tidy(first[i] + (now[i] - first[i]) * by)))
+        }
+    }
+    out
+}
+
+/// The first and the last moment of a row.
+pub fn row_span(track: bleed_engine.data.Value, only: str) -> (f64, f64) {
+    let channels = track.find("channels") ?? bleed_engine.data.nothing()
+    let first: f64 = 1.0e9
+    let last: f64 = -1.0e9
+    for i in 0..channels.items.len() {
+        if only.len() > 0 && channels.names[i] != only { continue }
+        for key in channels.items[i].items {
+            let time = key.number_or("time", 0.0)
+            first = first.min(time)
+            last = last.max(time)
+        }
+    }
+    if last < first { (0.0, 0.0) } else { (first, last) }
+}
+
+/// Every moment moved so that the row takes `long` seconds from its first one.
+pub fn longer(track: bleed_engine.data.Value, only: str, long: f64) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    let (first, last) = row_span(track, only)
+    if last - first < 0.0001 || long < 0.0001 { return out }
+    let by = long / (last - first)
+    let channels = track.find("channels") ?? bleed_engine.data.nothing()
+    for i in 0..channels.items.len() {
+        if only.len() > 0 && channels.names[i] != only { continue }
+        for k in 0..channels.items[i].items.len() {
+            let time = channels.items[i].items[k].number_or("time", 0.0)
+            out.push(("channels/${channels.names[i]}/$k/time", tidy(first + (time - first) * by)))
+        }
+    }
+    out
+}
+
+fn tidy(x: f64) -> f64 { (x * 10000.0).round() / 10000.0 }

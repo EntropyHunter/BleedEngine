@@ -1,0 +1,820 @@
+namespace bleed_engine.timeline
+
+// Ready-made movements. A few dials and the size and place of the thing give plain keys, which the engine plays as any
+// other. A sequence keeps what it was made of beside them, `"made": { kind, who, start, box, dials }`, so that a dial
+// can be turned later; without that field it is simply keys.
+//
+// Everything is counted as a record of a scene counts it: places in metres, `turn`, `pitch` and `roll` in degrees.
+
+@derive(Copy, Eq)
+pub enum MadeKind { Opens, Slides, Swings, Spins, Bounces, Shakes, Falls, Floats, Follows, Breathes, Nods }
+
+pub const MADE_KINDS: [MadeKind; 11] = [
+    MadeKind.Opens, MadeKind.Slides, MadeKind.Swings, MadeKind.Spins, MadeKind.Bounces, MadeKind.Shakes, MadeKind.Falls,
+    MadeKind.Floats, MadeKind.Follows, MadeKind.Breathes, MadeKind.Nods
+]
+
+/// The word of a kind in files.
+pub fn made_word(k: MadeKind) -> str {
+    match k {
+        .Opens => "opens"
+        .Slides => "slides"
+        .Swings => "swings"
+        .Spins => "spins"
+        .Bounces => "bounces"
+        .Shakes => "shakes"
+        .Falls => "falls"
+        .Floats => "floats"
+        .Follows => "follows"
+        .Breathes => "breathes"
+        .Nods => "nods"
+    }
+}
+
+pub fn made_kind(word: str) -> Option<MadeKind> {
+    for k in MADE_KINDS { if made_word(k) == word { return .Some(k) } }
+    .None
+}
+
+pub fn made_title(k: MadeKind) -> str {
+    match k {
+        .Opens => "Opens"
+        .Slides => "Slides"
+        .Swings => "Swings"
+        .Spins => "Spins"
+        .Bounces => "Bounces"
+        .Shakes => "Shakes"
+        .Falls => "Falls over"
+        .Floats => "Floats"
+        .Follows => "Follows a path"
+        .Breathes => "Breathes"
+        .Nods => "Nods"
+    }
+}
+
+/// The few words under the name of a tile.
+pub fn made_hint(k: MadeKind) -> str {
+    match k {
+        .Opens => "hinge at an edge"
+        .Slides => "drawer, curtain"
+        .Swings => "from the top"
+        .Spins => "round and round"
+        .Bounces => "lower and lower"
+        .Shakes => "short and quick"
+        .Falls => "and stays"
+        .Floats => "up and down"
+        .Follows => "you draw it"
+        .Breathes => "in and out"
+        .Nods => "the head"
+    }
+}
+
+/// Whether only a person can do it; the others are for things.
+pub fn made_for_people(k: MadeKind) -> bool { k == MadeKind.Breathes || k == MadeKind.Nods }
+
+/// Whether it goes from one state to another, so that it can be turned round halfway and played back.
+pub fn made_to_a_goal(k: MadeKind) -> bool { k == MadeKind.Opens || k == MadeKind.Slides }
+
+/// Whether it goes round and round.
+pub fn made_loops(k: MadeKind) -> bool { k == MadeKind.Floats || k == MadeKind.Breathes }
+
+/// One thing that can be set. With `choices` it is one of a few words, else a number; `toggle` is yes or no.
+pub struct Dial {
+    pub name: str,
+    pub label: str,
+    pub low: f64 = 0.0,
+    pub high: f64 = 1.0,
+    pub usual: f64 = 0.0,
+    pub step: f64 = 0.01,
+    pub unit: str = "",
+    pub choices: Vec<str> = [],
+    pub toggle: bool = false
+}
+
+pub const HINGES: [str; 4] = ["Left", "Right", "Top", "Bottom"]
+pub const WAYS: [str; 6] = ["Front", "Back", "Left", "Right", "Up", "Down"]
+pub const EASES: [str; 5] = ["Even", "Slow start", "Slow end", "Slow both", "At once"]
+const EASE_WORDS: [str; 5] = ["line", "in", "out", "inOut", "hold"]
+
+fn number_dial(name: str, label: str, low: f64, high: f64, usual: f64, step: f64, unit: str) -> Dial {
+    Dial { name: name.clone(), label: label.clone(), low, high, usual, step, unit: unit.clone() }
+}
+
+fn pick_dial(name: str, label: str, move choices: Vec<str>, usual: f64) -> Dial {
+    let high = (choices.len() - 1).to_f64()
+    Dial { name: name.clone(), label: label.clone(), high, usual, step: 1.0, choices: move choices }
+}
+
+fn yes_dial(name: str, label: str, usual: bool) -> Dial {
+    Dial { name: name.clone(), label: label.clone(), usual: if usual { 1.0 } else { 0.0 }, step: 1.0, toggle: true }
+}
+
+/// Where the thing is and how large: `low` and `high` are the corners of its box from its own place, along its own
+/// sides (before its turn).
+pub struct Shape {
+    pub at: [f64; 3] = [0.0; 3],
+    pub turn: f64 = 0.0,
+    pub pitch: f64 = 0.0,
+    pub roll: f64 = 0.0,
+    pub low: [f64; 3] = [-0.25, 0.0, -0.25],
+    pub high: [f64; 3] = [0.25, 0.5, 0.25]
+}
+
+pub fn Shape.duplicate(s: Shape) -> Shape { Shape { at: s.at, turn: s.turn, pitch: s.pitch, roll: s.roll, low: s.low, high: s.high } }
+
+/// What a movement is made of.
+pub struct Made {
+    pub kind: MadeKind,
+    pub shape: Shape = Shape {},
+    pub values: Vec<(str, f64)> = [],
+    /// The way of "Follows a path": points from where the thing stands.
+    pub path: Vec<[f64; 3]> = [],
+    /// How far the amount gets before something is in the way; below 0 nothing is.
+    pub reached: f64 = -1.0,
+    /// The recording that goes with the movement, "" none: a clip of a sound track of its own.
+    pub sound: str = ""
+}
+
+pub fn Made.duplicate(m: Made) -> Made {
+    Made { kind: m.kind, shape: m.shape.duplicate(), values: [(v.0.clone(), v.1) for v in m.values], path: [p for p in m.path], reached: m.reached, sound: m.sound.clone() }
+}
+
+fn size_of(s: Shape, axis: u64) -> f64 { s.high[axis] - s.low[axis] }
+
+/// The dials of a kind, with what is usual for a thing of this size.
+pub fn dials_of(kind: MadeKind, shape: Shape) -> Vec<Dial> {
+    let soft = pick_dial("ease", "Softness", [e.clone() for e in EASES], 2.0)
+    match kind {
+        .Opens => [
+            number_dial("angle", "How far", 5.0, 170.0, 90.0, 1.0, "°"), number_dial("seconds", "How long", 0.1, 5.0, 0.6, 0.05, "s"),
+            pick_dial("hinge", "Hinge", [h.clone() for h in HINGES], 0.0), move soft,
+            yes_dial("stops", "Stops at walls and furniture", true)
+        ]
+        .Slides => [
+            number_dial("far", "How far", 0.02, 3.0, ((size_of(shape, 2) * 0.75) * 100.0).round().max(5.0).min(150.0) / 100.0, 0.01, "m"),
+            number_dial("seconds", "How long", 0.1, 8.0, 0.6, 0.05, "s"), pick_dial("way", "Which way", [w.clone() for w in WAYS], 0.0),
+            move soft, yes_dial("stops", "Stops at walls and furniture", true)
+        ]
+        .Swings => [
+            number_dial("angle", "How far", 1.0, 80.0, 20.0, 1.0, "°"), number_dial("seconds", "One swing", 0.3, 6.0, 1.6, 0.05, "s"),
+            number_dial("times", "How many", 1.0, 12.0, 4.0, 1.0, "times"), yes_dial("dies", "Dies down", true)
+        ]
+        .Spins => [
+            number_dial("turns", "How many", 1.0, 10.0, 1.0, 1.0, "times"), number_dial("seconds", "How long", 0.3, 10.0, 2.0, 0.1, "s"),
+            yes_dial("left", "The other way round", false)
+        ]
+        .Bounces => [
+            number_dial("height", "How high", 0.02, 2.0, 0.4, 0.01, "m"), number_dial("times", "How many", 1.0, 8.0, 3.0, 1.0, "times"),
+            number_dial("seconds", "How long", 0.2, 5.0, 0.9, 0.02, "s"), number_dial("away", "Where to", 0.0, 3.0, 0.0, 0.05, "m"),
+            number_dial("towards", "Towards", -180.0, 180.0, 0.0, 15.0, "°"), yes_dial("rolls", "Rolls as it goes", false),
+            yes_dial("stops", "Stops at walls and furniture", true), yes_dial("back", "Comes back afterwards", false)
+        ]
+        .Shakes => [
+            number_dial("far", "How far", 0.005, 0.2, 0.02, 0.005, "m"), number_dial("times", "How many", 2.0, 30.0, 8.0, 1.0, "times"),
+            number_dial("seconds", "How long", 0.1, 4.0, 0.5, 0.05, "s")
+        ]
+        .Falls => [
+            pick_dial("way", "Which way", [w.clone() for w in WAYS if w != "Up" && w != "Down"], 0.0),
+            number_dial("angle", "How far", 10.0, 170.0, 90.0, 1.0, "°"), number_dial("seconds", "How long", 0.2, 4.0, 0.7, 0.05, "s"),
+            yes_dial("stops", "Stops at walls and furniture", true), yes_dial("back", "Comes back afterwards", false)
+        ]
+        .Floats => [
+            number_dial("height", "How high", 0.01, 0.6, 0.06, 0.01, "m"), number_dial("seconds", "One round", 0.5, 10.0, 3.0, 0.1, "s")
+        ]
+        .Follows => [
+            number_dial("seconds", "How long", 0.3, 30.0, 3.0, 0.1, "s"), yes_dial("faces", "Faces where it goes", false),
+            yes_dial("back", "Comes back afterwards", false)
+        ]
+        .Breathes => [
+            number_dial("angle", "How much", 0.005, 0.2, 0.035, 0.005, ""), number_dial("seconds", "One breath", 1.0, 8.0, 3.4, 0.1, "s")
+        ]
+        .Nods => [
+            number_dial("angle", "How much", 0.05, 0.6, 0.25, 0.01, ""), number_dial("times", "How many", 1.0, 6.0, 2.0, 1.0, "times"),
+            number_dial("seconds", "How long", 0.3, 5.0, 1.2, 0.05, "s")
+        ]
+    }
+}
+
+/// The value of a dial: the one that was set, else the usual one.
+pub fn Made.get(m: Made, name: str) -> f64 {
+    for v in m.values { if v.0 == name { return v.1 } }
+    for d in dials_of(m.kind, m.shape) { if d.name == name { return d.usual } }
+    0.0
+}
+
+pub fn Made.set(mut m: Made, name: str, value: f64) {
+    let kept = value
+    for d in dials_of(m.kind, m.shape) {
+        if d.name != name { continue }
+        kept = if d.toggle { if value > 0.5 { 1.0 } else { 0.0 } }
+            else if d.choices.len() > 0 { value.round().max(0.0).min(d.high) }
+            else { value.max(d.low).min(d.high) }
+    }
+    for i in 0..m.values.len() { if m.values[i].0 == name { m.values[i] = (name.clone(), kept); return } }
+    m.values.push((name.clone(), kept))
+}
+
+/// The dial that says how far the thing gets, which walls can cut short.
+pub fn made_amount(kind: MadeKind) -> str {
+    match kind { .Opens | .Falls => "angle", .Slides => "far", .Bounces => "away", _ => "" }
+}
+
+fn Made.amount(m: Made) -> f64 {
+    let name = made_amount(m.kind)
+    let asked = m.get(name)
+    if m.reached >= 0.0 && m.reached < asked { m.reached } else { asked }
+}
+
+fn thousandth(x: f64) -> f64 { let out = (x * 1000.0).round() / 1000.0; if out == 0.0 { 0.0 } else { out } }
+
+/// A key before it is written.
+pub struct Planned { pub time: f64, pub value: Vec<f64>, pub ease: str }
+
+pub struct PlannedChannel { pub name: str, pub keys: Vec<Planned> }
+
+/// The keys a movement is made of.
+pub struct Plan { pub channels: Vec<PlannedChannel>, pub length: f64, pub looped: bool }
+
+/// One moment of the thing on its way.
+@derive(Copy)
+struct Stand { time: f64, at: [f64; 3], turn: f64, pitch: f64, roll: f64, ease: u64 }
+
+fn radians(d: f64) -> f64 { d * 0.017453292519943295 }
+
+fn rotation_of(turn: f64, pitch: f64, roll: f64) -> bleed_engine.space.Rotation {
+    bleed_engine.space.Rotation.of(radians(turn), radians(pitch), radians(roll))
+}
+
+fn moved(shape: Shape, p: [f64; 3], turn: f64, pitch: f64, roll: f64) -> [f64; 3] {
+    let v = rotation_of(turn, pitch, roll).way(bleed_engine.space.Vec3.new(p[0], p[1], p[2]))
+    [shape.at[0] + v.x, shape.at[1] + v.y, shape.at[2] + v.z]
+}
+
+/// Where the thing stands when it is turned by so much around a point of its own (`hinge`, from its place).
+fn around(shape: Shape, hinge: [f64; 3], turn: f64, pitch: f64, roll: f64) -> Stand {
+    let was = moved(shape, hinge, shape.turn, shape.pitch, shape.roll)
+    let now = moved(shape, hinge, shape.turn + turn, shape.pitch + pitch, shape.roll + roll)
+    let at = [shape.at[0] + was[0] - now[0], shape.at[1] + was[1] - now[1], shape.at[2] + was[2] - now[2]]
+    Stand { time: 0.0, at, turn: shape.turn + turn, pitch: shape.pitch + pitch, roll: shape.roll + roll, ease: 0 }
+}
+
+fn still(shape: Shape, time: f64, ease: u64) -> Stand {
+    Stand { time, at: shape.at, turn: shape.turn, pitch: shape.pitch, roll: shape.roll, ease }
+}
+
+/// The thing moved by so much in the frame of its record.
+fn shifted_by(shape: Shape, time: f64, by: [f64; 3], ease: u64) -> Stand {
+    let s = still(shape, time, ease)
+    s.at = [shape.at[0] + by[0], shape.at[1] + by[1], shape.at[2] + by[2]]
+    s
+}
+
+/// A way along the thing's own sides, as the record counts it.
+fn own_way(shape: Shape, way: [f64; 3]) -> [f64; 3] {
+    let v = rotation_of(shape.turn, shape.pitch, shape.roll).way(bleed_engine.space.Vec3.new(way[0], way[1], way[2]))
+    [v.x, v.y, v.z]
+}
+
+fn way_of(n: f64) -> [f64; 3] {
+    let i = n.to_u64()
+    if i == 1 { [0.0, 0.0, -1.0] } else if i == 2 { [-1.0, 0.0, 0.0] } else if i == 3 { [1.0, 0.0, 0.0] }
+    else if i == 4 { [0.0, 1.0, 0.0] } else if i == 5 { [0.0, -1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+}
+
+/// The edge a door hangs on, at the front face, and which angle its growing turns it around (0 turn, 1 pitch), and
+/// which way round.
+pub fn hinge_of(shape: Shape, hinge: f64) -> ([f64; 3], u64, f64) {
+    let middle = [(shape.low[0] + shape.high[0]) / 2.0, (shape.low[1] + shape.high[1]) / 2.0, (shape.low[2] + shape.high[2]) / 2.0]
+    let front = shape.high[2]
+    let n = hinge.to_u64()
+    if n == 1 { ([shape.high[0], 0.0, front], 0, 1.0) }
+    else if n == 2 { ([middle[0], shape.high[1], front], 1, -1.0) }
+    else if n == 3 { ([middle[0], shape.low[1], front], 1, 1.0) }
+    else { ([shape.low[0], 0.0, front], 0, -1.0) }
+}
+
+/// Enough stands that straight lines between them look like the arc.
+const ARC_STEPS: u64 = 8
+
+/// A turn around a hinge from nothing to `amount` degrees.
+fn opening(m: Made) -> Vec<Stand> {
+    let (hinge, axis, sign) = hinge_of(m.shape, m.get("hinge"))
+    let amount = m.amount() * sign
+    let seconds = m.get("seconds")
+    let ease = m.get("ease").to_u64()
+    let at_pivot = [around(m.shape, hinge, if axis == 0 { amount } else { 0.0 }, if axis == 1 { amount } else { 0.0 }, 0.0)]
+    let far = (at_pivot[0].at[0] - m.shape.at[0]).abs() + (at_pivot[0].at[1] - m.shape.at[1]).abs() + (at_pivot[0].at[2] - m.shape.at[2]).abs()
+    // A thing hung on its own place only turns: two keys say it all.
+    let steps: u64 = if far < 0.002 || ease == 4 { 1 } else { ARC_STEPS }
+    let out: Vec<Stand> = []
+    for i in 0..steps + 1 {
+        let share = i.to_f64() / steps.to_f64()
+        let gone = if steps == 1 { share } else { eased(ease_of(EASE_WORDS[ease]), [], share) } * amount
+        let s = around(m.shape, hinge, if axis == 0 { gone } else { 0.0 }, if axis == 1 { gone } else { 0.0 }, 0.0)
+        s.time = seconds * share
+        s.ease = if steps == 1 { ease } else { 0 }
+        out.push(s)
+    }
+    out
+}
+
+fn sliding(m: Made) -> Vec<Stand> {
+    let way = own_way(m.shape, way_of(m.get("way")))
+    let far = m.amount()
+    [still(m.shape, 0.0, m.get("ease").to_u64()), shifted_by(m.shape, m.get("seconds"), [way[0] * far, way[1] * far, way[2] * far], 0)]
+}
+
+fn swinging(m: Made) -> Vec<Stand> {
+    let hinge = [(m.shape.low[0] + m.shape.high[0]) / 2.0, m.shape.high[1], (m.shape.low[2] + m.shape.high[2]) / 2.0]
+    let times = m.get("times").to_u64()
+    let period = m.get("seconds")
+    let amount = m.get("angle")
+    let dies = m.get("dies") > 0.5
+    // Eight stands to a swing to and fro.
+    let steps = times * 8
+    let out: Vec<Stand> = []
+    for i in 0..steps + 1 {
+        let round = i.to_f64() / 8.0
+        let left = if dies { 1.0 - i.to_f64() / steps.to_f64() } else { 1.0 }
+        let s = around(m.shape, hinge, 0.0, 0.0, std.f64.sin(round * 6.283185307179586) * amount * left)
+        s.time = round * period
+        out.push(s)
+    }
+    out
+}
+
+fn spinning(m: Made) -> Vec<Stand> {
+    let middle = [(m.shape.low[0] + m.shape.high[0]) / 2.0, 0.0, (m.shape.low[2] + m.shape.high[2]) / 2.0]
+    let turns = m.get("turns").to_u64()
+    let sign = if m.get("left") > 0.5 { -1.0 } else { 1.0 }
+    // A quarter at a time: between two keys an angle goes the shorter way.
+    let steps = turns * 4
+    let off_middle = middle[0].abs() + middle[2].abs() > 0.02
+    let fine: u64 = if off_middle { steps * 4 } else { steps }
+    let out: Vec<Stand> = []
+    for i in 0..fine + 1 {
+        let share = i.to_f64() / fine.to_f64()
+        let s = around(m.shape, middle, sign * share * turns.to_f64() * 360.0, 0.0, 0.0)
+        s.time = share * m.get("seconds")
+        out.push(s)
+    }
+    out
+}
+
+/// How much lower every bounce is than the one before.
+const LOSES: f64 = 0.5
+
+fn bouncing(m: Made) -> Vec<Stand> {
+    let times = m.get("times").to_u64()
+    let height = m.get("height")
+    let away = m.amount()
+    let towards = radians(m.get("towards"))
+    let way = [std.f64.sin(towards), std.f64.cos(towards)]
+    let spans: Vec<f64> = []
+    let high = height
+    let all = 0.0
+    for i in 0..times {
+        spans.push(2.0 * high.sqrt())
+        all += spans[i]
+        high *= LOSES
+    }
+    let seconds = m.get("seconds")
+    // A ball that rolls turns by the way it has gone over half its height.
+    let radius = ((m.shape.high[1] - m.shape.low[1]) / 2.0).max(0.02)
+    let middle = [(m.shape.low[0] + m.shape.high[0]) / 2.0, (m.shape.low[1] + m.shape.high[1]) / 2.0, (m.shape.low[2] + m.shape.high[2]) / 2.0]
+    let rolls = m.get("rolls") > 0.5 && away > 0.0
+    let pieces: u64 = if away > 0.0 { 4 } else { 1 }
+    let out: Vec<Stand> = []
+    let count = times * 2 * pieces
+    for i in 0..count + 1 {
+        let half = i / pieces
+        let bounce = half / 2
+        let inside = (i % pieces).to_f64() / pieces.to_f64()
+        let up = half % 2 == 0
+        let n = if i == count { times - 1 } else { bounce }
+        let begins = 0.0
+        for k in 0..n { begins += spans[k] }
+        let top = height * power(LOSES, n)
+        let share = if i == count { 1.0 } else { ((half % 2).to_f64() + inside) / 2.0 }
+        let time = (begins + spans[n] * share) / all * seconds
+        // Up slowing, down speeding: the path of a thrown ball.
+        let lift = top * (1.0 - (2.0 * share - 1.0) * (2.0 * share - 1.0))
+        let gone = away * time / seconds
+        let ease: u64 = if pieces > 1 { 0 } else if up { 2 } else { 1 }
+        let turned = if rolls { gone / radius * 57.29577951308232 } else { 0.0 }
+        let s = around(m.shape, middle, 0.0, if rolls { turned * way[1] } else { 0.0 }, if rolls { -turned * way[0] } else { 0.0 })
+        s.at = [s.at[0] + way[0] * gone, s.at[1] + lift, s.at[2] + way[1] * gone]
+        s.time = time
+        s.ease = ease
+        out.push(s)
+    }
+    out
+}
+
+fn power(x: f64, n: u64) -> f64 {
+    let out = 1.0
+    for _ in 0..n { out *= x }
+    out
+}
+
+fn shaking(m: Made) -> Vec<Stand> {
+    let times = m.get("times").to_u64()
+    let far = m.get("far")
+    let seconds = m.get("seconds")
+    let way = own_way(m.shape, [1.0, 0.0, 0.0])
+    let out: Vec<Stand> = [still(m.shape, 0.0, 3)]
+    for i in 0..times {
+        let by = far * (if i % 2 == 0 { 1.0 } else { -1.0 }) * (1.0 - 0.6 * i.to_f64() / times.to_f64())
+        out.push(shifted_by(m.shape, seconds * (i.to_f64() + 0.5) / times.to_f64(), [way[0] * by, way[1] * by, way[2] * by], 3))
+    }
+    out.push(still(m.shape, seconds, 0))
+    out
+}
+
+/// Tipped over the edge it falls on by so many degrees.
+fn tipped(shape: Shape, edge: [f64; 3], way: u64, gone: f64, time: f64) -> Stand {
+    let pitch = if way == 0 { gone } else if way == 1 { -gone } else { 0.0 }
+    let roll = if way == 2 { gone } else if way == 3 { -gone } else { 0.0 }
+    let out = around(shape, edge, 0.0, pitch, roll)
+    out.time = time
+    out
+}
+
+fn falling(m: Made) -> Vec<Stand> {
+    let n = m.get("way").to_u64()
+    let s = m.shape.duplicate()
+    let cx = (s.low[0] + s.high[0]) / 2.0
+    let cz = (s.low[2] + s.high[2]) / 2.0
+    let y = s.low[1]
+    // The edge under the side it falls to.
+    let edge = if n == 1 { [cx, y, s.low[2]] } else if n == 2 { [s.low[0], y, cz] } else if n == 3 { [s.high[0], y, cz] } else { [cx, y, s.high[2]] }
+    let amount = m.amount()
+    let seconds = m.get("seconds")
+    let out: Vec<Stand> = []
+    for i in 0..ARC_STEPS + 1 {
+        let share = i.to_f64() / ARC_STEPS.to_f64()
+        out.push(tipped(m.shape, edge, n, amount * eased(Ease.In, [], share), seconds * share))
+    }
+    // One small jump back before it lies still.
+    out.push(tipped(m.shape, edge, n, amount * 0.93, seconds * 1.12))
+    out.push(tipped(m.shape, edge, n, amount, seconds * 1.22))
+    out
+}
+
+fn floating(m: Made) -> Vec<Stand> {
+    let seconds = m.get("seconds")
+    [still(m.shape, 0.0, 3), shifted_by(m.shape, seconds / 2.0, [0.0, m.get("height"), 0.0], 3), still(m.shape, seconds, 0)]
+}
+
+fn following(m: Made) -> Vec<Stand> {
+    let points: Vec<[f64; 3]> = [[0.0, 0.0, 0.0]]
+    for p in m.path { points.push(p) }
+    let lengths: Vec<f64> = [0.0]
+    for i in 1..points.len() {
+        let dx = points[i][0] - points[i - 1][0]
+        let dy = points[i][1] - points[i - 1][1]
+        let dz = points[i][2] - points[i - 1][2]
+        lengths.push(lengths[i - 1] + (dx * dx + dy * dy + dz * dz).sqrt())
+    }
+    let all = lengths[lengths.len() - 1]
+    let seconds = m.get("seconds")
+    let faces = m.get("faces") > 0.5
+    let out: Vec<Stand> = []
+    for i in 0..points.len() {
+        let time = if all > 0.0 { seconds * lengths[i] / all } else { 0.0 }
+        let s = shifted_by(m.shape, time, points[i], 0)
+        if faces && points.len() > 1 {
+            let a = if i + 1 < points.len() { i } else { i - 1 }
+            s.turn = thousandth(std.f64.atan2(points[a + 1][0] - points[a][0], points[a + 1][2] - points[a][2]) * 57.29577951308232)
+        }
+        out.push(s)
+    }
+    out
+}
+
+fn stands_of(m: Made) -> Vec<Stand> {
+    let out = match m.kind {
+        .Opens => opening(m)
+        .Slides => sliding(m)
+        .Swings => swinging(m)
+        .Spins => spinning(m)
+        .Bounces => bouncing(m)
+        .Shakes => shaking(m)
+        .Falls => falling(m)
+        .Floats => floating(m)
+        .Follows => following(m)
+        .Breathes | .Nods => []
+    }
+    if (m.kind == MadeKind.Bounces || m.kind == MadeKind.Falls || m.kind == MadeKind.Follows) && m.get("back") > 0.5 { add_way_back(mut out) }
+    out
+}
+
+/// The same way backwards after a short stop.
+fn add_way_back(mut out: Vec<Stand>) {
+    let n = out.len()
+    if n < 2 { return }
+    let end = out[n - 1].time
+    let turn = end + 0.3
+    let last = out[n - 1]
+    last.time = turn
+    out[n - 1].ease = 0
+    out.push(last)
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        let s = out[i]
+        s.time = turn + end - out[i].time
+        // Going back, a slow start is a slow end.
+        let e = out[i - (if i > 0 { 1u64 } else { 0u64 })].ease
+        s.ease = if i == 0 { 0 } else if e == 1 { 2 } else if e == 2 { 1 } else { e }
+        out.push(s)
+    }
+    // The way from the stop to the first key back is the way of the last step there.
+    let e = out[n - 2].ease
+    out[n].ease = if e == 1 { 2 } else if e == 2 { 1 } else { e }
+}
+
+/// The numbers of one channel at a stand.
+fn read_off(s: Stand, name: str) -> Vec<f64> {
+    if name == "at" { [thousandth(s.at[0]), thousandth(s.at[1]), thousandth(s.at[2])] }
+    else if name == "turn" { [thousandth(s.turn)] } else if name == "pitch" { [thousandth(s.pitch)] } else { [thousandth(s.roll)] }
+}
+
+fn channel_of(stands: Vec<Stand>, name: str) -> Option<PlannedChannel> {
+    if stands.len() == 0 { return .None }
+    let first = read_off(stands[0], name)
+    let changes = false
+    for s in stands {
+        let v = read_off(s, name)
+        for i in 0..v.len() { if (v[i] - first[i]).abs() > 0.0005 { changes = true } }
+    }
+    if !changes { return .None }
+    .Some(PlannedChannel { name: name.clone(), keys: [Planned { time: thousandth(s.time), value: read_off(s, name), ease: EASE_WORDS[s.ease].clone() } for s in stands] })
+}
+
+fn soft_key(time: f64, move value: Vec<f64>) -> Planned { Planned { time: thousandth(time), value: move value, ease: "inOut" } }
+
+fn body_channel(m: Made) -> PlannedChannel {
+    let amount = m.get("angle")
+    let seconds = m.get("seconds")
+    if m.kind == MadeKind.Breathes {
+        return PlannedChannel { name: "lean", keys: [soft_key(0.0, [0.0]), soft_key(seconds * 0.45, [-amount]), soft_key(seconds, [0.0])] }
+    }
+    let times = m.get("times").to_u64()
+    let keys: Vec<Planned> = [soft_key(0.0, [0.0, 0.0])]
+    for i in 0..times {
+        keys.push(soft_key(seconds * (i.to_f64() + 0.45) / times.to_f64(), [0.0, amount]))
+        keys.push(soft_key(seconds * (i.to_f64() + 1.0) / times.to_f64(), [0.0, 0.0]))
+    }
+    PlannedChannel { name: "head", keys: move keys }
+}
+
+/// The keys of the movement.
+pub fn plan_of(m: Made) -> Plan {
+    if made_for_people(m.kind) {
+        return Plan { channels: [body_channel(m)], length: thousandth(m.get("seconds")), looped: made_loops(m.kind) }
+    }
+    let stands = stands_of(m)
+    let length = if stands.len() > 0 { thousandth(stands[stands.len() - 1].time) } else { 0.0 }
+    let channels: Vec<PlannedChannel> = []
+    for name in ["at", "turn", "pitch", "roll"] { if channel_of(stands, name) is .Some(c) { channels.push(c) } }
+    Plan { channels: move channels, length, looped: made_loops(m.kind) }
+}
+
+// ---- what is in the way ----
+
+/// Points on each side of the box that are tried against the walls.
+const TRIED: u64 = 6
+
+fn hits(shape: Shape, s: Stand, wall: [f64; 6]) -> bool {
+    let turned = rotation_of(s.turn, s.pitch, s.roll)
+    for i in 0..TRIED {
+        for j in 0..TRIED {
+            for k in 0..TRIED {
+                let share = [i.to_f64() / (TRIED - 1).to_f64(), j.to_f64() / (TRIED - 1).to_f64(), k.to_f64() / (TRIED - 1).to_f64()]
+                let p: [f64; 3] = [0.0; 3]
+                for a in 0..3 {
+                    // A centimetre in from the faces: touching is not being in the way.
+                    let in_by = 0.01f64.min(size_of(shape, a) / 3.0)
+                    p[a] = shape.low[a] + in_by + (size_of(shape, a) - 2.0 * in_by) * share[a]
+                }
+                let v = turned.way(bleed_engine.space.Vec3.new(p[0], p[1], p[2]))
+                let x = s.at[0] + v.x
+                let y = s.at[1] + v.y
+                let z = s.at[2] + v.z
+                if x > wall[0] && x < wall[3] && y > wall[1] + 0.001 && y < wall[4] - 0.001 && z > wall[2] && z < wall[5] { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the whole way is clear of these boxes [x0, y0, z0, x1, y1, z1].
+fn clear(m: Made, walls: Vec<[f64; 6]>) -> bool {
+    let stands = stands_of(m)
+    for i in 1..stands.len() {
+        let a = stands[i - 1]
+        let b = stands[i]
+        for part in [0.34f64, 0.67f64, 1.0f64] {
+            let s = a
+            for c in 0..3 { s.at[c] = a.at[c] + (b.at[c] - a.at[c]) * part }
+            s.turn = a.turn + (b.turn - a.turn) * part
+            s.pitch = a.pitch + (b.pitch - a.pitch) * part
+            s.roll = a.roll + (b.roll - a.roll) * part
+            for w in walls { if hits(m.shape, s, w) { return false } }
+        }
+    }
+    true
+}
+
+/// How far the thing gets before it runs into one of the boxes, set as `reached`. What it touches where it stands is
+/// not counted. Without the dial "stops", or with nothing in the way, `reached` says nothing.
+pub fn stop_at(mut m: Made, walls: Vec<[f64; 6]>) {
+    m.reached = -1.0
+    let name = made_amount(m.kind)
+    if name.len() == 0 || m.get("stops") < 0.5 { return }
+    let start = still(m.shape, 0.0, 0)
+    let asked = m.get(name)
+    let floor = m.shape.at[1] + m.shape.low[1] + 0.03
+    let near: Vec<[f64; 6]> = []
+    let size = (size_of(m.shape, 0) + size_of(m.shape, 1) + size_of(m.shape, 2)).max(1.0) + 3.0
+    for w in walls {
+        // What lies under the thing is its floor.
+        if w[4] <= floor { continue }
+        let far = false
+        for a in 0..3 { if w[a] > m.shape.at[a] + size || w[a + 3] < m.shape.at[a] - size { far = true } }
+        if !far && !hits(m.shape, start, w) { near.push(w) }
+    }
+    if near.len() == 0 || clear(m, near) { return }
+    let low = 0.0
+    let high = asked
+    for _ in 0..9 {
+        let middle = (low + high) / 2.0
+        m.reached = middle
+        if clear(m, near) { low = middle } else { high = middle }
+    }
+    m.reached = thousandth(low)
+}
+
+// ---- in a file ----
+
+fn numbers(v: Vec<f64>) -> bleed_engine.data.Value { bleed_engine.data.list([bleed_engine.data.number(x) for x in v]) }
+
+fn triple(v: [f64; 3]) -> bleed_engine.data.Value { numbers([thousandth(v[0]), thousandth(v[1]), thousandth(v[2])]) }
+
+fn triple_of(v: bleed_engine.data.Value, otherwise: [f64; 3]) -> [f64; 3] {
+    if v.items.len() != 3 { return otherwise }
+    [v.items[0].x, v.items[1].x, v.items[2].x]
+}
+
+/// The channels as a track writes them.
+pub fn channels_value(plan: Plan) -> bleed_engine.data.Value {
+    let out = bleed_engine.data.record()
+    for c in plan.channels {
+        let keys: Vec<bleed_engine.data.Value> = []
+        for k in c.keys {
+            let value = if k.value.len() == 1 { bleed_engine.data.number(k.value[0]) } else { numbers([x for x in k.value]) }
+            let key = bleed_engine.data.record().with("time", bleed_engine.data.number(k.time)).with("value", move value)
+            if k.ease != "line" { let _ = key.put("ease", bleed_engine.data.text(k.ease.clone())) }
+            keys.push(move key)
+        }
+        let _ = out.put(c.name, bleed_engine.data.list(move keys))
+    }
+    out
+}
+
+/// The field "made" of a sequence.
+pub fn made_value(m: Made, who: str) -> bleed_engine.data.Value {
+    let dials = bleed_engine.data.record()
+    for d in dials_of(m.kind, m.shape) { let _ = dials.put(d.name, bleed_engine.data.number(thousandth(m.get(d.name)))) }
+    let start = bleed_engine.data.record().with("at", triple(m.shape.at)).with("turn", bleed_engine.data.number(m.shape.turn))
+        .with("pitch", bleed_engine.data.number(m.shape.pitch)).with("roll", bleed_engine.data.number(m.shape.roll))
+    let out = bleed_engine.data.record().with("kind", bleed_engine.data.text(made_word(m.kind))).with("who", bleed_engine.data.text(who.clone()))
+        .with("start", move start).with("box", bleed_engine.data.list([triple(m.shape.low), triple(m.shape.high)])).with("dials", move dials)
+    if m.kind == MadeKind.Follows { let _ = out.put("path", bleed_engine.data.list([triple(p) for p in m.path])) }
+    if m.reached >= 0.0 { let _ = out.put("reached", bleed_engine.data.number(thousandth(m.reached))) }
+    if m.sound.len() > 0 { let _ = out.put("sound", bleed_engine.data.text(m.sound.clone())) }
+    out
+}
+
+/// What a sequence says it is made of, and who moves. Nothing for plain keys.
+pub fn read_made(sequence: bleed_engine.data.Value) -> Option<(str, Made)> {
+    let .Some(v) = sequence.find("made") else { return .None }
+    let kind = made_kind(v.text_or("kind", ""))?
+    let shape = Shape {}
+    if v.find("start") is .Some(s) {
+        if s.find("at") is .Some(at) { shape.at = triple_of(at, shape.at) }
+        shape.turn = s.number_or("turn", 0.0)
+        shape.pitch = s.number_or("pitch", 0.0)
+        shape.roll = s.number_or("roll", 0.0)
+    }
+    if v.find("box") is .Some(b) && b.items.len() == 2 {
+        shape.low = triple_of(b.items[0], shape.low)
+        shape.high = triple_of(b.items[1], shape.high)
+    }
+    let m = Made { kind, shape: move shape, reached: v.number_or("reached", -1.0), sound: v.text_or("sound", "") }
+    if v.find("dials") is .Some(d) {
+        for i in 0..d.names.len() { m.values.push((d.names[i].clone(), d.items[i].x)) }
+    }
+    if v.find("path") is .Some(p) {
+        for i in 0..p.items.len() { m.path.push(triple_of(p.items[i], [0.0; 3])) }
+    }
+    .Some((v.text_or("who", ""), move m))
+}
+
+fn track_of(sequence: bleed_engine.data.Value, who: str) -> Option<u64> {
+    let .Some(tracks) = sequence.find("tracks") else { return .None }
+    for i in 0..tracks.items.len() {
+        let kind = tracks.items[i].text_or("kind", "")
+        if tracks.items[i].text_or("target", "") == who && (kind == "actor" || kind == "lamp" || kind == "person" || kind == "body") { return .Some(i) }
+    }
+    .None
+}
+
+/// Writes the movement into the sequence: its track (added when there is none), the length and what it is made of.
+/// Other tracks stay.
+pub fn write_made(mut sequence: bleed_engine.data.Value, m: Made, who: str) {
+    let plan = plan_of(m)
+    // The sentence the file is listed by follows the dials, unless it was written by hand.
+    let was = if read_made(sequence) is .Some(found) { made_sentence(found.1) } else { "" }
+    let said = sequence.text_or("label", "")
+    if said.len() == 0 || said == was { let _ = sequence.put("label", bleed_engine.data.text(made_sentence(m))) }
+    if !sequence.has("tracks") { let _ = sequence.put("tracks", bleed_engine.data.list([])) }
+    let at = track_of(sequence, who)
+    if at is .None {
+        let kind = if made_for_people(m.kind) { "body" } else { "actor" }
+        let track = bleed_engine.data.record().with("kind", bleed_engine.data.text(kind)).with("name", bleed_engine.data.text(who.clone()))
+            .with("target", bleed_engine.data.text(who.clone()))
+        if sequence.where_is("tracks") is .Some(t) { sequence.items[t].items.push(move track) }
+    }
+    let i = track_of(sequence, who) ?? 0
+    let _ = sequence.put("tracks/$i/channels", channels_value(plan))
+    if plan.looped { let _ = sequence.put("loop", numbers([0.0, plan.length])) } else { let _ = sequence.take("loop") }
+    write_sound(mut sequence, m)
+    let length = plan.length
+    let others = read_sequence(sequence)
+    let end = content_end(others)
+    let _ = sequence.put("length", bleed_engine.data.number(thousandth(length.max(end))))
+    let _ = sequence.put("made", made_value(m, who))
+}
+
+/// When the movement is heard: at every landing of a bounce, where a fall ends, else as it starts.
+pub fn sound_times(m: Made) -> Vec<f64> {
+    if m.kind == MadeKind.Falls { return [thousandth(m.get("seconds"))] }
+    if m.kind != MadeKind.Bounces { return [0.0] }
+    let times = m.get("times").to_u64()
+    let all: f64 = 0.0
+    let high: f64 = 1.0
+    for _ in 0..times { all += high.sqrt(); high *= LOSES }
+    let out: Vec<f64> = []
+    let gone = 0.0
+    high = 1.0
+    for _ in 0..times {
+        gone += high.sqrt()
+        out.push(thousandth(gone / all * m.get("seconds")))
+        high *= LOSES
+    }
+    out
+}
+
+/// The sound track that belongs to the movement is marked, so that a turned dial moves its clips and tracks put there
+/// by hand stay.
+fn write_sound(mut sequence: bleed_engine.data.Value, m: Made) {
+    if sequence.where_is("tracks") is .Some(t) {
+        let kept: Vec<bleed_engine.data.Value> = []
+        let had = false
+        for track in sequence.items[t].items {
+            if track.truth_or("withMovement", false) { had = true } else { kept.push(track.clone()) }
+        }
+        if had { sequence.items[t].items = move kept }
+    }
+    if m.sound.len() == 0 { return }
+    let clips: Vec<bleed_engine.data.Value> = [bleed_engine.data.record().with("start", bleed_engine.data.number(time)).with("sound", bleed_engine.data.text(m.sound.clone())) for time in sound_times(m)]
+    let track = bleed_engine.data.record().with("kind", bleed_engine.data.text("sound")).with("name", bleed_engine.data.text("Sound"))
+        .with("withMovement", bleed_engine.data.truth(true)).with("clips", bleed_engine.data.list(move clips))
+    if sequence.where_is("tracks") is .Some(t) { sequence.items[t].items.push(move track) }
+}
+
+/// What a movement does in a few words.
+pub fn made_sentence(m: Made) -> str {
+    let name = made_amount(m.kind)
+    if name.len() == 0 { return made_title(m.kind) }
+    let asked = m.get(name)
+    let amount = if m.reached >= 0.0 && m.reached < asked { m.reached } else { asked }
+    if name == "angle" { return "${made_title(m.kind)} ${amount.round().to_i64()}°" }
+    if amount < 0.005 { return made_title(m.kind) }
+    "${made_title(m.kind)} ${(amount * 100.0).round().to_i64()} cm"
+}
+
+/// Whether the keys of the sequence are still the ones its "made" gives: false once a key was changed by hand.
+pub fn still_made(sequence: bleed_engine.data.Value) -> bool {
+    let .Some((who, m)) = read_made(sequence) else { return true }
+    let .Some(i) = track_of(sequence, who) else { return false }
+    let have = sequence.find("tracks/$i/channels") ?? bleed_engine.data.record()
+    let want = channels_value(plan_of(m))
+    for k in 0..want.names.len() {
+        let .Some(channel) = have.find(want.names[k]) else { return false }
+        if channel.write_short() != want.items[k].write_short() { return false }
+    }
+    true
+}

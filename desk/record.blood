@@ -1,0 +1,271 @@
+namespace desk
+
+// Recording: the thing is moved by hand and every move becomes a moment of a new movement. The thing stays where it is
+// let go, so that it can be taken again; Stop puts it back where the scene had it.
+
+/// How far the playhead goes on with every move.
+const RECORD_STEP: f64 = 0.5
+/// How often the thing is looked at while the mouse is followed in real time.
+const SAMPLE_EVERY: f64 = 0.12
+
+pub struct Sample { pub time: f64, pub record: bleed_engine.data.Value }
+
+pub struct Recording {
+    pub on: bool = false,
+    pub path: str = "",
+    pub name: str = "",
+    /// The file recorded into, "" before the first move.
+    pub file: str = "",
+    /// The record of the thing when recording began.
+    pub start: bleed_engine.data.Value = bleed_engine.data.nothing(),
+    pub floor: bool = true,
+    pub each: bool = true,
+    pub real: bool = false,
+    /// Moves of the scene that Stop takes back.
+    pub moves: u64 = 0,
+    /// Whether the thing had to be made movable for this.
+    pub loosened: bool = false,
+    pub seen: u64 = 0,
+    pub clock: f64 = 0.0,
+    pub time: f64 = 0.0,
+    pub pressed: bool = false,
+    pub samples: Vec<Sample> = []
+}
+
+pub fn App.record_on(s: App) -> bool { s.made.record.on }
+
+pub fn App.record_start(mut s: App) needs { bleed_engine.gl.Gl } {
+    if s.made.record.on { return }
+    if s.made.open { s.made_close() }
+    let path = if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }
+    if path.len() == 0 || !path.starts_with("persons/") && !s.can_move(path) { s.say("Choose a solid thing or a person first, then record how it moves.", false); return }
+    let record = if path.starts_with("persons/") { path.clone() } else { s.thing_record(path) }
+    s.studio.choose([record.clone()])
+    s.open_dock(Dock.Timeline)
+    s.line_stop()
+    s.line.file = ""
+    s.line.picks = []
+    s.line.auto_key = false
+    s.moving.opened = ""
+    s.moving.chosen_seen = record.clone()
+    let floor = s.made.record.floor
+    let each = s.made.record.each
+    let real = s.made.record.real
+    let before = s.studio.version_of(s.studio.scene)
+    if !record.starts_with("persons/") { let _ = s.loosen(record); s.studio.end_step(s.studio.scene.clone()) }
+    let now = s.studio.version_of(s.studio.scene)
+    s.made.record = Recording {
+        on: true, path: record.clone(), name: s.thing_title(record), start: s.studio.value_at(s.studio.scene, record), floor, each, real,
+        loosened: now != before, seen: now
+    }
+    s.studio.handles.tool = bleed_engine.editor.Tool.Move
+    // The strip shows what is being recorded from the start, before the first move.
+    s.record_file()
+    // The keys stay with the recording: Esc stops it rather than letting go of the strip.
+    s.line.focused = false
+    s.view_changed = true
+}
+
+/// Stops, and the thing is back where the scene had it.
+pub fn App.record_stop(mut s: App) {
+    if !s.made.record.on { return }
+    s.made.record.on = false
+    let moved = s.made.record.moves > 0
+    for _ in 0..s.made.record.moves { let _ = s.studio.undo(s.studio.scene) }
+    if s.made.record.moves == 0 && s.made.record.loosened { let _ = s.studio.undo(s.studio.scene) }
+    s.motion_clear()
+    s.line.shown = ""
+    s.line.position = 0.0
+    s.view_changed = true
+    let path = s.made.record.path.clone()
+    s.moving.chosen_seen = path.clone()
+    s.line.strip.stamp = ""
+    if !moved && s.made.record.file.len() > 0 {
+        let file = s.made.record.file.clone()
+        s.made_let_go()
+        s.drop_file(file)
+        s.made.record.file = ""
+        s.moving.chosen_seen = ""
+    }
+    if s.made.record.file.len() > 0 {
+        s.moving.opened = s.made.record.file.clone()
+        s.say("Recorded: the movement is on the strip, and what you moved is back in its place.", false)
+    }
+}
+
+pub fn App.record_option(mut s: App, n: u32) {
+    if n == 0u32 { s.made.record.floor = !s.made.record.floor }
+    else if n == 1u32 { s.made.record.each = !s.made.record.each }
+    else if n == 2u32 { s.made.record.real = !s.made.record.real }
+}
+
+/// The record with what the options ask: not under the floor it started on.
+fn App.record_kept(mut s: App, move record: bleed_engine.data.Value) -> bleed_engine.data.Value {
+    if !s.made.record.floor { return record }
+    let .Some(box) = s.studio.thing_box(s.made.record.path) else { return record }
+    let at = record.point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+    // How far the low side of the thing is under its own place.
+    let under = at.y - box.low.y
+    let low = if under > 0.0 { under } else { 0.0 }
+    if record.find("at") is .Some(_) && at.y < low - 0.001 {
+        let _ = record.put("at", bleed_engine.data.list([bleed_engine.data.number(at.x), bleed_engine.data.number((low * 1000.0).round() / 1000.0), bleed_engine.data.number(at.z)]))
+    }
+    record
+}
+
+/// The file the moments go into, made with the first of them: it starts where the thing was.
+fn App.record_file(mut s: App) needs { bleed_engine.gl.Gl } {
+    if s.made.record.file.len() > 0 { return }
+    let path = s.made.record.path.clone()
+    let scene_name = bleed_engine.project.base_name(s.studio.scene)
+    let word = slug(s.made.record.name)
+    let file = s.fresh_file("$scene_name-${if word.len() > 0 { word.clone() } else { "thing" }}-recorded")
+    let who = if path.starts_with("persons/") { bleed_engine.data.last_step(path) } else { bleed_engine.editor.track_id(s.studio.value_at(s.studio.scene, path)) }
+    let kind = if path.starts_with("persons/") { "person" } else { "actor" }
+    let track = bleed_engine.data.record().with("kind", bleed_engine.data.text(kind)).with("name", bleed_engine.data.text(s.made.record.name.clone())).with("target", bleed_engine.data.text(who))
+    let value = bleed_engine.data.record().with("scene", bleed_engine.data.text(scene_name)).with("length", bleed_engine.data.number(RECORD_STEP)).with("label", bleed_engine.data.text("Recorded by hand")).with("tracks", bleed_engine.data.list([track]))
+    s.studio.create(file, move value)
+    s.files.push(File { name: file.clone(), size: 0, loaded: true })
+    s.made.record.file = file.clone()
+    s.line_open(file)
+    s.record_key(0.0, s.made.record.start.clone())
+    s.made.record.time = RECORD_STEP
+}
+
+/// A moment of the recorded movement: the thing as `record` has it.
+fn App.record_key(mut s: App, time: f64, move record: bleed_engine.data.Value) needs { bleed_engine.gl.Gl } {
+    let at = s.line.position
+    s.line.position = time
+    s.key_node(s.made.record.path.clone(), record)
+    s.line.position = at
+}
+
+/// The mouse was let go: what it moved becomes a moment.
+fn App.record_take(mut s: App) needs { bleed_engine.gl.Gl } {
+    let now = s.studio.version_of(s.studio.scene)
+    let samples = std.mem.replace(mut s.made.record.samples, [])
+    s.made.record.pressed = false
+    s.made.record.clock = 0.0
+    if now == s.made.record.seen { return }
+    s.made.record.moves += 1
+    let fresh = s.made.record.moves == 1
+    s.record_file()
+    let file = s.made.record.file.clone()
+    let from = s.studio.steps_of(file)
+    let time = s.made.record.time
+    if !s.made.record.each && !fresh { time = (time - RECORD_STEP).max(RECORD_STEP) }
+    for one in samples { s.record_key(time + one.time, one.record.clone()) }
+    let taken = if samples.len() > 0 { samples[samples.len() - 1].time + SAMPLE_EVERY } else { 0.0 }
+    let moved = s.record_kept(s.studio.value_at(s.studio.scene, s.made.record.path))
+    s.record_key(time + taken, move moved)
+    if s.made.record.each || fresh { s.made.record.time = time + taken + RECORD_STEP }
+    // The movement is as long as its moments; the whole take is one step of the file.
+    let _ = s.studio.put(file, "length", bleed_engine.data.number((time + taken).max(RECORD_STEP)), "Record a move", false)
+    s.studio.join_file_steps(file, from)
+    s.line.position = time + taken
+    s.made.record.seen = s.studio.version_of(s.studio.scene)
+}
+
+/// Takes back the last move and its moment.
+pub fn App.record_undo(mut s: App) {
+    if s.made.record.moves == 0 { s.nothing_to_undo(); return }
+    s.made.record.moves -= 1
+    let _ = s.studio.undo(s.studio.scene)
+    if s.made.record.file.len() > 0 {
+        let _ = s.studio.undo(s.made.record.file.clone())
+        s.made.record.time = (s.made.record.time - RECORD_STEP).max(RECORD_STEP)
+        s.line.position = (s.made.record.time - RECORD_STEP).max(0.0)
+    }
+    s.made.record.seen = s.studio.version_of(s.studio.scene)
+    s.view_changed = true
+}
+
+/// After any message while recording.
+pub fn App.record_after(mut s: App) needs { bleed_engine.gl.Gl } {
+    if !s.made.record.on { return }
+    let chosen = if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }
+    if chosen.len() > 0 && chosen != s.made.record.path && s.thing_record(chosen) != s.made.record.path { s.record_stop(); return }
+    if s.line.released {
+        s.line.released = false
+        s.record_take()
+    }
+    s.record_show()
+}
+
+/// The way recorded so far and its dots, over the thing where it now stands.
+fn App.record_show(mut s: App) {
+    let file = s.made.record.file.clone()
+    s.line.motion.strokes = []
+    s.line.motion.spots = []
+    s.line.motion.labels = []
+    s.line.motion.grips = []
+    s.line.motion.note = ""
+    if file.len() == 0 || !s.studio.has_file(file) { s.studio.hide_motion(); return }
+    let q = s.sequence()
+    let ghosts: Vec<bleed_engine.editor.ThingPose> = []
+    let path = s.made.record.path.clone()
+    if q.tracks.len() > 0 && !path.starts_with("persons/") {
+        let record = s.made.record.start.clone()
+        s.thing_way(0, q.tracks[0], path, record, mut ghosts)
+        s.line.motion.labels = []
+        for c in q.tracks[0].channels {
+            if c.name != "at" { continue }
+            for k in 0..c.keys.len() {
+                if k >= s.line.motion.spots.len() { break }
+                s.line.motion.labels.push(Label { at: s.line.motion.spots[k].at, text: "${bleed_engine.moves.short_number((c.keys[k].time * 100.0).round() / 100.0)} s", back: 0xFFD35C })
+            }
+        }
+    }
+    let grips: Vec<bleed_engine.editor.DotHold> = [bleed_engine.editor.DotHold { at: g.at, axis: if g.angle { Option.Some(g.axis) } else { Option.None } } for g in s.line.motion.grips]
+    s.studio.show_motion([], move ghosts, [], move grips)
+    s.view_changed = true
+}
+
+/// While the mouse is held and followed in real time, where the thing is is noted as it goes.
+pub fn App.record_frame(mut s: App, passed: f64) -> bool {
+    if !s.made.record.on || !s.made.record.real { return false }
+    if s.studio.version_of(s.studio.scene) == s.made.record.seen { return false }
+    s.made.record.clock += passed
+    if s.made.record.samples.len() == 0 || s.made.record.clock - s.made.record.samples[s.made.record.samples.len() - 1].time >= SAMPLE_EVERY {
+        let record = s.record_kept(s.studio.value_at(s.studio.scene, s.made.record.path))
+        s.made.record.samples.push(Sample { time: s.made.record.clock, record: move record })
+    }
+    true
+}
+
+// ---- over the view and at the side ----
+
+/// The red frame and the words of a recording.
+pub fn record_marks(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let red = rgb(0xE0413C)
+    v.stack("record-frame", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        box_mark(mut v, 0.0, 0.0, width, 3.0, red, 0.0)
+        box_mark(mut v, 0.0, height - 3.0, width, 3.0, red, 0.0)
+        box_mark(mut v, 0.0, 0.0, 3.0, height, red, 0.0)
+        box_mark(mut v, width - 3.0, 0.0, 3.0, height, red, 0.0)
+    }
+    let said = "● Recording   move ${the_thing(s.made.record.name)} – every move becomes a moment"
+    let wide = (text_wide(said, 12.5, true) + 28.0).min(width - 20.0)
+    v.stack("record-banner", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        box_mark(mut v, (width - wide) / 2.0, 44.0, wide, 28.0, red, 8.0)
+        words(mut v, fitted_to(said, wide - 16.0, 12.5), (width - wide) / 2.0, 50.0, wide, 12.5, rgb(0xFFFFFF), .Center, true)
+    }
+}
+
+pub fn record_card(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
+    let inner = width - 16.0
+    v.col("record-card", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, gap: 8.0, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+        made_title_block_for(s, mut v, s.made.record.path, s.made.record.name, inner)
+        let card = v.style(ui.Style { bg: .Some(rgb(0x3A3A3A)), radius: 6.0 })
+        v.col("while", ui.Box { style: card, w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Hug, gap: 5.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+            let bold = v.style(ui.Style { color: .Some(rgb(INK)), font: face(12.5, true) })
+            v.text_box("head", "While recording", ui.Sizing.Fixed { pt: inner - 20.0 }, ui.Sizing.Hug, bold)
+            v.row_ix(0, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => made_check(mut v, "Things stay on the floor or above it", s.made.record.floor, inner - 20.0, Msg.Made(MadeMsg.RecordOption(0u32))) }
+            v.row_ix(1, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => made_check(mut v, "A new moment every time you let go", s.made.record.each, inner - 20.0, Msg.Made(MadeMsg.RecordOption(1u32))) }
+            v.row_ix(2, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => made_check(mut v, "Follow the mouse in real time", s.made.record.real, inner - 20.0, Msg.Made(MadeMsg.RecordOption(2u32))) }
+            paragraph(mut v, "said", "The scene itself does not change: when you stop, what you moved is back in its place.", inner - 20.0, DIM)
+        }
+        made_big(mut v, "stop", "■ Stop recording", inner, 0xB5423C, Msg.Made(MadeMsg.StopRecord))
+    }
+}

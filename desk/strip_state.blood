@@ -1,0 +1,381 @@
+namespace desk
+
+// The strip of the Animation tab: the open movement as rows of blocks. What is drawn is read here, after a change,
+// so that a frame only paints it.
+
+/// The column with the names; the engine's time line starts `STRIP_SHIFT` further right than in the dope sheet.
+pub const STRIP_NAMES: f64 = 236.0
+pub const STRIP_SHIFT: f64 = STRIP_NAMES - bleed_engine.timeline.NAMES
+pub const STRIP_RULER: f64 = 24.0
+pub const STRIP_BAR: f64 = 40.0
+const ROW_HIGH: f64 = 44.0
+const FIGURE_HIGH: f64 = 96.0
+const CAMERA_HIGH: f64 = 60.0
+const CURVE_HIGH: f64 = 84.0
+const FIGURE_WIDE: f64 = 66.0
+
+@derive(Copy, Eq)
+pub enum StripMode { Blocks, Moments, Curves }
+
+/// A row as it is drawn.
+pub struct StripShown {
+    pub row: bleed_engine.timeline.StripRow,
+    pub title: str,
+    pub sentence: str,
+    pub icon: u32,
+    /// The thing it moves is not in the scene any more.
+    pub gone: bool = false,
+    pub top: f64 = 0.0,
+    pub high: f64 = ROW_HIGH,
+    /// The loudness of every block of a sound, a column every three points.
+    pub waves: Vec<Vec<bleed_engine.timeline.Peak>> = [],
+    /// Figures of a body.
+    pub figures: Vec<StripFigure> = [],
+    /// The kind of its track.
+    pub kind: str = ""
+}
+
+/// A small figure: the time of its pose, its bones and its tool as lines around the middle of the floor, in metres.
+pub struct StripFigure { pub time: f64, pub lines: Vec<[f32; 4]>, pub head: [f32; 2], pub tool: Vec<[f32; 4]> }
+
+/// One number of one channel over time, in the curve view.
+pub struct StripCurve {
+    pub track: u64,
+    pub channel: str,
+    pub part: u64,
+    pub title: str,
+    pub unit: bleed_engine.timeline.Unit,
+    pub low: f64,
+    pub high: f64,
+    pub top: f64,
+    /// The line, sampled: times and values.
+    pub line: Vec<(f64, f64)>,
+    /// The keys: time, value and number.
+    pub dots: Vec<(f64, f64, u64)>
+}
+
+pub struct StripState {
+    pub mode: StripMode = StripMode.Blocks,
+    pub rows: Vec<StripShown> = [],
+    pub curves: Vec<StripCurve> = [],
+    pub length: f64 = 0.0,
+    pub loops: bool = false,
+    pub title: str = "",
+    pub starts: str = "",
+    /// The files of talks the rows speak of.
+    pub talk_files: Vec<str> = [],
+    /// The row whose values the card of the movement shows, when one was pressed.
+    pub lit: Option<u64> = .None,
+    /// The track as it was when a field of that card began to be dragged.
+    pub row_before: Option<bleed_engine.data.Value> = .None,
+    /// The small pictures of the camera: what they were drawn from, how many there are, and that one was just drawn.
+    pub shot_stamp: str = "",
+    pub shots: u64 = 0,
+    pub shot_rested: bool = false,
+    /// What all of the above was read from.
+    pub stamp: str = "",
+    /// A number of the card is being dragged or typed: its step is still open.
+    pub writing: bool = false,
+    /// The curve point under the drag: number of the lane, of the key, and which end (0 the key, 1 or 2 a handle).
+    pub curve_held: Option<(u64, u64, u64)> = .None,
+    /// The card gave way to the fields of the key, where its places are chosen.
+    pub places: bool = false,
+    /// Moments that stand too close on the screen to be told apart.
+    pub crowd: Vec<f64> = [],
+    /// What the wheel was opened over.
+    aim: StripAim = StripAim {}
+}
+
+pub fn App.strip_shown(s: App) -> bool { s.moving_tab() && s.line.file.len() > 0 }
+
+/// Blocks or curves are on view; "Moments" is the dope sheet.
+pub fn App.strip_drawn(s: App) -> bool { s.strip_shown() && s.line.strip.mode != StripMode.Moments && !s.line.trimming }
+
+/// Where a time stands across the strip.
+pub fn App.strip_x(s: App, time: f64) -> f64 { s.line.span.x(time) + STRIP_SHIFT }
+
+pub fn App.strip_time(s: App, x: f64) -> f64 { s.line.span.time(x - STRIP_SHIFT) }
+
+/// Fits the whole movement into the width.
+pub fn App.strip_fit(mut s: App) {
+    let length = s.sequence().length.max(0.2)
+    s.line.span = bleed_engine.timeline.Span { from: 0.0, zoom: ((s.line.width - STRIP_NAMES - 40.0) / length).max(4.0).min(2000.0) }
+    s.line.scroll = 0.0
+}
+
+/// Dots nearer than this many points can't be told apart.
+const CROWDED: f64 = 40.0
+
+/// Widens the time axis so that the moments standing together have room. Only the view changes.
+pub fn App.strip_spread(mut s: App) {
+    if s.line.strip.crowd.len() == 0 { return }
+    let first = s.line.strip.crowd[0]
+    let last = s.line.strip.crowd[s.line.strip.crowd.len() - 1]
+    // The first second is shown from its start; other moments with a little room before them.
+    let from = if last <= 1.0 { 0.0 } else { (first - (last - first) * 0.1).max(0.0) }
+    let end = if last <= 1.0 { 1.1 } else { last + (last - first) * 0.15 }
+    s.line.span = bleed_engine.timeline.Span { from, zoom: ((s.line.width - STRIP_NAMES - 40.0) / (end - from)).max(4.0).min(2000.0) }
+}
+
+/// Reads the rows again after anything they are made of has changed.
+pub fn App.strip_build(mut s: App) {
+    if s.line.strip.writing && s.dragging != Dragging.Number && s.editing.len() == 0 {
+        s.line.strip.writing = false
+        s.studio.end_step(s.line.file)
+    }
+    if !s.strip_shown() || !s.studio.has_file(s.line.file) { s.line.strip.stamp = ""; return }
+    let curves = s.line.strip.mode == StripMode.Curves
+    let stamp = "${s.line.file} ${s.studio.version_of(s.line.file)} ${s.studio.scene} ${s.studio.version_of(s.studio.scene)} ${s.line.span.zoom} ${s.line.waves.len()} ${s.moving.moves.len()} ${s.line.width} $curves ${s.talks_come()}"
+    if stamp == s.line.strip.stamp { return }
+    s.line.strip.stamp = stamp
+    let q = s.sequence()
+    s.line.strip.length = q.length
+    s.line.strip.loops = q.loop_to > q.loop_from
+    s.strip_head_words(q)
+    let rows: Vec<StripShown> = []
+    // "Curves" shows the curves alone.
+    let read = if curves { [] } else { bleed_engine.timeline.strip_rows(q) }
+    bleed_engine.timeline.name_tool(mut read, s.studio.value_at(s.line.file, "").text_or("label", ""))
+    let body_done: Vec<u64> = []
+    for i in 0..read.len() {
+        let t = read[i].track
+        if q.tracks[t].kind == "body" && !body_done.contains(t) { body_done.push(t); rows.push(s.body_row(q, t)) }
+        let shown = s.shown_row(q, read[i])
+        if shown.row.look == bleed_engine.timeline.StripLook.Words { s.words_row(q, mut shown) }
+        rows.push(move shown)
+    }
+    s.line.strip.crowd = bleed_engine.timeline.crowded_moments(read, CROWDED / s.line.span.zoom)
+    let y = STRIP_RULER
+    for i in 0..rows.len() { rows[i].top = y; y += rows[i].high }
+    let lanes = if curves { s.strip_curve_lanes(q, y) } else { [] }
+    // The ends of a lane stay while a point of it is dragged.
+    if s.line.strip.curve_held is .Some(held) && held.0 < lanes.len() && held.0 < s.line.strip.curves.len() {
+        lanes[held.0].low = s.line.strip.curves[held.0].low
+        lanes[held.0].high = s.line.strip.curves[held.0].high
+    }
+    s.line.strip.curves = move lanes
+    s.line.strip.rows = move rows
+}
+
+/// The name of the movement and when it starts.
+fn App.strip_head_words(mut s: App, q: bleed_engine.timeline.Sequence) {
+    let label = s.studio.value_at(s.line.file, "").text_or("label", "")
+    s.line.strip.title = if label.len() > 0 { label } else { bleed_engine.moves.readable_name(short_name(s.line.file)) }
+    let starts = ""
+    for i in 0..s.moving.moves.len() {
+        if movement_path(s.moving.moves[i].file) != s.line.file { continue }
+        starts = start_words(s.moving.moves[i])
+    }
+    // The scene's own entry is newer than what was last read of all movements.
+    if s.listed_now() is .Some(entry) {
+        if entry.starts == "press" { starts = "starts when the player presses E" }
+        else if entry.starts == "near" { starts = "starts when the player comes near" }
+        else if entry.starts == "always" { starts = "goes all the time" }
+        else { starts = "started by a script" }
+    }
+    if starts.len() == 0 && q.loop_to > q.loop_from { starts = "repeats" }
+    s.line.strip.starts = starts
+    if s.record_on() && s.made.record.file == s.line.file {
+        s.line.strip.title = "${s.made.record.name}, being recorded"
+        s.line.strip.starts = ""
+    }
+}
+
+fn start_words(m: bleed_engine.moves.Move) -> str {
+    match bleed_engine.things.starts_of(m) {
+        .Press => "starts when the player presses E"
+        .Near => "starts when the player comes near"
+        .Always => "goes all the time"
+        .Script => {
+            for i in 0..m.starters.len() {
+                if m.starters[i].path.len() == 0 { return "started by ${bleed_engine.project.base_name(m.starters[i].file)}, line ${m.starters[i].line}" }
+            }
+            "started by a script"
+        }
+        .Data => "starts with something in the scene"
+        .Nothing => ""
+    }
+}
+
+/// The figures of a body over the whole movement.
+fn App.body_row(s: App, q: bleed_engine.timeline.Sequence, track: u64) -> StripShown {
+    let across = (s.line.width - STRIP_NAMES - 40.0).min(q.length * s.line.span.zoom)
+    let room = (across / FIGURE_WIDE).max(1.0).trunc().to_u64()
+    let times = bleed_engine.timeline.pose_times(q.length, room)
+    let movement = bleed_engine.people.Movement.of(s.sequence())
+    let figures: Vec<StripFigure> = [figure_at(movement, q, track, time) for time in times]
+    let every = if times.len() > 1 { "the pose every ${bleed_engine.timeline.seconds_said(times[1])}" } else { "the pose at the start" }
+    let row = bleed_engine.timeline.StripRow { track, channel: "", look: bleed_engine.timeline.StripLook.Body, name: "Whole body", sentence: every.clone(), blocks: [], moments: [] }
+    StripShown { row, title: "Whole body", sentence: every, icon: MOVES_PERSON, high: FIGURE_HIGH, figures: move figures }
+}
+
+/// A figure seen a little from the side, so that leaning shows.
+fn flat(p: [f64; 3]) -> [f32; 2] { [(p[0] + p[2] * 0.4).to_f32(), p[1].to_f32()] }
+
+fn bone(mut lines: Vec<[f32; 4]>, a: [f64; 3], b: [f64; 3]) {
+    let from = flat(a)
+    let to = flat(b)
+    lines.push([from[0], from[1], to[0], to[1]])
+}
+
+fn figure_at(m: bleed_engine.people.Movement, q: bleed_engine.timeline.Sequence, track: u64, time: f64) -> StripFigure {
+    let frame = bleed_engine.people.Frame { female: false }
+    let posed = bleed_engine.people.Shape.standing().moved(m, time, bleed_engine.people.Mat.identity(), frame)
+    let lines: Vec<[f32; 4]> = []
+    let hips = posed.trunk.hips.point(0.0, 0.0, 0.0)
+    let neck = posed.trunk.chest.point(0.0, 0.47, 0.0)
+    bone(mut lines, hips, neck)
+    for i in 0..2 {
+        let shoulder = posed.arms[i].upper.point(0.0, 0.0, 0.0)
+        let elbow = posed.arms[i].fore.point(0.0, 0.0, 0.0)
+        bone(mut lines, neck, shoulder)
+        bone(mut lines, shoulder, elbow)
+        bone(mut lines, elbow, posed.arms[i].palm())
+        let thigh = posed.legs[i].thigh.point(0.0, 0.0, 0.0)
+        let knee = posed.legs[i].shin.point(0.0, 0.0, 0.0)
+        bone(mut lines, hips, thigh)
+        bone(mut lines, thigh, knee)
+        bone(mut lines, knee, posed.legs[i].foot.point(0.0, 0.0, 0.0))
+    }
+    let tool: Vec<[f32; 4]> = []
+    if q.tracks[track].at("toolFoot", time) is .Some(low) && q.tracks[track].at("toolTop", time) is .Some(high) {
+        if low.numbers.len() == 3 && high.numbers.len() == 3 { bone(mut tool, [low.numbers[0], low.numbers[1], low.numbers[2]], [high.numbers[0], high.numbers[1], high.numbers[2]]) }
+    }
+    StripFigure { time, lines: move lines, head: flat(posed.trunk.head.point(0.0, 0.12, 0.0)), tool: move tool }
+}
+
+/// The engine's names for the parts of the player's own body that a movement can move.
+const OWN_PARTS: [str; 2] = ["leftHand", "rightHand"]
+
+/// Whether a script speaks of the name, in quotes or as something of the scene (`scene.name`): then the script builds
+/// the thing, and it is not gone.
+fn App.script_says(s: App, name: str) -> bool {
+    let quoted = "\"$name\""
+    let held = ".$name"
+    for i in 0..s.scripts.len() { if s.scripts[i].text.contains(quoted) || s.scripts[i].text.contains(held) { return true } }
+    false
+}
+
+/// What the comment above the function of this name says, up to its first full stop.
+fn App.function_says(s: App, name: str) -> str {
+    let wanted = "fn $name("
+    for i in 0..s.scripts.len() {
+        if !s.scripts[i].text.contains(wanted) { continue }
+        let above: Vec<str> = []
+        for one in s.scripts[i].text.split("\n") {
+            let line = one.trim()
+            if line.starts_with(wanted) {
+                let words = ""
+                for part in above { words = if words.len() > 0 { "$words $part" } else { part.clone() } }
+                return bleed_engine.steps.first_sentence(words)
+            }
+            if line.starts_with("--") || line.starts_with("//") { above.push(line[2..line.len()].trim()) } else { above = [] }
+        }
+    }
+    ""
+}
+
+/// A row with the name the scene gives the thing, and what is wrong with it.
+fn App.shown_row(mut s: App, q: bleed_engine.timeline.Sequence, r: bleed_engine.timeline.StripRow) -> StripShown {
+    let t = r.track
+    let kind = q.tracks[t].kind.clone()
+    let target = q.tracks[t].target.clone()
+    let title = r.name.clone()
+    let gone = false
+    let sentence = r.sentence.clone()
+    if (kind == "actor" || kind == "person") && s.studio.scene == "scenes/${q.scene}.json" {
+        let scene = s.studio.value_at(s.studio.scene, "")
+        if bleed_engine.editor.path_of_id(scene, target) is .Some(path) {
+            let node = scene.find(path) ?? bleed_engine.data.nothing()
+            // A thing's name may be its id, as of "breadBin".
+            title = bleed_engine.timeline.plain_words(if path.starts_with("persons/") { node.text_or("name", node.text_or("firstName", title)) } else { s.thing_title(path) })
+        } else if target != OWN_PARTS[0] && target != OWN_PARTS[1] && !s.script_says(target) {
+            gone = true
+            sentence = "This thing is gone. Choose another"
+        }
+    }
+    if kind == "camera" { title = "Camera" }
+    if title.len() == 0 { title = bleed_engine.timeline.plain_words(target) }
+    let blocks: Vec<bleed_engine.timeline.StripBlock> = []
+    let waves: Vec<Vec<bleed_engine.timeline.Peak>> = []
+    for i in 0..r.blocks.len() {
+        let b = r.blocks[i].clone()
+        if r.look == bleed_engine.timeline.StripLook.Steps {
+            let told = s.step_said(q.tracks[t].events[b.item].call)
+            if told.len() > 0 { b.said = told }
+        }
+        if r.look == bleed_engine.timeline.StripLook.Sound || r.look == bleed_engine.timeline.StripLook.Music {
+            let peaks: Vec<bleed_engine.timeline.Peak> = []
+            if q.tracks[t].clips[b.item].sounds.len() > 0 && s.wave_number(q.tracks[t].clips[b.item].sounds[0]) is .Some(n) {
+                let columns = ((b.to - b.from) * s.line.span.zoom / 3.0).max(1.0).min(600.0).trunc().to_u64()
+                peaks = bleed_engine.timeline.clip_peaks(s.line.waves[n].peaks, s.line.waves[n].rate, q.tracks[t].clips[b.item], b.from, b.to, columns)
+            }
+            waves.push(move peaks)
+        }
+        blocks.push(move b)
+    }
+    let icon = match r.look {
+        .Lamp => MOVES_LAMP
+        .Camera => MOVES_CAMERA
+        .Person | .Body | .Held => MOVES_PERSON
+        .Sound | .Music => MOVES_WAVE
+        .Words => MOVES_SAID
+        .Steps => MOVES_SCRIPT
+        _ => MOVES_THING
+    }
+    let row = r.clone()
+    row.blocks = move blocks
+    let high = if row.look == bleed_engine.timeline.StripLook.Camera { CAMERA_HIGH } else { ROW_HIGH }
+    StripShown { row: move row, title, sentence, icon, gone, waves: move waves, kind, high }
+}
+
+/// A lane for every number that changes, each with its own ends.
+fn App.strip_curve_lanes(s: App, q: bleed_engine.timeline.Sequence, top: f64) -> Vec<StripCurve> {
+    let out: Vec<StripCurve> = []
+    let y = top
+    for t in 0..q.tracks.len() {
+        for c in 0..q.tracks[t].channels.len() {
+            let name = q.tracks[t].channels[c].name.clone()
+            if q.tracks[t].channels[c].keys.len() < 2 { continue }
+            let parts = q.tracks[t].channels[c].keys[0].value.numbers.len()
+            for part in 0..parts {
+                let lane = curve_lane(q, t, c, part)
+                if lane.high - lane.low < 0.000001 { continue }
+                let room = (lane.high - lane.low) * 0.12
+                lane.low -= room
+                lane.high += room
+                lane.top = y
+                lane.title = if q.tracks[t].kind == "body" { bleed_engine.timeline.part_name(name) } else if name == "at" { "${bleed_engine.timeline.plain_words(q.tracks[t].name)}, place" } else { "${bleed_engine.timeline.plain_words(q.tracks[t].name)}, ${channel_label(q.tracks[t].kind, name)}" }
+                if parts == 3 { lane.title = "${lane.title} ${if part == 0 { "X" } else if part == 1 { "height" } else { "Z" }}" }
+                y += CURVE_HIGH
+                out.push(move lane)
+            }
+        }
+    }
+    out
+}
+
+fn curve_lane(q: bleed_engine.timeline.Sequence, t: u64, c: u64, part: u64) -> StripCurve {
+    let name = q.tracks[t].channels[c].name.clone()
+    let low: f64 = 1.0e18
+    let high: f64 = -1.0e18
+    let dots: Vec<(f64, f64, u64)> = []
+    for i in 0..q.tracks[t].channels[c].keys.len() {
+        if part >= q.tracks[t].channels[c].keys[i].value.numbers.len() { continue }
+        let x = q.tracks[t].channels[c].keys[i].value.numbers[part]
+        low = low.min(x)
+        high = high.max(x)
+        dots.push((q.tracks[t].channels[c].keys[i].time, x, i))
+    }
+    let line: Vec<(f64, f64)> = []
+    let end = q.length.max(0.001)
+    for k in 0..161u64 {
+        let time = end * k.to_f64() / 160.0
+        let .Some(v) = q.tracks[t].at(name, time) else { continue }
+        if part >= v.numbers.len() { continue }
+        line.push((time, v.numbers[part]))
+        low = low.min(v.numbers[part])
+        high = high.max(v.numbers[part])
+    }
+    StripCurve { track: t, channel: name.clone(), part, title: "", unit: bleed_engine.timeline.unit_of(q.tracks[t].kind, name), low, high, top: 0.0, line: move line, dots: move dots }
+}

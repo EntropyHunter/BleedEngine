@@ -99,7 +99,8 @@ states to start from: `[{name, title, state}]`.
 `{ stage, chapter, money, scene, flags, things, answers, hour, weather, weatherNow, weathers, fear,
 light: { night, power, torch } }`
 
-The game's `readState` and `setState` decide what the fields mean; a game gives those it has.
+The game's `readState` and `setState` decide what the fields mean; a game gives those it has, and the editor shows rows
+for those only (the **Fear** tab when there is `fear`).
 
 - `flags`, `things` (name → 1) and `answers` are whole records: what is sent replaces what there was.
 - `hour` sets the time of day; `null` gives it back to the story.

@@ -1,0 +1,227 @@
+namespace desk
+
+// The lists of the Animation tab: rows of unequal height that move with the wheel. Each row says what a press does.
+
+@derive(Copy, Eq)
+pub enum Look { Gap, Group, Row, More, Head, Box, Words, Buttons, Check, Title, Note, Closed }
+
+pub struct MovingItem {
+    pub look: Look,
+    pub high: f32,
+    pub title: str = "",
+    pub sub: str = "",
+    pub right: str = "",
+    /// What a press does, "" nothing.
+    pub act: str = "",
+    pub icon: u32 = 0,
+    pub on: bool = false,
+    /// Buttons: what stands on each, what it does and whether it is the main one.
+    pub buttons: Vec<(str, str, bool)> = [],
+    /// The part of a card it stands in: CARD_NONE, CARD_FIRST…
+    pub card: u32 = 0
+}
+
+const CARD_NONE: u32 = 0
+
+pub fn item(look: Look, high: f32) -> MovingItem { MovingItem { look, high } }
+
+pub fn MovingItem.named(move s: MovingItem, title: str) -> MovingItem { s.title = title.clone(); s }
+
+pub fn MovingItem.said(move s: MovingItem, sub: str) -> MovingItem { s.sub = sub.clone(); s }
+
+pub fn MovingItem.does(move s: MovingItem, act: str) -> MovingItem { s.act = act.clone(); s }
+
+pub fn items_high(items: Vec<MovingItem>) -> f32 {
+    let out: f32 = 0.0
+    for i in 0..items.len() { out += items[i].high }
+    out
+}
+
+/// The rows of one list; `side` is the number of its scroll.
+pub fn moving_list(s: App, mut v: ui.View<Msg>, key: str, side: u32, items: Vec<MovingItem>, width: f32, room: f32) {
+    if room <= 0.0 { return }
+    let all = items_high(items)
+    let most = (all - room).max(0.0)
+    let offset = s.moving.scroll[side.to_u64()].min(most)
+    let count = items.len()
+    let start: u64 = 0
+    let above: f32 = 0.0
+    while start < count && above + items[start].high <= offset { above += items[start].high; start += 1 }
+    let top = above
+    let end = start
+    while end < count && top < offset + room { top += items[end].high; end += 1 }
+    let at = ui.ListAt { first: start, end, anchor: start, top: above - offset, sticky: .None, count }
+    // A press is taken by where it is, not by the row last pointed at.
+    let hits: Vec<(f32, f32, str)> = []
+    let y = above - offset
+    for i in start..end {
+        if items[i].act.len() > 0 && items[i].look != Look.Check { hits.push((y, y + items[i].high, items[i].act.clone())) }
+        y += items[i].high
+    }
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: room } }) { mut v =>
+        v.list("rows", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: room } }, at) { mut v =>
+            for i in start..end { item_view(mut v, i, items[i], width) }
+        }
+        if most > 0.0 {
+            let size = (room * room / all).max(24.0)
+            box_mark(mut v, width - 5.0, (room - size) * offset / most, 4.0, size, rgb(0x555B64), 2.0)
+        }
+    }
+    // A handler goes to what was added last: it stands after the thing that is pressed, never inside it.
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                for h in 0..hits.len() { if ev.y >= hits[h].0 && ev.y < hits[h].1 { return .Send(Msg.Moves(hits[h].2.clone())) } }
+                .Pass
+            }
+            .Wheel { dx, dy, precise } => .Send(Msg.MovesScroll(side, dy, most))
+            _ => .Pass
+        }
+    })
+}
+
+fn moving_text(mut v: ui.View<Msg>, text: str, x: f32, y: f32, room: f32, size: f32, colour: u32, bold: bool) {
+    if room <= 6.0 || text.len() == 0 { return }
+    words(mut v, fitted_to(text, room, size), x, y, room, size, rgb(colour), .Left, bold)
+}
+
+/// The dark ground of a card, round at its ends.
+fn card_back(mut v: ui.View<Msg>, place: u32, width: f32, high: f32) {
+    if place == CARD_NONE { return }
+    let top: f32 = if place == CARD_FIRST || place == CARD_ONE { 3.0 } else { 0.0 }
+    let bottom: f32 = if place == CARD_LAST || place == CARD_ONE { high - 3.0 } else { high }
+    box_mark(mut v, 6.0, top, width - 12.0, bottom - top, rgb(BODY), 6.0)
+    if place == CARD_BODY || place == CARD_LAST { box_mark(mut v, 6.0, top, width - 12.0, 8.0, rgb(BODY), 0.0) }
+    if place == CARD_BODY || place == CARD_FIRST { box_mark(mut v, 6.0, bottom - 8.0, width - 12.0, 8.0, rgb(BODY), 0.0) }
+}
+
+fn item_view(mut v: ui.View<Msg>, i: u64, it: MovingItem, width: f32) {
+    let high = it.high
+    let size = ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }
+    match it.look {
+        .Row => {
+            let style = v.style(ui.Style { bg: .Some(rgb(if it.on { BLUE } else { PANEL })), hover_bg: .Some(rgb(if it.on { BLUE } else { HOVER })) })
+            v.stack_ix(i, ui.Box { style, w: size.w, h: size.h }) { mut v =>
+                box_mark(mut v, 0.0, high - 1.0, width, 1.0, rgb(0x272727), 0.0)
+                let right = if it.right.len() > 0 { text_wide(it.right, 11.5, false) + 10.0 } else { 6.0 }
+                moving_text(mut v, it.title, 54.0, 5.0, width - 54.0 - right, 13.0, 0xF0F0F0, false)
+                // The length stands beside the name only: the sentence has the whole width.
+                moving_text(mut v, it.sub, 54.0, 23.0, width - 60.0, 11.5, if it.on { 0xE0E8F4 } else { DIM }, false)
+                if it.right.len() > 0 { words(mut v, it.right, width - right - 6.0, 5.0, right, 11.5, rgb(if it.on { 0xFFFFFF } else { DIM }), .Right, false) }
+                moving_tile(mut v, "icon", it.icon, 10.0, 3.0, 36.0)
+            }
+        }
+        .Group => {
+            v.stack_ix(i, size) { mut v =>
+                moving_text(mut v, "${if it.on { "▸" } else { "▾" }} ${it.title}", 10.0, high - 20.0, width - 60.0, 13.0, 0xF0F0F0, true)
+                words(mut v, it.right, width - 56.0, high - 19.0, 42.0, 11.5, rgb(DIM), .Right, false)
+            }
+        }
+        .More => {
+            v.stack_ix(i, size) { mut v =>
+                moving_text(mut v, it.title, 14.0, 6.0, width - 28.0, 12.5, 0x8AB4F0, false)
+            }
+        }
+        .Head => {
+            v.stack_ix(i, size) { mut v =>
+                card_back(mut v, it.card, width, high)
+                moving_text(mut v, "${if it.on { "▾" } else { "▸" }} ${it.title}", 16.0, 10.0, width - 90.0, 13.0, 0xF0F0F0, true)
+                words(mut v, it.right, width - 176.0, 11.0, 160.0, 11.5, rgb(DIM), .Right, false)
+            }
+        }
+        .Box => v.stack_ix(i, size) { mut v =>
+            card_back(mut v, it.card, width, high)
+            let style = v.style(ui.Style { bg: .Some(rgb(0x333333)), hover_bg: .Some(rgb(if it.act.len() > 0 { 0x474747 } else { 0x333333 })), radius: 5.0 })
+            v.col("pad", ui.Box { w: size.w, h: size.h, pad: ui.Insets { left: 14.0, top: 3.0, right: 14.0, bottom: 3.0 } }) { mut v =>
+                v.stack("box", ui.Box { style, w: ui.Sizing.Fixed { pt: width - 28.0 }, h: ui.Sizing.Fixed { pt: high - 6.0 } }) { mut v =>
+                    let w = width - 28.0
+                    let left: f32 = 28.0
+                    let name = text_wide(it.title, 13.0, false).min(w - left - 8.0)
+                    moving_text(mut v, it.title, left, 6.0, name + 2.0, 13.0, 0xF0F0F0, false)
+                    moving_text(mut v, it.right, left + name + 6.0, 7.0, w - left - name - 12.0, 11.5, DIM, false)
+                    moving_text(mut v, it.sub, 8.0, 25.0, w - 16.0, 12.0, 0xD8E6D2, false)
+                    let icon = it.icon
+                    v.canvas("icon", ui.Size.new(24.0, 24.0)) { mut c, t => moving_mark(mut c, icon, 15.0, 15.0, 0.9, rgb(moving_colour(icon))) }
+                }
+            }
+        }
+        .Words => {
+            v.stack_ix(i, size) { mut v =>
+                card_back(mut v, it.card, width, high)
+                moving_text(mut v, it.title, 16.0, 3.0, width - 32.0, 12.5, if it.on { 0xD8E6D2 } else { DIM }, false)
+            }
+        }
+        .Buttons => v.stack_ix(i, size) { mut v =>
+            card_back(mut v, it.card, width, high)
+            v.row("buttons", ui.Box { w: size.w, h: size.h, gap: 6.0, align: ui.Align.Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                for k in 0..it.buttons.len() { move_button(mut v, k, it.buttons[k].0, it.buttons[k].1, it.buttons[k].2) }
+            }
+        }
+        .Check => v.stack_ix(i, size) { mut v =>
+            card_back(mut v, it.card, width, high)
+            v.col("pad", ui.Box { w: size.w, h: size.h, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v => check_box(mut v, "check", it.title, it.on, width - 32.0, Msg.Moves(it.act.clone())) }
+        }
+        .Title => v.stack_ix(i, size) { mut v =>
+            moving_text(mut v, it.title, 90.0, 18.0, width - 102.0, 14.0, 0xFFFFFF, true)
+            moving_text(mut v, it.sub, 90.0, 44.0, width - 102.0, 12.0, DIM, false)
+            moving_tile(mut v, "icon", it.icon, 10.0, 8.0, 68.0)
+        }
+        .Note => {
+            v.stack_ix(i, size) { mut v =>
+                card_back(mut v, it.card, width, high)
+                moving_text(mut v, it.title, 16.0, 3.0, width - 32.0, 12.0, DIM, false)
+            }
+        }
+        _ => v.stack_ix(i, size) { mut v => card_back(mut v, it.card, width, high) }
+    }
+}
+
+/// A button as wide as its words.
+pub fn move_button(mut v: ui.View<Msg>, k: u64, label: str, act: str, main: bool) {
+    let style = v.style(ui.Style { bg: .Some(rgb(if main { 0x3D7A52 } else { 0x545454 })), hover_bg: .Some(rgb(if main { 0x488F61 } else { 0x656565 })), color: .Some(rgb(0xFFFFFF)), font: face(12.0, false), text_align: .Some(.Center), radius: 4.0, pad: ui.Insets.xy(2.0, 4.0) })
+    v.button_box("button$k", label.clone(), ui.Sizing.Fixed { pt: text_wide(label, 12.0, false) + 20.0 }, ui.Sizing.Fixed { pt: 24.0 }, style, Msg.Moves(act.clone()))
+}
+
+/// Chips in rows: each a word with its count, pressed to narrow a list. `verb` is what a press says, with its number.
+pub fn moving_chips_row(mut v: ui.View<Msg>, labels: Vec<(str, u32)>, on: u32, verb: str, width: f32) {
+    let places = chip_places(labels, width)
+    let high = chip_high(labels, width)
+    v.stack("chips", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        for k in 0..labels.len() {
+            let lit = labels[k].1 == on
+            let (x, y, w) = places[k]
+            box_mark(mut v, x, y, w, 20.0, rgb(if lit { BLUE } else { 0x424242 }), 10.0)
+            words(mut v, labels[k].0, x, y + 3.0, w, 12.0, rgb(if lit { 0xFFFFFF } else { 0xD0D0D0 }), .Center, false)
+        }
+    }
+    let hits = [(places[k].0, places[k].1, places[k].2, "$verb:${labels[k].1}") for k in 0..labels.len()]
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                for h in 0..hits.len() {
+                    if ev.x >= hits[h].0 && ev.x < hits[h].0 + hits[h].2 && ev.y >= hits[h].1 && ev.y < hits[h].1 + 20.0 { return .Send(Msg.Moves(hits[h].3.clone())) }
+                }
+                .Pass
+            }
+            _ => .Pass
+        }
+    })
+}
+
+fn chip_places(labels: Vec<(str, u32)>, width: f32) -> Vec<(f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32)> = []
+    let x: f32 = 8.0
+    let y: f32 = 4.0
+    for k in 0..labels.len() {
+        let w = text_wide(labels[k].0, 12.0, false) + 16.0
+        if x + w > width - 6.0 && x > 8.0 { x = 8.0; y += 24.0 }
+        out.push((x, y, w))
+        x += w + 4.0
+    }
+    out
+}
+
+pub fn chip_high(labels: Vec<(str, u32)>, width: f32) -> f32 {
+    let places = chip_places(labels, width)
+    if places.len() == 0 { 0.0 } else { places[places.len() - 1].1 + 26.0 }
+}

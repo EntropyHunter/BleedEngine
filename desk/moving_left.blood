@@ -1,0 +1,153 @@
+namespace desk
+
+// The left side of the Animation tab: what moves in the scene, by rooms.
+
+/// Rows of a group shown before the rest are folded into "n more".
+const GROUP_SHOWN: u64 = 8
+/// The height of the line under the header with the field that searches.
+const FIND_HIGH: f32 = 28.0
+
+const FILTER_ALL: u32 = 0
+const FILTER_THINGS: u32 = 1
+const FILTER_PEOPLE: u32 = 2
+const FILTER_LAMPS: u32 = 3
+const FILTER_CAMERA: u32 = 4
+const FILTER_PLAYER: u32 = 5
+
+/// Instead of the header of the area: what is listed, and the way to make something new.
+pub fn moving_left_head(s: App, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(HEAD)), clip_children: true })
+    v.row("head", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: HEADER }, gap: 6.0, align: ui.Align.Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        head_choice(mut v, "what-moves", "What moves here", !s.moving.all_things, "moving:")
+        head_choice(mut v, "all-things", "All things", s.moving.all_things, "things:")
+        v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+        let add = v.style(ui.Style { bg: .Some(rgb(0x454545)), hover_bg: .Some(rgb(0x565656)), color: .Some(rgb(INK)), font: face(12.5, false), text_align: .Some(.Center), radius: 4.0, pad: ui.Insets.xy(2.0, 3.0) })
+        v.button_box("new-movement", "+ Add", ui.Sizing.Fixed { pt: 52.0 }, ui.Sizing.Fixed { pt: 22.0 }, add, Msg.Line(LineMsg.NewSequence))
+    }
+}
+
+fn head_choice(mut v: ui.View<Msg>, key: str, label: str, on: bool, act: str) {
+    let style = v.style(ui.Style { bg: .Some(rgb(if on { BLUE } else { 0x454545 })), color: .Some(rgb(0xFFFFFF)), font: face(12.5, false), text_align: .Some(.Center), radius: 4.0, pad: ui.Insets.xy(2.0, 3.0) })
+    v.button_box(key, label.clone(), ui.Sizing.Fixed { pt: text_wide(label, 12.5, false) + 18.0 }, ui.Sizing.Fixed { pt: 22.0 }, style, Msg.Moves(act.clone()))
+}
+
+fn in_filter(m: bleed_engine.things.Moving, filter: u32) -> bool {
+    match filter {
+        FILTER_THINGS => m.kind == bleed_engine.moves.Kind.Thing || m.kind == bleed_engine.moves.Kind.Other
+        FILTER_PEOPLE => m.kind == bleed_engine.moves.Kind.Person
+        FILTER_LAMPS => m.kind == bleed_engine.moves.Kind.Lamp
+        FILTER_CAMERA => m.kind == bleed_engine.moves.Kind.Camera
+        FILTER_PLAYER => m.kind == bleed_engine.moves.Kind.Player
+        _ => true
+    }
+}
+
+fn App.moving_chip_labels(s: App) -> Vec<(str, u32)> {
+    let names = ["All", "Things", "People", "Lamps", "Camera", s.player_name()]
+    let out: Vec<(str, u32)> = []
+    for f in 0..6u32 {
+        let n: u64 = 0
+        for i in 0..s.moving.rows.len() { if in_filter(s.moving.rows[i], f) { n += 1 } }
+        if f == FILTER_ALL || n > 0 { out.push(("${names[f.to_u64()]} $n", f)) }
+    }
+    out
+}
+
+/// How a row is started, in a few words.
+pub fn starts_words(starts: bleed_engine.things.Starts) -> str {
+    match starts { .Press => "when pressed", .Near => "when you come near", .Always => "always", .Script => "by a script", .Data => "from data", .Nothing => "not used" }
+}
+
+/// The sentence of a row and who starts it.
+fn row_sentence(m: bleed_engine.things.Moving) -> str {
+    let said = without_dot(m.said)
+    if said.len() == 0 { return starts_words(m.starts) }
+    "$said · ${starts_words(m.starts)}"
+}
+
+pub fn without_dot(what: str) -> str { if what.ends_with(".") { what[0..what.len() - 1].clone() } else { what.clone() } }
+
+/// The group of a row: its room, or what it is when it stands in none.
+fn App.group_of(s: App, m: bleed_engine.things.Moving) -> str {
+    if m.room is .Some(r) && r < s.studio.things.rooms.len() { return s.studio.things.rooms[r].name.clone() }
+    if m.path.len() > 0 { return "Outside the rooms" }
+    if m.kind == bleed_engine.moves.Kind.Camera || m.kind == bleed_engine.moves.Kind.Player { return "Camera and ${s.player_name()}" }
+    "Not tied to a thing"
+}
+
+/// Whether the words of the search stand in what the row says.
+fn App.found(s: App, m: bleed_engine.things.Moving, group: str) -> bool {
+    if s.moving.search.len() == 0 { return true }
+    let all = "${m.title} ${m.said} $group".lower()
+    if all.contains(s.moving.search.lower()) { return true }
+    for k in m.moves { if s.moving.moves[k].file.contains(s.moving.search.lower()) { return true } }
+    false
+}
+
+fn App.moving_items(s: App) -> Vec<MovingItem> {
+    let out: Vec<MovingItem> = []
+    let names: Vec<str> = []
+    let members: Vec<Vec<u64>> = []
+    for i in 0..s.moving.rows.len() {
+        let group = s.group_of(s.moving.rows[i])
+        if !in_filter(s.moving.rows[i], s.moving.filter) || !s.found(s.moving.rows[i], group) { continue }
+        let k: u64 = 0
+        while k < names.len() && names[k] != group { k += 1 }
+        if k == names.len() { names.push(group); members.push([]) }
+        members[k].push(i)
+    }
+    let chosen = s.moving_chosen()
+    for k in order_of_groups(names) {
+        let shut = s.moving.shut.contains(names[k]) && s.moving.search.len() == 0
+        let head = item(Look.Group, 26.0).named(names[k]).does("group:${names[k]}")
+        head.on = shut
+        head.right = "${members[k].len()}"
+        out.push(move head)
+        if shut { continue }
+        let whole = s.moving.whole.contains(names[k]) || s.moving.search.len() > 0 || members[k].len() <= GROUP_SHOWN + 1
+        let shown = if whole { members[k].len() } else { GROUP_SHOWN }
+        for n in 0..shown { out.push(s.row_item(members[k][n], chosen)) }
+        if !whole { out.push(item(Look.More, 26.0).named("${members[k].len() - shown} more ▸").does("whole:${names[k]}")) }
+    }
+    if out.len() == 0 {
+        let said = if !s.moving.ready { "Reading what moves…" } else if s.moving.search.len() > 0 { "Nothing is called so." } else { "Nothing moves in this scene yet." }
+        out.push(item(Look.Note, 30.0).named(said))
+    }
+    out
+}
+
+/// Rooms first as they come, what stands in none after them.
+fn order_of_groups(names: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let late: Vec<u64> = []
+    for k in 0..names.len() {
+        if names[k] == "Outside the rooms" || names[k] == "Not tied to a thing" || names[k].starts_with("Camera and ") { late.push(k) } else { out.push(k) }
+    }
+    for k in late { out.push(k) }
+    out
+}
+
+fn App.row_item(s: App, i: u64, chosen: Option<u64>) -> MovingItem {
+    let m = s.moving.rows[i].clone()
+    let row = item(Look.Row, 42.0).named(m.title).said(row_sentence(m)).does("row:${m.key}")
+    row.icon = moving_icon_of(m)
+    row.on = chosen is .Some(c) && c == i
+    if m.length > 0.0 && (m.kind == bleed_engine.moves.Kind.Camera || m.kind == bleed_engine.moves.Kind.Player) { row.right = "${bleed_engine.moves.short_number((m.length * 10.0).round() / 10.0)} s" }
+    row
+}
+
+fn find_field(s: App, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(8.0, 3.0) })
+    v.row("find", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: FIND_HIGH }, align: ui.Align.Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.field("search-moves", "Find a movement, a person, a room", s.moving.search, ui.FieldSpec { w: ui.Sizing.Fixed { pt: width - 16.0 }, h: ui.Sizing.Fixed { pt: 22.0 }, style }, { move t => Msg.MovesSearch(false, t.clone()) })
+    }
+}
+
+/// The list itself, under the header.
+pub fn moving_left(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let labels = s.moving_chip_labels()
+    let chips = chip_high(labels, width)
+    find_field(s, mut v, width)
+    moving_chips_row(mut v, labels, s.moving.filter, "filter", width)
+    moving_list(s, mut v, "moving", 0u32, s.moving_items(), width, height - FIND_HIGH - chips)
+}

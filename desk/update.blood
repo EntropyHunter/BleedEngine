@@ -4,6 +4,11 @@ namespace desk
 
 /// Handles one message.
 pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { bleed_engine.gl.Gl } {
+    // The scene hears the pointer under a name too: its card goes only when the pointer is off both.
+    if msg is .Move(x, y, shift, ctrl, alt) && s.moving.hover.len() > 0 {
+        let o = s.moving.hover_over
+        if x < o[0] || x > o[2] || y < o[1] || y > o[3] { s.moving.hover = "" }
+    }
     // Moves of the mouse over the view come with every frame: they cost only what they change.
     if msg is .Move(x, y, shift, ctrl, alt) && s.adding_picked() && !s.drawer.held && !s.looking {
         if x >= 0.0 && y >= 0.0 { s.studio.adding_move(x.to_f64(), y.to_f64(), shift) } else { s.studio.adding_out() }
@@ -13,7 +18,9 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
     }
     if msg is .Move(x, y, shift, ctrl, alt) && s.studio.modal is .None && s.studio.only_looks() {
         if s.looking && (x - s.pie.press[0]).abs() + (y - s.pie.press[1]).abs() > 0.008 { s.pie.moved = true }
-        if s.studio.move_mouse(x.to_f64(), y.to_f64(), bleed_engine.editor.Keys { shift, control: ctrl, alt }) { s.view_changed = true }
+        // Under the card of a name the scene is not pointed at.
+        let under = s.moving.hover.len() > 0 && !s.looking && !s.studio.shaping()
+        if s.studio.move_mouse(if under { -2.0 } else { x.to_f64() }, if under { -2.0 } else { y.to_f64() }, bleed_engine.editor.Keys { shift, control: ctrl, alt }) { s.view_changed = true }
         return move cmds
     }
     if msg is .Wheel(dx, dy, x, y, pinch) && s.studio.only_looks() {
@@ -38,7 +45,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Noop => ()
         .Menu(m) => { s.menu = m; s.menu_x = 0.0 }
         .CloseMenu => s.menu = Menu.Closed
-        .PickSound(i) => { s.menu = Menu.Closed; s.put_sound(i) }
+        .PickSound(i) => { s.menu = Menu.Closed; if s.made.picking_sound { s.made_sound_put(i) } else { s.put_sound(i) } }
         .PickTalk(i) => s.pick_talk(i)
         .NewTalk => s.new_talk()
         .PickSequence(i) => {
@@ -53,7 +60,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .MoveStep(x) => s.studio.handles.step = x
         .TurnStep(x) => s.studio.handles.turn_step = x
         .Show(n) => s.toggle_shown(n)
-        .Undo => { if s.graph_shown() && s.look_now() != ScriptLook.Graph { let file = s.boards[0].file.clone(); if !s.step_in_past(file, false) { s.nothing_to_undo() } } else if s.graph_shown() { s.graph_undo(false) } else { let file = s.edited_file(); if !s.studio.undo(file) { s.nothing_to_undo() }; s.pose_seen() } }
+        .Undo => if s.record_on() { s.record_undo() } else { if s.graph_shown() && s.look_now() != ScriptLook.Graph { let file = s.boards[0].file.clone(); if !s.step_in_past(file, false) { s.nothing_to_undo() } } else if s.graph_shown() { s.graph_undo(false) } else { let file = s.edited_file(); if !s.studio.undo(file) { s.nothing_to_undo() }; s.pose_seen() } }
         .Redo => { if s.graph_shown() && s.look_now() != ScriptLook.Graph { let file = s.boards[0].file.clone(); let _ = s.step_in_past(file, true) } else if s.graph_shown() { s.graph_undo(true) } else { let file = s.edited_file(); let _ = s.studio.redo(file); s.pose_seen() } }
         .Save => s.save("")
         .Export(n) => s.export(n)
@@ -142,7 +149,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .LeadScene(name) => { s.lead_scene = name.clone(); s.menu = Menu.LeadsEntrance }
         .LeadTo(entrance) => s.lead_to(entrance)
         .LampHere => if s.studio.dark_room() is .Some(n) { s.studio.light_room(n) } else { s.pie_add("Light", 0.5, 0.5) }
-        .OpenHappens => s.open_happens()
+        .OpenHappens => { if s.made_open() && s.made.draft is .Some(d) && d.taken { s.made_keep() } else { s.open_happens() } }
         .TryChosen => if s.studio.chosen.len() == 1 { s.try_here(s.studio.chosen[0].clone()) } else { s.say("Choose one thing to try it from beside it.", false) }
         .Alone => if s.studio.hidden.len() > 0 { s.studio.hidden.clear(); s.studio.scene_version = 0 } else { s.hide_rest() }
         .DoorTool(kind) => { s.menu = Menu.Closed; s.door_kind = kind.clone(); s.studio.handles.tool = bleed_engine.editor.Tool.Door; s.build.wall = ""; s.view_changed = true }
@@ -299,6 +306,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
             if button == 2u32 { s.pie.press = [x, y]; s.pie.moved = s.studio.modal is .Some(_) }
             // The measure takes the left button.
             if s.studio.modal is .Some(_) { s.looking = false; s.modal_press(button) }
+            else if s.made_draws_path() && button == 0u32 && !alt && !s.studio.on_motion_dot(x.to_f64(), y.to_f64()) { s.made_point(x.to_f64(), y.to_f64()) }
             else if s.adding_picked() && button == 0u32 { s.put_down(x.to_f64(), y.to_f64(), shift, alt) }
             else if s.poses.seating && button == 0u32 && !alt { s.poses.seating = false; if !s.studio.seat_pose(x.to_f64(), y.to_f64()) { s.say("There is nothing to sit on under the mouse.", true) }; s.pose_seen() }
             else if s.build.measuring && button == 0u32 && !alt { s.measure_click(x.to_f64(), y.to_f64()) }
@@ -385,6 +393,11 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .SectionOnly(name) => s.only_section(name)
         .Pin => s.pinned = if s.pinned.len() > 0 { "" } else { s.prop_path() }
         .PropSearch(words) => { s.prop_search = words; s.scroll[1] = 0.0 }
+        .Moves(what) => s.moves_act(what)
+        .Made(what) => s.made_update(what)
+        .MovesHover(key, over) => { s.moving.hover = key; s.moving.hover_over = over }
+        .MovesScroll(side, by, most) => s.moving_scrolled(side, by, most)
+        .MovesSearch(all, words) => if all { s.moving.gallery_search = words; s.moving.scroll[2] = 0.0 } else { s.moving.search = words; s.moving.scroll[0] = 0.0 }
         .CopyValue(path) => s.copy_value(path)
         .PasteValue(path) => s.paste_value(path)
         .Flip(path) => s.flip(path)
@@ -408,6 +421,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
     s.graph_refresh()
     s.live_refresh()
     s.path_take()
+    if !s.made.open && !s.record_on() { s.moving_after() }
+    s.made_after()
     s.line_after()
     s.tune_after()
     if quiet { s.take_news() } else { s.absorb() }
@@ -522,9 +537,11 @@ pub fn App.take_news(mut s: App) {
 
 fn App.escape(mut s: App) needs { bleed_engine.gl.Gl } {
     if s.cancel_area_drag() { return }
+    if s.made_escape() { return }
     if s.dragging == Dragging.Texture { s.drop_cancel(); return }
     if s.preview { s.preview = false; return }
     if s.give_up_field() { return }
+    if s.menu == Menu.Closed && s.moving_escape() { return }
     if s.studio.boxing { s.studio.boxing = false; return }
     if s.menu != Menu.Closed { s.menu = Menu.Closed; return }
     if s.steps_escape() { return }

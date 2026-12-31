@@ -1,0 +1,251 @@
+namespace bleed_engine.editor
+
+// What a sequence moves, shown in the view without building anything again: things of the scene drawn somewhere else
+// than they stand, faint copies of them, figures of people, and dots that can be taken with the mouse.
+
+/// Where a thing of the scene is shown: its place and angles in the words of its record, in degrees.
+pub struct ThingPose { pub path: str, pub at: [f64; 3], pub turn: f64, pub pitch: f64, pub roll: f64 }
+
+/// A posed person in the picture; a faint one is see-through.
+pub struct Figure {
+    pub body: bleed_engine.people.Posed,
+    frame: bleed_engine.people.Frame,
+    clothes: Option<[f64; 3]>,
+    pub faint: bool
+}
+
+/// A dot of a way. It is dragged in the plane facing the eye, or, round an axis, in the plane across that axis.
+pub struct DotHold { pub at: bleed_engine.space.Vec3, pub axis: Option<bleed_engine.space.Vec3> }
+
+/// What the mouse has done to the dots since it was last asked about.
+pub enum MotionNews {
+    Grabbed { dot: u64 }
+    Moved { dot: u64, to: bleed_engine.space.Vec3, fine: bool }
+    Released
+}
+
+struct Motion {
+    things: Vec<ThingPose>,
+    ghosts: Vec<ThingPose>,
+    figures: Vec<Figure>,
+    grips: Vec<DotHold>,
+    held: Option<u64>,
+    /// The plane in which the held dot moves, and where on it the mouse took it.
+    plane_at: bleed_engine.space.Vec3,
+    plane_across: bleed_engine.space.Vec3,
+    offset: bleed_engine.space.Vec3,
+    news: Vec<MotionNews>
+}
+
+fn Motion.none() -> Motion {
+    let zero = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+    Motion { things: [], ghosts: [], figures: [], grips: [], held: .None, plane_at: zero, plane_across: zero, offset: zero, news: [] }
+}
+
+/// How near the mouse ray must pass to take a dot, as a share of the distance to it.
+const GRIP_REACH: f64 = 0.025
+/// How much of a faint copy is seen.
+const FAINT: f64 = 0.45
+const GHOST_TINT: [f64; 3] = [1.5, 1.05, 0.6]
+
+pub fn Studio.show_motion(mut s: Studio, move things: Vec<ThingPose>, move ghosts: Vec<ThingPose>, move figures: Vec<Figure>, move grips: Vec<DotHold>) {
+    s.motion.things = move things
+    s.motion.ghosts = move ghosts
+    s.motion.figures = move figures
+    if s.motion.held is .None { s.motion.grips = move grips }
+}
+
+/// Everything is where the scene has it again.
+pub fn Studio.hide_motion(mut s: Studio) {
+    s.motion.things = []
+    s.motion.ghosts = []
+    s.motion.figures = []
+    s.motion.grips = []
+    s.motion.held = .None
+}
+
+/// Whether anything is shown that the scene itself does not have.
+pub fn Studio.shows_motion(s: Studio) -> bool { s.motion.things.len() > 0 || s.motion.figures.len() > 0 }
+
+pub fn Studio.take_motion_news(mut s: Studio) -> Option<MotionNews> {
+    if s.motion.news.len() == 0 { return .None }
+    (try s.motion.news.remove(0)).ok()
+}
+
+/// The piece of the scene that a path made.
+fn Studio.piece_of(s: Studio, path: str) -> Option<u64> {
+    for i in 0..s.built.pieces.len() { if s.built.pieces[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// The box around what is seen of a thing, where the scene has it.
+pub fn Studio.thing_box(s: Studio, path: str) -> Option<bleed_engine.space.Bounds> {
+    let i = s.piece_of(path)?
+    if s.built.pieces[i].bounds.is_nothing() { return .None }
+    .Some(s.built.pieces[i].bounds)
+}
+
+/// The turn of the frame a thing stands in: its own angles are counted from it.
+pub fn Studio.thing_frame(s: Studio, path: str) -> bleed_engine.space.Rotation {
+    if s.piece_of(path) is .Some(i) { return s.built.pieces[i].placement.rotation }
+    bleed_engine.space.Rotation.of(0.0, 0.0, 0.0)
+}
+
+/// Where the record's own place is in the scene: what the thing turns around.
+pub fn Studio.thing_pivot(s: Studio, path: str, at: [f64; 3]) -> bleed_engine.space.Vec3 {
+    if s.piece_of(path) is .Some(i) {
+        let p = s.built.pieces[i].placement.apply(at)
+        return bleed_engine.space.Vec3.new(p[0], p[1], p[2])
+    }
+    bleed_engine.space.Vec3.new(at[0], at[1], at[2])
+}
+
+fn degrees_of(turn: f64, pitch: f64, roll: f64) -> bleed_engine.space.Rotation {
+    bleed_engine.space.Rotation.of(turn * 0.017453292519943295, pitch * 0.017453292519943295, roll * 0.017453292519943295)
+}
+
+/// The way from where the scene has a thing to where it is shown.
+pub fn Studio.moved_matrix(s: Studio, pose: ThingPose) -> Option<bleed_engine.space.Matrix> {
+    let node = s.node(pose.path)?
+    let frame = s.thing_frame(pose.path)
+    let stood = node.point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+    let from = s.thing_pivot(pose.path, [stood.x, stood.y, stood.z])
+    let to = s.thing_pivot(pose.path, pose.at)
+    let was = frame.after(degrees_of(node.number_or("turn", 0.0), node.number_or("pitch", 0.0), node.number_or("roll", 0.0)))
+    let now = frame.after(degrees_of(pose.turn, pose.pitch, pose.roll))
+    .Some(bleed_engine.space.Matrix.shift(to).times(now.after(was.back()).matrix()).times(bleed_engine.space.Matrix.shift(from.times(-1.0))))
+}
+
+/// A point fixed to a thing, given where the scene has it, as the thing is shown.
+pub fn Studio.moved_point(s: Studio, pose: ThingPose, p: bleed_engine.space.Vec3) -> bleed_engine.space.Vec3 {
+    let .Some(w) = s.moved_matrix(pose) else { return p }
+    let m = w.m
+    bleed_engine.space.Vec3.new(m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12], m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13], m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14])
+}
+
+/// The ranges of vertices of these things with the way each has gone, in order and none inside another.
+fn Studio.moved_ranges(s: Studio, poses: Vec<ThingPose>) -> Vec<(u32, u32, bleed_engine.space.Matrix)> {
+    let all: Vec<(u32, u32, bleed_engine.space.Matrix)> = []
+    for pose in poses {
+        let .Some(i) = s.piece_of(pose.path) else { continue }
+        let .Some(m) = s.moved_matrix(pose) else { continue }
+        if s.built.pieces[i].to > s.built.pieces[i].from { all.push((s.built.pieces[i].from.to_u32(), s.built.pieces[i].to.to_u32(), m)) }
+    }
+    all.sort_by_key { r => r.0 }
+    all
+}
+
+/// The solid mesh with the moved things where they are shown.
+fn Studio.draw_moved(mut s: Studio, mesh: bleed_engine.draw.Drawable, white: [f64; 3]) needs { bleed_engine.gl.Gl } {
+    let still = bleed_engine.space.Matrix.identity()
+    let from: u32 = 0
+    for r in s.moved_ranges(s.motion.things) {
+        if r.0 < from { continue }
+        s.renderer.draw_part(mesh, from, r.0, still, white, s.lamps())
+        s.renderer.draw_part(mesh, r.0, r.1, r.2, white, s.lamps())
+        from = r.1
+    }
+    s.renderer.draw_part(mesh, from, mesh.count, still, white, s.lamps())
+}
+
+/// The figures and the faint copies, the latter drawn twice so that each is see-through as a whole.
+fn Studio.draw_motion(mut s: Studio) needs { bleed_engine.gl.Gl } {
+    s.draw_figures(false)
+    let faint = s.motion.ghosts.len() > 0
+    for i in 0..s.motion.figures.len() { if s.motion.figures[i].faint { faint = true } }
+    if !faint { return }
+    let ghosts = s.moved_ranges(s.motion.ghosts)
+    s.renderer.mix(bleed_engine.draw.Mix.SeeThrough, FAINT)
+    for pass in [bleed_engine.draw.GhostPass.Depth, bleed_engine.draw.GhostPass.Colour] {
+        s.renderer.ghost(pass, FAINT)
+        for r in ghosts { s.renderer.draw_part(s.solid, r.0, r.1, r.2, GHOST_TINT, s.lamps()) }
+        s.draw_figures(true)
+    }
+    s.renderer.ghost(bleed_engine.draw.GhostPass.Done, 1.0)
+    s.renderer.mix(bleed_engine.draw.Mix.Solid, 1.0)
+}
+
+fn Studio.draw_figures(mut s: Studio, faint: bool) needs { bleed_engine.gl.Gl } {
+    for i in 0..s.motion.figures.len() {
+        if s.motion.figures[i].faint != faint { continue }
+        let body = s.motion.figures[i].body.clone()
+        s.draw_body(body, s.motion.figures[i].frame, [], true, s.motion.figures[i].clothes)
+    }
+}
+
+/// A figure of a character at a place, in the pose of the movement at a moment; "" is an ordinary mannequin.
+pub fn Studio.figure_of(s: Studio, character: str, at: [f64; 3], turn: f64, m: bleed_engine.people.Movement, time: f64, faint: bool) -> Figure {
+    let build = s.build_of(character)
+    let stance = bleed_engine.people.Mat.translation(at[0], at[1], at[2]).times(bleed_engine.people.Mat.turn_y(turn * 0.017453292519943295))
+        .times(bleed_engine.people.Mat.scaling(build.height, build.height, build.height))
+    let body = bleed_engine.people.Shape.standing().moved(m, time, stance, build.frame())
+    let clothes: Option<[f64; 3]> = if character.len() > 0 { Option.Some(s.clothes_of(character)) } else { Option.None }
+    Figure { body, frame: build.frame(), clothes, faint }
+}
+
+// ---- the mouse ----
+
+/// The dot under the mouse, the nearest to the eye.
+fn Studio.dot_at(s: Studio, view: bleed_engine.draw.View, way: bleed_engine.space.Vec3) -> Option<u64> {
+    let best: Option<u64> = .None
+    let nearest: f64 = 1.0e9
+    for i in 0..s.motion.grips.len() {
+        let to = s.motion.grips[i].at.minus(view.eye)
+        let ahead = to.dot(way)
+        if ahead <= 0.05 || ahead >= nearest { continue }
+        if to.minus(way.times(ahead)).length() / ahead < GRIP_REACH { nearest = ahead; best = .Some(i) }
+    }
+    best
+}
+
+/// Whether a press here would take a dot, so that it is not read as anything else.
+pub fn Studio.on_motion_dot(s: Studio, x: f64, y: f64) -> bool {
+    s.dot_at(s.viewer.lens().view(s.renderer.width, s.renderer.height), s.ray(x, y)) is .Some(_)
+}
+
+/// Takes the dot under the mouse. `false`: there is none.
+fn Studio.press_motion(mut s: Studio, view: bleed_engine.draw.View, way: bleed_engine.space.Vec3) -> bool {
+    let .Some(i) = s.dot_at(view, way) else { return false }
+    let at = s.motion.grips[i].at
+    let across = s.motion.grips[i].axis.clone() ?? view.ahead
+    // A ring seen almost from the side is taken in the plane facing the eye.
+    if across.dot(way).abs() < 0.12 { across = view.ahead }
+    let hit = ray_to_plane(view.eye, way, at, across) ?? at
+    s.motion.held = .Some(i)
+    s.motion.plane_at = at
+    s.motion.plane_across = across
+    s.motion.offset = at.minus(hit)
+    s.motion.news.push(MotionNews.Grabbed { dot: i })
+    true
+}
+
+fn Studio.drag_motion(mut s: Studio, view: bleed_engine.draw.View, way: bleed_engine.space.Vec3, fine: bool) {
+    let .Some(dot) = s.motion.held else { return }
+    let .Some(hit) = ray_to_plane(view.eye, way, s.motion.plane_at, s.motion.plane_across) else { return }
+    s.motion.news.push(MotionNews.Moved { dot, to: hit.plus(s.motion.offset), fine })
+}
+
+fn Studio.release_motion(mut s: Studio) {
+    s.motion.held = .None
+    s.motion.news.push(MotionNews.Released)
+}
+
+/// Whether a place is among what the scene has built, or a few steps from it.
+pub fn Studio.near_scene(s: Studio, at: bleed_engine.space.Vec3) -> bool {
+    let all = bleed_engine.space.Bounds.nothing()
+    for i in 0..s.built.pieces.len() {
+        if s.built.pieces[i].bounds.is_nothing() { continue }
+        all.add(s.built.pieces[i].bounds.low)
+        all.add(s.built.pieces[i].bounds.high)
+    }
+    let few = bleed_engine.space.Vec3.new(5.0, 5.0, 5.0)
+    let low = all.low.minus(few)
+    let high = all.high.plus(few)
+    !all.is_nothing() && at.x > low.x && at.x < high.x && at.y > low.y && at.y < high.y && at.z > low.z && at.z < high.z
+}
+
+/// Takes the eye to a part of the scene, to where walls don't hide it.
+pub fn Studio.look_to(mut s: Studio, box: bleed_engine.space.Bounds) {
+    s.viewer.show(box)
+    s.look_around_walls(box)
+}

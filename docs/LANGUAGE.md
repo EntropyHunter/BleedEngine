@@ -288,6 +288,9 @@ Don't write your own loop that shifts something every frame. There are these too
   be given this way, `Glides.passage(seconds, (share) => …)` calls the function every frame with a share growing from 0
   to 1. Time passes for both only when you call `Glides.step(dt)`, so a game that skips it while paused stops them.
   `Glides.stop(thing)` leaves a thing where it is.
+- **`Movements.of(scene, …)`** (`library/scripts/movements.bleed`, copy it into the game) runs the list `movements`
+  of a scene file: things that move when pressed, when the player comes near or all the time, as the editor wrote
+  them. See docs/SCENES.md and the cellar in `examples/`.
 
 ### Things that move by themselves
 
@@ -335,6 +338,19 @@ true on arrival, as `Beings.stride` does) and `distance(dx, dz)`.
 `Placed.bring(description, { person, spot })` from `library/scripts/placed.bleed` calls `person(name, record)` and
 `spot(name, record)` for the records of a scene file marked `"appears": "by itself"` (the editor writes it for what is
 added from its drawer). The game decides what the calls make.
+
+### Views laid over the game
+
+`library/scripts/overlays.bleed` has two calls. `overlayElement(id, html)` gives the element with that id, made and put
+on the page the first time. `startListening(rows)` starts listening, a row being `[where, event, handler, options]` (`none` as
+`where` for the browser window), and gives back the function that stops all of it.
+
+```
+let view = overlayElement("notebook", "<canvas></canvas><p></p>")
+let stopListening = startListening([[none, "keydown", onKey, true], [view, "mousedown", onClick]])
+// ...
+stopListening()
+```
 
 ### A light on a time switch
 

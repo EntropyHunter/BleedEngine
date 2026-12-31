@@ -1,0 +1,135 @@
+namespace desk
+
+// "+ Add" under the strip, the choice of another thing for a row whose thing is gone, and the menu of "…".
+
+const ADD_CODES: u32 = 3000
+const TARGET_CODES: u32 = 4000
+
+fn App.strip_add_menu(mut s: App) {
+    let menu: Vec<Choice> = []
+    let names = ["Movement…", "Sound", "Line", "Lamp", "Camera", "Script step"]
+    for i in 0..6u64 { menu.push(Choice { label: names[i].clone(), code: ADD_CODES + i.to_u32() }) }
+    s.line.menu = move menu
+    s.line.menu_x = 12.0
+    s.line.menu_y = s.line.height
+    s.line.menu_time = (s.line.position * 100.0).round() / 100.0
+}
+
+/// A press while a list of the strip is open: its line, or away.
+fn App.strip_menu_press(mut s: App, x: f64, y: f64) needs { bleed_engine.gl.Gl } {
+    let at = s.menu_place()
+    let code: u32 = 0
+    if x >= at.x && x < at.x + at.wide && y >= at.y && y < at.y + at.high {
+        let column = ((x - at.x) / CHOICE_WIDE).trunc().to_u64()
+        let i = column * at.rows + ((y - at.y) / CHOICE_HIGH).trunc().to_u64()
+        if i < s.line.menu.len() { code = s.line.menu[i].code }
+    }
+    s.line.menu = []
+    if code >= TARGET_CODES { s.give_row_thing((code - TARGET_CODES).to_u64()) }
+    else if code >= ADD_CODES { s.strip_add(code - ADD_CODES) }
+    else if code > 0 { s.line_choose(code) }
+}
+
+/// Adds at the marker.
+pub fn App.strip_add(mut s: App, what: u32) needs { bleed_engine.gl.Gl } {
+    s.line.focused = true
+    s.line.menu_time = (s.line.position * 100.0).round() / 100.0
+    match what {
+        0u32 => s.add_made_movement()
+        1u32 => {
+            // The list of recordings; the row comes with the one that is chosen.
+            s.line.menu_track = NEW_TRACK
+            s.line_sound_menu()
+        }
+        2u32 => s.add_to_new_track("voice", "Talks", "clips", bleed_engine.data.record().with("start", bleed_engine.data.number(s.line.menu_time)).with("length", bleed_engine.data.number(2.0)).with("text", bleed_engine.data.text("Line")))
+        3u32 => {
+            if s.studio.chosen.len() > 0 && s.studio.chosen[0].starts_with("lights/") { s.key_thing(s.studio.chosen[0].clone()) }
+            else { s.say("Choose a lamp first, then add it.", false) }
+        }
+        4u32 => s.line_choose(50u32)
+        _ => s.add_to_new_track("events", "Events", "events", bleed_engine.data.record().with("time", bleed_engine.data.number(s.line.menu_time)).with("call", bleed_engine.data.text("name")))
+    }
+}
+
+/// The drawer of ready movements, for the chosen thing.
+fn App.add_made_movement(mut s: App) needs { bleed_engine.gl.Gl } { s.made_update(MadeMsg.Open) }
+
+/// Puts an item on the first track of the kind, making the track when there is none.
+fn App.add_to_new_track(mut s: App, kind: str, name: str, list: str, move item: bleed_engine.data.Value) {
+    let q = s.sequence()
+    let found: Option<u64> = .None
+    for t in 0..q.tracks.len() { if q.tracks[t].kind == kind && found is .None { found = .Some(t) } }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Add to the movement", false)
+    let t = if found is .Some(n) { n } else { bleed_engine.timeline.add_track(mut d, kind, name, "") }
+    let added = bleed_engine.timeline.add_item(mut d, t, list, move item)
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+    if added is .Some(p) { s.line.picks = [bleed_engine.timeline.pick(p.track, p.list, p.index)] }
+}
+
+/// The list of what a row could move instead of the thing that is gone.
+fn App.strip_choose_target(mut s: App, i: u64, x: f64, y: f64) {
+    let movers = s.movers()
+    let menu: Vec<Choice> = []
+    for n in 0..movers.len() { if n < 40 { menu.push(Choice { label: bleed_engine.timeline.plain_words(movers[n].1).replace("-", " "), code: TARGET_CODES + n.to_u32() }) } }
+    if menu.len() == 0 { s.say("Nothing in this scene moves yet.", false); return }
+    s.line.menu = move menu
+    s.line.menu_x = x
+    s.line.menu_y = y
+    s.line.menu_track = s.line.strip.rows[i].row.track
+}
+
+fn App.give_row_thing(mut s: App, n: u64) {
+    let movers = s.movers()
+    if n >= movers.len() { return }
+    let path = movers[n].0.clone()
+    let t = s.line.menu_track
+    let node = s.studio.value_at(s.studio.scene, path)
+    let person = path.starts_with("persons/")
+    let target = if person { bleed_engine.data.last_step(path) } else { node.text_or("id", node.text_or("name", "")) }
+    if target.len() == 0 { s.say("Name this thing first: a movement finds it by its name", true); return }
+    if !person { s.let_move(path) }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Choose another thing", false)
+    let _ = d.put("tracks/$t/kind", bleed_engine.data.text(if person { "person" } else { "actor" }))
+    let _ = d.put("tracks/$t/target", bleed_engine.data.text(target.clone()))
+    let _ = d.put("tracks/$t/name", bleed_engine.data.text(node.text_or("name", target)))
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+/// The menu of "…": everything the old menus and buttons of the timeline could do.
+fn strip_more_entries(s: App, mut out: Vec<Entry>) {
+    out.push(menu_heading("Movements"))
+    out.push(entry("    Open another…", "", false, Msg.Line(LineMsg.Files)))
+    out.push(entry("    New sequence", "", false, Msg.Line(LineMsg.NewSequence)))
+    out.push(entry("    New sound cue", "", false, Msg.Line(LineMsg.NewCue)))
+    out.push(entry("    Sequence from a cut scene", "", false, Msg.Line(LineMsg.Convert)))
+    out.push(entry("    Add track…", "", false, Msg.Line(LineMsg.Add)))
+    out.push(menu_heading("Playing"))
+    out.push(entry(mark(s.line.through_camera, "Look through the camera"), "", false, Msg.Line(LineMsg.Camera)))
+    out.push(entry("    Play in game", "", false, Msg.Line(LineMsg.InGame)))
+    out.push(entry("    Back to the start", "", false, Msg.Line(LineMsg.Stop)))
+    out.push(entry("    Previous key", "Down", false, Msg.Line(LineMsg.Jump(false))))
+    out.push(entry("    Next key", "Up", false, Msg.Line(LineMsg.Jump(true))))
+    out.push(entry("    One step back", "Left", false, Msg.Line(LineMsg.Step(false))))
+    out.push(entry("    One step on", "Right", false, Msg.Line(LineMsg.Step(true))))
+    out.push(entry("    To the end", "Shift+Right", false, Msg.Line(LineMsg.Ends(true))))
+    out.push(menu_heading("Keys"))
+    out.push(entry(mark(s.line.auto_key, "Auto key"), "", false, Msg.Line(LineMsg.Auto)))
+    out.push(entry(mark(s.line.snapping, "Snapping"), "", false, Msg.Line(LineMsg.Snap)))
+    out.push(entry("    Insert key", "I, K", false, Msg.Line(LineMsg.Key)))
+    out.push(entry("    Move", "G", false, Msg.Line(LineMsg.Grab)))
+    out.push(entry("    Scale about the playhead", "S", false, Msg.Line(LineMsg.Stretch)))
+    out.push(entry("    Duplicate", "Shift+D", false, Msg.Line(LineMsg.Duplicate)))
+    out.push(entry("    Add channel Rotation X", "", false, Msg.Line(LineMsg.Channel("pitch"))))
+    out.push(entry("    Add channel Rotation Z", "", false, Msg.Line(LineMsg.Channel("roll"))))
+    out.push(entry("    Interpolation", "T", false, Msg.Line(LineMsg.Eases)))
+    out.push(entry("    Split clip", "Shift+K", false, Msg.Line(LineMsg.Split)))
+    out.push(entry("    Delete", "X", false, Msg.Line(LineMsg.Delete)))
+    out.push(menu_heading("View and markers"))
+    out.push(entry("    Show the whole sequence", "Home", false, Msg.Line(LineMsg.ShowWhole)))
+    out.push(entry("    Fields of the sequence", "", false, Msg.Line(LineMsg.Fields)))
+    out.push(entry("    Add marker at the playhead", "M", false, Msg.Line(LineMsg.Marker)))
+}

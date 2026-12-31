@@ -1,0 +1,465 @@
+namespace bleed_engine.timeline
+
+// A sequence as the rows of the strip: what moves or is heard, a sentence about it, and the blocks between its
+// moments. Pure: the editor builds it once after a change and draws it every frame.
+
+@derive(Copy, Eq, Show)
+pub enum StripLook { Thing, Lamp, Body, Held, Person, Camera, Fade, Value, Sound, Music, Words, Steps }
+
+/// A stretch of a row: between two moments, or a clip, or a call of a script.
+pub struct StripBlock {
+    pub from: f64,
+    pub to: f64,
+    pub said: str,
+    /// How it gets from the first moment to the next; `Line` for what has no shape.
+    pub ease: Ease = Ease.Line,
+    pub handles: Vec<f64> = [],
+    /// Whether anything changes in it: only then is its shape drawn.
+    pub moving: bool = false,
+    /// The number of the clip or of the call it stands for.
+    pub item: u64 = 0
+}
+
+pub struct StripRow {
+    pub track: u64,
+    /// The one channel of the row, or "" when the row is the whole track.
+    pub channel: str,
+    pub look: StripLook,
+    pub name: str,
+    pub sentence: str,
+    pub blocks: Vec<StripBlock>,
+    /// The times of its keys, in order.
+    pub moments: Vec<f64>
+}
+
+/// What a channel's numbers count.
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    Degrees,
+    /// Kept in radians, said in degrees.
+    Radians,
+    Metres,
+    Share,
+    Plain,
+    Word
+}
+
+/// The unit of a channel of a track of this kind.
+pub fn unit_of(kind: str, channel: str) -> Unit {
+    if channel == "pose" || channel == "fingers" || channel == "holds" { return Unit.Word }
+    if kind == "body" || kind == "held" || kind == "person" {
+        if channel == "at" || channel == "toolFoot" || channel == "toolTop" || channel == "leftHand" || channel == "rightHand" || channel == "feet" { return Unit.Metres }
+        if channel == "visible" { return Unit.Plain }
+        return Unit.Radians
+    }
+    if channel == "at" || channel == "lookAt" || channel == "holdsAt" || channel == "near" || channel == "tremble" { return Unit.Metres }
+    if channel == "turn" || channel == "pitch" || channel == "roll" || channel == "yaw" || (kind == "camera" && channel == "angle") { return Unit.Degrees }
+    if kind == "fade" || kind == "lamp" && channel == "power" || channel == "reach" || channel == "breath" { return Unit.Share }
+    Unit.Plain
+}
+
+/// A change or a value with its unit: "92°", "30 cm", "55%".
+pub fn measured(unit: Unit, x: f64) -> str {
+    match unit {
+        .Degrees => "${(x + 0.0).round().to_i64()}°"
+        .Radians => "${(x * 57.29577951308232).round().to_i64()}°"
+        .Metres => if x.abs() < 0.995 { "${(x * 100.0).round().to_i64()} cm" } else { "${said_number(x)} m" }
+        .Share => "${(x * 100.0).round().to_i64()}%"
+        .Plain => said_number(x)
+        .Word => ""
+    }
+}
+
+/// Seconds as said in a sentence: "0.6 s".
+pub fn seconds_said(time: f64) -> str { "${said_number(time)} s" }
+
+/// The words of a way between two moments, as they end a sentence.
+pub fn ease_words(ease: Ease) -> str {
+    match ease {
+        .Hold => "at once"
+        .Line => "evenly"
+        .Smooth => "smoothly"
+        .In => "slow at the start"
+        .Out => "slow at the end"
+        .InOut | .Turn => "slow at both ends"
+        .Curve => "its own way"
+    }
+}
+
+/// What differs between two values of a channel.
+@derive(Copy)
+struct Differs {
+    size: f64,
+    /// How much this matters against other channels: 1 is a change one sees well.
+    weight: f64,
+    unit: Unit,
+    /// Mostly up (1) or down (-1) for a change of place.
+    rise: i64 = 0
+}
+
+fn differs(kind: str, channel: str, a: Sample, b: Sample) -> Differs {
+    let unit = unit_of(kind, channel)
+    if a.word != b.word { return Differs { size: 0.0, weight: 1.0, unit: Unit.Word } }
+    let n = if a.numbers.len() < b.numbers.len() { a.numbers.len() } else { b.numbers.len() }
+    let squares: f64 = 0.0
+    let most: f64 = 0.0
+    for i in 0..n {
+        let d = b.numbers[i] - a.numbers[i]
+        squares += d * d
+        most = most.max(d.abs())
+    }
+    let size = if unit == Unit.Metres { squares.sqrt() } else { most }
+    let scale = match unit { .Degrees => 30.0, .Radians => 0.5, .Metres => 0.2, _ => 0.3 }
+    let rise: i64 = 0
+    if unit == Unit.Metres && n == 3 && size > 0.0 {
+        let up = b.numbers[1] - a.numbers[1]
+        if up.abs() > 0.8 * size { rise = if up > 0.0 { 1 } else { -1 } }
+    }
+    Differs { size, weight: size / scale, unit, rise }
+}
+
+/// The channel that changes most between two times, and how.
+fn biggest(t: Track, channel: str, from: f64, to: f64) -> (str, Differs) {
+    let name = ""
+    let out = Differs { size: 0.0, weight: 0.0, unit: Unit.Plain }
+    for c in 0..t.channels.len() {
+        if channel.len() > 0 && t.channels[c].name != channel { continue }
+        let .Some(a) = t.at(t.channels[c].name, from) else { continue }
+        let .Some(b) = t.at_the_end(t.channels[c].name, from, to) else { continue }
+        let d = differs(t.kind, t.channels[c].name, a, b)
+        if d.weight > out.weight { out = d; name = t.channels[c].name.clone() }
+    }
+    (name, out)
+}
+
+/// The value a stretch ends with: the key at `to` even when the way there jumps.
+fn Track.at_the_end(t: Track, name: str, from: f64, to: f64) -> Option<Sample> {
+    for c in 0..t.channels.len() {
+        if t.channels[c].name != name { continue }
+        for i in 0..t.channels[c].keys.len() {
+            if (t.channels[c].keys[i].time - to).abs() < 0.001 { return .Some(t.channels[c].keys[i].value.clone()) }
+        }
+    }
+    t.at(name, to)
+}
+
+const STILL: f64 = 0.004
+
+/// The few words inside a block.
+fn block_words(t: Track, channel: str, from: f64, to: f64) -> (str, bool) {
+    let (name, d) = biggest(t, channel, from, to)
+    if d.weight < STILL { return ("stays", false) }
+    if d.unit == Unit.Word {
+        let word = if t.at_the_end(name, from, to) is .Some(v) { v.word.clone() } else { "" }
+        return (if word.len() > 0 { word } else { "lets go" }, true)
+    }
+    if t.kind == "camera" {
+        return (if name == "at" { "moves ${measured(d.unit, d.size)}" } else if name == "lookAt" { "looks elsewhere" } else if name == "angle" { "zooms" } else { "tilts ${measured(d.unit, d.size)}" }, true)
+    }
+    let how = if d.unit == Unit.Metres { if d.rise > 0 { "up" } else if d.rise < 0 { "down" } else { "moves" } }
+        else if d.unit == Unit.Degrees || d.unit == Unit.Radians { "turns" }
+        else { "by" }
+    ("$how ${measured(d.unit, d.size)}", true)
+}
+
+/// The way of the key at `from` of the channel that changes most.
+fn ease_from(t: Track, channel: str, from: f64, to: f64) -> (Ease, Vec<f64>) {
+    let (name, _) = biggest(t, channel, from, to)
+    let want = if name.len() > 0 { name } else { channel.clone() }
+    for c in 0..t.channels.len() {
+        if want.len() > 0 && t.channels[c].name != want { continue }
+        for i in 0..t.channels[c].keys.len() {
+            if (t.channels[c].keys[i].time - from).abs() < 0.001 {
+                let handles = [t.channels[c].keys[i].handles[n] for n in 0..t.channels[c].keys[i].handles.len()]
+                return (t.channels[c].keys[i].ease, move handles)
+            }
+        }
+    }
+    (Ease.Line, [])
+}
+
+/// The times of the keys of the track or of one channel of it, in order, each once.
+pub fn moments_of(t: Track, channel: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for c in 0..t.channels.len() {
+        if channel.len() > 0 && t.channels[c].name != channel { continue }
+        for i in 0..t.channels[c].keys.len() {
+            let time = t.channels[c].keys[i].time
+            let at: u64 = 0
+            while at < out.len() && out[at] < time - 0.001 { at += 1 }
+            if at < out.len() && (out[at] - time).abs() < 0.001 { continue }
+            let _ = (try out.insert(at, time)).ok()
+        }
+    }
+    out
+}
+
+/// What the whole row does, as one line: "92° in 0.6 s, slow at the end".
+fn row_sentence(t: Track, channel: str, moments: Vec<f64>) -> str {
+    if moments.len() == 0 { return "nothing yet" }
+    let first = moments[0]
+    let last = moments[moments.len() - 1]
+    // The farthest it ever gets from where it starts.
+    let far = Differs { size: 0.0, weight: 0.0, unit: Unit.Plain }
+    for i in 1..moments.len() {
+        let (_, d) = biggest(t, channel, first, moments[i])
+        if d.weight > far.weight { far = d }
+    }
+    if far.weight < STILL {
+        let value = held_value(t, channel, first)
+        return if value.len() > 0 { "$value, all the time" } else { "does not change" }
+    }
+    if far.unit == Unit.Word { return "${moments.len()} moments" }
+    let amount = measured(far.unit, far.size)
+    if moments.len() > 2 { return "${moments.len()} moments, up to $amount" }
+    let (ease, _) = ease_from(t, channel, first, last)
+    "$amount in ${seconds_said(last - first)}, ${ease_words(ease)}"
+}
+
+/// The value of a row that never changes, when it is one number or a word.
+fn held_value(t: Track, channel: str, time: f64) -> str {
+    for c in 0..t.channels.len() {
+        if channel.len() > 0 && t.channels[c].name != channel { continue }
+        let .Some(v) = t.at(t.channels[c].name, time) else { continue }
+        if v.word.len() > 0 { return v.word.clone() }
+        if v.numbers.len() == 1 { return measured(unit_of(t.kind, t.channels[c].name), v.numbers[0]) }
+    }
+    ""
+}
+
+/// A channel as a row of a body or of a held thing is called.
+pub fn part_name(channel: str) -> str {
+    if channel == "rightArm" { "Right arm" } else if channel == "leftArm" { "Left arm" }
+    else if channel == "rightHand" { "Right hand" } else if channel == "leftHand" { "Left hand" }
+    else if channel == "toolFoot" { "Tool, lower end" } else if channel == "toolTop" { "Tool, upper end" }
+    else if channel == "lean" { "Leans forward" } else if channel == "head" { "Head" } else if channel == "turn" { "Turns" }
+    else if channel == "thighs" { "Thighs" } else if channel == "shins" { "Shins" } else if channel == "feet" { "Feet" }
+    else if channel == "at" { "Place" } else { called(channel) }
+}
+
+/// A name as a person reads it: "matchStick" is "Match stick", "Dream.doorOpenAmount" is "Door open amount". A name
+/// with spaces was written for people and stays.
+pub fn plain_words(name: str) -> str {
+    if name.contains(" ") { return name.clone() }
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' && i + 1 < name.len() { from = i + 1 } }
+    let out: Vec<u8> = []
+    for i in from..name.len() {
+        let c = name.byte(i)
+        if c >= '0' && c <= '9' && i > from && !(name.byte(i - 1) >= '0' && name.byte(i - 1) <= '9') && name.byte(i - 1) != '-' { out.push(' ') }
+        out.push(c)
+    }
+    called(std.text.from_utf8_lossy(out))
+}
+
+/// What the held tool is called where the sentence of the movement names it: "Sweeps with a broom" is "Broom".
+pub fn tool_named(label: str) -> str {
+    for lead in [" with a ", " with an "] {
+        let parts = label.split(lead)
+        if parts.len() < 2 { continue }
+        let word = parts[1].split(" ")[0].split(",")[0].split(".")[0].clone()
+        if word.len() > 0 { return called(word) }
+    }
+    "Tool"
+}
+
+/// The rows of the two ends of a held tool take its name.
+pub fn name_tool(mut rows: Vec<StripRow>, label: str) {
+    let tool = tool_named(label)
+    for i in 0..rows.len() {
+        if rows[i].channel != "toolFoot" && rows[i].channel != "toolTop" { continue }
+        rows[i].name = rows[i].name.replace("Tool,", "$tool,").replace("tool,", "${tool.lower()},")
+    }
+}
+
+fn look_of(kind: str) -> StripLook {
+    match kind {
+        "actor" => StripLook.Thing
+        "lamp" => StripLook.Lamp
+        "body" => StripLook.Body
+        "held" => StripLook.Held
+        "person" => StripLook.Person
+        "camera" => StripLook.Camera
+        "fade" => StripLook.Fade
+        "sound" => StripLook.Sound
+        "music" => StripLook.Music
+        "voice" | "subtitle" => StripLook.Words
+        "events" => StripLook.Steps
+        _ => StripLook.Value
+    }
+}
+
+fn keyed_row(t: Track, track: u64, channel: str, name: str) -> StripRow {
+    let moments = moments_of(t, channel)
+    let blocks: Vec<StripBlock> = []
+    for i in 1..moments.len() {
+        let (said, moving) = block_words(t, channel, moments[i - 1], moments[i])
+        let (ease, handles) = ease_from(t, channel, moments[i - 1], moments[i])
+        blocks.push(StripBlock { from: moments[i - 1], to: moments[i], said, ease, handles: move handles, moving })
+    }
+    StripRow { track, channel: channel.clone(), look: look_of(t.kind), name: name.clone(), sentence: row_sentence(t, channel, moments), blocks: move blocks, moments }
+}
+
+/// What a recording is called in its block: "sounds/wood/creak.ogg" is "creak". The numbered takes of one go by the
+/// name of their folder: "sounds/music/cinema-record/0.mp3" is "cinema record".
+pub fn sound_name(path: str) -> str {
+    let steps = path.split("/")
+    let last = steps[steps.len() - 1].split(".")[0].clone()
+    let numbered = digits(last)
+    if numbered && steps.len() > 1 { steps[steps.len() - 2].replace("-", " ") } else { last }
+}
+
+fn digits(word: str) -> bool {
+    for i in 0..word.len() { if word.byte(i) < '0' || word.byte(i) > '9' { return false } }
+    word.len() > 0
+}
+
+fn sound_row(t: Track, track: u64) -> StripRow {
+    let blocks: Vec<StripBlock> = []
+    let words = t.kind == "voice" || t.kind == "subtitle"
+    for i in 0..t.clips.len() {
+        let c = t.clips[i].clone()
+        let said = if words && c.text.len() > 0 { "“${c.text}”" }
+            else if c.talk.len() > 0 { "talk ${c.talk}" }
+            else if c.sounds.len() > 0 { sound_name(c.sounds[0]) }
+            else { c.text.clone() }
+        blocks.push(StripBlock { from: c.start, to: c.start + c.length, said, item: i })
+    }
+    let sentence = sound_sentence(t)
+    StripRow { track, channel: "", look: look_of(t.kind), name: plain_words(t.name), sentence, blocks: move blocks, moments: [] }
+}
+
+fn sound_sentence(t: Track) -> str {
+    let n = t.clips.len()
+    if n == 0 { return "nothing yet" }
+    if t.kind == "voice" || t.kind == "subtitle" {
+        if n > 1 { return "$n lines" }
+        return if t.clips[0].who.len() > 0 { "said by ${t.clips[0].who}" } else { "a line" }
+    }
+    let kind = if t.kind == "music" { "music" } else { "sound" }
+    let loud = measured(Unit.Share, t.clips[0].volume_low)
+    if n > 1 { return "$kind · $n recordings" }
+    if t.clips[0].sounds.len() > 1 { return "$kind · one of ${t.clips[0].sounds.len()} recordings" }
+    "$kind · $loud loud"
+}
+
+/// How long a call of a script is drawn when nothing follows it sooner.
+const CALL_SHOWN: f64 = 1.2
+
+/// Every step of a script has a row of its own: when it comes and what it does.
+fn call_rows(t: Track, track: u64, mut out: Vec<StripRow>) {
+    for i in 0..t.events.len() {
+        let time = t.events[i].time
+        let to = time + CALL_SHOWN
+        for e in 0..t.events.len() { if t.events[e].time > time + 0.001 { to = to.min(t.events[e].time) } }
+        let sentence = if t.events[i].wait { "the movement waits for it" } else { "the movement goes on meanwhile" }
+        let block = StripBlock { from: time, to, said: called(t.events[i].call), item: i }
+        out.push(StripRow { track, channel: "", look: StripLook.Steps, name: "Script, at ${tenths(time)} s", sentence, blocks: [move block], moments: [] })
+    }
+}
+
+/// "17.9", "1.0".
+fn tenths(x: f64) -> str {
+    let n = (x.max(0.0) * 10.0 + 0.5).trunc().to_u64()
+    "${n / 10}.${n % 10}"
+}
+
+/// The rows of the whole sequence. A body and a held thing have a row for each of their parts.
+pub fn strip_rows(s: Sequence) -> Vec<StripRow> {
+    let out: Vec<StripRow> = []
+    for t in 0..s.tracks.len() {
+        let kind = s.tracks[t].kind.clone()
+        if kind == "sound" || kind == "music" || kind == "voice" || kind == "subtitle" { out.push(sound_row(s.tracks[t], t)); continue }
+        if kind == "events" { call_rows(s.tracks[t], t, mut out); continue }
+        if (kind == "body" || kind == "held") && s.tracks[t].channels.len() > 0 {
+            for c in 0..s.tracks[t].channels.len() {
+                let channel = s.tracks[t].channels[c].name.clone()
+                let name = if kind == "held" { "${plain_words(s.tracks[t].name)}, ${part_name(channel).lower()}" } else { part_name(channel) }
+                out.push(keyed_row(s.tracks[t], t, channel, name))
+            }
+            continue
+        }
+        out.push(keyed_row(s.tracks[t], t, "", plain_words(s.tracks[t].name)))
+    }
+    out
+}
+
+/// The times at which a figure of a body is drawn: every so often, over the whole length.
+pub fn pose_times(length: f64, room: u64) -> Vec<f64> {
+    let count = if room < 1 { 1u64 } else if room > 12 { 12u64 } else { room }
+    [length * i.to_f64() / count.to_f64() for i in 0..count]
+}
+
+/// A number with at most two places: "0.6", "12".
+pub fn said_number(x: f64) -> str {
+    let hundredths = (x.abs() * 100.0 + 0.5).trunc().to_u64()
+    let sign = if x < 0.0 && hundredths > 0 { "-" } else { "" }
+    let rest = hundredths % 100
+    let whole = "$sign${hundredths / 100}"
+    if rest == 0 { whole } else if rest % 10 == 0 { "$whole.${rest / 10}" } else { "$whole.${rest / 10}${rest % 10}" }
+}
+
+/// A name of a script as words: "washerLands" is "Washer lands".
+pub fn called(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let capital = c >= 'A' && c <= 'Z'
+        if capital && i > 0 && !(bytes[i - 1] >= 'A' && bytes[i - 1] <= 'Z') { out.push(' ') }
+        out.push(if c == '_' { ' ' } else if capital && i > 0 { c + 32 } else { c })
+    }
+    if out.len() > 0 && out[0] >= 'a' && out[0] <= 'z' { out[0] -= 32 }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The first moments that stand so near each other that they can't be told apart: at least three of them, each less
+/// than `near` seconds after the one before. Empty when there are none.
+pub fn crowded_moments(rows: Vec<StripRow>, near: f64) -> Vec<f64> {
+    let times: Vec<f64> = []
+    for r in rows { for m in r.moments { times.push(m) } }
+    times.sort_by_key({ t => (t * 1000.0).round().to_i64() })
+    let run: Vec<f64> = []
+    for time in times {
+        if run.len() > 0 {
+            let gap = time - run[run.len() - 1]
+            if gap < 0.001 { continue }
+            if gap >= near {
+                if run.len() >= 3 { return run }
+                run.clear()
+            }
+        }
+        run.push(time)
+    }
+    if run.len() >= 3 { run } else { [] }
+}
+
+/// The hint about such moments: what is close together.
+pub fn crowded_said(times: Vec<f64>) -> str {
+    let n = times.len()
+    if n > 4 { return "$n moments from ${said_number(times[0])} to ${seconds_said(times[n - 1])} are close together" }
+    let text = said_number(times[0])
+    for i in 1..n - 1 { text = "$text, ${said_number(times[i])}" }
+    "Moments $text and ${seconds_said(times[n - 1])} are close together"
+}
+
+/// How the moments of a track go from one to the next, as a sentence or two.
+pub fn eases_told(t: Track) -> str {
+    let moments = moments_of(t, "")
+    if moments.len() < 2 { return "There is only one moment." }
+    let words: Vec<str> = []
+    for i in 1..moments.len() {
+        let (ease, _) = ease_from(t, "", moments[i - 1], moments[i])
+        words.push(ease_words(ease))
+    }
+    let same = true
+    for w in words { if w != words[0] { same = false } }
+    if same { return "Every time ${words[0]}." }
+    let out = ""
+    for i in 0..words.len() {
+        if i == 3 { return "$out…" }
+        let (said, _) = block_words(t, "", moments[i], moments[i + 1])
+        out = "$out${if out.len() > 0 { " " } else { "" }}${called(said)}: ${words[i]}."
+    }
+    out
+}

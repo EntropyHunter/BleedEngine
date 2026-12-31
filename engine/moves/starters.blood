@@ -37,6 +37,49 @@ fn how_named(src: [u8], tokens: Vec<bleed_engine.vm.Token>, k: u64) -> How {
     How.Named
 }
 
+/// The person of `cook.work = "stirs"`.
+fn owner_of(src: [u8], tokens: Vec<bleed_engine.vm.Token>, k: u64) -> str {
+    if k >= 4 && token_text(src, tokens[k - 2]) == "work" && token_text(src, tokens[k - 3]) == "." { token_text(src, tokens[k - 4]) } else { "" }
+}
+
+/// A call that gives the scene a spot the player can use: `scene.spot(…)`, `scene.addInteraction(…)`.
+fn gives_spot(src: [u8], tokens: Vec<bleed_engine.vm.Token>, k: u64) -> bool {
+    if k < 2 || k + 1 >= tokens.len() || token_text(src, tokens[k + 1]) != "(" { return false }
+    let name = token_text(src, tokens[k])
+    (name == "spot" || name.ends_with("Interaction")) && token_text(src, tokens[k - 1]) == "." && token_text(src, tokens[k - 2]) == "scene"
+}
+
+/// Where the brackets of every such call stand, as numbers of their first and last token.
+fn spot_calls(src: [u8], tokens: Vec<bleed_engine.vm.Token>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for k in 0..tokens.len() {
+        if !gives_spot(src, tokens, k) { continue }
+        let depth: u64 = 0
+        for i in k + 1..tokens.len() {
+            let t = token_text(src, tokens[i])
+            if t == "(" { depth += 1 }
+            if t == ")" { depth -= 1 }
+            if depth == 0 { out.push((k + 1, i)); break }
+        }
+    }
+    out
+}
+
+/// The functions called from inside these calls, "Pipe.listen".
+fn called_in(src: [u8], tokens: Vec<bleed_engine.vm.Token>, spans: Vec<(u64, u64)>, mut out: Vec<str>) {
+    for span in spans {
+        for i in span.0 + 3..span.1 {
+            if token_text(src, tokens[i]) != "(" || token_text(src, tokens[i - 2]) != "." { continue }
+            out.push("${token_text(src, tokens[i - 3])}.${token_text(src, tokens[i - 1])}")
+        }
+    }
+}
+
+fn is_inside(spans: Vec<(u64, u64)>, k: u64) -> bool {
+    for span in spans { if k > span.0 && k < span.1 { return true } }
+    false
+}
+
 /// `scene.id == "yard"` and `scene("yard", …)` speak of a scene.
 fn scene_spoken(src: [u8], tokens: Vec<bleed_engine.vm.Token>, k: u64, scenes: Map<str, bool>) -> Option<str> {
     if k < 2 || tokens[k].kind != bleed_engine.vm.Tok.Str { return .None }
@@ -64,15 +107,17 @@ fn function_at(script: bleed_engine.graph.Script, piece: u64) -> str {
     ""
 }
 
-/// Every place of one script that names a movement.
-fn found_in_script(file: Script, names: Map<str, bool>, scenes: Map<str, bool>) -> Vec<Found> {
+/// Every place of one script that names a movement, and the functions its spots call.
+fn found_in_script(path: str, text: str, names: Map<str, bool>, scenes: Map<str, bool>, mut presses: Vec<str>) -> Vec<Found> {
     let out: Vec<Found> = []
-    let src = std.bytes.of_str(file.text)
+    let src = std.bytes.of_str(text)
     let tokens = bleed_engine.project.script_tokens(src)
+    let spots = spot_calls(src, tokens)
+    called_in(src, tokens, spots, mut presses)
     let hits: Vec<u64> = [k for k in 0..tokens.len() if tokens[k].kind == bleed_engine.vm.Tok.Str && names.contains(inner(src, tokens[k]))]
     if hits.len() == 0 { return out }
-    let .Some(source) = (try bleed_engine.steps.Source.open(file.text)).ok() else { return out }
-    let .Some(script) = (try bleed_engine.graph.Script.open(file.text)).ok() else { return out }
+    let .Some(source) = (try bleed_engine.steps.Source.open(text)).ok() else { return out }
+    let .Some(script) = (try bleed_engine.graph.Script.open(text)).ok() else { return out }
     for k in hits {
         let piece = source.piece_at(tokens[k].from)
         let (from, to) = source.range(piece)
@@ -84,24 +129,46 @@ fn found_in_script(file: Script, names: Map<str, bool>, scenes: Map<str, bool>) 
             add_once(mut whole, scene)
             if tokens[i].from >= from && tokens[i].from < to { add_once(mut near, scene) }
         }
-        let starter = Starter { file: file.path.clone(), how: how_named(src, tokens, k), function: function_at(script, piece), line: source.line_of(tokens[k].from) }
+        let starter = Starter { file: path.clone(), how: how_named(src, tokens, k), function: function_at(script, piece), line: source.line_of(tokens[k].from), owner: owner_of(src, tokens, k), pressed: is_inside(spots, k) }
         out.push(Found { name: inner(src, tokens[k]), starter, scenes: if near.len() > 0 { move near } else { move whole } })
     }
     out
 }
 
-/// Every value of a data file that is the name of a movement.
-fn found_in_data(v: bleed_engine.data.Value, file: str, path: str, field_name: str, names: Map<str, bool>, scene: str, mut out: Vec<Found>) {
-    if v.kind == bleed_engine.data.Kind.Text && names.contains(v.s) {
+/// Every value of a data file that is the name of a movement. A scene can be megabytes of numbers, so the way to a
+/// value is kept as the numbers of its steps and written out only for one that is found.
+fn found_in_data(v: bleed_engine.data.Value, file: str, names: Map<str, bool>, scene: str, mut out: Vec<Found>) {
+    let way: Vec<u64> = []
+    search_data(v, v, file, names, scene, mut way, mut out)
+}
+
+fn search_data(root: bleed_engine.data.Value, v: bleed_engine.data.Value, file: str, names: Map<str, bool>, scene: str, mut way: Vec<u64>, mut out: Vec<Found>) {
+    if v.kind == bleed_engine.data.Kind.Text {
+        if !names.contains(v.s) { return }
+        let path = ""
+        let field_name = ""
+        way_to(root, way, 0, mut path, mut field_name)
         let how = if field_name == "work" || field_name == "animation" { How.Always } else { How.Named }
         let scenes: Vec<str> = if scene.len() > 0 { [scene.clone()] } else { [] }
-        out.push(Found { name: v.s.clone(), starter: Starter { file: file.clone(), how, path: path.clone() }, scenes })
+        out.push(Found { name: v.s.clone(), starter: Starter { file: file.clone(), how, path }, scenes })
         return
     }
     for i in 0..v.items.len() {
-        let record = v.kind == bleed_engine.data.Kind.Record && i < v.names.len()
-        let step = if record { v.names[i].clone() } else { "$i" }
-        let inside = bleed_engine.data.join(path, step)
-        found_in_data(v.items[i], file, inside, if record { step } else { field_name.clone() }, names, scene, mut out)
+        // Most of a scene is numbers: nothing is found in them.
+        if v.items[i].items.len() == 0 && v.items[i].kind != bleed_engine.data.Kind.Text { continue }
+        way.push(i)
+        search_data(root, v.items[i], file, names, scene, mut way, mut out)
+        let _ = (try way.pop()).ok()
     }
+}
+
+/// Writes the path out step by step, and keeps the name of the last field on it.
+fn way_to(v: bleed_engine.data.Value, way: Vec<u64>, k: u64, mut path: str, mut field_name: str) {
+    if k >= way.len() { return }
+    let i = way[k]
+    let record = v.kind == bleed_engine.data.Kind.Record && i < v.names.len()
+    let step = if record { v.names[i].clone() } else { "$i" }
+    path = bleed_engine.data.join(path, step)
+    if record { field_name = step.clone() }
+    way_to(v.items[i], way, k + 1, mut path, mut field_name)
 }

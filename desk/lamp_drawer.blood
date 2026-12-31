@@ -1,0 +1,426 @@
+namespace desk
+
+// The drawer of lamps: every rhythm of the project as a tile with eight seconds of it drawn. The lamp in the room
+// shines as the tile under the pointer says; a click keeps it.
+
+const GRAPH_SECONDS: f64 = 8.0
+const LONG_SECONDS: f64 = 16.0
+const LAMP_SAMPLES: u64 = 120
+const RHYTHMS: str = "lampRhythms.json"
+const GRAPH_INK: u32 = 0xF2C94C
+/// Names of the groups and the words in a rhythm's name or sentence that put it there.
+const GROUPS: [str; 6] = ["Bulbs", "Tubes", "Fire", "Screens", "Rows", "Signals"]
+
+pub struct LampEntry {
+    pub name: str,
+    pub title: str,
+    pub said: str,
+    pub samples: Vec<f32>,
+    /// A bit for each of GROUPS.
+    pub groups: u32,
+    pub used: u64
+}
+
+/// A line of a script that speaks of the lamp.
+pub struct Mention { pub file: str, pub line: u64 }
+
+pub struct LampDrawer {
+    /// The lamp the drawer is for, "" none.
+    pub lamp: str = "",
+    /// The lamp the drawer was closed on.
+    pub closed: str = "",
+    pub entries: Vec<LampEntry> = [],
+    pub read: u64 = 0,
+    /// The tile under the pointer, below 0 none.
+    pub over: i64 = -1,
+    /// 0 the most used, 1 all, then the groups that have any.
+    pub group: u64 = 0,
+    pub find: str = "",
+    pub scroll: f32 = 0.0,
+    /// The light was stopped by Space.
+    pub still: bool = false,
+    pub clock: f64 = 0.0,
+    pub long: Vec<f32> = [],
+    pub long_of: str = "",
+    pub apart: bool = false,
+    /// The state of the scene the view was built apart for, and the brightness it shows.
+    pub apart_of: u64 = 0,
+    pub shown: f64 = -1.0,
+    pub clock_of: str = "",
+    /// The parts of the card that are open, and the list of movements for the lamp.
+    pub place: bool = false,
+    pub technical: bool = false,
+    pub picking: bool = false,
+    /// Lines of the scripts that name the lamp, read when the lamp is chosen.
+    pub mentions: Vec<Mention> = [],
+    pub mentions_of: str = "",
+    /// Nothing of the window moved this frame: the playhead goes on twenty times a second.
+    pub quiet: bool = false
+}
+
+pub fn App.lamps_shown(s: App) -> bool {
+    s.moving_tab() && !s.made.open && !s.made.record.on && s.made.lamps.lamp.len() > 0 && s.made.lamps.lamp != s.made.lamps.closed
+}
+
+/// The name and the few words of a rhythm. A label like "Loose bulb: shines, stutters…" has the name in front; `says`
+/// is the short sentence for the tile, when the project gives one.
+fn rhythm_words(name: str, label: str, says: str) -> (str, str) {
+    let readable = bleed_engine.things.readable(name)
+    if label.len() == 0 { return (readable, says.clone()) }
+    let parts = label.split(":")
+    if parts.len() > 1 && parts[0].len() < 30 { return (parts[0].clone(), if says.len() > 0 { says.clone() } else { label[parts[0].len() + 1..label.len()].clone().trim() }) }
+    (readable, if says.len() > 0 { says.clone() } else { without_fields(label) })
+}
+
+/// A part of a sentence that speaks of a field of the file is for who edits the file, not for a tile.
+fn without_fields(label: str) -> str {
+    let out = ""
+    for part in label.split(";") {
+        if part.contains("field ") { continue }
+        out = if out.len() == 0 { part.clone() } else { "$out;$part" }
+    }
+    out.trim()
+}
+
+fn any_word(text: str, words: [str]) -> bool {
+    for w in words { if text.contains(w) { return true } }
+    false
+}
+
+fn groups_of(name: str, label: str) -> u32 {
+    let n = name.lower()
+    let text = "$n ${label.lower()}"
+    let out: u32 = 0
+    if any_word(n, ["tube"]) || any_word(text, ["fluorescent", "neon"]) { out |= 2u32 }
+    else if any_word(text, ["bulb", "switch", "contact", "steady"]) { out |= 1u32 }
+    if any_word(text, ["flame", "fire", "candle", "brazier", "match", "heater", "weld"]) { out |= 4u32 }
+    if any_word(text, ["television", "screen", "projector", "film"]) { out |= 8u32 }
+    if any_word(text, ["chase", "fairy", "tree", "circuit", "row", "string"]) { out |= 16u32 }
+    if any_word(text, ["blink", "beacon", "plane", "signal", "warning", "pilot"]) { out |= 32u32 }
+    out
+}
+
+/// What a lamp of the scene is like: its number and how strongly it wavers.
+fn App.lamp_record(s: App) -> (f64, f64, [f64; 3]) {
+    let node = s.studio.value_at(s.studio.scene, s.made.lamps.lamp)
+    let tint = node.point_or("tint", bleed_engine.space.Vec3.new(1.0, 0.85, 0.6))
+    (node.number_or("number", 1.0), node.number_or("by", -1.0), [tint.x, tint.y, tint.z])
+}
+
+fn lamp_samples(data: bleed_engine.data.Value, seconds: f64, count: u64, number: f64, strength: f64) -> Vec<f32> {
+    let .Ok(rhythm) = try bleed_engine.world.read_rhythm(data) else { return Vec.filled(count, 1.0f32) }
+    [rhythm.at(seconds * i.to_f64() / count.to_f64(), number, strength).to_f32() for i in 0..count]
+}
+
+/// Reads the rhythms of the project, when the file of them is new or changed.
+fn App.lamps_read(mut s: App) {
+    let version = s.studio.version_of(RHYTHMS)
+    if s.made.lamps.entries.len() > 0 && s.made.lamps.read == version { return }
+    let file = s.studio.value_at(RHYTHMS, "")
+    let used: Vec<str> = []
+    let scene = s.studio.value_at(s.studio.scene, "")
+    if scene.find("lights") is .Some(lights) { for l in lights.items { used.push(l.text_or("rhythm", "steady")) } }
+    let entries: Vec<LampEntry> = []
+    for i in 0..file.names.len() {
+        let name = file.names[i].clone()
+        let label = file.items[i].text_or("label", "")
+        let (title, said) = rhythm_words(name, label, file.items[i].text_or("says", ""))
+        let count: u64 = 0
+        for u in used { if u == name { count += 1 } }
+        entries.push(LampEntry { name: name.clone(), title, said, samples: lamp_samples(file.items[i], GRAPH_SECONDS, LAMP_SAMPLES, 1.0, -1.0), groups: groups_of(name, label), used: count })
+    }
+    s.made.lamps.entries = entries
+    s.made.lamps.read = version
+}
+
+/// The chips: their words and what each shows (0 the most used, 1 all, 2 + a group).
+fn App.lamp_chips(s: App) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = [("Most used", 0), ("All ${s.made.lamps.entries.len()}", 1)]
+    for g in 0..GROUPS.len() {
+        let bit = 1u32 << g.to_u32()
+        let n: u64 = 0
+        for e in s.made.lamps.entries { if (e.groups & bit) != 0u32 { n += 1 } }
+        if n > 0 { out.push(("${GROUPS[g]} $n", 2 + g)) }
+    }
+    out
+}
+
+/// The entries the tiles show, in their order.
+fn App.lamp_listed(s: App) -> Vec<u64> {
+    let n = s.made.lamps.entries.len()
+    let out: Vec<u64> = []
+    let find = s.made.lamps.find.lower()
+    if find.len() > 0 {
+        for i in 0..n { if "${s.made.lamps.entries[i].title} ${s.made.lamps.entries[i].said} ${s.made.lamps.entries[i].name}".lower().contains(find) { out.push(i) } }
+        return out
+    }
+    let group = s.made.lamps.group
+    if group == 1 { return [i for i in 0..n] }
+    if group >= 2 {
+        let bit = 1u32 << (group - 2).to_u32()
+        for i in 0..n { if (s.made.lamps.entries[i].groups & bit) != 0u32 { out.push(i) } }
+        return out
+    }
+    // The most used: what this scene uses most, then in the order of the file.
+    let most: u64 = 0
+    for e in s.made.lamps.entries { if e.used > most { most = e.used } }
+    let left = most
+    while left > 0 {
+        for i in 0..n { if s.made.lamps.entries[i].used == left { out.push(i) } }
+        left -= 1
+    }
+    for i in 0..n { if out.len() < 12 && s.made.lamps.entries[i].used == 0 { out.push(i) } }
+    out
+}
+
+/// The name of the rhythm the lamp has, "steady" without one.
+fn App.lamp_has(s: App) -> str { s.studio.value_at(s.studio.scene, s.made.lamps.lamp).text_or("rhythm", "steady") }
+
+/// The rhythm the lamp shines by now: the one under the pointer, else its own.
+fn App.lamp_now(s: App) -> str {
+    let over = s.made.lamps.over
+    if over >= 0 && over.to_u64() < s.made.lamps.entries.len() { s.made.lamps.entries[over.to_u64()].name.clone() } else { s.lamp_has() }
+}
+
+/// After any message: the drawer follows the chosen lamp.
+pub fn App.lamps_after(mut s: App) needs { bleed_engine.gl.Gl } {
+    let chosen = if s.studio.chosen.len() > 0 && s.studio.chosen[0].starts_with("lights/") && s.moving_tab() && !s.made.open && !s.made.record.on { s.studio.chosen[0].clone() } else { "" }
+    if chosen.len() == 0 {
+        if s.made.lamps.apart { s.made.lamps.apart = false; s.studio.lamp_rest(); s.view_changed = true }
+        s.made.lamps.lamp = ""
+        s.made.lamps.closed = ""
+        return
+    }
+    if chosen != s.made.lamps.lamp {
+        s.made.lamps.lamp = chosen.clone()
+        s.made.lamps.closed = ""
+        s.made.lamps.over = -1
+        s.made.lamps.still = false
+        s.made.lamps.long_of = ""
+        s.open_dock(Dock.Timeline)
+    }
+    if !s.lamps_shown() { return }
+    s.lamps_read()
+    s.lamp_mentions()
+    let now = s.lamp_now()
+    let key = "$now ${s.studio.version_of(s.studio.scene)}"
+    if key != s.made.lamps.long_of {
+        let (number, by, _) = s.lamp_record()
+        let data = s.studio.value_at(RHYTHMS, now)
+        s.made.lamps.long = lamp_samples(data, LONG_SECONDS, LAMP_SAMPLES * 2 - 1, number, by)
+        s.made.lamps.long_of = key
+    }
+}
+
+/// A frame: the lamp shines as its rhythm says at this moment.
+pub fn App.lamp_frame(mut s: App, passed: f64) -> bool needs { bleed_engine.gl.Gl } {
+    s.made.lamps.quiet = false
+    if !s.lamps_shown() {
+        if !s.made.lamps.apart { return false }
+        s.made.lamps.apart = false
+        s.studio.lamp_rest()
+        s.view_changed = true
+        return true
+    }
+    // The room is lit anew once, with this lamp on its own; after that only its brightness changes.
+    let version = s.studio.version_of(s.studio.scene)
+    if !s.made.lamps.apart || s.made.lamps.apart_of != version {
+        s.made.lamps.apart = true
+        s.made.lamps.apart_of = version
+        s.made.lamps.shown = -1.0
+        s.studio.lamp_apart(s.made.lamps.lamp.clone())
+    }
+    // A stopped light draws nothing anew.
+    if s.made.lamps.still && s.made.lamps.shown >= 0.0 && s.made.lamps.clock_of == s.made.lamps.long_of { return false }
+    s.made.lamps.clock_of = s.made.lamps.long_of.clone()
+    let tick = std.f64.floor(s.made.lamps.clock * 20.0)
+    if !s.made.lamps.still { s.made.lamps.clock += passed }
+    s.made.lamps.quiet = tick == std.f64.floor(s.made.lamps.clock * 20.0)
+    if s.made.lamps.clock >= LONG_SECONDS { s.made.lamps.clock -= LONG_SECONDS }
+    let n = s.made.lamps.long.len()
+    if n == 0 { return false }
+    let i = (s.made.lamps.clock / LONG_SECONDS * n.to_f64()).to_u64()
+    if i >= n { i = n - 1 }
+    let value = s.made.lamps.long[i].to_f64()
+    let (_, _, tint) = s.lamp_record()
+    // The room is drawn anew only when the light changes.
+    if (value - s.made.lamps.shown).abs() > 0.004 {
+        s.made.lamps.shown = value
+        s.studio.lamp_shine([tint[0] * value, tint[1] * value, tint[2] * value])
+        s.view_changed = true
+    }
+    true
+}
+
+fn App.lamp_put(mut s: App, field: str, move value: bleed_engine.data.Value) {
+    let _ = s.studio.put(s.studio.scene.clone(), "${s.made.lamps.lamp}/$field", move value, "How the lamp shines", false)
+    s.made.lamps.long_of = ""
+    s.made.lamps.apart = false
+}
+
+fn App.lamp_take(mut s: App, i: u64) {
+    if i >= s.made.lamps.entries.len() { return }
+    let name = s.made.lamps.entries[i].name.clone()
+    if name == s.lamp_has() { return }
+    if name == "steady" { let _ = s.studio.take(s.studio.scene.clone(), ["${s.made.lamps.lamp}/rhythm"]); s.made.lamps.long_of = ""; s.made.lamps.apart = false; s.studio.choose([s.made.lamps.lamp.clone()]); return }
+    s.lamp_put("rhythm", bleed_engine.data.text(name.clone()))
+}
+
+pub fn App.lamp_update(mut s: App, msg: MadeMsg) {
+    match msg {
+        .Lamp(i) => s.lamp_take(i)
+        .LampNth(n) => { let listed = s.lamp_listed(); if n < listed.len() { s.lamp_take(listed[n]) } }
+        .LampOver(i) => s.made.lamps.over = i
+        .LampGroup(g) => { s.made.lamps.group = g; s.made.lamps.scroll = 0.0 }
+        .LampFind(words) => { s.made.lamps.find = words.clone(); s.made.lamps.scroll = 0.0 }
+        .LampScroll(by, most) => s.made.lamps.scroll = (s.made.lamps.scroll + by).max(0.0).min(most)
+        .LampStill(still) => s.made.lamps.still = still
+        .LampNumber(by) => { let (number, _, _) = s.lamp_record(); s.lamp_put("number", bleed_engine.data.number((number + by).max(0.0).min(99.0))) }
+        .LampDial(field, value) => s.lamp_put(field, bleed_engine.data.number((value * 100.0).round() / 100.0))
+        .LampClose => s.made.lamps.closed = s.made.lamps.lamp.clone()
+        .LampPull(share) => { s.made.held = "lamp"; let _ = s.studio.put(s.studio.scene.clone(), "${s.made.lamps.lamp}/by", bleed_engine.data.number((share.max(0.0).min(1.0) * 20.0).round() / 20.0), "How strongly it wavers", true); s.made.lamps.long_of = ""; s.made.lamps.apart = false }
+        .LampPulled => { s.made.held = ""; s.studio.end_step(s.studio.scene.clone()) }
+        .LampShow(which) => if which == 0u32 { s.made.lamps.place = !s.made.lamps.place } else if which == 1u32 { s.made.lamps.technical = !s.made.lamps.technical } else { s.made.lamps.picking = !s.made.lamps.picking }
+        .LampScript => s.ask(Question.NewScript)
+        _ => {}
+    }
+}
+
+pub fn App.lamp_hints(s: App) -> Vec<(u32, str, str)> {
+    [(0u32, "Hover", "see it on the lamp"), (1u32, "", "Click keep it"), (0u32, "Space", if s.made.lamps.still { "Let the light go" } else { "Stop the light" }), (0u32, "1–9", "Tile"), (0u32, "Esc", "Back to the strip")]
+}
+
+// ---- drawing ----
+
+/// A rhythm as a line over its time with the room under it tinted. It is made of plain rectangles, one a step and
+/// wider where the light does not change: the window draws those for next to nothing, unlike strokes of a canvas, and
+/// every rhythm on show is drawn again twenty times a second.
+fn lamp_graph(mut v: ui.View<Msg>, samples: Vec<f32>, x: f32, y: f32, w: f32, h: f32) {
+    if samples.len() < 2 { return }
+    let n = samples.len() - 1
+    let step = w / n.to_f32()
+    let line = rgb(GRAPH_INK)
+    let tint = ui.Color.from_rgb(GRAPH_INK, 0.16)
+    let from: u64 = 0
+    for i in 1..n + 1 {
+        let level = samples[from].max(0.0).min(1.3)
+        let next = samples[i].max(0.0).min(1.3)
+        if i < n && (next - level).abs() < 0.012 { continue }
+        let left = x + from.to_f32() * step
+        let wide = (i - from).to_f32() * step
+        let top = y + h - level / 1.3 * h
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, top, wide, y + h - top), fill: tint, radius: 0.0 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, top - 0.75, wide, 1.5), fill: line, radius: 0.0 })
+        // The way up or down to the next level.
+        let to = y + h - next / 1.3 * h
+        if (to - top).abs() > 1.0 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + wide - 0.75, top.min(to) - 0.75, 1.5, (to - top).abs() + 1.5), fill: line, radius: 0.0 })
+        }
+        from = i
+    }
+}
+
+const LAMP_TILE_HIGH: f32 = 84.0
+
+pub fn lamp_drawer(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(0x25282D)), clip_children: true })
+    let listed = s.lamp_listed()
+    let chips = s.lamp_chips()
+    v.col("lamp-drawer", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let head = v.style(ui.Style { bg: .Some(rgb(HEAD)), clip_children: true })
+        v.row("head", ui.Box { style: head, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 34.0 }, gap: 8.0, align: ui.Align.Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            let bold = v.style(ui.Style { color: .Some(rgb(INK)), font: face(13.0, true) })
+            v.text_box("title", "How does the lamp shine?", ui.Sizing.Fixed { pt: text_wide("How does the lamp shine?", 13.0, true) + 8.0 }, ui.Sizing.Hug, bold)
+            let said = "${s.made.lamps.entries.len()} ready rhythms · each line: 8 real seconds"
+            let room = (width - 450.0).max(0.0)
+            let dim = v.style(ui.Style { color: .Some(rgb(DIM)), font: face(12.0, false), clip_children: true })
+            v.text_box("count", fitted_to(said, room, 12.0), ui.Sizing.Fixed { pt: room }, ui.Sizing.Hug, dim)
+            v.spacer("room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+            let field = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(6.0, 2.0) })
+            v.stack("find", ui.Box { w: ui.Sizing.Fixed { pt: 190.0 }, h: ui.Sizing.Fixed { pt: 23.0 } }) { mut v =>
+                v.field("lamp-search", "Find: candle, tube, screen…", s.made.lamps.find, ui.FieldSpec { w: ui.Sizing.Fixed { pt: 190.0 }, h: ui.Sizing.Fixed { pt: 23.0 }, style: field }, { move t => Msg.Made(MadeMsg.LampFind(t.clone())) })
+            }
+        }
+        v.row("chips", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 30.0 }, gap: 4.0, align: ui.Align.Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            for k in 0..chips.len() {
+                v.row_ix(k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => made_pill(mut v, "chip", chips[k].0, s.made.lamps.group == chips[k].1 && s.made.lamps.find.len() == 0, 11.0, Msg.Made(MadeMsg.LampGroup(chips[k].1))) }
+            }
+        }
+        lamp_tiles(s, mut v, listed, width, height - 64.0)
+    }
+}
+
+fn lamp_tiles(s: App, mut v: ui.View<Msg>, listed: Vec<u64>, width: f32, height: f32) {
+    let columns: u64 = if width >= 700.0 { 4 } else if width >= 500.0 { 3 } else { 2 }
+    let tile_w = (width - 20.0 - (columns - 1).to_f32() * 8.0) / columns.to_f32()
+    let rows = (listed.len() + columns - 1) / columns
+    let all = rows.to_f32() * (LAMP_TILE_HIGH + 8.0)
+    let most = (all - height + 4.0).max(0.0)
+    let scroll = s.made.lamps.scroll.min(most)
+    let has = s.lamp_has()
+    v.stack("tiles", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        for n in 0..listed.len() {
+            let i = listed[n]
+            let x = 10.0 + (n % columns).to_f32() * (tile_w + 8.0)
+            let y = 4.0 + (n / columns).to_f32() * (LAMP_TILE_HIGH + 8.0) - scroll
+            // A tile that would hang over the top or under the bottom is left out.
+            if y < -1.0 || y + LAMP_TILE_HIGH * 0.7 > height { continue }
+            v.stack_at("lamp", i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+                v.col("at", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: x, top: y.max(0.0), right: 0.0, bottom: 0.0 } }) { mut v => lamp_tile(s, mut v, i, tile_w, has == s.made.lamps.entries[i].name) }
+            }
+        }
+        if listed.len() == 0 { words(mut v, "No rhythm by that name.", 14.0, 10.0, width - 28.0, 12.0, rgb(DIM), .Left, false) }
+    }
+    if most > 0.0 {
+        v.on_input({ move ev => match ev.kind { .Wheel { dx, dy, precise } => .Send(Msg.Made(MadeMsg.LampScroll(dy, most)))
+            _ => .Pass } })
+    }
+}
+
+fn lamp_tile(s: App, mut v: ui.View<Msg>, i: u64, width: f32, mine: bool) {
+    let title = s.made.lamps.entries[i].title.clone()
+    let said = s.made.lamps.entries[i].said.clone()
+    let samples = [x for x in s.made.lamps.entries[i].samples]
+    v.stack_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: LAMP_TILE_HIGH } }) { mut v =>
+        if mine { line_mark(mut v, 0.0, 0.0, width, LAMP_TILE_HIGH, rgb(0x34496B), 7.0, rgb(0x6D9BE0), 2.0) }
+        else { box_mark(mut v, 0.0, 0.0, width, LAMP_TILE_HIGH, rgb(if s.made.lamps.over == i.to_i64() { 0x4A505A } else { 0x3A3F47 }), 7.0) }
+        box_mark(mut v, 2.0, 2.0, width - 4.0, 44.0, rgb(0x181A1F), 6.0)
+        words(mut v, fitted_to(title, width - 12.0, 12.0), 8.0, 49.0, width - 12.0, 12.0, rgb(0xFFFFFF), .Left, true)
+        words(mut v, fitted_to(said, width - 12.0, 11.0), 8.0, 66.0, width - 12.0, 11.0, rgb(0x9CA3AE), .Left, false)
+        lamp_graph(mut v, samples, 8.0, 6.0, width - 16.0, 36.0)
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.Made(MadeMsg.Lamp(i)))
+            .Move => .Send(Msg.Made(MadeMsg.LampOver(i.to_i64())))
+            .Leave => .Send(Msg.Made(MadeMsg.LampOver(-1)))
+            _ => .Pass
+        }
+    })
+}
+
+/// The card floating in the view: the next sixteen seconds of the light, with where it is now.
+pub fn lamp_marks(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.made.lamps.long.len() < 2 { return }
+    let wide = (width - 40.0).min(380.0)
+    let x = width - wide - 14.0
+    let y = height - 108.0
+    let now = s.lamp_now()
+    let title = now.clone()
+    for e in s.made.lamps.entries { if e.name == now { title = e.title.lower() } }
+    let name = s.studio.value_at(s.studio.scene, s.made.lamps.lamp).text_or("name", "this lamp")
+    let samples = [a for a in s.made.lamps.long]
+    let at = (s.made.lamps.clock / LONG_SECONDS).to_f32()
+    v.stack("lamp-card", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        v.col("at", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("card", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: 96.0 } }) { mut v =>
+                box_mark(mut v, 0.0, 0.0, wide, 96.0, ui.Color.from_rgb(0x17191D, 0.92), 8.0)
+                words(mut v, fitted_to("${bleed_engine.things.readable(name)} now: $title", wide - 70.0, 12.0), 10.0, 6.0, wide - 60.0, 12.0, rgb(INK), .Left, true)
+                words(mut v, "16 s", wide - 50.0, 6.0, 40.0, 11.0, rgb(DIM), .Right, false)
+                words(mut v, "the light in the room follows the line", 10.0, 77.0, wide - 20.0, 11.0, rgb(DIM), .Left, false)
+                lamp_graph(mut v, samples, 10.0, 28.0, wide - 20.0, 44.0)
+                box_mark(mut v, 10.0 + (wide - 20.0) * at - 0.75, 24.0, 1.5, 50.0, rgb(0xFFFFFF), 0.0)
+            }
+        }
+    }
+}

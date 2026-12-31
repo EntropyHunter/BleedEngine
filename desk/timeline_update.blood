@@ -50,8 +50,11 @@ pub fn App.line_after(mut s: App) needs { bleed_engine.gl.Gl } {
         s.line.released = false
         if s.line_shown() && s.line.auto_key && s.line.file.len() > 0 { s.auto_key() }
     }
+    if s.line.motion.play_wanted && s.studio.has_file(s.line.file) { s.line.motion.play_wanted = false; s.play_or_stop() }
     s.line.scene_seen = s.studio.version_of(s.studio.scene)
+    s.remember_sequence()
     s.line_preview()
+    s.strip_build()
 }
 
 /// Keeps the size of the painted area as the window lays it out, for hits and scales.
@@ -64,11 +67,37 @@ fn App.line_measure(mut s: App) {
 pub fn App.line_shown(s: App) -> bool { s.docked(Dock.Timeline) }
 
 /// The sequence shown, read from its file.
-pub fn App.sequence(s: App) -> bleed_engine.timeline.Sequence { s.resolved(bleed_engine.timeline.read_sequence(s.studio.value_at(s.line.file, ""))) }
+pub fn App.sequence(s: App) -> bleed_engine.timeline.Sequence {
+    if s.line.known.len() > 0 && s.line.known_stamp == s.sequence_stamp() { return s.line.known[0].clone() }
+    s.resolved(bleed_engine.timeline.read_sequence(s.studio.value_at(s.line.file, "")))
+}
+
+fn App.sequence_stamp(s: App) -> str {
+    "${s.line.file} ${s.studio.version_of(s.line.file)} ${s.studio.scene} ${s.studio.version_of(s.studio.scene)}"
+}
+
+/// Keeps the sequence while neither its file nor the scene changes: finding the named places walks the whole scene,
+/// too much to do several times in every frame.
+pub fn App.remember_sequence(mut s: App) {
+    if s.line.file.len() == 0 || !s.studio.has_file(s.line.file) { s.line.known = []; return }
+    let stamp = s.sequence_stamp()
+    if s.line.known.len() > 0 && stamp == s.line.known_stamp { return }
+    s.line.known = []
+    let q = s.sequence()
+    s.line.known = [move q]
+    s.line.known_stamp = stamp
+}
 
 pub fn App.line_update(mut s: App, msg: LineMsg) needs { bleed_engine.gl.Gl } {
     // Coming over the panel takes the letters, not Undo or Delete: those follow the last click.
     if msg is .Over { s.line.over = true; return }
+    if msg is .Open(file) { s.open_dock(Dock.Timeline); s.line_open(file.clone()); return }
+    if msg is .PlayHere(file) {
+        s.open_dock(Dock.Timeline)
+        s.line_open(file.clone())
+        s.line.motion.play_wanted = true
+        return
+    }
     s.line.focused = true
     s.line_measure()
     // An entry of a menu of the header has been chosen: its menu is done with.
@@ -83,7 +112,7 @@ pub fn App.line_update(mut s: App, msg: LineMsg) needs { bleed_engine.gl.Gl } {
 }
 
 fn is_header_menu(menu: Menu) -> bool {
-    menu == Menu.Playback || menu == Menu.Keying || menu == Menu.LineView || menu == Menu.LineMarker || menu == Menu.LineNew
+    menu == Menu.Playback || menu == Menu.Keying || menu == Menu.LineView || menu == Menu.LineMarker || menu == Menu.LineNew || menu == Menu.StripMore
 }
 
 fn App.line_act(mut s: App, msg: LineMsg) needs { bleed_engine.gl.Gl } {
@@ -100,14 +129,18 @@ fn App.line_act(mut s: App, msg: LineMsg) needs { bleed_engine.gl.Gl } {
     }
     if s.line.file.len() == 0 || !s.studio.has_file(s.line.file) { return }
     match msg {
-        .Play => if s.line.playing { s.line_stop() } else { s.line_play() }
+        .Play => s.play_or_stop()
         .InGame => s.watch_sequence()
-        .Stop => { s.line_stop(); s.line.position = 0.0 }
+        .Stop => { s.line_stop(); s.line.position = 0.0; s.line.motion.play_from = -1.0 }
         .Loop => s.line.looping = !s.line.looping
         .Auto => s.line.auto_key = !s.line.auto_key
         .Snap => s.line.snapping = !s.line.snapping
         .Camera => { s.line.through_camera = !s.line.through_camera; s.line.shown = "" }
-        .Curves => { s.line.curves = !s.line.curves; s.line.trimming = false }
+        .Curves => {
+            // On the strip, Tab goes to the curves and back; elsewhere it shows the curves of the chosen row.
+            if s.strip_shown() { s.strip_update(.Mode(if s.line.strip.mode == StripMode.Curves { StripMode.Blocks } else { StripMode.Curves })) }
+            else { s.line.curves = !s.line.curves; s.line.trimming = false }
+        }
         .Key => s.key_here()
         .Split => s.split_here()
         .Delete => s.delete_chosen()
@@ -130,6 +163,7 @@ fn App.line_act(mut s: App, msg: LineMsg) needs { bleed_engine.gl.Gl } {
         .Marker => s.add_marker_here()
         .ShowWhole => s.show_whole_line()
         .Channel(name) => s.add_channel(name)
+        .Strip(what) => s.strip_update(what)
         _ => ()
     }
 }
@@ -150,6 +184,12 @@ pub fn App.line_open(mut s: App, file: str) needs { bleed_engine.gl.Gl } {
     s.line.shown = ""
     s.line.focused = true
     s.line.fit = true
+    s.line.strip.stamp = ""
+    s.line.strip.places = false
+    s.line.strip.lit = .None
+    // A file opened again is shown anew, to the eye as it stands now.
+    s.line.motion.mannequin = .None
+    s.line.motion.seen = ""
     if s.studio.has_file(file) { s.line_scene(); s.ask_waves(); return }
     let .Some(i) = s.file_number(file) else { return }
     if !s.files[i].loaded {
@@ -326,6 +366,8 @@ fn number_in(v: bleed_engine.data.Value, name: str, otherwise: f64) -> f64 { v.n
 fn App.track_for(mut s: App, mut d: bleed_engine.editor.Document, kind: str, target: str, name: str) -> u64 {
     let q = s.sequence_of(d)
     for t in 0..q.tracks.len() { if q.tracks[t].kind == kind && q.tracks[t].target == target { return t } }
+    // A movement made before the thing had an id of its own finds it by its name.
+    if kind == "actor" { for t in 0..q.tracks.len() { if q.tracks[t].kind == kind && q.tracks[t].target == name { return t } } }
     bleed_engine.timeline.add_track(mut d, kind, name, target)
 }
 
@@ -440,13 +482,15 @@ fn App.auto_key(mut s: App) {
 
 /// Shows the scene and the camera as they are at the playhead.
 pub fn App.line_preview(mut s: App) needs { bleed_engine.gl.Gl } {
+    if s.made_open() || s.record_on() { return }
     let on = s.line_shown() && s.line.file.len() > 0 && s.studio.has_file(s.line.file)
     let picked = if s.line.picks.len() > 0 { "${s.line.picks[0].track} ${s.line.picks[0].list} ${s.line.picks[0].index}" } else { "" }
-    let stamp = if on { "${s.line.file} ${s.line.position} ${s.studio.version_of(s.line.file)} ${s.line.through_camera} $picked" } else { "" }
+    let stamp = if on { "${s.line.file} ${s.line.position} ${s.studio.version_of(s.line.file)} ${s.line.through_camera} $picked ${s.studio.scene} ${s.studio.version_of(s.studio.scene)} ${s.studio.chosen.len()} ${if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }} ${s.line.playing}" } else { "" }
     if stamp == s.line.shown { return }
     s.line.shown = stamp.clone()
     if !on {
         s.studio.hide_path()
+        s.motion_clear()
         s.view_changed = true
         if s.line.previewing { s.studio.preview([]) }
         s.line.previewing = false
@@ -465,6 +509,8 @@ pub fn App.line_preview(mut s: App) needs { bleed_engine.gl.Gl } {
         if v.fov > 0.0 { s.studio.viewer.camera.angle = v.fov }
         s.view_changed = true
     }
+    s.motion_refresh(q.clone())
+    s.motion_look()
     let changes = s.scene_changes(q)
     if changes.len() > 0 || s.line.previewing {
         s.line.previewing = changes.len() > 0
@@ -473,42 +519,22 @@ pub fn App.line_preview(mut s: App) needs { bleed_engine.gl.Gl } {
     }
 }
 
+/// The values of the scene that the sequence sets; things and people are shown moved instead (motion_show.blood).
 fn App.scene_changes(s: App, q: bleed_engine.timeline.Sequence) -> Vec<(str, bleed_engine.data.Value)> {
     let out: Vec<(str, bleed_engine.data.Value)> = []
-    let scene = s.studio.value_at(s.studio.scene, "")
     for t in 0..q.tracks.len() {
-        let kind = q.tracks[t].kind.clone()
-        if !bleed_engine.timeline.track_plays(q, t) || (kind != "actor" && kind != "person" && kind != "lamp" && kind != "property") { continue }
-        let path = if kind == "property" { q.tracks[t].target.clone() } else {
-            let .Some(found) = bleed_engine.editor.path_of_id(scene, q.tracks[t].target) else { continue }
-            found
-        }
+        if !bleed_engine.timeline.track_plays(q, t) || q.tracks[t].kind != "property" { continue }
+        let path = q.tracks[t].target.clone()
+        if s.studio.value_at(s.studio.scene, path).kind == bleed_engine.data.Kind.Nothing { continue }
         for c in 0..q.tracks[t].channels.len() {
-            let name = q.tracks[t].channels[c].name.clone()
-            // Neither is a field of the scene: where the lamp stands, and where a person looks.
-            if name == "near" || name == "lookAt" { continue }
-            let .Some(v) = q.tracks[t].at(name, s.line.position) else { continue }
+            let .Some(v) = q.tracks[t].at(q.tracks[t].channels[c].name, s.line.position) else { continue }
             let value = if v.numbers.len() == 1 { bleed_engine.data.number(v.numbers[0]) }
                 else if v.numbers.len() > 1 { bleed_engine.data.list([bleed_engine.data.number(x) for x in v.numbers]) }
                 else { bleed_engine.data.text(v.word.clone()) }
-            if kind == "property" { out.push((path.clone(), move value)) }
-            else if path.starts_with("persons/") { put_person(mut out, path, name, value) }
-            else { out.push(("$path/$name", move value)) }
+            out.push((path.clone(), move value))
         }
     }
     out
-}
-
-/// A track speaks of "at" and "turn"; a person of the scene has x, y, z, "rotation" and "posture".
-fn put_person(mut out: Vec<(str, bleed_engine.data.Value)>, path: str, channel: str, value: bleed_engine.data.Value) {
-    if channel == "at" && value.items.len() == 3 {
-        out.push(("$path/x", value.items[0].clone()))
-        out.push(("$path/y", value.items[1].clone()))
-        out.push(("$path/z", value.items[2].clone()))
-        return
-    }
-    let field = if channel == "turn" { "rotation" } else if channel == "pose" { "posture" } else { channel.clone() }
-    out.push(("$path/$field", value.clone()))
 }
 
 // ---- playing ----
@@ -522,6 +548,20 @@ pub fn App.line_play(mut s: App) {
     s.line.playing_version = s.studio.version_of(s.line.file)
     s.line_sounds(0.0)
     s.order(deed("rolling"))
+}
+
+/// "Play here": starts, or gives up; either way the playhead goes back where it was.
+fn App.play_or_stop(mut s: App) {
+    if s.line.playing { s.line_stop(); s.played_out(); return }
+    s.line.motion.play_from = if s.line.position >= s.sequence().length - 0.001 { 0.0 } else { s.line.position }
+    s.line_play()
+}
+
+/// Everything goes back to where it was before "Play here".
+fn App.played_out(mut s: App) {
+    if s.line.motion.play_from < 0.0 { return }
+    s.line.position = s.line.motion.play_from
+    s.line.motion.play_from = -1.0
 }
 
 pub fn App.line_stop(mut s: App) {
@@ -562,6 +602,7 @@ pub fn App.line_frame(mut s: App, passed: f64) -> bool needs { bleed_engine.gl.G
         s.line_play()
     }
     s.line_sounds(passed)
+    s.remember_sequence()
     let q = s.sequence()
     let time = s.line.running[0].position
     let ranged = q.loop_to > q.loop_from
@@ -576,6 +617,7 @@ pub fn App.line_frame(mut s: App, passed: f64) -> bool needs { bleed_engine.gl.G
         } else {
             s.line.playing = false
             s.line.running.clear()
+            s.played_out()
         }
     }
     s.line_preview()

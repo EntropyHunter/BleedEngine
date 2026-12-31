@@ -16,10 +16,10 @@ for part in "${@:-space data gl draw geo people motion physics particles world w
     [ "$folder" = importing ] && cp -r data space "$out/"
     [ "$folder" = rooms ] && cp -r data space "$out/"
     # Things are read from a scene file.
-    [ "$folder" = things ] && cp -r data space "$out/"
+    [ "$folder" = things ] && cp -r data space moves graph project steps suggest "$out/"
     # The nodes need only the part of the language that reads scripts.
     if [ "$folder" = project ] || [ "$folder" = steps ] || [ "$folder" = suggest ] || [ "$folder" = moves ]; then cp -r space data graph project steps suggest "$out/"; fi
-    if [ "$folder" = graph ] || [ "$folder" = project ] || [ "$folder" = steps ] || [ "$folder" = suggest ] || [ "$folder" = moves ]; then
+    if [ "$folder" = graph ] || [ "$folder" = project ] || [ "$folder" = steps ] || [ "$folder" = suggest ] || [ "$folder" = moves ] || [ "$folder" = things ]; then
       mkdir -p "$out/vm"
       for file in ast lexer parser strings shapes value check; do cp "vm/$file.blood" "$out/vm/"; done
     fi

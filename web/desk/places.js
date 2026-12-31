@@ -4,6 +4,8 @@
 const VIEWS = 9000000;
 /** Slots of textures numbered from here are shown large (desk/textures.blood). */
 const LARGE = 800000;
+/** Slots from here hold the camera's pictures of the strip (desk/strip_shots.blood). */
+const SHOTS = 8000000;
 const SQUARES = 'repeating-conic-gradient(#2a2d31 0 25%,#1d2023 0 50%) 0 0/16px 16px';
 
 export class Places {
@@ -172,9 +174,21 @@ export class Places {
     node.style.height = `${h}px`;
   }
 
-  /** Keeps the middle of the 3D picture as the small picture of a model. */
+  /** Keeps the middle of the 3D picture as a small picture; true when the window has to be painted again to show it. */
   portrait(slot) {
     const from = this.view3d;
+    // The camera's pictures of the strip are wide.
+    if (slot >= SHOTS) {
+      const picture = document.createElement('canvas');
+      [picture.width, picture.height] = [192, 108];
+      // Drawn in the lower left corner of the view, at this size.
+      picture.getContext('2d').drawImage(from, 0, from.height - 108, 192, 108, 0, 0, 192, 108);
+      this.portraits.set(slot, picture);
+      const shown = this.pictures.get(slot);
+      if (shown) [shown.width, shown.height] = [192, 108];
+      shown?.getContext('2d').drawImage(picture, 0, 0);
+      return true;
+    }
     const side = Math.min(from.width, from.height);
     const picture = document.createElement('canvas');
     picture.width = picture.height = 96;
@@ -192,8 +206,9 @@ export class Places {
       const picture = portrait ? this.portraits.get(s.slotId) : this.files.pictures[layer];
       // The large ones keep the texture's own pixels, enlarged without smoothing; the small ones are drawn smoothly.
       const large = !portrait && s.slotId >= LARGE;
-      canvas.width = large && picture ? picture.width : portrait ? 96 : 64;
-      canvas.height = large && picture ? picture.height : portrait ? 96 : 64;
+      const shot = s.slotId >= SHOTS;
+      canvas.width = large && picture ? picture.width : shot ? 192 : portrait ? 96 : 64;
+      canvas.height = large && picture ? picture.height : shot ? 108 : portrait ? 96 : 64;
       if (large) canvas.style.imageRendering = 'pixelated';
       // A squared ground shows where a texture is see-through.
       if (!portrait) canvas.style.background = SQUARES;

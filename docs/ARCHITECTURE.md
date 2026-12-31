@@ -38,7 +38,7 @@ Inside `engine/`:
 | `importing/` | OBJ and glTF files read into model files |
 | `rooms/` | passages of doors, the boxes of the rooms the editor builds, and holes cut through walls |
 | `pie/` | the editor's wheel: its places, dials and the list under More, without drawing |
-| `things/` | a scene read as things in rooms: names, what goes together (and moves with it), the rows of the list, what scripts say of a thing |
+| `things/` | a scene read as things in rooms: names, what goes together (and moves with it), the rows of the list, what scripts say of a thing, what moves in a scene |
 | `graph/`, `editor/`, `project/`, `picture/` | nodes, scene editing, the whole game as the editor knows it, the texture painter |
 | `steps/` | a function as rows of steps, the outline and card of a script, and changes to its text that touch only what they must |
 | `moves/` | what moves in a game: each sequence with a name, a sentence, who starts it and in which scene; `tools/moves.sh` tells it for a game |

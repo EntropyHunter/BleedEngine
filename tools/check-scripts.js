@@ -45,6 +45,14 @@ function argumentsNamed(text, from) {
     return names;
 }
 
+/** The sequences the scenes of the game start by themselves. */
+function listedByScenes(game) {
+    const folder = path.join(game, 'data', 'scenes');
+    if (!fs.existsSync(folder)) return [];
+    return fs.readdirSync(folder).filter((file) => file.endsWith('.json'))
+        .flatMap((file) => (JSON.parse(fs.readFileSync(path.join(folder, file), 'utf8')).movements || []).map((entry) => entry.sequence));
+}
+
 /** Names used in scripts that no list reads, and files that are on no list, as lines of text. */
 function nameProblems(game, files, helpers) {
     const source = (file) => fs.readFileSync(path.join(game, 'scripts', file), 'utf8');
@@ -55,6 +63,8 @@ function nameProblems(game, files, helpers) {
             ? fs.readdirSync(path.join(game, folder)).filter((file) => file.endsWith('.json')).map((file) => file.slice(0, -5))
             : [];
         const read = new Set(files.includes(`${list}.bleed`) ? [...source(`${list}.bleed`).matchAll(/"([\w-]+)"/g)].map((found) => found[1]) : []);
+        // A scene's list `movements` names what it starts itself: the game reads those from the scene.
+        if (kind === 'sequences') for (const name of listedByScenes(game)) read.add(name);
         known[kind] = new Set(there.filter((name) => read.has(name)));
         for (const name of there) if (!read.has(name)) problems.push(`The file ${folder}/${name}.json is on no list (${list}.bleed)`);
     }
