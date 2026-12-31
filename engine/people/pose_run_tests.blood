@@ -1,0 +1,131 @@
+namespace bleed_engine.people
+
+fn frame() -> Frame { Frame { female: false } }
+
+/// Stands, then lifts the right hand two ways.
+fn hello() -> PoseRun {
+    let run = PoseRun.new(Shape.standing())
+    let _ = run.add_after(0)
+    run.steps[1].shape.arms[1] = [-2.4, -0.4, -0.5]
+    let _ = run.add_after(1)
+    run.steps[2].shape.arms[1] = [-2.6, -0.9, -0.3]
+    run.set_gap(0, 0.6)
+    run
+}
+
+/// The file the editor would write.
+fn written(r: PoseRun) -> bleed_engine.data.Value {
+    let track = bleed_engine.data.record().with("kind", bleed_engine.data.text("body")).with("target", bleed_engine.data.text("self")).with("channels", r.channels())
+    let file = bleed_engine.data.record().with("length", bleed_engine.data.number(r.length())).with("tracks", bleed_engine.data.list([move track]))
+    if r.repeat_value() is .Some(again) { file = (move file).with("repeat", move again) }
+    file
+}
+
+fn same(a: PoseRun, b: PoseRun) -> bool {
+    if a.steps.len() != b.steps.len() || a.times != b.times { return false }
+    for i in 0..a.steps.len() {
+        if !same_pose(a.steps[i].shape, b.steps[i].shape) { return false }
+        if i + 1 < a.steps.len() && (a.steps[i].gap - b.steps[i].gap).abs() > 0.001 { return false }
+    }
+    true
+}
+
+test "poses come one after another" {
+    let run = hello()
+    assert run.times_at() == [0.0, 0.6, 1.0]
+    assert run.length() == 1.0
+    assert run.pose_at(0.7) == 1
+}
+
+test "only what moves is written" {
+    let channels = hello().channels()
+    assert channels.has("rightArm") && channels.has("head")
+    assert !channels.has("leftArm") && !channels.has("thighs") && !channels.has("hips")
+}
+
+test "poses survive the file" {
+    let run = hello()
+    let again = PoseRun.read(written(run), frame())
+    assert same(run, again)
+}
+
+test "a repeated stretch comes back to its first pose and survives the file" {
+    let run = hello()
+    run.repeat(3, 1, 2)
+    let found = run.stretch()
+    assert found is .Some(s) && s.0 == 0.6 && (s.1 - 1.4).abs() < 1e-9
+    assert (run.length() - 1.4).abs() < 1e-9
+    let file = written(run)
+    let again = PoseRun.read(file, frame())
+    assert same(run, again)
+    assert again.first == 1 && again.last == 2 && (again.steps[2].gap - 0.4).abs() < 1e-9
+    let q = bleed_engine.timeline.read_sequence(file)
+    assert (q.play_length() - 3.0).abs() < 1e-9
+}
+
+test "until something stops it survives the file" {
+    let run = hello()
+    run.repeat(0, 0, 2)
+    let again = PoseRun.read(written(run), frame())
+    assert again.times == 0 && again.steps.len() == 3
+}
+
+test "a pose added or taken keeps the stretch on the same poses" {
+    let run = hello()
+    run.repeat(3, 1, 2)
+    let _ = run.add_after(0)
+    assert run.first == 2 && run.last == 3
+    run.remove(1)
+    assert run.first == 1 && run.last == 2
+    let _ = run.add_after(2)
+    assert run.last == 3 && run.steps.len() == 4
+    run.remove(3)
+    run.remove(2)
+    assert run.times == 1 && run.steps.len() == 2
+}
+
+test "the last pose stays" {
+    let run = PoseRun.new(Shape.standing())
+    run.remove(0)
+    assert run.steps.len() == 1
+}
+
+test "a hand led somewhere reads as the arm that reaches there" {
+    let source = "{\"length\":1,\"tracks\":[{\"kind\":\"body\",\"channels\":{\"rightHand\":[{\"time\":0,\"value\":[-0.25,1.5,0.3]}]}}]}"
+    let run = PoseRun.read(bleed_engine.data.parse(std.bytes.of_str(source)) ?? bleed_engine.data.nothing(), frame())
+    assert run.steps.len() == 1
+    assert run.steps[0].shape.joints(frame()).hands[1][1] > 1.3
+}
+
+test "whom a pose looks at is written on the key of the head and read back" {
+    let run = hello()
+    run.steps[1].looks = "player"
+    let again = PoseRun.read(written(run.again()), frame())
+    assert again.steps[0].looks == "" && again.steps[1].looks == "player" && again.steps[2].looks == ""
+    let q = bleed_engine.timeline.read_sequence(written(run.again()))
+    let m = Movement.of(q)
+    assert m.looks_at(0.1) == "" && m.looks_at(0.7) == "player" && m.looks_at(1.0) == ""
+}
+
+test "a head turns to whom is looked at softly and no further than a neck reaches" {
+    let run = hello()
+    run.steps[0].looks = "player"
+    run.steps[1].looks = "player"
+    let m = Movement.of(bleed_engine.timeline.read_sequence(written(run.again())))
+    let mover = Mover.still()
+    mover.start(0, 0.1)
+    let _ = mover.step(m, 0.1)
+    assert mover.gaze > 0.0 && mover.gaze < 1.0
+    for _ in 0..5 { let _ = mover.step(m, 0.1) }
+    assert mover.gaze == 1.0
+    // Someone behind: the head goes as far as it can.
+    mover.gaze_point = .Some([1.0, 1.5, -1.0])
+    let body = Body.of(Shape.standing().angles())
+    body.look(mover, [0.0, 1.5, 0.0], 0.0, 0.0, 0.0)
+    assert (body.head_turn - HEAD_TURN_REACH).abs() < 1e-9
+    // Past the last pose that looks, the head comes back.
+    mover.time = 1.0
+    let _ = mover.step(m, 0.0)
+    for _ in 0..6 { let _ = mover.step(m, 0.1) }
+    assert mover.gaze < 0.001
+}

@@ -1,0 +1,405 @@
+namespace desk
+
+// The strip of an own animation, to the scale of time: a ruler with the playhead, the poses as numbered pictures with
+// the time between them as gaps that are dragged, a green bar over the ones that repeat, and under them the place and
+// the other things the animation has.
+
+/// Where the moment 0 stands after the names.
+const OWN_LEAD: f64 = 16.0
+const POSE_WIDE: f64 = 70.0
+const BAR_TOP: f64 = 28.0
+const BAR_HIGH: f64 = 18.0
+const POSE_TOP: f64 = 50.0
+const POSE_HIGH: f64 = 90.0
+const PLACE_TOP: f64 = 148.0
+const PLACE_HIGH: f64 = 36.0
+const ROW_EACH: f64 = 36.0
+/// The room a gap needs between two pictures.
+const PILL_ROOM: f64 = 52.0
+const PILL_WIDE: f64 = 46.0
+const ADD_WIDE: f64 = 100.0
+/// Points to a second: as many as there is room for, between these two, or more when two poses are close.
+const LEAST_SCALE: f64 = 80.0
+const MOST_SCALE: f64 = 300.0
+const ADD_BLUE: u32 = 0x4772B3
+const BAR_GREEN: u32 = 0x2F6B45
+
+/// "walks 2.3 m" when the animation takes them somewhere, else nothing.
+fn App.own_walk_words(s: App) -> str {
+    let q = s.sequence()
+    let .Some(t) = bleed_engine.people.walk_of(q) else { return "" }
+    let .Some(w) = bleed_engine.people.walked_at(q.tracks[t], 1000.0) else { return "" }
+    let tenths = (w.gone * 10.0 + 0.5).trunc().to_u64()
+    "walks ${tenths / 10}.${tenths % 10} m"
+}
+
+/// Where everything of the poses stands, counted before scrolling.
+struct OwnPlaces {
+    pub scale: f64,
+    pub cards: Vec<f64>,
+    /// The left edge of each gap's label: after pose `i`. The last pose has one when it leads back.
+    pub gaps: Vec<f64>,
+    pub add: f64,
+    /// Where the row "Place" starts: the bars of held things stand above it.
+    pub place_top: f64
+}
+
+fn OwnPlaces.x(p: OwnPlaces, time: f64) -> f64 { STRIP_NAMES + OWN_LEAD + time * p.scale }
+fn OwnPlaces.time(p: OwnPlaces, x: f64) -> f64 { (x - STRIP_NAMES - OWN_LEAD) / p.scale }
+
+/// The time between a pose and the next one.
+fn gap_shown(r: bleed_engine.people.PoseRun, i: u64) -> f64 {
+    if r.repeating() && i == r.last && i + 1 < r.steps.len() { r.after } else { r.steps[i].gap }
+}
+
+/// The scale at which the poses that are closest still have their gap between them.
+fn close_scale(r: bleed_engine.people.PoseRun, times: Vec<f64>) -> f64 {
+    let out: f64 = 0.0
+    for i in 0..times.len() {
+        let apart = if i + 1 < times.len() { times[i + 1] - times[i] } else if r.repeating() && i == r.last { r.steps[i].gap } else { continue }
+        out = out.max((POSE_WIDE + PILL_ROOM) / apart.max(0.01))
+    }
+    out
+}
+
+fn App.own_places(s: App, r: bleed_engine.people.PoseRun) -> OwnPlaces {
+    let times = r.times_at()
+    let n = r.steps.len()
+    let back = r.repeating() && n > 0 && r.last + 1 == n
+    let length = if n == 0 { 0.0 } else { times[n - 1] + (if back { r.steps[n - 1].gap } else { 0.0 }) }
+    let room = s.line.width - STRIP_NAMES - OWN_LEAD - POSE_WIDE - ADD_WIDE - 24.0
+    let fits = if length > 0.0 { (room / length).max(LEAST_SCALE).min(MOST_SCALE) } else { MOST_SCALE }
+    // While a gap is dragged the scale is held, so that the pictures do not run from under the mouse.
+    let held = if s.line.own.grab is .Gap { pose, from, was } { s.line.own.held_scale } else { fits }
+    let out = OwnPlaces { scale: held.max(close_scale(r, times)), cards: [], gaps: [], add: 0.0, place_top: PLACE_TOP + holds_high(r) }
+    for i in 0..n { out.cards.push(out.x(times[i])) }
+    for i in 0..n {
+        if i + 1 < n { out.gaps.push((out.cards[i] + POSE_WIDE + out.cards[i + 1] - PILL_WIDE) / 2.0) }
+        else if back { out.gaps.push((out.cards[i] + POSE_WIDE + out.x(length) - PILL_WIDE) / 2.0) }
+    }
+    out.add = if back { out.x(length) } else if n > 0 { out.cards[n - 1] + POSE_WIDE + 12.0 } else { out.x(0.0) }
+    out
+}
+
+pub fn App.own_most_scroll(s: App) -> f64 {
+    if s.line.own.run.len() == 0 { return 0.0 }
+    (s.own_places(s.line.own.run[0]).add + ADD_WIDE + 8.0 - s.line.width).max(0.0)
+}
+
+fn App.own_scrolled(s: App) -> f64 { s.line.own.scroll.min(s.own_most_scroll()) }
+
+/// The time said with one place, or two when it has them.
+fn gap_said(seconds: f64) -> str {
+    let hundredths = (seconds * 100.0 + 0.5).trunc().to_u64()
+    if hundredths % 10 == 0 { "${hundredths / 100}.${hundredths / 10 % 10} s" } else { "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10} s" }
+}
+
+fn times_words(times: u64, poses: u64) -> str {
+    let which = if poses == 2 { "these two" } else { "these $poses" }
+    if times == 0 { "⟳ $which, until stopped" } else { "⟳ $which, $times times" }
+}
+
+/// Where the green bar ends: where the stretch comes back to its first pose, at least past the last picture of it.
+fn bar_end(r: bleed_engine.people.PoseRun, places: OwnPlaces) -> f64 {
+    let end = places.cards[r.last] + POSE_WIDE
+    if r.stretch() is .Some(found) { end.max(places.x(found.1) - 6.0) } else { end }
+}
+
+pub fn own_strip(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(STRIP_BACK)), clip_children: true })
+    let high = (height - STRIP_BAR.to_f32()).max(30.0)
+    v.stack("own-strip", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        v.stack("painted", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v => paint_own(s, mut v, width.to_f64(), high.to_f64()) }
+        v.stack("popup", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v => paint_menu(s, mut v) }
+        own_input(s, mut v)
+    }
+    own_bar(s, mut v, width)
+}
+
+/// Under the strip: what can be added at the playhead.
+fn own_bar(s: App, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(0x262A31)), clip_children: true })
+    v.row("bar", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: STRIP_BAR.to_f32() }, pad: ui.Insets.xy(12.0, 0.0), gap: 8.0, align: ui.Align.Center }) { mut v =>
+        strip_button(mut v, "add", "+ Add at ${marker_time(s.line.position)} s", 112.0, 0x4A4E57, 0x5A5F6A, Msg.Line(LineMsg.Strip(StripMsg.Add)))
+        let room = (width - 150.0).max(0.0)
+        v.stack("what", ui.Box { w: ui.Sizing.Fixed { pt: room }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v =>
+            words(mut v, fitted_to("sound, line, lamp, camera, script step", room, 12.0), 0.0, 3.0, room, 12.0, rgb(DIM), .Left, false)
+        }
+    }
+}
+
+fn paint_own(s: App, mut v: ui.View<Msg>, width: f64, height: f64) {
+    let run = s.line.own.run[0].again()
+    let places = s.own_places(run)
+    let by = s.own_scrolled()
+    let current = s.own_pose()
+    paint_own_ruler(s, mut v, places, width, height)
+    for i in 0..run.steps.len() {
+        let x = places.cards[i] - by
+        if x > width || x + POSE_WIDE < STRIP_NAMES { continue }
+        if i == current { strip_paint(mut v, x - 2.0, POSE_TOP - 2.0, POSE_WIDE + 4.0, POSE_HIGH + 4.0, HEAD_LINE, 8.0) }
+        strip_paint(mut v, x, POSE_TOP, POSE_WIDE, POSE_HIGH, 0x2E333B, 6.0)
+        strip_paint(mut v, x + 3.0, POSE_TOP + 3.0, 17.0, 17.0, if i == current { HEAD_LINE } else { 0x17191D }, 8.5)
+        say(mut v, "${i + 1}", x + (if i >= 9 { 4.5 } else { 8.0 }), POSE_TOP + 4.0, 16.0, 11.0, if i == current { 0x15181C } else { 0xFFFFFF }, true)
+    }
+    paint_own_gaps(s, mut v, run, places, width)
+    let add = places.add - by
+    if add < width {
+        strip_paint(mut v, add, POSE_TOP, ADD_WIDE, POSE_HIGH, ADD_BLUE, 6.0)
+        say(mut v, "+", add + ADD_WIDE / 2.0 - 6.0, POSE_TOP + 22.0, 20.0, 20.0, 0xFFFFFF, false)
+        say(mut v, "Add pose", add + (ADD_WIDE - text_wide("Add pose", 12.5, true).to_f64()) / 2.0, POSE_TOP + 52.0, ADD_WIDE, 12.5, 0xFFFFFF, true)
+    }
+    if run.repeating() {
+        let from = places.cards[run.first] - by
+        let wide = bar_end(run, places) - places.cards[run.first]
+        strip_paint(mut v, from, BAR_TOP, wide, BAR_HIGH, BAR_GREEN, 5.0)
+        let said = "${times_words(run.times, run.last - run.first + 1)} ▾"
+        let room = wide - 12.0
+        say(mut v, said, from + 6.0 + ((room - text_wide(said, 11.5, false).to_f64()) / 2.0).max(0.0), BAR_TOP + 2.0, room, 11.5, 0xDFF5E8, false)
+    }
+    paint_own_names(s, mut v, run.steps.len(), places, width)
+    s.paint_own_holds(mut v, run, places, PLACE_TOP, width)
+    let head = places.x(s.line.position) - by
+    if head >= STRIP_NAMES && head <= width {
+        strip_paint(mut v, head - 0.75, STRIP_RULER - 2.0, 1.5, height, HEAD_LINE, 0.0)
+        strip_paint(mut v, head - 21.0, 3.0, 42.0, 18.0, HEAD_LINE, 5.0)
+        say(mut v, marker_time(s.line.position), head - 14.0, 5.0, 34.0, 11.5, 0x1B1F24, true)
+    }
+    // The pictures come last: what is painted after a canvas would be hidden by it.
+    if s.covered() || s.line.menu.len() > 0 { return }
+    v.col("face", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: 10.0, top: (POSE_TOP + 4.0).to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.surface("portrait", own_face_slot().to_u32(), ui.Sizing.Fixed { pt: 36.0 }, ui.Sizing.Fixed { pt: 36.0 })
+    }
+    for i in 0..run.steps.len() {
+        let x = places.cards[i] - by
+        if x > width - 4.0 || x < STRIP_NAMES - 2.0 { continue }
+        // Square, as the picture is drawn; its number stands above it, for a picture lies over whatever is painted.
+        v.col_ix(100 + i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: (x + 2.0).to_f32(), top: (POSE_TOP + 21.0).to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.surface("portrait", own_slot(i).to_u32(), ui.Sizing.Fixed { pt: 66.0 }, ui.Sizing.Fixed { pt: 66.0 })
+        }
+    }
+}
+
+fn paint_own_ruler(s: App, mut v: ui.View<Msg>, places: OwnPlaces, width: f64, height: f64) {
+    let by = s.own_scrolled()
+    let head = places.x(s.line.position) - by
+    strip_paint(mut v, 0.0, 0.0, width, STRIP_RULER - 1.0, 0x20242A, 0.0)
+    say(mut v, "Poses, places, sounds", 12.0, 5.0, STRIP_NAMES - 16.0, 12.0, DIM, false)
+    let step = bleed_engine.timeline.ruler_step(places.scale)
+    let tick: f64 = 0.0
+    while places.x(tick) - by < width {
+        let x = places.x(tick) - by
+        if x >= STRIP_NAMES {
+            strip_paint(mut v, x, STRIP_RULER, 1.0, height - STRIP_RULER, STRIP_EDGE, 0.0)
+            // Not under the label of the playhead.
+            if x + 30.0 < head - 22.0 || x - 8.0 > head + 22.0 { say(mut v, bleed_engine.timeline.said_number(tick), x - 4.0, 5.0, 40.0, 11.5, DIM, false) }
+        }
+        tick += step
+    }
+}
+
+fn paint_own_gaps(s: App, mut v: ui.View<Msg>, run: bleed_engine.people.PoseRun, places: OwnPlaces, width: f64) {
+    let by = s.own_scrolled()
+    let active = if s.line.own.grab is .Gap { pose, from, was } { pose } else { s.own_pose() }
+    let middle = POSE_TOP + POSE_HIGH / 2.0 - 10.0
+    for i in 0..places.gaps.len() {
+        let x = places.gaps[i] - by
+        if x > width || x + PILL_WIDE < STRIP_NAMES { continue }
+        let on = i == active
+        // A line leads from a picture to the next where there is room for one.
+        let from = places.cards[i] + POSE_WIDE + 4.0 - by
+        if x - from > 6.0 {
+            strip_paint(mut v, from, middle + 10.0, x - from - 3.0, 1.5, 0x5A616C, 0.0)
+            strip_paint(mut v, x + PILL_WIDE + 3.0, middle + 10.0, x - from - 3.0, 1.5, 0x5A616C, 0.0)
+        }
+        strip_paint(mut v, x, middle, PILL_WIDE, 21.0, if on { HEAD_LINE } else { 0x3A404A }, 6.0)
+        let said = gap_said(gap_shown(run, i))
+        say(mut v, said, x + (PILL_WIDE - text_wide(said, 11.5, on).to_f64()) / 2.0, middle + 3.0, PILL_WIDE, 11.5, if on { 0x15181C } else { 0xE6E9EE }, on)
+        if on { say(mut v, "⟷", x + PILL_WIDE / 2.0 - 11.0, middle + 24.0, 30.0, 18.0, HEAD_LINE, true) }
+    }
+}
+
+/// The names at the left, over whatever is rolled under them, and the rows below the poses.
+fn paint_own_names(s: App, mut v: ui.View<Msg>, poses: u64, places: OwnPlaces, width: f64) {
+    let wide = STRIP_NAMES - 2.0
+    strip_paint(mut v, 0.0, STRIP_RULER, wide, places.place_top - STRIP_RULER - 1.0, NAME_CHOSEN, 0.0)
+    strip_paint(mut v, 8.0, POSE_TOP + 2.0, 40.0, 40.0, 0x2E333B, 5.0)
+    let name = if s.line.own.who.len() > 0 { s.person_title(s.line.own.who) } else { "Mannequin" }
+    say(mut v, name, 58.0, POSE_TOP + 5.0, wide - 64.0, 13.0, 0xFFFFFF, true)
+    say(mut v, if poses == 1 { "1 pose" } else { "$poses poses" }, 58.0, POSE_TOP + 24.0, wide - 64.0, 11.5, 0xD7E0EE, false)
+    paint_own_place(s, mut v, places, width)
+    let top = places.place_top + PLACE_HIGH + 1.0
+    let n = 0u64
+    for i in 0..s.line.strip.rows.len() {
+        // The poses have the row above, the walk the row "Place".
+        let look = s.line.strip.rows[i].row.look
+        if look == bleed_engine.timeline.StripLook.Body || look == bleed_engine.timeline.StripLook.Held || look == bleed_engine.timeline.StripLook.Person { continue }
+        let y = top + n.to_f64() * ROW_EACH
+        strip_paint(mut v, 0.0, y - 1.0, width, 1.0, STRIP_EDGE, 0.0)
+        paint_own_blocks(s, mut v, places, i, y, width)
+        strip_paint(mut v, 0.0, y, wide, ROW_EACH - 1.0, NAME_BACK, 0.0)
+        say(mut v, s.line.strip.rows[i].title, 14.0, y + 3.0, wide - 20.0, 12.5, 0xFFFFFF, false)
+        say(mut v, s.line.strip.rows[i].sentence, 14.0, y + 19.0, wide - 20.0, 11.0, DIM, false)
+        n += 1
+    }
+}
+
+/// The row "Place": where they stand, or walk, while the animation plays.
+fn paint_own_place(s: App, mut v: ui.View<Msg>, places: OwnPlaces, width: f64) {
+    let walk = s.own_walk_words()
+    let picking = s.line.own.picking
+    let by = s.own_scrolled()
+    let top = places.place_top
+    strip_paint(mut v, 0.0, top - 1.0, width, 1.0, STRIP_EDGE, 0.0)
+    let left = (places.x(0.0) - by).max(STRIP_NAMES + 4.0)
+    let wide = (places.x(s.line.strip.length) - by - left).max(220.0)
+    strip_paint(mut v, left, top + 6.0, wide, 24.0, if picking { HEAD_LINE } else { 0x5A616C }, 5.0)
+    strip_paint(mut v, left + 1.0, top + 7.0, wide - 2.0, 22.0, if picking { 0x4A3820 } else { STRIP_BACK }, 4.0)
+    say(mut v, if picking { "Click the floor…" } else if walk.len() > 0 { "Walk somewhere else…" } else { "Walk there…" }, left + 10.0, top + 11.0, wide - 16.0, 11.5, 0xC9CED6, false)
+    if walk.len() > 0 {
+        strip_paint(mut v, left + wide - 90.0, top + 8.0, 86.0, 20.0, 0x4A4E57, 4.0)
+        say(mut v, "Stand still", left + wide - 78.0, top + 10.0, 74.0, 11.5, 0xFFFFFF, false)
+    }
+    strip_paint(mut v, 0.0, top, STRIP_NAMES - 2.0, PLACE_HIGH - 1.0, NAME_BACK, 0.0)
+    say(mut v, "Place", 14.0, top + 3.0, STRIP_NAMES - 24.0, 12.5, 0xFFFFFF, false)
+    say(mut v, if walk.len() > 0 { walk } else { "stands still · or click the floor" }, 14.0, top + 19.0, STRIP_NAMES - 24.0, 11.0, DIM, false)
+}
+
+/// The sounds, lines and other things of a row, each from when to when it is.
+fn paint_own_blocks(s: App, mut v: ui.View<Msg>, places: OwnPlaces, i: u64, top: f64, width: f64) {
+    let look = s.line.strip.rows[i].row.look
+    let (body, shape) = block_colours(look)
+    let by = s.own_scrolled()
+    for b in 0..s.line.strip.rows[i].row.blocks.len() {
+        let left = places.x(s.line.strip.rows[i].row.blocks[b].from) - by
+        let said = s.line.strip.rows[i].row.blocks[b].said
+        let wide = (places.x(s.line.strip.rows[i].row.blocks[b].to) - by - left).max(text_wide(said, 11.5, false).to_f64().min(60.0) + 12.0)
+        if left > width || left + wide < STRIP_NAMES { continue }
+        strip_paint(mut v, left, top + 4.0, wide, ROW_EACH - 8.0, body, 5.0)
+        if b < s.line.strip.rows[i].waves.len() {
+            let count = s.line.strip.rows[i].waves[b].len()
+            let step = wide / (if count > 0 { count } else { 1u64 }).to_f64()
+            for k in 0..count {
+                let tall = (s.line.strip.rows[i].waves[b][k].high - s.line.strip.rows[i].waves[b][k].low).to_f64() * 7.0
+                strip_paint(mut v, left + k.to_f64() * step, top + 24.0 - tall / 2.0, (step - 1.0).max(1.0), tall.max(1.0), shape, 0.0)
+            }
+        }
+        say(mut v, said, left + 8.0, top + (if count_of(s, i, b) > 0 { 5.0 } else { 10.0 }), wide - 10.0, 11.0, 0xFFFFFF, false)
+    }
+}
+
+fn count_of(s: App, i: u64, b: u64) -> u64 { if b < s.line.strip.rows[i].waves.len() { s.line.strip.rows[i].waves[b].len() } else { 0 } }
+
+fn own_input(s: App, mut v: ui.View<Msg>) {
+    let held = !(s.line.own.grab is .Nothing)
+    let over = s.line.over
+    // An open list takes the press, as on the other strips.
+    let listed = s.line.menu.len() > 0
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => if listed { .Send(Msg.Line(LineMsg.Strip(StripMsg.Down(0u32, ev.x, ev.y, false, false)))) } else if button == .Left { .Send(Msg.Line(LineMsg.Own(OwnMsg.Down(ev.x, ev.y)))) } else { .Pass }
+            .Move => if held { .Send(Msg.Line(LineMsg.Own(OwnMsg.Move(ev.x, ev.y, ev.mods.shift)))) } else if !over { .Send(Msg.Line(LineMsg.Over)) } else { .Pass }
+            .Up { button } => .Send(Msg.Line(LineMsg.Own(OwnMsg.Up)))
+            .Cancel => .Send(Msg.Line(LineMsg.Own(OwnMsg.Up)))
+            .Wheel { dx, dy, precise } => .Send(Msg.Line(LineMsg.Own(OwnMsg.Wheel(dx, dy))))
+            _ => .Pass
+        }
+    })
+}
+
+/// A press on the strip: the ruler, a pose, a gap, the new pose, the green bar or the place.
+pub fn App.own_down(mut s: App, x: f64, y: f64) {
+    if s.line.own.run.len() == 0 { return }
+    s.line.focused = true
+    let run = s.line.own.run[0].again()
+    let places = s.own_places(run)
+    let at = x + s.own_scrolled()
+    if x < STRIP_NAMES { return }
+    if y < STRIP_RULER {
+        s.line_stop()
+        s.line.own.grab = OwnGrab.Head
+        s.own_head_to(places.time(at))
+        return
+    }
+    if y >= PLACE_TOP - 2.0 && y < places.place_top && s.own_bar_down(places, at, y, PLACE_TOP) { return }
+    s.line.own.bar = .None
+    if y >= places.place_top + 4.0 && y <= places.place_top + PLACE_HIGH - 4.0 {
+        let left = places.x(0.0).max(STRIP_NAMES + 4.0 + s.own_scrolled())
+        let right = left + (places.x(s.line.strip.length) - left).max(220.0)
+        if s.own_walk_words().len() > 0 && at >= right - 90.0 && at <= right { s.own_update(OwnMsg.StandStill) }
+        else if at >= left && at <= right { s.own_update(OwnMsg.WalkThere) }
+        return
+    }
+    if y >= BAR_TOP - 2.0 && y <= BAR_TOP + BAR_HIGH + 2.0 && run.repeating() {
+        let start = places.cards[run.first]
+        let end = bar_end(run, places)
+        if (at - start).abs() < 16.0 { s.line.own.grab = OwnGrab.First }
+        else if (at - end).abs() < 16.0 { s.line.own.grab = OwnGrab.Last }
+        else if at > start && at < end { s.own_go(run.first) }
+        return
+    }
+    if y < POSE_TOP || y > POSE_TOP + POSE_HIGH { return }
+    for i in 0..places.cards.len() {
+        if at >= places.cards[i] && at <= places.cards[i] + POSE_WIDE { s.own_go(i); return }
+    }
+    for i in 0..places.gaps.len() {
+        if at >= places.gaps[i] - 3.0 && at <= places.gaps[i] + PILL_WIDE + 3.0 {
+            s.own_go(i)
+            s.line.own.held_scale = places.scale
+            s.line.own.grab = OwnGrab.Gap { pose: i, from: x, was: gap_shown(run, i) }
+            return
+        }
+    }
+    if at >= places.add && at <= places.add + ADD_WIDE {
+        s.own_go(run.steps.len() - 1)
+        s.own_update(OwnMsg.Add)
+    }
+}
+
+fn App.own_head_to(mut s: App, time: f64) { s.line.position = time.max(0.0).min(s.line.strip.length) }
+
+/// The nearest card to a place on the strip.
+fn nearest_card(places: OwnPlaces, x: f64) -> u64 {
+    let best: u64 = 0
+    for i in 0..places.cards.len() {
+        if (places.cards[i] + POSE_WIDE / 2.0 - x).abs() < (places.cards[best] + POSE_WIDE / 2.0 - x).abs() { best = i }
+    }
+    best
+}
+
+pub fn App.own_drag(mut s: App, x: f64, free: bool) {
+    if s.line.own.run.len() == 0 { return }
+    let run = s.line.own.run[0].again()
+    let at = x + s.own_scrolled()
+    match s.line.own.grab {
+        .Head => s.own_head_to(s.own_places(run).time(at))
+        .Hold { end } => s.own_bar_drag(s.own_places(run), at, end, free)
+        .Gap { pose, from, was } => {
+            // In steps of a twentieth of a second.
+            let gap = ((was + (x - from) / s.line.own.held_scale.max(1.0)) * 20.0).round() / 20.0
+            let held = gap.max(0.05).min(20.0)
+            if (held - gap_shown(run, pose)).abs() < 0.001 { return }
+            if run.repeating() && pose == run.last && pose + 1 < run.steps.len() { run.after = held } else { run.set_gap(pose, held) }
+            s.own_write(move run, "Change a time", true)
+        }
+        .First => {
+            let to = nearest_card(s.own_places(run), at)
+            if to == run.first || to >= run.last { return }
+            run.repeat(run.times, to, run.last)
+            s.own_write(move run, "What repeats", true)
+        }
+        .Last => {
+            // The bar ends past the last picture it takes in, so it is that end that follows the mouse.
+            let to = nearest_card(s.own_places(run), at - POSE_WIDE / 2.0)
+            if to == run.last || to <= run.first { return }
+            run.repeat(run.times, run.first, to)
+            s.own_write(move run, "What repeats", true)
+        }
+        .Nothing => ()
+    }
+}
+
+/// What the mouse and the keys do on an own animation.
+pub fn own_hints() -> Vec<(u32, str, str)> {
+    [(0u32, "Space", "play here"), (0u32, "Drag", "a ball: pose"), (0u32, "Drag", "a gap: time"), (0u32, "P", "add pose"), (0u32, "← →", "other pose")]
+}

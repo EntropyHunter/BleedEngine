@@ -1,0 +1,141 @@
+namespace bleed_engine.people
+
+// Feet on what is under them: a step of stairs, a slope, snow. The place of a person is one point; each foot finds its
+// own height, the lower one carries the body and the other leg bends.
+
+/// A piece of ground as the feet need it; see `bleed_engine.geo.Floor`.
+@derive(Copy)
+pub struct Tread {
+    pub x0: f64, pub x1: f64, pub z0: f64, pub z1: f64, pub y: f64, pub y2: f64, pub along_z: bool, pub steps: f64, pub sunk: bool = false
+}
+
+/// How far above the present height something still counts as the ground there, and how far below it.
+const FOOT_REACH: f64 = 0.4
+
+/// From the ankle to the toes, for a body of height 1.
+pub const TOE: f64 = 0.12
+
+/// The highest ground under a point that is within a foot's reach of `y`: its height as it is walked on, the height of
+/// the step there, and whether it has steps.
+pub fn tread_at(treads: [Tread], x: f64, z: f64, y: f64) -> Option<(f64, f64, bool)> {
+    let best: Option<(f64, f64, bool)> = .None
+    for i in 0..treads.len() {
+        if x < treads[i].x0 || x > treads[i].x1 || z < treads[i].z0 || z > treads[i].z1 { continue }
+        let t = treads[i]
+        let gone = if t.y == t.y2 { 0.0 } else if t.along_z { (z - t.z0) / (t.z1 - t.z0) } else { (x - t.x0) / (t.x1 - t.x0) }
+        let walked = mix(t.y, t.y2, gone)
+        let height = walked
+        if t.steps > 0.0 && t.y != t.y2 {
+            // A step is as high as the higher end of its part of the slope, or as the lower one.
+            let step = smaller(std.f64.floor(gone * t.steps), t.steps - 1.0)
+            height = mix(t.y, t.y2, (if (t.y2 > t.y) != t.sunk { step + 1.0 } else { step }) / t.steps)
+        }
+        if walked > y + FOOT_REACH || walked < y - FOOT_REACH { continue }
+        if best is .Some(b) && b.0 >= walked { continue }
+        best = .Some((walked, height, t.steps > 0.0 && t.y != t.y2))
+    }
+    best
+}
+
+/// Where the ankles are from the middle of a standing person: to the side (left is more) and ahead, for a body of height 1.
+pub fn Body.ankles(b: Body, girth: f64, apart: f64) -> [[f64; 2]; 2] {
+    let out: [[f64; 2]; 2] = [[0.0; 2]; 2]
+    for i in 0..2 {
+        let side = if i == 1 { -1.0 } else { 1.0 }
+        let both = b.thighs[i] + b.shins[i]
+        let below = TO_KNEE * std.f64.cos(b.thighs[i]) + TO_ANKLE * std.f64.cos(both)
+        out[i] = [side * (0.09 * girth.sqrt() + below * std.f64.sin(apart + b.apart[i])), b.forward - TO_KNEE * std.f64.sin(b.thighs[i]) - TO_ANKLE * std.f64.sin(both)]
+    }
+    out
+}
+
+/// How far below its hip the ankle of a leg is.
+fn Body.ankle_below(b: Body, leg: u64) -> f64 { TO_KNEE * std.f64.cos(b.thighs[leg]) + TO_ANKLE * std.f64.cos(b.thighs[leg] + b.shins[leg]) }
+
+/// Puts the feet on ground so much higher or lower than the place of the person, for a body of height 1, and tilts them
+/// with it. The hips go with the lower foot. A foot carried in the air is over the ground already: it goes up only as
+/// much as it takes to stay clear.
+pub fn Body.step_on(mut b: Body, levels: [f64; 2], tilts: [f64; 2]) {
+    let lift = smaller(levels[0], levels[1])
+    b.hips += lift
+    let below: [f64; 2] = [b.ankle_below(0), b.ankle_below(1)]
+    let lowest = larger(below[0], below[1])
+    for i in 0..2 {
+        let more = levels[i] - lift
+        if more > 0.0 {
+            let carried = lowest - below[i]
+            let rise = std.f64.hypot(carried, more) - carried
+            b.put_ankle(i, -TO_KNEE * std.f64.sin(b.thighs[i]) - TO_ANKLE * std.f64.sin(b.thighs[i] + b.shins[i]), below[i] - rise)
+        }
+        b.feet[i] += tilts[i]
+    }
+}
+
+/// The height and the tilt a foot takes on ground of these heights under the ankle and under the toes. On stairs the
+/// whole foot stands on the higher of the two.
+pub fn foot_on(ankle: f64, toe: f64, long: f64, stepped: bool) -> (f64, f64) {
+    if stepped { return (larger(ankle, toe), 0.0) }
+    (ankle, -clamp(std.f64.atan2(toe - ankle, long), -0.5, 0.5))
+}
+
+test "a step of stairs is as high as its upper end" {
+    let up = Tread { x0: 0.0, x1: 1.0, z0: 0.0, z1: 2.8, y: 0.0, y2: 1.4, along_z: true, steps: 10.0 }
+    let down = Tread { x0: 0.0, x1: 1.0, z0: 0.0, z1: 2.8, y: 1.4, y2: 0.0, along_z: true, steps: 10.0 }
+    let (walked, height, stepped) = tread_at([up], 0.5, 0.42, 0.2) ?? (0.0, 0.0, false)
+    assert (walked - 0.21).abs() < 1e-9 && (height - 0.28).abs() < 1e-9 && stepped
+    let other = tread_at([down], 0.5, 0.42, 1.2) ?? (0.0, 0.0, false)
+    assert (other.0 - 1.19).abs() < 1e-9 && (other.1 - 1.26).abs() < 1e-9
+    down.sunk = true
+    assert ((tread_at([down], 0.5, 0.42, 1.2) ?? (0.0, 0.0, false)).1 - 1.12).abs() < 1e-9
+    assert (tread_at([up], 0.5, 2.8, 1.4) ?? (0.0, 0.0, false)).1 == 1.4
+    assert tread_at([up], 0.5, 2.0, 0.0) is .None
+}
+
+test "each foot stands as high as its ground" {
+    let person = Mat.identity()
+    for lean in [0.0f64, 0.3] {
+        let b = Body.of(Shape.standing().angles())
+        b.thighs = [-0.3, 0.1]
+        b.shins = [0.2, 0.2]
+        b.apart = [lean, 0.0]
+        let before = [b.leg(0, b.trunk(person, 0.0, 0.0, 0.0, 0.0).hips, 1.0, 0.0), b.leg(1, b.trunk(person, 0.0, 0.0, 0.0, 0.0).hips, 1.0, 0.0)]
+        let after = b.clone()
+        after.step_on([0.16, 0.02], [0.0; 2])
+        let hips = after.trunk(person, 0.0, 0.0, 0.0, 0.0).hips
+        for i in 0..2 {
+            let level = if i == 0 { 0.16 } else { 0.02 }
+            let foot = after.leg(i, hips, 1.0, 0.0).foot.m
+            assert (foot[13] - before[i].foot.m[13] - level).abs() < 0.008
+            assert (foot[14] - before[i].foot.m[14]).abs() < 0.001
+            let place = b.ankles(1.0, 0.0)[i]
+            assert (before[i].foot.m[12] - place[0]).abs() < 0.001 && (before[i].foot.m[14] - place[1]).abs() < 0.001
+        }
+    }
+}
+
+test "a foot in the air clears a step without the whole of the step on top" {
+    let b = Body.of(Shape.standing().angles())
+    b.thighs = [0.1, 0.0]
+    b.shins = [0.9, 0.0]
+    let after = b.clone()
+    after.step_on([0.16, 0.0], [0.0; 2])
+    let carried = b.ankle_below(1) - b.ankle_below(0)
+    let now = after.ankle_below(1) - after.ankle_below(0)
+    assert carried > 0.1 && now > 0.17 && now < carried + 0.09
+}
+
+test "a foot pulled to the side goes there, and stays there when the hips go down" {
+    let frame = Frame { female: false }
+    let s = Shape.standing()
+    s.pull(.Hips, [0.0, 0.7, 0.0], frame, true)
+    s.pull(.Foot { side: 0 }, [0.35, 0.0, 0.1], frame, true)
+    s.pull(.Foot { side: 1 }, [-0.3, 0.2, 0.3], frame, false)
+    let feet = s.joints(frame).feet
+    assert length3(feet[0][0] - 0.35, feet[0][1], feet[0][2] - 0.1) < 0.01
+    assert length3(feet[1][0] + 0.3, feet[1][1] - 0.2, feet[1][2] - 0.3) < 0.01
+    s.pull(.Hips, [0.0, 0.55, 0.0], frame, true)
+    let low = s.joints(frame).feet[0]
+    assert length3(low[0] - 0.35, low[1], low[2] - 0.1) < 0.01
+    let back = Shape.from(s.to())
+    assert (back.apart[0] - s.apart[0]).abs() < 0.001
+}

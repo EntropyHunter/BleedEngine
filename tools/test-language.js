@@ -95,6 +95,71 @@ const TESTS = {
             log(lid.z)`,
         expect: [5.5, 5.25, 5, 7, 5],
     },
+    'an animation of one’s own is played by another thing, rows asked for, the way taken as the thing is turned': {
+        code: MOVEMENTS + `
+            const files = { falls: { length: 1, dials: [{ name: "far", kind: "size", from: 0.5, to: 2, is: 1 }], tracks: [
+                { kind: "actor", target: "self", channels: { at: [{ time: 0, value: [0, 0, 0] }, { time: 1, value: [1, 0, 0] }] } },
+                { kind: "actor", target: "cars", channels: { at: [{ time: 0, value: [5, 0, 0] }, { time: 1, value: [5, 1, 0] }] } },
+            ] } }
+            let things = { bottle: { x: 2, y: 0, z: 3, ry: Math.PI / 2 }, cups: { x: 0, y: 0, z: 0, ry: 0 } }
+            let moving = Movements.of({ movements: [
+                { thing: "bottle", sequence: "falls", starts: "script", asks: { cars: "cups" }, dials: { far: 2 } },
+            ] }, { sequence: (name) => files[name], thing: (name) => things[name] })
+            moving.start("falls")
+            for _ in [1, 2, 3, 4] { Glides.step(0.5); moving.step(0.5) }
+            let round = (x) => Math.round(x * 100) / 100
+            log([things.bottle.x, things.bottle.z, things.cups.y].map(round))
+            let alone = { x: 0, y: 0, z: 0 }
+            let left = Movements.of({ movements: [{ thing: "lone", sequence: "falls", starts: "script", asks: { cars: "" } }] },
+                { sequence: (name) => files[name], thing: (name) => name == "lone" ? alone : none })
+            left.start("falls")
+            for _ in [1, 2, 3, 4] { Glides.step(0.5); left.step(0.5) }
+            log([left.all[0].parts.length, alone.x])`,
+        expect: [[2, 1, 2], [1, 1]],
+    },
+    'a person does a movement of the list: what they hold is put away meanwhile, once, with this place’s dials': {
+        code: MOVEMENTS + `
+            const files = { waves: { length: 1, dials: [{ name: "long", kind: "length", from: 0.5, to: 3, is: 1 }], tracks: [
+                { kind: "body", target: "self", channels: { rightArm: [{ time: 0, value: [0, 0, 0] }, { time: 1, value: [-2, 0, 0] }] } },
+            ] } }
+            let bag = { visible: 1 }
+            let ann = { x: 0, z: 0 }
+            let flags = {}
+            const how = { sequence: (name) => files[name], person: (name) => ann, holds: () => [bag], flags: () => flags }
+            const entry = { who: "ann", sequence: "waves", starts: "near", within: 2, once: true, dials: { long: 2 } }
+            let moving = Movements.of({ movements: [entry] }, how)
+            log([moving.all[0].length])
+            moving.step(0.1, { x: 9, z: 0 })
+            moving.step(0.1, { x: 1, z: 0 })
+            log([ann.animation.startsWith("waves "), bag.visible])
+            for _ in [1, 2, 3, 4, 5] { moving.step(0.5, { x: 1, z: 0 }) }
+            log([ann.animation == none, bag.visible])
+            moving.step(0.1, { x: 9, z: 0 })
+            moving.step(0.1, { x: 1, z: 0 })
+            log([ann.animation == none])
+            let again = Movements.of({ movements: [{ who: "ann", sequence: "waves", starts: "script", held: "keep" }] }, how)
+            again.start("waves")
+            log([ann.animation, bag.visible, again.all[0].length])`,
+        expect: [[2], [true, 0], [true, 1], [true], ['waves', 1, 1]],
+    },
+    'a person walks the way of their animation from where they stand, turned as they are, and does not walk it twice': {
+        code: MOVEMENTS + `
+            const files = { goes: { length: 1, tracks: [
+                { kind: "body", target: "self", channels: { lean: [{ time: 0, value: 0 }, { time: 1, value: 0.1 }] } },
+                { kind: "person", target: "bob", channels: { at: [{ time: 0, value: [5, 0, 5] }, { time: 1, value: [5, 0, 7] }], turn: [{ time: 0, value: 0 }] } },
+            ] } }
+            let ann = { x: 1, z: 1, yaw: Math.PI / 2, home: 0 }
+            const how = { sequence: (name) => files[name], person: (name) => ann }
+            let moving = Movements.of({ movements: [{ who: "ann", sequence: "goes", starts: "script", held: "keep" }] }, how)
+            moving.start("goes")
+            moving.step(0.5, { x: 9, z: 9 })
+            log([Math.round(ann.x * 10), Math.round(ann.z * 10), ann.home == ann.yaw])
+            for _ in [1, 2, 3] { moving.step(0.5, { x: 9, z: 9 }) }
+            moving.start("goes")
+            moving.step(0.5, { x: 9, z: 9 })
+            log([Math.round(ann.x * 10), Math.round(ann.z * 10)])`,
+        expect: [[20, 10, true], [30, 10]],
+    },
     'conditions written as data hold, or not, by what the game told their fields mean': {
         code: `let facts = { stage: 3, money: 0, stuff: { key: 1, torch: 0 }, flags: { rang: true, met: 2, name: "ola" } }
             let place = "yard"

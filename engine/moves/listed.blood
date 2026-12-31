@@ -5,8 +5,8 @@ namespace bleed_engine.moves
 //   { "thing": "barrel", "sequence": "cellar-barrel-opens", "starts": "press" | "near" | "always" | "script",
 //     "label": "Open", "within": 1.5, "back": true }
 //
-// `label` is what the player is offered at the thing, `within` how near is near, and with `back` the next press plays
-// the movement backwards.
+// `label` is what the player is offered at the thing, `within` how near is near (or, with `press`, the reach), and
+// with `back` the next press plays the movement backwards. Fields the editor does not show (docs/SCENES.md) stay.
 
 pub const LISTED_STARTS: [str; 4] = ["press", "script", "near", "always"]
 
@@ -19,7 +19,16 @@ pub struct Listed {
     pub starts: str = "press",
     pub label: str = "",
     pub within: f64 = USUAL_WITHIN,
-    pub back: bool = false
+    pub back: bool = false,
+    /// A person of the scene moves (`who` instead of `thing`; the name is in `thing`).
+    pub who: bool = false,
+    /// What this place of use sets of the sequence's dials, and which thing plays which row; nothing for none.
+    pub dials: bleed_engine.data.Value = bleed_engine.data.nothing(),
+    pub asks: bleed_engine.data.Value = bleed_engine.data.nothing(),
+    /// Plays one time in a game.
+    pub once: bool = false,
+    /// What a person does with what they hold: "away" (the usual) or "keep".
+    pub held: str = ""
 }
 
 pub fn listed_in(scene: bleed_engine.data.Value) -> Vec<Listed> {
@@ -30,21 +39,42 @@ pub fn listed_in(scene: bleed_engine.data.Value) -> Vec<Listed> {
 }
 
 pub fn listed_of(one: bleed_engine.data.Value) -> Listed {
+    let who = one.text_or("who", "")
     Listed {
-        thing: one.text_or("thing", ""), sequence: one.text_or("sequence", ""), starts: one.text_or("starts", "press"),
-        label: one.text_or("label", ""), within: one.number_or("within", USUAL_WITHIN), back: one.truth_or("back", false)
+        thing: if who.len() > 0 { who.clone() } else { one.text_or("thing", "") }, who: who.len() > 0,
+        sequence: one.text_or("sequence", ""), starts: one.text_or("starts", "press"),
+        label: one.text_or("label", ""), within: one.number_or("within", USUAL_WITHIN), back: one.truth_or("back", false),
+        dials: one.find("dials") ?? bleed_engine.data.nothing(), asks: one.find("asks") ?? bleed_engine.data.nothing(),
+        once: one.truth_or("once", false), held: one.text_or("held", "")
     }
+}
+
+pub fn Listed.duplicate(l: Listed) -> Listed {
+    Listed {
+        thing: l.thing.clone(), sequence: l.sequence.clone(), starts: l.starts.clone(), label: l.label.clone(), within: l.within,
+        back: l.back, who: l.who, dials: l.dials.clone(), asks: l.asks.clone(), once: l.once, held: l.held.clone()
+    }
+}
+
+/// Writes a record field that holds something, or takes it away.
+fn kept_or_gone(mut out: bleed_engine.data.Value, name: str, value: bleed_engine.data.Value) {
+    if value.kind == bleed_engine.data.Kind.Record && value.names.len() > 0 { let _ = out.put(name, value.clone()) } else { let _ = out.take(name) }
 }
 
 /// The record of an entry; fields of `old` that the editor does not know stay.
 fn entry_of(l: Listed, old: bleed_engine.data.Value) -> bleed_engine.data.Value {
     let out = old.clone()
-    let _ = out.put("thing", bleed_engine.data.text(l.thing.clone()))
+    let _ = out.take(if l.who { "thing" } else { "who" })
+    let _ = out.put(if l.who { "who" } else { "thing" }, bleed_engine.data.text(l.thing.clone()))
     let _ = out.put("sequence", bleed_engine.data.text(l.sequence.clone()))
     let _ = out.put("starts", bleed_engine.data.text(l.starts.clone()))
     if l.starts == "press" && l.label.len() > 0 { let _ = out.put("label", bleed_engine.data.text(l.label.clone())) } else { let _ = out.take("label") }
-    if l.starts == "near" { let _ = out.put("within", bleed_engine.data.number(l.within)) } else { let _ = out.take("within") }
+    if l.starts == "near" || l.starts == "press" && l.within != USUAL_WITHIN { let _ = out.put("within", bleed_engine.data.number(l.within)) } else { let _ = out.take("within") }
     if l.back { let _ = out.put("back", bleed_engine.data.truth(true)) } else { let _ = out.take("back") }
+    kept_or_gone(mut out, "dials", l.dials)
+    kept_or_gone(mut out, "asks", l.asks)
+    if l.once { let _ = out.put("once", bleed_engine.data.truth(true)) } else { let _ = out.take("once") }
+    if l.held.len() > 0 { let _ = out.put("held", bleed_engine.data.text(l.held.clone())) } else { let _ = out.take("held") }
     out
 }
 
@@ -52,7 +82,8 @@ fn entry_of(l: Listed, old: bleed_engine.data.Value) -> bleed_engine.data.Value 
 pub fn listed_with(scene: bleed_engine.data.Value, l: Listed) -> bleed_engine.data.Value {
     let out = scene.find("movements") ?? bleed_engine.data.list([])
     for i in 0..out.items.len() {
-        if out.items[i].text_or("thing", "") != l.thing || out.items[i].text_or("sequence", "") != l.sequence { continue }
+        let there = listed_of(out.items[i])
+        if there.thing != l.thing || there.who != l.who || there.sequence != l.sequence { continue }
         out.items[i] = entry_of(l, out.items[i])
         return out
     }
@@ -62,6 +93,6 @@ pub fn listed_with(scene: bleed_engine.data.Value, l: Listed) -> bleed_engine.da
 
 /// The entry of a thing and a sequence.
 pub fn listed_for(scene: bleed_engine.data.Value, thing: str, sequence: str) -> Option<Listed> {
-    for l in listed_in(scene) { if l.thing == thing && l.sequence == sequence { return .Some(Listed { thing: l.thing.clone(), sequence: l.sequence.clone(), starts: l.starts.clone(), label: l.label.clone(), within: l.within, back: l.back }) } }
+    for l in listed_in(scene) { if l.thing == thing && l.sequence == sequence { return .Some(l.duplicate()) } }
     .None
 }

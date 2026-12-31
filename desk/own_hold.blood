@@ -1,0 +1,392 @@
+namespace desk
+
+// Hands that hold things, in an animation made pose by pose: a hand's ball is pulled onto a thing, the card says what
+// each hand holds, and the strip has a bar for each stretch. Also the switch "Hands and feet adapt" (inverse
+// kinematics) of a movement, a person and the whole game.
+
+/// The farthest a thing may be from where the person stands to be taken hold of, and how high.
+const HOLD_REACH: f64 = 1.2
+const HOLD_HIGHEST: f64 = 2.3
+const HELD_GREEN: u32 = 0x45A866
+const HOLD_EACH: f64 = 20.0
+const HELD_PAST: f64 = 120.0
+
+/// The last change made outside the open animation, and how both files were then.
+pub struct Aside { pub file: str, pub at: u64, pub open_at: u64 }
+
+/// Where on the thing under the mouse a hand would be laid: the thing's place in the scene and the point of the room.
+pub struct Onto { pub path: str, pub at: [f64; 3] }
+
+fn hand_name(hand: u64) -> str { if hand == 0 { "Left hand" } else { "Right hand" } }
+
+// ---- the switch ----
+
+/// Whether a person of the scene adapts: nothing written means yes.
+pub fn App.record_adapts(s: App, record: str) -> bool {
+    record.len() == 0 || s.studio.value_at(s.studio.scene, record).truth_or("inverseKinematics", true)
+}
+
+/// Whether hands and feet adapt in the open animation: the whole game, the person, this movement.
+pub fn App.own_adapts(s: App) -> bool {
+    s.studio.limbs_adapt() && s.record_adapts(s.line.own.who) && s.studio.value_at(s.line.file, "").truth_or("inverseKinematics", true)
+}
+
+/// Writes `false` under `path`, or takes the field away: what is on is not written.
+fn App.switch_adapts(mut s: App, file: str, path: str) {
+    let field = bleed_engine.data.join(path, "inverseKinematics")
+    let on = s.studio.value_at(file, path).truth_or("inverseKinematics", true)
+    let .Some(d) = s.studio.lend(file) else { return }
+    d.start("Hands and feet adapt", false)
+    if on { let _ = d.put(field, bleed_engine.data.truth(false)) }
+    else { let _ = d.take(field) }
+    d.finish()
+    s.studio.give_back(file.clone(), move d)
+    // Made from the Animation tab in another file than the open animation: its Ctrl+Z still has to take it back.
+    if file != s.line.file {
+        s.line.own.aside = .Some(Aside { at: s.studio.version_of(file), open_at: s.studio.version_of(s.line.file), file: file.clone() })
+    }
+    s.adapts_changed()
+}
+
+/// Everything that showed hands where they were is shown again.
+fn App.adapts_changed(mut s: App) {
+    s.line.shown = ""
+    s.line.own.stamp = ""
+    s.line.own.drawn = []
+    s.view_changed = true
+}
+
+pub fn App.own_switch(mut s: App) {
+    s.line_stop()
+    s.switch_adapts(s.line.file.clone(), "")
+}
+
+pub fn App.person_switch(mut s: App, record: str) { s.switch_adapts(s.studio.scene.clone(), record) }
+
+/// Undo in the Animation tab: the switch of the whole game first, when nothing was done after it. `false`: the open
+/// animation's own undo is meant.
+pub fn App.own_undo_aside(mut s: App) -> bool {
+    let .Some(a) = s.line.own.aside else { return false }
+    let file = a.file.clone()
+    let untouched = s.studio.version_of(file) == a.at && s.studio.version_of(s.line.file) == a.open_at
+    s.line.own.aside = .None
+    if !untouched || !s.studio.undo(file) { return false }
+    s.adapts_changed()
+    true
+}
+
+/// The switch of the whole game, in its file of what holds for everybody; made when the project has none.
+pub fn App.game_switch(mut s: App) {
+    let file = ""
+    for f in s.files { if f.name == "data/people.json" || f.name == "people.json" { file = f.name.clone() } }
+    if file.len() == 0 {
+        file = "data/people.json"
+        s.studio.create(file.clone(), bleed_engine.data.record())
+        s.files.push(File { name: file.clone(), size: 0, loaded: true })
+    }
+    s.switch_adapts(file, "")
+}
+
+// ---- where the hands are ----
+
+/// The matrix of a held thing as it is shown; "" holds places of the room itself.
+fn App.held_matrix(s: App, thing: str) -> Option<bleed_engine.people.Mat> {
+    if thing.len() == 0 { return .Some(bleed_engine.people.Mat.identity()) }
+    let path = bleed_engine.editor.path_of_id(s.studio.value_at(s.studio.scene, ""), thing)?
+    s.studio.shown_matrix(path)
+}
+
+fn App.held_title(s: App, thing: str) -> str {
+    if thing.len() == 0 { return "a place" }
+    if bleed_engine.editor.path_of_id(s.studio.value_at(s.studio.scene, ""), thing) is .Some(path) { return s.thing_title(path) }
+    bleed_engine.things.readable(thing)
+}
+
+/// What a hand holds in the chosen pose: the number of its stretch.
+fn App.held_now(s: App, hand: u64) -> Option<u64> {
+    if s.line.own.run.len() == 0 { return .None }
+    s.line.own.run[0].holding(hand, s.line.own.run[0].times_at()[s.own_pose()])
+}
+
+/// The places of the room on which the hands of a pose lie, as the figure shows them.
+pub fn App.own_touches(s: App, pose: u64) -> [bleed_engine.people.Touch; 2] {
+    let out: [bleed_engine.people.Touch; 2] = [bleed_engine.people.Touch {}; 2]
+    if s.line.own.run.len() == 0 || !s.own_adapts() { return out }
+    let time = s.line.own.run[0].times_at()[pose]
+    for hand in 0..2u64 {
+        let .Some(k) = s.line.own.run[0].holding(hand, time) else { continue }
+        let .Some(m) = s.held_matrix(s.line.own.run[0].holds[k].thing.clone()) else { continue }
+        let p = s.line.own.run[0].holds[k].at
+        out[hand] = bleed_engine.people.Touch { at: m.point(p[0], p[1], p[2]), weight: 1.0 }
+    }
+    // A hand that is being pulled is where the mouse has it.
+    if pose == s.own_pose() && s.line.own.pulled is .Some(hand) {
+        out[hand] = if s.line.own.onto is .Some(o) { bleed_engine.people.Touch { at: o.at, weight: 1.0 } } else { bleed_engine.people.Touch {} }
+    }
+    out
+}
+
+/// The same between two poses, as the game has it.
+pub fn App.moving_touches(s: App, q: bleed_engine.timeline.Sequence, time: f64) -> [bleed_engine.people.Touch; 2] {
+    if !s.own_adapts() { return [bleed_engine.people.Touch {}; 2] }
+    let m = bleed_engine.people.Movement.of(q)
+    let things: Vec<Option<bleed_engine.people.Mat>> = []
+    for i in 0..m.touch_count() { things.push(s.held_matrix(m.touched_name(i))) }
+    m.touches_at(time, things)
+}
+
+// ---- pulling a hand ----
+
+/// The pulled ball is a hand: notes the thing under the mouse, which the hand would hold if let go here.
+pub fn App.own_reach(mut s: App, hand: u64, stand_at: [f64; 3]) {
+    s.line.own.onto = .None
+    s.line.own.pulled = .None
+    if !s.own_adapts() { return }
+    let held = s.held_now(hand) is .Some(_)
+    // With Alt nothing is taken hold of.
+    if !s.studio.drag_loose() && s.studio.held_target(s.line.own.who) is .Some(found) {
+        let x = found.1.x - stand_at[0]
+        let z = found.1.z - stand_at[2]
+        let high = found.1.y - stand_at[1]
+        if x * x + z * z <= HOLD_REACH * HOLD_REACH && high > -0.1 && high < HOLD_HIGHEST {
+            s.line.own.onto = .Some(Onto { path: found.0.clone(), at: [found.1.x, found.1.y, found.1.z] })
+            s.line.own.pulled = .Some(hand)
+            s.say("Let go: the ${hand_name(hand).lower()} holds “${s.thing_title(found.0)}”", false)
+            return
+        }
+    }
+    // Pulled off what it held, the hand lets go.
+    if held { s.line.own.pulled = .Some(hand); s.say("Let go: the ${hand_name(hand).lower()} is free from this pose on", false) }
+}
+
+/// The mouse let a hand go: what it lies on is held from this pose on, as part of the pull's one step.
+pub fn App.own_dropped(mut s: App) {
+    let .Some(hand) = s.line.own.pulled else { return }
+    s.line.own.pulled = .None
+    if s.line.own.run.len() == 0 { return }
+    let run = s.line.own.run[0].again()
+    let pose = s.own_pose()
+    if s.line.own.onto is .Some(o) {
+        // A thing that is held must be one the game can find: it is switched to moving when it is not.
+        s.let_move(o.path.clone())
+        let id = bleed_engine.editor.track_id(s.studio.value_at(s.studio.scene, o.path))
+        let .Some(m) = s.studio.shown_matrix(o.path) else { s.line.own.onto = .None; return }
+        run.hold_from(pose, hand, id, m.within(o.at))
+        s.line.own.onto = .None
+        s.say("The ${hand_name(hand).lower()} holds “${s.held_title(id)}”", false)
+    } else {
+        run.let_go(pose, hand)
+    }
+    s.own_write(move run, "Pull a pose", true)
+}
+
+pub fn App.own_let_go_of(mut s: App, hand: u64) {
+    if s.line.own.run.len() == 0 { return }
+    s.line_stop()
+    let run = s.line.own.run[0].again()
+    run.let_go(s.own_pose(), hand)
+    s.own_write(move run, "Let go", false)
+}
+
+/// Delete: the chosen bar goes, else the chosen pose.
+pub fn App.own_delete(mut s: App) {
+    if s.line.own.bar is .Some(k) && s.line.own.run.len() > 0 && k < s.line.own.run[0].holds.len() {
+        s.line_stop()
+        let run = s.line.own.run[0].again()
+        run.drop_hold(k)
+        s.line.own.bar = .None
+        s.own_write(move run, "Let go", false)
+        return
+    }
+    s.own_update(OwnMsg.Remove)
+}
+
+// ---- the file ----
+
+fn said_channels(all: Vec<(str, bleed_engine.data.Value)>) -> str {
+    let out = ""
+    for one in all { out = "$out ${one.0} ${one.1.write()}" }
+    out
+}
+
+/// Writes the "touch" tracks of the held things, when what is held or when has changed; else they stay as they are.
+pub fn put_holds(mut d: bleed_engine.editor.Document, tree: bleed_engine.data.Value, run: bleed_engine.people.PoseRun) {
+    let before = bleed_engine.people.PoseRun.read(tree, bleed_engine.people.Frame { female: false }).touch_channels()
+    let after = run.touch_channels()
+    if said_channels(before) == said_channels(after) { return }
+    let tracks = (d.value.find("tracks") ?? bleed_engine.data.list([])).items.len()
+    let written: Vec<str> = []
+    let gone: Vec<u64> = []
+    for t in 0..tracks {
+        let track = d.value.find("tracks/$t") ?? bleed_engine.data.nothing()
+        if track.text_or("kind", "") != "touch" { continue }
+        let thing = track.text_or("target", "")
+        let found = false
+        for one in after {
+            if one.0 != thing || written.contains(thing) { continue }
+            let _ = d.put("tracks/$t/channels", one.1.clone())
+            found = true
+        }
+        if found { written.push(thing.clone()) } else { gone.push(t) }
+    }
+    let n = tracks
+    let i = gone.len()
+    while i > 0 { i -= 1; let _ = d.take("tracks/${gone[i]}"); n -= 1 }
+    for one in after {
+        if written.contains(one.0) { continue }
+        let track = bleed_engine.data.record().with("kind", bleed_engine.data.text("touch"))
+        if one.0.len() > 0 { track = (move track).with("target", bleed_engine.data.text(one.0.clone())) }
+        let _ = d.insert("tracks/$n", (move track).with("channels", one.1.clone()))
+        n += 1
+    }
+}
+
+// ---- the card ----
+
+/// A check box that says more about itself while the mouse is over it.
+fn explained_check(mut v: ui.View<Msg>, key: str, label: str, on: bool, width: f32, move msg: Msg, tip: str) {
+    let said = tip.clone()
+    v.stack(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v =>
+        check_box(mut v, "box", label, on, width, msg.clone())
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(msg.clone())
+            .Move => .Send(Msg.Tip(said.clone(), ev.rect.x - 200.0, ev.rect.y + ev.rect.h + 3.0))
+            .Leave => .Send(Msg.TipOff)
+            _ => .Pass
+        }
+    })
+}
+
+/// "Hands and feet adapt" of the movement.
+pub fn own_adapts_check(s: App, mut v: ui.View<Msg>, width: f32) {
+    let on = s.studio.value_at(s.line.file, "").truth_or("inverseKinematics", true)
+    let label = if !s.studio.limbs_adapt() { "Off for the whole game" } else if !s.record_adapts(s.line.own.who) { "Off for ${s.person_title(s.line.own.who)}" } else { "Hands and feet adapt" }
+    explained_check(mut v, "adapts", label, on && s.studio.limbs_adapt() && s.record_adapts(s.line.own.who), width, Msg.Line(LineMsg.Own(OwnMsg.Adapts)),
+        "Inverse kinematics: hands reach what they hold, feet stand on steps and snow. Off: exactly the poses you set.")
+}
+
+/// What each hand holds in the chosen pose.
+pub fn own_hold_rows(s: App, mut v: ui.View<Msg>, width: f32) {
+    let adapts = s.own_adapts()
+    for hand in [1u64, 0u64] {
+        let held = s.held_now(hand)
+        v.row_ix(hand, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 22.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+            let words_wide = if held is .Some(_) { width - 62.0 } else { width }
+            let said = if held is .Some(k) { "${hand_name(hand)} · holds ${s.held_title(s.line.own.run[0].holds[k].thing)}" } else { "${hand_name(hand)} · free" }
+            v.stack("said", ui.Box { w: ui.Sizing.Fixed { pt: words_wide }, h: ui.Sizing.Fixed { pt: 22.0 } }) { mut v =>
+                words(mut v, fitted_to(said, words_wide, 12.0), 0.0, 4.0, words_wide, 12.0, rgb(if adapts { INK } else { DIM }), .Left, false)
+            }
+            if held is .Some(_) && adapts { small(mut v, "let-go", "Let go", false, Msg.Line(LineMsg.Own(OwnMsg.LetGo(hand)))) }
+        }
+    }
+    if !adapts && s.line.own.run[0].holds.len() > 0 { paragraph(mut v, "off", "Off: the hand follows the pose only", width, DIM) }
+}
+
+// ---- the strip ----
+
+/// The hands that hold something somewhere in the animation, each with a row of bars.
+fn hand_rows(r: bleed_engine.people.PoseRun) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for hand in [1u64, 0u64] {
+        for k in 0..r.holds.len() { if r.holds[k].hand == hand { out.push(hand); break } }
+    }
+    out
+}
+
+pub fn holds_high(r: bleed_engine.people.PoseRun) -> f64 { hand_rows(r).len().to_f64() * HOLD_EACH }
+
+/// Where a stretch is on the strip: its ends and its row from the top of the rows.
+struct HoldBar { pub k: u64, pub left: f64, pub right: f64, pub row: f64 }
+
+fn hold_bars(r: bleed_engine.people.PoseRun, places: OwnPlaces) -> Vec<HoldBar> {
+    let out: Vec<HoldBar> = []
+    let rows = hand_rows(r)
+    for n in 0..rows.len() {
+        for k in 0..r.holds.len() {
+            if r.holds[k].hand != rows[n] { continue }
+            let (from, to) = r.hold_span(k)
+            let left = places.x(from)
+            // Held to the end, the bar reaches past the last picture, far enough to be read.
+            let right = if to >= bleed_engine.people.HELD_ON { (places.cards[places.cards.len() - 1] + POSE_WIDE).max(left) + HELD_PAST } else { places.x(to) - 4.0 }
+            out.push(HoldBar { k, left, right: right.max(left + 24.0), row: n.to_f64() * HOLD_EACH })
+        }
+    }
+    out
+}
+
+pub fn App.paint_own_holds(s: App, mut v: ui.View<Msg>, r: bleed_engine.people.PoseRun, places: OwnPlaces, top: f64, width: f64) {
+    let by = s.own_scrolled()
+    let adapts = s.own_adapts()
+    for bar in hold_bars(r, places) {
+        let left = bar.left - by
+        let wide = bar.right - bar.left
+        if left > width || left + wide < STRIP_NAMES { continue }
+        let y = top + bar.row
+        if s.line.own.bar is .Some(k) && k == bar.k { strip_paint(mut v, left - 1.5, y - 1.5, wide + 3.0, HOLD_EACH - 1.0, HEAD_LINE, 5.0) }
+        strip_paint(mut v, left, y, wide, HOLD_EACH - 4.0, if adapts { 0x2F6B45 } else { 0x4A4E57 }, 4.0)
+        strip_paint(mut v, left + 3.0, y + 3.0, 2.0, HOLD_EACH - 10.0, 0xDFF5E8, 0.0)
+        strip_paint(mut v, left + wide - 5.0, y + 3.0, 2.0, HOLD_EACH - 10.0, 0xDFF5E8, 0.0)
+        let said = "${hand_name(r.holds[bar.k].hand)} on ${s.held_title(r.holds[bar.k].thing)}"
+        say(mut v, fitted_to(said, (wide - 18.0).to_f32(), 11.0), left + 10.0, y + 1.0, wide - 14.0, 11.0, if adapts { 0xFFFFFF } else { 0x9AA0AA }, false)
+    }
+}
+
+/// A press on a bar: an end is dragged, the middle chooses it. `false`: no bar there.
+pub fn App.own_bar_down(mut s: App, places: OwnPlaces, at: f64, y: f64, top: f64) -> bool {
+    if s.line.own.run.len() == 0 || !s.own_adapts() { return false }
+    for bar in hold_bars(s.line.own.run[0], places) {
+        if y < top + bar.row - 2.0 || y > top + bar.row + HOLD_EACH - 2.0 || at < bar.left - 4.0 || at > bar.right + 4.0 { continue }
+        s.line.own.bar = .Some(bar.k)
+        if at <= bar.left + 9.0 { s.line.own.grab = OwnGrab.Hold { end: false }; s.line.own.held_scale = places.scale }
+        else if at >= bar.right - 9.0 { s.line.own.grab = OwnGrab.Hold { end: true }; s.line.own.held_scale = places.scale }
+        return true
+    }
+    false
+}
+
+/// Drags an end of the chosen bar; it snaps to the poses unless `free`.
+pub fn App.own_bar_drag(mut s: App, places: OwnPlaces, at: f64, end: bool, free: bool) {
+    let .Some(k) = s.line.own.bar else { return }
+    if s.line.own.run.len() == 0 { return }
+    let run = s.line.own.run[0].again()
+    if k >= run.holds.len() { return }
+    let time = places.time(at).max(0.0)
+    if !free {
+        let times = run.times_at()
+        let best: f64 = if end { run.length() + 1.0 } else { times[0] }
+        for t in times { if (t - time).abs() < (best - time).abs() { best = t } }
+        // Past the last pose an end is held to the end.
+        if end && time > times[times.len() - 1] + 0.1 { best = run.length() + 1.0 }
+        time = best
+    }
+    let hand = run.holds[k].hand
+    let before = run.hold_span(k)
+    run.move_hold(k, end, time)
+    if run.hold_span(k) == before { return }
+    s.own_write(move run, "Change what is held", true)
+    s.line.own.bar = .Some(k)
+}
+
+// ---- in the view ----
+
+/// Green on the balls of the hands that hold something, with the name of the thing, and the outline of the thing the
+/// pulled hand would take.
+pub fn own_held_marks(s: App, mut v: ui.View<Msg>, balls: Vec<(f32, f32)>, width: f32, height: f32) {
+    if !s.own_adapts() { return }
+    if s.line.own.onto is .Some(o) {
+        let edges = s.studio.outline_of(o.path)
+        v.stack("onto", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => outline_of(mut v, edges, width, height) }
+    }
+    let all = bleed_engine.people.handles()
+    for i in 0..all.len() {
+        if i >= balls.len() { break }
+        let side = match all[i].1 { .Hand { side } => side, _ => continue }
+        let said = if s.line.own.pulled is .Some(h) && h == side {
+            if s.line.own.onto is .Some(o) { s.thing_title(o.path) } else { continue }
+        } else if s.held_now(side) is .Some(k) { s.held_title(s.line.own.run[0].holds[k].thing) } else { continue }
+        let at = balls[i]
+        v.col_at("held", i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => tag(mut v, said, at.0, at.1 + 10.0, 0x10240F, 0xBFEBCB, 0.95) }
+    }
+}

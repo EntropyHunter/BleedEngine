@@ -15,6 +15,8 @@ pub struct Shape {
     pub lean: f64 = 0.02
     pub thighs: [f64; 2]
     pub shins: [f64; 2]
+    /// How far each leg is turned out to its side.
+    pub apart: [f64; 2] = [0.0; 2]
     pub arms: [[f64; 3]; 2]
     /// Turn to the side and tilt down.
     pub head: [f64; 2]
@@ -48,11 +50,13 @@ pub fn Shape.from(v: bleed_engine.data.Value) -> Shape {
     s.lean = v.number_or("lean", s.lean)
     let thighs = v.find("thighs") ?? bleed_engine.data.nothing()
     let shins = v.find("shins") ?? bleed_engine.data.nothing()
+    let apart = v.find("legsApart") ?? bleed_engine.data.nothing()
     let arms = v.find("arms") ?? bleed_engine.data.nothing()
     let head = v.find("head") ?? bleed_engine.data.nothing()
     for i in 0..2 {
         s.thighs[i] = number_at(thighs, i, s.thighs[i])
         s.shins[i] = number_at(shins, i, s.shins[i])
+        s.apart[i] = number_at(apart, i, 0.0)
         s.head[i] = number_at(head, i, 0.0)
         if i < arms.items.len() { for k in 0..3 { s.arms[i][k] = number_at(arms.items[i], k, s.arms[i][k]) } }
     }
@@ -78,6 +82,7 @@ pub fn Shape.to(s: Shape) -> bleed_engine.data.Value {
     let arms = [bleed_engine.data.list([rounded(s.arms[i][0]), rounded(s.arms[i][1]), rounded(s.arms[i][2])]) for i in 0..2]
     let v = bleed_engine.data.record().with("label", bleed_engine.data.text(s.label.clone())).with("hips", rounded(s.hips)).with("lean", rounded(s.lean))
         .with("thighs", pair_value(s.thighs)).with("shins", pair_value(s.shins)).with("arms", bleed_engine.data.list(move arms))
+    if s.apart[0] != 0.0 || s.apart[1] != 0.0 { v = (move v).with("legsApart", pair_value(s.apart)) }
     if s.head[0] != 0.0 || s.head[1] != 0.0 { v = (move v).with("head", pair_value(s.head)) }
     if s.seat { v = (move v).with("seat", bleed_engine.data.truth(true)) }
     if s.turns { v = (move v).with("turns", bleed_engine.data.truth(true)) }
@@ -100,6 +105,7 @@ fn Shape.body(s: Shape) -> Body {
     let b = Body.of(s.angles())
     b.head_turn = s.head[0]
     b.head_down = s.head[1]
+    b.apart = s.apart
     b
 }
 
@@ -144,8 +150,10 @@ pub struct Joints {
 }
 
 /// Where every joint of the pose is.
-pub fn Shape.joints(s: Shape, frame: Frame) -> Joints {
-    let p = s.posed(Mat.identity(), frame)
+pub fn Shape.joints(s: Shape, frame: Frame) -> Joints { s.posed(Mat.identity(), frame).joints() }
+
+/// The same places of a body that is already posed.
+pub fn Posed.joints(p: Posed) -> Joints {
     Joints {
         head: p.trunk.head.point(0.0, 0.1, 0.25), chest: p.trunk.chest.point(0.0, 0.4, 0.0), hips: p.trunk.hips.point(0.0, 0.0, 0.0),
         shoulders: [p.arms[0].upper.point(0.0, 0.0, 0.0), p.arms[1].upper.point(0.0, 0.0, 0.0)],
@@ -199,6 +207,7 @@ pub fn Shape.limit(mut s: Shape) {
         let side = if i == 1 { -1.0 } else { 1.0 }
         s.thighs[i] = clamp(s.thighs[i], -2.4, 0.9)
         s.shins[i] = clamp(s.shins[i], 0.0, 2.6)
+        s.apart[i] = clamp(s.apart[i], -0.35, 1.3)
         s.arms[i][0] = clamp(s.arms[i][0], -3.1, 1.2)
         s.arms[i][1] = clamp(s.arms[i][1], -2.6, 0.0)
         s.arms[i][2] = side * clamp(side * s.arms[i][2], -0.6, 2.4)
@@ -220,9 +229,10 @@ pub fn Shape.pull(mut s: Shape, h: Handle, to: [f64; 3], frame: Frame, ground: b
         .Elbow { side } => s.pull_elbow(side, to, frame)
         .Knee { side } => s.pull_knee(side, to, frame)
         .Foot { side } => {
-            let hip = s.joints(frame).hips
-            let height = if ground { s.hips } else { hip[1] - to[1] }
-            let legs = leg_angles(height, to[2] - hip[2])
+            let socket = s.joints(frame).sockets[side]
+            let height = if ground { s.hips } else { socket[1] - to[1] }
+            let out = s.turn_out(side, to[0] - socket[0], height)
+            let legs = leg_angles(std.f64.hypot(out, height), to[2] - socket[2])
             s.thighs[side] = legs[0]
             s.shins[side] = legs[1]
         }
@@ -246,9 +256,12 @@ pub fn Shape.move_hips(mut s: Shape, height: f64, ground: bool) {
         for i in 0..2 {
             let knee = s.thighs[i]
             let ankle = s.thighs[i] + s.shins[i]
-            let sole = s.hips - UPPER_LEG * std.f64.cos(knee) - LOWER_LEG * std.f64.cos(ankle)
-            if sole > 0.05 { continue }
-            let legs = leg_angles(new, -(UPPER_LEG * std.f64.sin(knee) + LOWER_LEG * std.f64.sin(ankle)))
+            let long = UPPER_LEG * std.f64.cos(knee) + LOWER_LEG * std.f64.cos(ankle)
+            if s.hips - long * std.f64.cos(s.apart[i]) > 0.05 { continue }
+            // The foot stays where it is to the side, too.
+            let out = long * std.f64.sin(s.apart[i])
+            if out != 0.0 { s.apart[i] = std.f64.atan2(out, new) }
+            let legs = leg_angles(std.f64.hypot(out, new), -(UPPER_LEG * std.f64.sin(knee) + LOWER_LEG * std.f64.sin(ankle)))
             s.thighs[i] = legs[0]
             s.shins[i] = legs[1]
         }
@@ -310,8 +323,10 @@ fn Shape.pull_elbow(mut s: Shape, side: u64, to: [f64; 3], frame: Frame) {
 fn Shape.pull_knee(mut s: Shape, side: u64, to: [f64; 3], frame: Frame) {
     let joints = s.joints(frame)
     let socket = joints.sockets[side]
-    let knee: [f64; 3] = [0.0, to[1] - socket[1], to[2] - socket[2]]
-    let foot: [f64; 3] = [0.0, joints.feet[side][1] - socket[1], joints.feet[side][2] - socket[2]]
+    let out = s.turn_out(side, to[0] - socket[0], socket[1] - to[1])
+    let level = joints.feet[side]
+    let knee: [f64; 3] = [0.0, -std.f64.hypot(out, socket[1] - to[1]) * (if to[1] > socket[1] { -1.0 } else { 1.0 }), to[2] - socket[2]]
+    let foot: [f64; 3] = [0.0, -std.f64.hypot(level[0] - socket[0], level[1] - socket[1]), level[2] - socket[2]]
     let found = settle([s.thighs[side], s.shins[side], 0.0]) { legs =>
         let k: [f64; 3] = [0.0, -UPPER_LEG * std.f64.cos(legs[0]), -UPPER_LEG * std.f64.sin(legs[0])]
         let both = legs[0] + legs[1]
@@ -323,10 +338,21 @@ fn Shape.pull_knee(mut s: Shape, side: u64, to: [f64; 3], frame: Frame) {
     s.shins[side] = found[1]
 }
 
+/// Turns a leg out so that a place `aside` of its socket and `down` below it lies in its plane; gives back how far aside
+/// that plane is there. Above the socket the leg stays as it is turned.
+fn Shape.turn_out(mut s: Shape, side: u64, aside: f64, down: f64) -> f64 {
+    if down < 0.05 { return 0.0 }
+    let outwards = if side == 1 { -aside } else { aside }
+    // A foot under its hip stays exactly there.
+    s.apart[side] = if outwards.abs() < 0.004 { 0.0 } else { clamp(std.f64.atan2(outwards, down), -0.35, 1.3) }
+    down * std.f64.tan(s.apart[side])
+}
+
 /// The same pose seen in a mirror.
 pub fn Shape.mirror(mut s: Shape) {
     s.thighs = [s.thighs[1], s.thighs[0]]
     s.shins = [s.shins[1], s.shins[0]]
+    s.apart = [s.apart[1], s.apart[0]]
     let left = s.arms[0]
     let right = s.arms[1]
     s.arms = [[right[0], right[1], -right[2]], [left[0], left[1], -left[2]]]
@@ -343,6 +369,7 @@ pub fn Shape.mix(a: Shape, b: Shape, t: f64) -> Shape {
     for i in 0..2 {
         out.thighs[i] = mix(a.thighs[i], b.thighs[i], t)
         out.shins[i] = mix(a.shins[i], b.shins[i], t)
+        out.apart[i] = mix(a.apart[i], b.apart[i], t)
         out.head[i] = mix(a.head[i], b.head[i], t)
         for k in 0..3 { out.arms[i][k] = mix(a.arms[i][k], b.arms[i][k], t) }
     }
@@ -433,7 +460,7 @@ test "hips go down and the feet stay" {
 test "a foot and a knee follow the pull" {
     let s = Shape.standing()
     s.pull(.Foot { side: 1 }, [0.0, 0.2, 0.3], plain(), false)
-    assert near_to(s.joints(plain()).feet[1], [-0.09, 0.2, 0.3], 0.03)
+    assert near_to(s.joints(plain()).feet[1], [0.0, 0.2, 0.3], 0.03)
     s.pull(.Knee { side: 0 }, [0.09, 0.7, 0.35], plain(), true)
     assert s.joints(plain()).knees[0][2] > 0.2
 }

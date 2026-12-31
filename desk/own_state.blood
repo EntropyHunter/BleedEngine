@@ -1,0 +1,330 @@
+namespace desk
+
+// An animation of a person that is one's own: made pose by pose in the Animation tab. The poses are read out of the
+// open sequence file and every change writes them back, as one step of undo.
+
+/// What the strip and the card of an own animation ask for.
+pub enum OwnMsg {
+    Go(u64),
+    Add,
+    Remove,
+    Duplicate,
+    Mirror,
+    Down(f32, f32),
+    /// The mouse moves with something held on the strip; true with Shift, which lets it go anywhere.
+    Move(f32, f32, bool),
+    Up,
+    Wheel(f32, f32),
+    /// The left panel: which list it shows, a press at a place in it, its wheel.
+    Tab(bool),
+    Left(f32, f32, f32, f32),
+    LeftWheel(f32),
+    /// The card: the way to the next pose, how often the stretch plays, keeping.
+    Ease(u64),
+    Repeat(u64),
+    Keep,
+    Cancel,
+    /// The place: waits for a click on the floor to walk to, or takes the walk away.
+    WalkThere,
+    StandStill,
+    /// Whether a standing foot stays where it is between the poses.
+    FeetStay,
+    /// Whether they look at the player from this pose on.
+    Looks,
+    /// The card's "When does it start?": asked to show its choices, and "Only the first time" there.
+    Starts,
+    Once,
+    /// Delete: the chosen bar of a held thing, else the chosen pose.
+    Delete,
+    /// The card's "Let go" of a hand, and "Hands and feet adapt".
+    LetGo(u64),
+    Adapts
+}
+
+/// What the mouse holds on the strip of poses.
+pub enum OwnGrab {
+    Nothing
+    Gap { pose: u64, from: f64, was: f64 }
+    First
+    Last,
+    Head,
+    /// An end of the chosen bar of a held thing.
+    Hold { end: bool }
+}
+
+pub struct OwnState {
+    /// The animation that has not been kept yet: the file, and nothing when there is none.
+    pub draft: str = "",
+    /// The record of the person it is tried on, "persons/name".
+    pub who: str = "",
+    /// The poses of the open file, and what they were read from.
+    pub run: Vec<bleed_engine.people.PoseRun> = [],
+    pub stamp: str = "",
+    pub scroll: f64 = 0.0,
+    pub grab: OwnGrab = OwnGrab.Nothing,
+    /// Points to a second while a gap is dragged.
+    pub held_scale: f64 = 0.0,
+    pub starts_open: bool = false,
+    /// The ball being pulled in the view.
+    pub ball: Option<u64> = .None,
+    /// The left panel shows what moves in the scene instead of the poses.
+    pub moves_shown: bool = false,
+    /// The poses offered there, and what they were read from.
+    pub ready: Vec<PoseTile> = [],
+    pub mine: Vec<PoseTile> = [],
+    pub taken: Vec<PoseTile> = [],
+    pub lists_stamp: str = "",
+    /// The movement whose poses are offered one by one.
+    pub from: str = "",
+    pub search: str = "",
+    pub left_scroll: f64 = 0.0,
+    /// The next click on the floor is where they walk to.
+    pub picking: bool = false,
+    /// The hand being pulled, when letting it go changes what it holds, and what it would take hold of.
+    pub pulled: Option<u64> = .None,
+    pub onto: Option<Onto> = .None,
+    /// The switch of the whole game, flipped from here.
+    pub aside: Option<Aside> = .None,
+    /// The chosen bar of a held thing on the strip.
+    pub bar: Option<u64> = .None,
+    /// The pictures of poses drawn so far: the slot and what was drawn into it.
+    pub drawn: Vec<(u64, str)> = []
+}
+
+/// Whether the open movement is one's own animation of a person, which the tab shows pose by pose.
+pub fn App.own_shown(s: App) -> bool {
+    // Where a kept line of the scene uses it, the card of that place shows instead of the builder.
+    s.moving_tab() && s.line.file.len() > 0 && s.line.own.run.len() > 0 && !(s.made.ours.in_use is .Some(u) && !u.fresh && u.file == s.line.file)
+}
+
+/// Delete takes a pose while an own animation is built, wherever the mouse is: the person it is tried on stays. Another
+/// thing chosen in the view is deleted as ever.
+pub fn App.own_takes_delete(s: App) -> bool {
+    s.own_shown() && (s.studio.chosen.len() == 0 || s.studio.chosen.len() == 1 && s.studio.chosen[0] == s.line.own.who)
+}
+
+/// Reads the poses again when the file has changed; nothing to read for any other kind of file.
+pub fn App.own_read(mut s: App) {
+    if s.line.file.len() == 0 || !s.studio.has_file(s.line.file) { s.line.own.run = []; s.line.own.stamp = ""; return }
+    let stamp = "${s.line.file} ${s.studio.version_of(s.line.file)}"
+    if stamp == s.line.own.stamp { return }
+    s.line.own.stamp = stamp
+    s.line.own.run = []
+    let tree = s.studio.value_at(s.line.file, "")
+    if s.line.file != s.line.own.draft && !tree.truth_or("mine", false) { return }
+    // An animation of one's own that only moves things is no person's to pose.
+    if s.line.file != s.line.own.draft && !bleed_engine.timeline.of_person(tree) && bleed_engine.timeline.thing_rows(tree).len() > 0 { return }
+    let frame = s.studio.frame_of(s.own_character())
+    s.line.own.run = [bleed_engine.people.PoseRun.read(tree, frame)]
+}
+
+pub fn App.own_character(s: App) -> str {
+    if s.line.own.who.len() == 0 { return "" }
+    s.studio.value_at(s.studio.scene, s.line.own.who).text_or("character", "")
+}
+
+/// The pose the playhead is in.
+pub fn App.own_pose(s: App) -> u64 {
+    if s.line.own.run.len() == 0 { return 0 }
+    s.line.own.run[0].pose_at(s.line.position)
+}
+
+pub fn App.own_go(mut s: App, pose: u64) {
+    if s.line.own.run.len() == 0 || pose >= s.line.own.run[0].steps.len() { return }
+    s.line_stop()
+    s.line.own.bar = .None
+    s.line.position = s.line.own.run[0].times_at()[pose]
+    s.line.focused = true
+}
+
+/// Writes the poses into the file. With `more` a row of changes of one kind is one step, as while something is dragged.
+pub fn App.own_write(mut s: App, move run: bleed_engine.people.PoseRun, title: str, more: bool) {
+    let file = s.line.file.clone()
+    let tree = s.studio.value_at(file, "")
+    let track: u64 = 0
+    let tracks = tree.find("tracks") ?? bleed_engine.data.list([])
+    let found = false
+    for t in 0..tracks.items.len() {
+        if tracks.items[t].text_or("kind", "") == "body" { track = t; found = true; break }
+    }
+    let .Some(d) = s.studio.lend(file) else { return }
+    d.start(title, more)
+    if !found {
+        let body = bleed_engine.data.record().with("kind", bleed_engine.data.text("body")).with("target", bleed_engine.data.text("self"))
+        track = tracks.items.len()
+        let _ = d.insert("tracks/$track", move body)
+    }
+    let _ = d.put("tracks/$track/channels", run.channels())
+    put_holds(mut d, tree, run)
+    let walk = bleed_engine.people.walk_of(bleed_engine.timeline.read_sequence(tree))
+    let walked: f64 = 0.0
+    if walk is .Some(w) && bleed_engine.people.walked_at(bleed_engine.timeline.read_sequence(tree).tracks[w], 0.0) is .Some(found) { walked = found.end }
+    let _ = d.put("length", bleed_engine.data.number(run.length().max(walked)))
+    if run.feet_stay { let _ = d.put("feet", bleed_engine.data.text("stay")) }
+    else if d.value.find("feet") is .Some(_) { let _ = d.take("feet") }
+    if run.repeat_value() is .Some(again) { let _ = d.put("repeat", move again) }
+    else if d.value.find("repeat") is .Some(_) { let _ = d.take("repeat") }
+    if !more { d.finish() }
+    s.studio.give_back(file, move d)
+    s.line.shown = ""
+    // The poses as they are now, without waiting for the next look at the file.
+    s.line.own.stamp = "$file ${s.studio.version_of(file)}"
+    s.line.own.run = [move run]
+}
+
+fn App.own_change(mut s: App, what: OwnMsg) {
+    if s.line.own.run.len() == 0 { return }
+    s.line_stop()
+    let run = s.line.own.run[0].again()
+    let at = s.own_pose()
+    let to = at
+    let title = ""
+    match what {
+        .Add => { to = run.add_after(at); title = "Add a pose" }
+        .Duplicate => { to = run.add_after(at); title = "Duplicate a pose" }
+        .Remove => {
+            if run.steps.len() < 2 { s.say("The last pose stays: cancel the animation instead", false); return }
+            run.remove(at)
+            if at > 0 { to = at - 1 }
+            title = "Remove a pose"
+        }
+        .Mirror => { run.steps[at].shape.mirror(); run.mirror_hands(at); title = "Mirror a pose" }
+        _ => return
+    }
+    s.own_write(move run, title, false)
+    s.own_go(to)
+}
+
+pub fn App.own_update(mut s: App, msg: OwnMsg) {
+    match msg {
+        .Go(pose) => s.own_go(pose)
+        .Add => s.own_change(OwnMsg.Add)
+        .Remove => s.own_change(OwnMsg.Remove)
+        .Duplicate => s.own_change(OwnMsg.Duplicate)
+        .Mirror => s.own_change(OwnMsg.Mirror)
+        .Down(x, y) => s.own_down(x.to_f64(), y.to_f64())
+        .Move(x, y, free) => s.own_drag(x.to_f64(), free)
+        .Delete => s.own_delete()
+        .LetGo(hand) => s.own_let_go_of(hand)
+        .Adapts => s.own_switch()
+        .Up => s.own_let_go()
+        .WalkThere => s.line.own.picking = !s.line.own.picking
+        .StandStill => s.own_stand_still()
+        .FeetStay => s.own_feet()
+        .Looks => s.own_looks()
+        .Starts => s.line.own.starts_open = true
+        .Once => s.own_once()
+        .Ease(n) => s.own_ease(n)
+        .Repeat(times) => s.own_repeat(times)
+        .Keep => s.own_keep()
+        .Cancel => s.own_cancel()
+        .Tab(moves) => s.line.own.moves_shown = moves
+        .Left(x, y, width, high) => s.own_left_down(x.to_f64(), y.to_f64(), width, high)
+        .LeftWheel(dy) => s.line.own.left_scroll = (s.line.own.left_scroll + dy.to_f64()).max(0.0).min(3000.0)
+        .Wheel(dx, dy) => { let by = if dx != 0.0 { dx } else { dy }; s.line.own.scroll = (s.line.own.scroll + by.to_f64()).max(0.0).min(s.own_most_scroll()) }
+    }
+}
+
+fn App.own_feet(mut s: App) {
+    if s.line.own.run.len() == 0 { return }
+    s.line_stop()
+    let run = s.line.own.run[0].again()
+    run.feet_stay = !run.feet_stay
+    s.own_write(move run, "Feet", false)
+}
+
+fn App.own_let_go(mut s: App) {
+    if s.line.own.grab is .Nothing { return }
+    s.line.own.grab = OwnGrab.Nothing
+    s.studio.end_step(s.line.file)
+}
+
+/// A new own animation for a person of the scene: one standing pose, not yet kept.
+pub fn App.start_own_person(mut s: App, who: str) needs { bleed_engine.gl.Gl } {
+    if !who.starts_with("persons/") { s.say("Click a person in the view first", false); return }
+    let scene = short_name(s.studio.scene)
+    let name = bleed_engine.data.last_step(who)
+    let file = "sequences/$scene-$name-animation.json"
+    let n: u64 = 2
+    while s.file_number(file) is .Some(_) || s.studio.has_file(file) { file = "sequences/$scene-$name-animation-$n.json"; n += 1 }
+    let run = bleed_engine.people.PoseRun.new(bleed_engine.people.Shape.standing())
+    let track = bleed_engine.data.record().with("kind", bleed_engine.data.text("body")).with("target", bleed_engine.data.text("self"))
+        .with("channels", run.channels())
+    let tree = bleed_engine.data.record().with("scene", bleed_engine.data.text(scene)).with("length", bleed_engine.data.number(0.0)).with("feet", bleed_engine.data.text("stay"))
+        .with("tracks", bleed_engine.data.list([move track]))
+    s.made_close()
+    s.studio.create(file, move tree)
+    s.files.push(File { name: file.clone(), size: 0, loaded: true })
+    s.line.own.draft = file.clone()
+    s.line.own.who = who.clone()
+    s.line.own.scroll = 0.0
+    s.line.own.drawn = []
+    s.line.own.from = ""
+    s.line.own.search = ""
+    s.line.own.left_scroll = 0.0
+    s.line.own.moves_shown = false
+    s.line.own.picking = false
+    s.line.own.pulled = .None
+    s.line.own.onto = .None
+    s.line.own.bar = .None
+    s.line.own.lists_stamp = ""
+    s.moving.opened = file.clone()
+    s.open_dock(Dock.Timeline)
+    s.line_open(file)
+    s.moving.chosen_seen = if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }
+}
+
+/// What the header of the strip says of an own animation.
+pub fn App.own_head_words(mut s: App) {
+    let tree = s.studio.value_at(s.line.file, "")
+    s.line.strip.title = tree.text_or("label", "New animation")
+    let words = if s.line.file == s.line.own.draft { "new" } else { "of your own" }
+    let q = s.sequence()
+    if q.repeat_times >= 2 { words = "$words · with its repeats ${bleed_engine.timeline.seconds_said(q.play_length())}" }
+    else if s.line.own.run[0].repeating() { words = "$words · goes round until stopped" }
+    s.line.strip.starts = words
+}
+
+// ---- the place ----
+
+/// Walks the person the animation is tried on to the clicked place.
+pub fn App.own_walk_to(mut s: App, x: f64, y: f64) {
+    s.line.own.picking = false
+    let record = s.studio.value_at(s.studio.scene, s.line.own.who)
+    if s.line.own.who.len() == 0 || !record.has("x") { s.say("Walking needs a person of the scene: a mannequin has no name to walk by", false); return }
+    // Where the mouse points at the height of their feet, whatever stands in front of it.
+    let eye = s.studio.viewer.lens().at
+    let way = s.studio.ray(x, y)
+    let level = record.number_or("y", 0.0)
+    let along = if way.y < -0.01 { (level - eye.y) / way.y } else { -1.0 }
+    if along <= 0.0 || along > 40.0 { s.say("Click the floor", false); return }
+    let found = eye.plus(way.times(along))
+    let from = [record.number_or("x", 0.0), level, record.number_or("z", 0.0)]
+    let yaw = record.number_or("rotation", record.number_or("turn", 0.0)) * 0.017453292519943295
+    let track = bleed_engine.people.walk_track(bleed_engine.data.last_step(s.line.own.who), from, [found.x, from[1], found.z], yaw)
+    s.own_put_walk(.Some(move track))
+    s.line.position = 0.0
+}
+
+fn App.own_stand_still(mut s: App) { s.own_put_walk(.None) }
+
+fn App.own_put_walk(mut s: App, move track: Option<bleed_engine.data.Value>) {
+    if s.line.own.run.len() == 0 { return }
+    s.line_stop()
+    let file = s.line.file.clone()
+    let tree = s.studio.value_at(file, "")
+    let walk = bleed_engine.people.walk_of(bleed_engine.timeline.read_sequence(tree))
+    let end: f64 = 0.0
+    let .Some(d) = s.studio.lend(file) else { return }
+    d.start(if track is .Some(_) { "Walk there" } else { "Stand still" }, false)
+    if walk is .Some(t) { let _ = d.take("tracks/$t") }
+    if track is .Some(new) {
+        if bleed_engine.people.walked_at(bleed_engine.timeline.read_sequence(bleed_engine.data.record().with("tracks", bleed_engine.data.list([new.clone()]))).tracks[0], 0.0) is .Some(found) { end = found.end }
+        let at = (tree.find("tracks") ?? bleed_engine.data.list([])).items.len() - (if walk is .Some(_) { 1u64 } else { 0u64 })
+        let _ = d.insert("tracks/$at", new.clone())
+    }
+    let _ = d.put("length", bleed_engine.data.number(s.line.own.run[0].length().max(end)))
+    d.finish()
+    s.studio.give_back(file, move d)
+    s.line.shown = ""
+}

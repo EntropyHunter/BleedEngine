@@ -21,13 +21,15 @@ pub enum Channel {
     /// Where the lower end and the upper end of the held tool are, in front of the person.
     ToolFoot, ToolTop,
     /// Added to the way the person is drawn facing, in radians.
-    Turn
+    Turn,
+    /// Added to the height of the hips of a standing person, for a person of height 1: a crouch, a hop, sitting down.
+    Hips
 }
 
-pub const CHANNELS: u64 = 12
+pub const CHANNELS: u64 = 14
 
 /// The names the channels have in files.
-pub const CHANNEL_NAMES: [str; 12] = ["leftArm", "rightArm", "leftHand", "rightHand", "thighs", "shins", "feet", "lean", "head", "toolFoot", "toolTop", "turn"]
+pub const CHANNEL_NAMES: [str; 14] = ["leftArm", "rightArm", "leftHand", "rightHand", "thighs", "shins", "feet", "lean", "head", "toolFoot", "toolTop", "turn", "hips", "legsApart"]
 
 /// The channels of a track of the kind "held": a thing the person has in hand. `at` is where it is (to the side, up,
 /// forward, in the frame of the person), `turn` its rotation [rx, ry, rz] against the person, `leftHand` and
@@ -50,6 +52,16 @@ struct Holding {
     starts: [i64; 4]
 }
 
+/// A thing the hands touch during a movement, or "" for places of the scene itself, and where the points are laid out.
+struct Touching {
+    thing: str
+    starts: [i64; 2]
+}
+
+/// The channels of a track of the kind "touch": the points, in the frame of the thing `target` names, on which the
+/// hands lie. `null` lets go.
+pub const TOUCH_NAMES: [str; 2] = ["leftHand", "rightHand"]
+
 /// A script function called at a moment of a movement.
 pub struct Cue { pub time: f64, pub call: str, pub arguments: bleed_engine.data.Value }
 
@@ -66,17 +78,23 @@ pub struct Movement {
     pub cues: Vec<Cue>
     /// The first sample of every channel, or -1.
     holds: Vec<Holding>
-    starts: [i64; 12]
+    touches: Vec<Touching>
+    /// Whether hands and feet bend to what is there (`inverseKinematics` of the sequence).
+    pub limbs_adapt: bool
+    starts: [i64; 14]
+    /// Whom the head turns to from each moment on; see `Track.looks`.
+    looks: Vec<(f64, str)> = []
     samples: Vec<[f64; 3]>
     /// How much each sample counts: less than 1 around the moments a channel says nothing.
     weights: Vec<f64>
 }
 
 /// Lays out the tracks of the kinds "body" and "held" and gathers the calls.
-pub fn Movement.of(s: bleed_engine.timeline.Sequence) -> Movement {
+pub fn Movement.of(written: bleed_engine.timeline.Sequence) -> Movement {
+    let s = bleed_engine.timeline.unrolled(written.clone())
     let m = Movement {
         length: s.length.max(1.0 / RATE), looped: s.loop_to > s.loop_from, again: s.loop_from, fade: s.fade.max(0.001),
-        gives_way: s.gives_way, cues: [], holds: [], starts: [-1; 12], samples: [], weights: []
+        gives_way: s.gives_way, cues: [], holds: [], touches: [], limbs_adapt: s.limbs_adapt, starts: [-1; 14], samples: [], weights: []
     }
     if m.looped { m.length = s.loop_to }
     for t in 0..s.tracks.len() {
@@ -85,9 +103,11 @@ pub fn Movement.of(s: bleed_engine.timeline.Sequence) -> Movement {
             m.cues.push(Cue { time: s.tracks[t].events[i].time, call: s.tracks[t].events[i].call.clone(), arguments: s.tracks[t].events[i].arguments.clone() })
         }
         if s.tracks[t].kind == "body" {
+            for l in s.tracks[t].looks { m.looks.push((l.0, l.1.clone())) }
+            let track = if s.feet_stay { planted(s.tracks[t]) } else { s.tracks[t].clone() }
             for c in 0..CHANNELS {
-                if !s.tracks[t].has(CHANNEL_NAMES[c]) { continue }
-                m.starts[c] = m.lay(s.tracks[t], CHANNEL_NAMES[c])
+                if !track.has(CHANNEL_NAMES[c]) { continue }
+                m.starts[c] = m.lay(track, CHANNEL_NAMES[c])
             }
         }
         if s.tracks[t].kind == "held" {
@@ -95,8 +115,20 @@ pub fn Movement.of(s: bleed_engine.timeline.Sequence) -> Movement {
             for c in 0..4u64 { if s.tracks[t].has(HELD_NAMES[c]) { h.starts[c] = m.lay(s.tracks[t], HELD_NAMES[c]) } }
             m.holds.push(move h)
         }
+        if s.tracks[t].kind == "touch" {
+            let h = Touching { thing: s.tracks[t].target.clone(), starts: [-1; 2] }
+            for c in 0..2u64 { if s.tracks[t].has(TOUCH_NAMES[c]) { h.starts[c] = m.lay(s.tracks[t], TOUCH_NAMES[c]) } }
+            m.touches.push(move h)
+        }
     }
     m
+}
+
+/// Whom the movement has the person look at at a moment, "" for nobody.
+pub fn Movement.looks_at(m: Movement, time: f64) -> str {
+    let out = ""
+    for i in 0..m.looks.len() { if m.looks[i].0 <= time + 0.0005 { out = m.looks[i].1.clone() } }
+    out
 }
 
 /// Lays out a channel of a track; gives back where its samples begin.
@@ -164,6 +196,18 @@ pub fn Movement.held(m: Movement, i: u64, c: u64, time: f64) -> Wish {
     m.read(m.holds[i].starts[c], time)
 }
 
+/// The number of things touched during the movement.
+pub fn Movement.touch_count(m: Movement) -> u64 { if m.limbs_adapt { m.touches.len() } else { 0 } }
+
+/// The name of touched thing `i`; "" when the points are places of the scene.
+pub fn Movement.touched_name(m: Movement, i: u64) -> str { m.touches[i].thing.clone() }
+
+/// The point of touched thing `i` on which a hand lies at a moment; weight 0 when it lies nowhere.
+pub fn Movement.touched(m: Movement, i: u64, hand: u64, time: f64) -> Wish {
+    if m.touches[i].starts[hand] < 0 { return Wish { value: [0.0; 3], weight: 0.0 } }
+    m.read(m.touches[i].starts[hand], time)
+}
+
 /// How far a body is in its movement, and what is left of the one before.
 pub struct Mover {
     /// The number of the movement, or -1.
@@ -172,20 +216,37 @@ pub struct Mover {
     /// How much of the change to this movement is done, from 0 to 1.
     pub arrived: f64 = 1.0
     fade: f64 = 0.3
-    from: [Wish; 12]
-    pub now: [Wish; 12]
+    from: [Wish; 14]
+    pub now: [Wish; 14]
     /// The movement that stopped last and how far it was, so that it can be taken up again.
     pub left: i64 = -1
     pub left_time: f64 = 0.0
+    /// Whom the head turns to, how far the turn has come (0 to 1) and where they are.
+    pub gaze_at: str = ""
+    pub gaze: f64 = 0.0
+    pub gaze_point: Option<[f64; 3]> = .None
+    /// Where the hands touch something now, and where they did when the movement changed.
+    touched: [Touch; 2] = [Touch {}; 2]
+    touched_before: [Touch; 2] = [Touch {}; 2]
 }
 
 pub fn Mover.still() -> Mover {
     let none = Wish { value: [0.0; 3], weight: 0.0 }
-    Mover { from: [none; 12], now: [none; 12] }
+    Mover { from: [none; 14], now: [none; 14] }
 }
 
 /// Whether nothing plays and nothing is left of what did.
-pub fn Mover.rests(m: Mover) -> bool { m.playing < 0 && m.arrived >= 1.0 }
+pub fn Mover.rests(m: Mover) -> bool { m.playing < 0 && m.arrived >= 1.0 && m.gaze <= 0.0 }
+
+/// The seconds a head takes to turn to someone and back.
+const LOOK_SECONDS: f64 = 0.4
+
+/// Turns towards whom the movement says now, or away again.
+fn Mover.turn_gaze(mut m: Mover, whom: str, dt: f64) {
+    let wanted = whom.len() > 0
+    if wanted { m.gaze_at = whom.clone() }
+    m.gaze = if wanted { smaller(1.0, m.gaze + dt / LOOK_SECONDS) } else { larger(0.0, m.gaze - dt / LOOK_SECONDS) }
+}
 
 /// Goes over to another movement (-1 is none).
 pub fn Mover.start(mut m: Mover, movement: i64, fade: f64) {
@@ -198,6 +259,17 @@ pub fn Mover.start(mut m: Mover, movement: i64, fade: f64) {
     m.arrived = 0.0
     m.fade = fade
     m.from = m.now
+    m.touched_before = m.touched
+}
+
+/// Where a hand goes that has these places to touch in the movement that plays; it leaves softly the place it had in
+/// the one before.
+pub fn Mover.touch(mut m: Mover, hand: u64, asked: Vec<Touch>) -> Touch {
+    let part = m.arrived * m.arrived * (3.0 - 2.0 * m.arrived)
+    let all: Vec<Touch> = [Touch { at: m.touched_before[hand].at, weight: m.touched_before[hand].weight * (1.0 - part) }]
+    for t in asked { all.push(Touch { at: t.at, weight: t.weight * part }) }
+    m.touched[hand] = joined(all)
+    m.touched[hand]
 }
 
 /// A part of time of a movement that has gone by, for the calls in it.
@@ -222,6 +294,8 @@ pub fn Mover.step(mut m: Mover, of: Movement, dt: f64) -> Passed {
         }
         passed.to = m.time
     }
+    let whom = if plays && !passed.ended { of.looks_at(m.time) } else { "" }
+    m.turn_gaze(whom, dt)
     m.arrived = smaller(1.0, m.arrived + dt / m.fade)
     let part = m.arrived * m.arrived * (3.0 - 2.0 * m.arrived)
     for c in 0..CHANNELS {
@@ -255,6 +329,7 @@ pub fn Body.move_with(mut b: Body, m: Mover, build: Frame) {
         b.thighs[i] += m.now[4].value[i] * m.now[4].weight
         b.shins[i] += m.now[5].value[i] * m.now[5].weight
         b.feet[i] += m.now[6].value[i] * m.now[6].weight
+        b.apart[i] += m.now[13].value[i] * m.now[13].weight
     }
     b.lean = mix(b.lean, m.now[7].value[0], m.now[7].weight)
     b.head_turn += m.now[8].value[0] * m.now[8].weight
@@ -262,9 +337,33 @@ pub fn Body.move_with(mut b: Body, m: Mover, build: Frame) {
     b.turn += m.now[11].value[0] * m.now[11].weight
 }
 
+/// The hips where the movement wants them. It comes after they are settled on the legs, which would put a hop back on
+/// the ground.
+pub fn Body.rise(mut b: Body, m: Mover) {
+    let hips = m.now[12]
+    if hips.weight > 0.0 { b.hips = mix(b.hips, STANDING_HIPS + hips.value[0], hips.weight) }
+}
+
+/// Turns the head towards `gaze_point` as far as a neck reaches, from a person at `me` facing `yaw`. `turned` and
+/// `tilted` are what the head has besides the body, which the drawing adds.
+pub fn Body.look(mut b: Body, m: Mover, me: [f64; 3], yaw: f64, turned: f64, tilted: f64) {
+    let .Some(there) = m.gaze_point else { return }
+    if m.gaze <= 0.0 { return }
+    let dx = there[0] - me[0]
+    let dz = there[2] - me[2]
+    let turn = clamp(turn_gap(std.f64.atan2(dx, dz), yaw), -HEAD_TURN_REACH, HEAD_TURN_REACH)
+    let tilt = clamp((me[1] - there[1]) / larger(std.f64.hypot(dx, dz), 0.5), -0.5, 0.4)
+    let k = m.gaze * m.gaze * (3.0 - 2.0 * m.gaze)
+    b.head_turn = mix(b.head_turn, turn - turned, k)
+    b.head_down = mix(b.head_down, tilt - tilted, k)
+}
+
+pub const HEAD_TURN_REACH: f64 = 1.2
+
 /// Whether the movement has the arms, so that talking does not wave them.
 pub fn Mover.has_arms(m: Mover) -> bool {
-    m.now[0].weight > 0.5 || m.now[1].weight > 0.5 || m.now[2].weight > 0.5 || m.now[3].weight > 0.5
+    m.now[0].weight > 0.5 || m.now[1].weight > 0.5 || m.now[2].weight > 0.5 || m.now[3].weight > 0.5 ||
+        m.touched[0].weight > 0.5 || m.touched[1].weight > 0.5
 }
 
 /// A place by an ordinary trunk moved to be as far from the trunk of this build.

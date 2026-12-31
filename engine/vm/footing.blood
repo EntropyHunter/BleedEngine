@@ -1,0 +1,104 @@
+namespace bleed_engine.vm
+
+// The feet of people on stairs, slopes and snow. The maths is in `engine/people/footing.blood`.
+
+/// How far from the eye feet still look for their ground.
+const FEET_SEEN: f64 = 20.0
+
+/// How much of the snow is under a foot; the rest it presses down or sinks into.
+const PRESSED_SNOW: f64 = 0.6
+
+/// The ground of the scene in which people were drawn last. Floors are few and hardly change, so they are read again only
+/// now and then.
+struct Treads {
+    scene: u64 = 0
+    read_at: f64 = -1.0
+    treads: Vec<bleed_engine.people.Tread> = []
+}
+
+fn Vm.read_treads(mut vm: Vm, scene: u64, time: f64) needs { Page } fails { Thrown } {
+    if vm.treads.scene == scene && time >= vm.treads.read_at && time - vm.treads.read_at < 2.0 { return }
+    vm.treads.scene = scene
+    vm.treads.read_at = time
+    vm.treads.treads.clear()
+    let builder = vm.bf(scene, vm.walking.builder)?
+    if !is_obj(builder) { return }
+    let floors = vm.bf(builder, vm.walking.floors)?
+    if !is_obj(floors) { return }
+    for i in 0..vm.list_length(floors)? {
+        let floor = vm.bat(floors, i)?
+        let read = vm.many(OF_FLOOR, floor)?
+        let along_z = vm.along_z(read[4])
+        let steps = if read[7] == UNDEF { 0.0 } else { vm.number_of(read[7])? }
+        vm.treads.treads.push(bleed_engine.people.Tread {
+            x0: vm.number_of(read[0])?, x1: vm.number_of(read[1])?, z0: vm.number_of(read[2])?, z1: vm.number_of(read[3])?,
+            y: vm.number_of(read[5])?, y2: vm.number_of(read[6])?, along_z, steps, sunk: vm.truthy(read[8]),
+        })
+    }
+}
+
+/// Puts each foot of who stands or walks on the ground right under it. Where the ground is even, nothing changes.
+/// Without `adapts` the feet go back to where the pose has them.
+fn Vm.step_on_floor(mut vm: Vm, person: u64, state: u64, girth: f64, stance: bleed_engine.people.Stance, now: Now, game: Around, adapts: bool, mut body: bleed_engine.people.Body) needs { Page } fails { Thrown } {
+    if body.standing < 0.5 || stance.ceiling || stance.pitch != 0.0 { return }
+    let eye = vm.draw.renderer.view.eye
+    if std.f64.hypot(stance.x - eye.x, stance.z - eye.z) > FEET_SEEN { return }
+    if vm.bt(person, vm.bind.ghost)? || vm.bt(person, vm.bind.legs_pair)? { return }
+    if !adapts && !vm.truthy(vm.bf(state, vm.bind.footing)?) { return }
+    let scene = vm.bf(game.game, vm.bind.scene)?
+    if !is_obj(scene) { return }
+    vm.read_treads(scene, now.time)?
+    let y = vm.bn(person, vm.bind.y)?
+    let snow = vm.snow_depth(scene, stance.x, stance.z)? * PRESSED_SNOW
+    let wanted: [f64; 4] = [0.0; 4]
+    let lifted = stance.y - y
+    let on_ground = bleed_engine.people.tread_at(vm.treads.treads, stance.x, stance.z, y) is .Some(under) && (under.0 - y).abs() < 0.12
+    // Who is raised onto something else than snow stands on that.
+    if adapts && on_ground && (lifted == 0.0 || (lifted - snow).abs() < 0.1) {
+        let places = body.ankles(girth, vm.bor(person, vm.bind.stance, 0.0)?)
+        let (ahead_x, ahead_z) = (std.f64.sin(stance.yaw), std.f64.cos(stance.yaw))
+        let h = stance.height
+        for i in 0..2 {
+            let x = stance.x + (ahead_z * places[i][0] + ahead_x * places[i][1]) * h
+            let z = stance.z + (ahead_z * places[i][1] - ahead_x * places[i][0]) * h
+            let ankle = vm.ground_level(scene, x, z, y, snow)?
+            let toe = vm.ground_level(scene, x + ahead_x * bleed_engine.people.TOE * h, z + ahead_z * bleed_engine.people.TOE * h, y, snow)?
+            let (level, tilt) = bleed_engine.people.foot_on(ankle.0, toe.0, bleed_engine.people.TOE * h, ankle.1 || toe.1)
+            wanted[i] = level / h
+            wanted[2 + i] = tilt
+        }
+    }
+    let kept = vm.bf(state, vm.bind.footing)?
+    let even = wanted[0].abs() < 0.012 && wanted[1].abs() < 0.012
+    if !vm.truthy(kept) {
+        if even { return }
+        // A step up begins at the even ground, unless the person has only just come to be seen.
+        let first: [f64; 5] = [y, 0.0, 0.0, 0.0, 0.0]
+        if now.dt <= 0.0 { for i in 0..4 { first[1 + i] = wanted[i] } }
+        kept = vm.blist(first)
+        vm.set(state, vm.bind.footing, kept)?
+    }
+    if even { wanted = [0.0; 4] }
+    // A foot that stands keeps its height while the body goes up or down.
+    let risen = (y - vm.batn(kept, 0)?) / stance.height
+    if risen.abs() > 0.5 { risen = 0.0 }
+    vm.bset_at(kept, 0, y)?
+    let part = bleed_engine.people.catch_up(now.dt, 16.0)
+    let feet: [f64; 4] = [0.0; 4]
+    let settled = even
+    for i in 0..4 {
+        let old = vm.batn(kept, 1 + i)? - (if i < 2 { risen } else { 0.0 })
+        feet[i] = old + (wanted[i] - old) * part
+        if feet[i].abs() > 0.002 { settled = false }
+        vm.bset_at(kept, 1 + i, feet[i])?
+    }
+    if settled { vm.set(state, vm.bind.footing, NULL)?; return }
+    body.step_on([feet[0], feet[1]], [feet[2], feet[3]])
+}
+
+/// How much higher the ground is at a point than where the person stands, and whether it is a step.
+fn Vm.ground_level(mut vm: Vm, scene: u64, x: f64, z: f64, y: f64, snow: f64) -> (f64, bool) needs { Page } fails { Thrown } {
+    let deep = vm.snow_depth(scene, x, z)? * PRESSED_SNOW - snow
+    if bleed_engine.people.tread_at(vm.treads.treads, x, z, y) is .Some(under) { return (under.1 - y + deep, under.2) }
+    (deep, false)
+}

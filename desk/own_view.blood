@@ -1,0 +1,312 @@
+namespace desk
+
+// An own animation in the 3D view: the person in the pose at the playhead, faint ones in the poses before and after,
+// balls on the joints to pull, and the small pictures of the poses.
+
+const OWN_SLOT: u64 = PORTRAIT_SLOT + 5000000
+const BEFORE_WASH: [f64; 3] = [0.45, 0.7, 1.25]
+const AFTER_WASH: [f64; 3] = [1.3, 0.8, 0.35]
+const BEFORE_INK: u32 = 0x4C8DE0
+const AFTER_INK: u32 = 0xE8922E
+const ARC_STEPS: u64 = 24
+
+/// Who makes the movement and where: a person of the scene, or a mannequin standing on the floor.
+struct OwnStand { pub character: str, pub at: [f64; 3], pub turn: f64, pub gone: f64 = 0.0, pub moving: bool = false }
+
+fn App.own_stand(mut s: App) -> OwnStand {
+    let record = s.studio.value_at(s.studio.scene, s.line.own.who)
+    if s.line.own.who.len() > 0 && record.has("x") {
+        s.line.motion.placeless = false
+        let turn = record.number_or("rotation", record.number_or("turn", 0.0))
+        return s.own_walked(OwnStand { character: record.text_or("character", ""), at: [record.number_or("x", 0.0), record.number_or("y", 0.0), record.number_or("z", 0.0)], turn })
+    }
+    s.line.motion.placeless = true
+    let place = s.mannequin_place()
+    OwnStand { character: "", at: [place[0], place[1], place[2]], turn: place[3] }
+}
+
+/// The same, for drawing over the view, which changes nothing.
+fn App.own_stands(s: App) -> Option<OwnStand> {
+    let record = s.studio.value_at(s.studio.scene, s.line.own.who)
+    if s.line.own.who.len() > 0 && record.has("x") {
+        let turn = record.number_or("rotation", record.number_or("turn", 0.0))
+        return .Some(s.own_walked(OwnStand { character: record.text_or("character", ""), at: [record.number_or("x", 0.0), record.number_or("y", 0.0), record.number_or("z", 0.0)], turn }))
+    }
+    let place = s.line.motion.mannequin?
+    .Some(OwnStand { character: "", at: [place[0], place[1], place[2]], turn: place[3] })
+}
+
+/// Where they have walked to by the playhead.
+fn App.own_walked(s: App, move stand: OwnStand) -> OwnStand {
+    let q = s.sequence()
+    if bleed_engine.people.walk_of(q) is .Some(t) && bleed_engine.people.walked_at(q.tracks[t], s.line.position) is .Some(w) {
+        stand.at = w.at
+        stand.turn = w.yaw * 57.29577951308232
+        stand.gone = w.gone
+        stand.moving = w.moving
+    }
+    stand
+}
+
+/// Where the balls stand, one for each handle of a pose.
+fn App.own_balls(s: App, stand: OwnStand) -> Vec<bleed_engine.space.Vec3> {
+    let joints = s.reached_joints(stand, s.own_pose())
+    let out: Vec<bleed_engine.space.Vec3> = []
+    for h in bleed_engine.people.handles() { out.push(point(joints.of(h.1))) }
+    out
+}
+
+/// Where the joints of a pose are in the room, with the hands on what they hold.
+fn App.reached_joints(s: App, stand: OwnStand, pose: u64) -> bleed_engine.people.Joints {
+    let stance = s.studio.stance_of(stand.character, stand.at, stand.turn)
+    s.line.own.run[0].steps[pose].shape.reaching(stance, s.studio.frame_of(stand.character), s.own_touches(pose)).joints()
+}
+
+pub fn App.own_show(mut s: App, q: bleed_engine.timeline.Sequence) {
+    s.line.motion.strokes = []
+    s.line.motion.spots = []
+    s.line.motion.labels = []
+    s.line.motion.grips = []
+    s.line.motion.note = ""
+    if s.line.own.run.len() == 0 { return }
+    let stand = s.own_stand()
+    let i = s.own_pose()
+    let frame = s.studio.frame_of(stand.character)
+    let shape = s.line.own.run[0].steps[i].shape.again()
+    let touches = s.own_touches(i)
+    // Between two poses the body is where the movement has it.
+    if (s.line.position - s.line.own.run[0].times_at()[i]).abs() > 0.001 {
+        if bleed_engine.people.body_track(q) is .Some(t) {
+            let track = if q.feet_stay { bleed_engine.people.planted(q.tracks[t]) } else { q.tracks[t].clone() }
+            shape = bleed_engine.people.Shape.of_track(track, s.line.position, frame)
+            touches = s.moving_touches(q, s.line.position)
+        }
+    }
+    let walking = s.line.playing && stand.moving
+    let figures: Vec<bleed_engine.editor.Figure> = [if walking { s.studio.walking_in(stand.character, stand.at, stand.turn, shape, stand.gone) } else { s.studio.figure_holding(stand.character, stand.at, stand.turn, shape, touches) }]
+    let grips: Vec<bleed_engine.editor.DotHold> = []
+    if !s.line.playing && !s.line.through_camera {
+        let n = s.line.own.run[0].steps.len()
+        if i > 0 { s.own_ghost(stand, i - 1, BEFORE_WASH, BEFORE_INK, mut figures) }
+        if i + 1 < n { s.own_ghost(stand, i + 1, AFTER_WASH, AFTER_INK, mut figures) }
+        s.own_arcs(q, stand, i)
+        grips = [bleed_engine.editor.DotHold { at, axis: .None } for at in s.own_balls(stand)]
+    }
+    s.studio.show_motion([], [], move figures, move grips)
+    s.studio.pose_by_hand(true)
+}
+
+fn App.own_ghost(mut s: App, stand: OwnStand, pose: u64, wash: [f64; 3], ink: u32, mut figures: Vec<bleed_engine.editor.Figure>) {
+    let here = s.line.own.run[0].steps[s.own_pose()].shape.again()
+    let shape = s.line.own.run[0].steps[pose].shape.again()
+    if bleed_engine.people.same_pose(here, shape) { return }
+    let joints = s.reached_joints(stand, pose)
+    // Its number stands over the hand that moved the most.
+    let now = s.reached_joints(stand, s.own_pose())
+    let side: u64 = if apart_far(joints.hands[0], now.hands[0]) > apart_far(joints.hands[1], now.hands[1]) { 0 } else { 1 }
+    let p = joints.hands[side]
+    s.line.motion.labels.push(Label { at: point([p[0], p[1] + 0.12, p[2]]), text: "${pose + 1}", back: ink })
+    figures.push(s.studio.ghost_in(stand.character, stand.at, stand.turn, shape, here, wash, s.own_touches(pose)))
+}
+
+fn apart_far(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let x = a[0] - b[0]
+    let y = a[1] - b[1]
+    let z = a[2] - b[2]
+    x * x + y * y + z * z
+}
+
+/// The way of the hand that travels more, from the pose before to the pose after.
+fn App.own_arcs(mut s: App, q: bleed_engine.timeline.Sequence, stand: OwnStand, i: u64) {
+    let .Some(t) = bleed_engine.people.body_track(q) else { return }
+    let times = s.line.own.run[0].times_at()
+    let from = times[if i > 0 { i - 1 } else { i }]
+    let to = times[if i + 1 < times.len() { i + 1 } else { i }]
+    if to <= from { return }
+    let frame = s.studio.frame_of(stand.character)
+    let stance = s.studio.stance_of(stand.character, stand.at, stand.turn)
+    let ways: Vec<Vec<bleed_engine.space.Vec3>> = [[], []]
+    for k in 0..ARC_STEPS + 1 {
+        let joints = bleed_engine.people.Shape.of_track(q.tracks[t], from + (to - from) * k.to_f64() / ARC_STEPS.to_f64(), frame).joints(frame)
+        for side in 0..2 {
+            let p = joints.hands[side]
+            ways[side].push(point(stance.point(p[0], p[1], p[2])))
+        }
+    }
+    let side: u64 = if travelled(ways[1]) >= travelled(ways[0]) { 1 } else { 0 }
+    if travelled(ways[side]) < 0.08 { return }
+    s.line.motion.strokes.push(Stroke { points: ways[side].clone(), colour: 0xDDE3EA, wide: 2.0, dashed: true })
+}
+
+// ---- the balls ----
+
+pub fn App.own_dots(mut s: App) needs { bleed_engine.gl.Gl } {
+    while s.studio.take_motion_news() is .Some(news) {
+        match news {
+            .Grabbed { dot } => {
+                s.line_stop()
+                // Pulling changes the pose itself, so the playhead goes to it.
+                s.own_go(s.own_pose())
+                s.line.own.ball = .Some(dot)
+            }
+            .Moved { dot, to, fine } => s.own_pull(to)
+            .Released => { s.line.own.ball = .None; s.own_dropped(); s.studio.end_step(s.line.file) }
+        }
+    }
+}
+
+fn App.own_pull(mut s: App, to: bleed_engine.space.Vec3) needs { bleed_engine.gl.Gl } {
+    let .Some(ball) = s.line.own.ball else { return }
+    let all = bleed_engine.people.handles()
+    if ball >= all.len() || s.line.own.run.len() == 0 { return }
+    let stand = s.own_stand()
+    let local = s.studio.in_stance(stand.character, stand.at, stand.turn, to)
+    let run = s.line.own.run[0].again()
+    let i = s.own_pose()
+    run.steps[i].shape.pull(all[ball].1, local, s.studio.frame_of(stand.character), true)
+    s.own_write(move run, "Pull a pose", true)
+    if all[ball].1 is .Hand { side } { s.own_reach(side, stand.at) }
+}
+
+/// White rings on the joints, the pulled one orange, and what they do.
+pub fn own_overlay(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if !s.own_shown() || s.line.playing || s.line.through_camera { return }
+    let .Some(stand) = s.own_stands() else { return }
+    let balls = s.own_balls(stand)
+    let number = s.own_pose() + 1
+    let held = s.line.own.ball
+    let places: Vec<(f32, f32, bool, bool)> = []
+    let spots: Vec<(f32, f32)> = []
+    let all = bleed_engine.people.handles()
+    for i in 0..balls.len() {
+        let on = s.studio.seen_at(balls[i]) ?? [-10.0, -10.0]
+        let at = (on[0].to_f32() * width, on[1].to_f32() * height)
+        spots.push(at)
+        // A hand that holds something is a filled ball.
+        let grips = match all[i].1 { .Hand { side } => s.own_touches(s.own_pose())[side].weight > 0.0, _ => false }
+        places.push((at.0, at.1, held is .Some(b) && b == i, grips))
+    }
+    v.stack("balls", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        // Painted before the rings: what comes after a canvas is hidden by it.
+        let x: f32 = 56.0
+        let y: f32 = 56.0
+        box_mark(mut v, x, y, 200.0, 92.0, ui.Color.from_rgb(0x15181C, 0.82), 8.0)
+        words(mut v, "Pull a ball", x + 12.0, y + 8.0, 180.0, 13.0, rgb(0xFFFFFF), .Left, true)
+        words(mut v, "pose $number changes at once", x + 12.0, y + 27.0, 184.0, 12.0, rgb(0xD5D9E0), .Left, false)
+        words(mut v, "blue: the pose before", x + 12.0, y + 48.0, 184.0, 12.0, rgb(0x8FBEF5), .Left, false)
+        words(mut v, "orange: the pose after", x + 12.0, y + 67.0, 184.0, 12.0, rgb(0xF5B66B), .Left, false)
+        v.canvas("rings", ui.Size.new(width, height)) { mut c, t =>
+            for one in places {
+                let at = ui.canvas.Pt.new(one.0, one.1)
+                c.arc(at, 6.0, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 5.0, ink: rgb(0x15181C) })
+                c.arc(at, 6.0, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 2.5, ink: rgb(if one.2 { 0xFFA028 } else { 0xFFFFFF }) })
+                if one.3 { c.arc(at, 3.0, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 6.0, ink: rgb(HELD_GREEN) }) }
+                if one.2 { c.arc(at, 2.0, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 4.0, ink: rgb(0xFFA028) }) }
+            }
+        }
+        own_held_marks(s, mut v, spots, width, height)
+    }
+}
+
+/// Looks at the person from in front and a little to one side.
+pub fn App.own_look(mut s: App) -> bool {
+    let .Some(stand) = s.own_stands() else { return false }
+    s.line.motion.seen = s.line.file.clone()
+    let low = bleed_engine.space.Vec3.new(stand.at[0] - 0.6, stand.at[1], stand.at[2] - 0.6)
+    s.studio.viewer.camera.turn = -stand.turn * 0.017453292519943295 + THREE_QUARTERS
+    s.studio.viewer.camera.tilt = -0.32
+    s.studio.look_to(bleed_engine.space.Bounds { low, high: low.plus(bleed_engine.space.Vec3.new(1.2, 1.9, 1.2)) })
+    s.view_changed = true
+    true
+}
+
+// ---- pictures ----
+
+/// The picture of a pose: its slot, drawn again only when the pose has changed.
+pub fn own_slot(pose: u64) -> u64 { OWN_SLOT + pose }
+
+/// The pictures of the poses of the left panel.
+pub fn own_ready_slot(i: u64) -> u64 { OWN_SLOT + 1000 + i }
+pub fn own_mine_slot(i: u64) -> u64 { OWN_SLOT + 2000 + i }
+pub fn own_taken_slot(i: u64) -> u64 { OWN_SLOT + 3000 + i }
+pub fn own_card_slot() -> u64 { OWN_SLOT + 4000 }
+/// The chosen pose again, beside the name of the card and beside the name in the strip: a picture shows in one place.
+pub fn own_head_slot() -> u64 { OWN_SLOT + 4001 }
+pub fn own_face_slot() -> u64 { OWN_SLOT + 4002 }
+
+/// Draws one picture that is wanted and not yet drawn; its slot, or 0.
+pub fn App.own_portrait(mut s: App) -> u64 needs { bleed_engine.gl.Gl } {
+    if s.playing || !s.ready || !s.own_shown() || s.line.own.ball is .Some(_) { return 0 }
+    let character = s.own_character()
+    let stand = s.own_stands()
+    for i in 0..s.line.own.run[0].steps.len() {
+        // What the hands hold, counted from where they stand.
+        let held = s.own_touches(i)
+        if stand is .Some(on) {
+            let stance = s.studio.stance_of(on.character, on.at, on.turn)
+            for h in 0..2 { if held[h].weight > 0.0 { held[h].at = stance.within(held[h].at) } }
+        }
+        let stamp = "$character ${s.line.own.run[0].steps[i].shape.stamp()} ${held_stamp(held)}"
+        if s.own_drawn(own_slot(i), stamp) { continue }
+        s.studio.portrait_pose(character, s.line.own.run[0].steps[i].shape.again(), held)
+        s.view_changed = true
+        return own_slot(i)
+    }
+    for wanted in [own_card_slot(), own_head_slot(), own_face_slot()] {
+        let held = s.own_touches(s.own_pose())
+        if stand is .Some(on) {
+            let stance = s.studio.stance_of(on.character, on.at, on.turn)
+            for h in 0..2 { if held[h].weight > 0.0 { held[h].at = stance.within(held[h].at) } }
+        }
+        let slot = s.own_picture_holding(wanted, character, s.line.own.run[0].steps[s.own_pose()].shape.again(), held)
+        if slot != 0 { return slot }
+    }
+    if s.line.own.moves_shown { return 0 }
+    for i in 0..s.line.own.ready.len() {
+        let slot = s.own_picture(own_ready_slot(i), character, s.line.own.ready[i].shape.again())
+        if slot != 0 { return slot }
+    }
+    for i in 0..s.line.own.mine.len() {
+        let slot = s.own_picture(own_mine_slot(i), character, s.line.own.mine[i].shape.again())
+        if slot != 0 { return slot }
+    }
+    for i in 0..s.line.own.taken.len() {
+        let slot = s.own_picture(own_taken_slot(i), character, s.line.own.taken[i].shape.again())
+        if slot != 0 { return slot }
+    }
+    0
+}
+
+/// Draws a pose into a slot that does not hold it yet; the slot, or 0.
+fn App.own_picture(mut s: App, slot: u64, character: str, shape: bleed_engine.people.Shape) -> u64 needs { bleed_engine.gl.Gl } {
+    s.own_picture_holding(slot, character, shape, [bleed_engine.people.Touch {}; 2])
+}
+
+/// The number that says whether a picture still shows where the hands are.
+fn held_stamp(held: [bleed_engine.people.Touch; 2]) -> str {
+    let out = ""
+    for h in 0..2 {
+        if held[h].weight <= 0.0 { continue }
+        out = "$out $h:${(held[h].at[0] * 100.0).round().to_i64()},${(held[h].at[1] * 100.0).round().to_i64()},${(held[h].at[2] * 100.0).round().to_i64()}"
+    }
+    out
+}
+
+fn App.own_picture_holding(mut s: App, slot: u64, character: str, shape: bleed_engine.people.Shape, held: [bleed_engine.people.Touch; 2]) -> u64 needs { bleed_engine.gl.Gl } {
+    if s.own_drawn(slot, "$character ${shape.stamp()} ${held_stamp(held)}") { return 0 }
+    s.studio.portrait_pose(character, shape, held)
+    s.view_changed = true
+    slot
+}
+
+/// Whether the slot already holds this; else it is taken as holding it from now.
+fn App.own_drawn(mut s: App, slot: u64, stamp: str) -> bool {
+    for i in 0..s.line.own.drawn.len() {
+        if s.line.own.drawn[i].0 != slot { continue }
+        if s.line.own.drawn[i].1 == stamp { return true }
+        s.line.own.drawn[i] = (slot, stamp.clone())
+        return false
+    }
+    s.line.own.drawn.push((slot, stamp.clone()))
+    false
+}

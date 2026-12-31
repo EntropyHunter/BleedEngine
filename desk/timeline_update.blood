@@ -26,6 +26,7 @@ pub fn App.line_takes(mut s: App, msg: Msg) -> bool needs { bleed_engine.gl.Gl }
         .Sound(file) => { s.line.sound = file.clone(); s.ask_wave(file) }
         _ => ()
     }
+    if msg is .Take && s.own_takes_delete() { s.line_act(.Delete); return true }
     if !s.line_shown() || !s.line.focused || s.line.file.len() == 0 { return false }
     match msg {
         .Undo => s.line_act(.Undo)
@@ -53,6 +54,8 @@ pub fn App.line_after(mut s: App) needs { bleed_engine.gl.Gl } {
     if s.line.motion.play_wanted && s.studio.has_file(s.line.file) { s.line.motion.play_wanted = false; s.play_or_stop() }
     s.line.scene_seen = s.studio.version_of(s.studio.scene)
     s.remember_sequence()
+    s.own_read()
+    if s.own_shown() { s.own_lists() }
     s.line_preview()
     s.strip_build()
 }
@@ -118,7 +121,9 @@ fn is_header_menu(menu: Menu) -> bool {
 fn App.line_act(mut s: App, msg: LineMsg) needs { bleed_engine.gl.Gl } {
     match msg {
         .Files => s.line_file_menu()
-        .NewSequence => s.new_sequence(false)
+        .AdaptsAll => s.game_switch()
+        // With a person chosen in the Animation tab it is their own animation, made pose by pose.
+        .NewSequence => if s.moving_tab() && s.studio.chosen.len() > 0 && s.studio.chosen[0].starts_with("persons/") { s.start_own_person(s.studio.chosen[0].clone()) } else { s.new_sequence(false) }
         .NewCue => s.new_sequence(true)
         .Convert => s.convert_steps()
         _ => ()
@@ -128,6 +133,15 @@ fn App.line_act(mut s: App, msg: LineMsg) needs { bleed_engine.gl.Gl } {
         _ => ()
     }
     if s.line.file.len() == 0 || !s.studio.has_file(s.line.file) { return }
+    // Poses are taken away and walked through, not keys.
+    if s.own_shown() {
+        match msg {
+            .Own(what) => { s.own_update(what); return }
+            .Delete => { s.own_update(OwnMsg.Delete); return }
+            .Step(forward) => { let at = s.own_pose(); s.own_go(if forward { at + 1 } else if at > 0 { at - 1 } else { 0 }); return }
+            _ => ()
+        }
+    }
     match msg {
         .Play => s.play_or_stop()
         .InGame => s.watch_sequence()
@@ -146,7 +160,7 @@ fn App.line_act(mut s: App, msg: LineMsg) needs { bleed_engine.gl.Gl } {
         .Delete => s.delete_chosen()
         .Copy => s.line.clipboard = s.copy_chosen()
         .Paste => s.paste_at(s.line.position)
-        .Undo => { let _ = s.studio.undo(s.line.file); s.line.picks = [] }
+        .Undo => { if !s.own_undo_aside() { let _ = s.studio.undo(s.line.file) }; s.line.picks = [] }
         .Redo => { let _ = s.studio.redo(s.line.file); s.line.picks = [] }
         .Add => s.line_add_menu()
         .Fields => s.show_file(s.line.file.clone())
@@ -543,6 +557,8 @@ fn App.scene_changes(s: App, q: bleed_engine.timeline.Sequence) -> Vec<(str, ble
 pub fn App.line_play(mut s: App) {
     let q = s.sequence()
     if s.line.position >= q.length - 0.001 { s.line.position = 0.0 }
+    // A stretch played several times is written out for the play.
+    let q = bleed_engine.timeline.unrolled(move q)
     s.line.playing = true
     s.line.running.clear()
     s.line.running.push(bleed_engine.timeline.Running.new(move q, s.line.position))
@@ -604,11 +620,12 @@ pub fn App.line_frame(mut s: App, passed: f64) -> bool needs { bleed_engine.gl.G
     }
     s.line_sounds(passed)
     s.remember_sequence()
-    let q = s.sequence()
+    let written = s.sequence()
+    let q = bleed_engine.timeline.unrolled(written.clone())
     let time = s.line.running[0].position
     let ranged = q.loop_to > q.loop_from
     let end = if s.line.looping && ranged { q.loop_to } else { q.length }
-    s.line.position = time.min(end)
+    s.line.position = bleed_engine.timeline.written_time(written, time.min(end))
     if time >= end {
         if s.line.looping {
             s.line.position = if ranged { q.loop_from } else { 0.0 }

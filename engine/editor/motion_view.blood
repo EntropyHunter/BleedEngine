@@ -11,7 +11,10 @@ pub struct Figure {
     pub body: bleed_engine.people.Posed,
     frame: bleed_engine.people.Frame,
     clothes: Option<[f64; 3]>,
-    pub faint: bool
+    pub faint: bool,
+    /// One colour for the whole of it, as the poses before and after are shown.
+    wash: Option<[f64; 3]>,
+    shown: [bool; 5]
 }
 
 /// A dot of a way. It is dragged in the plane facing the eye, or, round an axis, in the plane across that axis.
@@ -34,7 +37,11 @@ struct Motion {
     plane_at: bleed_engine.space.Vec3,
     plane_across: bleed_engine.space.Vec3,
     offset: bleed_engine.space.Vec3,
-    news: Vec<MotionNews>
+    news: Vec<MotionNews>,
+    /// Alt is down while a dot is dragged.
+    loose: bool = false,
+    /// A person is being posed: the arrows that move a chosen thing are put away.
+    posing: bool = false
 }
 
 fn Motion.none() -> Motion {
@@ -57,12 +64,18 @@ pub fn Studio.show_motion(mut s: Studio, move things: Vec<ThingPose>, move ghost
 
 /// Everything is where the scene has it again.
 pub fn Studio.hide_motion(mut s: Studio) {
+    s.motion.posing = false
     s.motion.things = []
     s.motion.ghosts = []
     s.motion.figures = []
     s.motion.grips = []
     s.motion.held = .None
 }
+
+/// Says whether what is shown is a person being posed by hand.
+pub fn Studio.drag_loose(s: Studio) -> bool { s.motion.loose }
+
+pub fn Studio.pose_by_hand(mut s: Studio, on: bool) { s.motion.posing = on }
 
 /// Whether anything is shown that the scene itself does not have.
 pub fn Studio.shows_motion(s: Studio) -> bool { s.motion.things.len() > 0 || s.motion.figures.len() > 0 }
@@ -169,8 +182,39 @@ fn Studio.draw_figures(mut s: Studio, faint: bool) needs { bleed_engine.gl.Gl } 
     for i in 0..s.motion.figures.len() {
         if s.motion.figures[i].faint != faint { continue }
         let body = s.motion.figures[i].body.clone()
-        s.draw_body(body, s.motion.figures[i].frame, [], true, s.motion.figures[i].clothes)
+        s.draw_body(body, s.motion.figures[i].frame, [], true, s.motion.figures[i].clothes, s.motion.figures[i].wash, s.motion.figures[i].shown)
     }
+}
+
+/// Where a thing of the scene is as it is shown now, in the way people's bodies count it.
+pub fn Studio.shown_matrix(s: Studio, path: str) -> Option<bleed_engine.people.Mat> {
+    let node = s.node(path)?
+    let stood = node.point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+    let pose = ThingPose { path: path.clone(), at: [stood.x, stood.y, stood.z], turn: node.number_or("turn", 0.0), pitch: node.number_or("pitch", 0.0), roll: node.number_or("roll", 0.0) }
+    for t in s.motion.things { if t.path == path { pose = t.clone() } }
+    let turned = s.thing_frame(path).after(degrees_of(pose.turn, pose.pitch, pose.roll))
+    let m = bleed_engine.space.Matrix.shift(s.thing_pivot(path, pose.at)).times(turned.matrix()).m
+    let out = bleed_engine.people.Mat.identity()
+    for k in 0..16 { out.m[k] = m[k] }
+    .Some(out)
+}
+
+/// The things a movement touches, as they are shown now.
+fn Studio.touched_by(s: Studio, m: bleed_engine.people.Movement) -> Vec<Option<bleed_engine.people.Mat>> {
+    let out: Vec<Option<bleed_engine.people.Mat>> = []
+    for i in 0..m.touch_count() {
+        let name = m.touched_name(i)
+        if name.len() == 0 { out.push(.Some(bleed_engine.people.Mat.identity())); continue }
+        let path = path_of_id(s.value_at(s.scene, ""), name)
+        out.push(if path is .Some(p) { s.shown_matrix(p) } else { .None })
+    }
+    out
+}
+
+/// Whether limbs bend by themselves in this game, as `data/people.json` says.
+pub fn Studio.limbs_adapt(s: Studio) -> bool {
+    for name in s.names { if name == "people.json" || name.ends_with("/people.json") { return s.value_at(name, "").truth_or("inverseKinematics", true) } }
+    true
 }
 
 /// A figure of a character at a place, in the pose of the movement at a moment; "" is an ordinary mannequin.
@@ -178,9 +222,9 @@ pub fn Studio.figure_of(s: Studio, character: str, at: [f64; 3], turn: f64, m: b
     let build = s.build_of(character)
     let stance = bleed_engine.people.Mat.translation(at[0], at[1], at[2]).times(bleed_engine.people.Mat.turn_y(turn * 0.017453292519943295))
         .times(bleed_engine.people.Mat.scaling(build.height, build.height, build.height))
-    let body = bleed_engine.people.Shape.standing().moved(m, time, stance, build.frame())
+    let body = bleed_engine.people.Shape.standing().moved(m, time, stance, build.frame(), if s.limbs_adapt() { s.touched_by(m) } else { [] })
     let clothes: Option<[f64; 3]> = if character.len() > 0 { Option.Some(s.clothes_of(character)) } else { Option.None }
-    Figure { body, frame: build.frame(), clothes, faint }
+    Figure { body, frame: build.frame(), clothes, faint, wash: .None, shown: [true; 5] }
 }
 
 // ---- the mouse ----
@@ -219,7 +263,8 @@ fn Studio.press_motion(mut s: Studio, view: bleed_engine.draw.View, way: bleed_e
     true
 }
 
-fn Studio.drag_motion(mut s: Studio, view: bleed_engine.draw.View, way: bleed_engine.space.Vec3, fine: bool) {
+fn Studio.drag_motion(mut s: Studio, view: bleed_engine.draw.View, way: bleed_engine.space.Vec3, fine: bool, loose: bool) {
+    s.motion.loose = loose
     let .Some(dot) = s.motion.held else { return }
     let .Some(hit) = ray_to_plane(view.eye, way, s.motion.plane_at, s.motion.plane_across) else { return }
     s.motion.news.push(MotionNews.Moved { dot, to: hit.plus(s.motion.offset), fine })

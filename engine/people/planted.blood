@@ -1,0 +1,118 @@
+namespace bleed_engine.people
+
+// Feet that stay: a movement that says `"feet": "stay"` moves the feet, not the angles of the legs, from one key to the
+// next, and the legs follow the feet. A foot that stands in two poses then stays where it is all the way between them.
+
+/// Keys a second written between the poses.
+const PLANT_RATE: f64 = 40.0
+
+/// The height of a track's hips at a moment, for an ordinary build.
+fn hips_at(t: bleed_engine.timeline.Track, time: f64) -> f64 {
+    let v = numbers_at(t, "hips", time)
+    STANDING_HIPS + if v.len() > 0 { v[0] } else { 0.0 }
+}
+
+/// Where a foot is from its hip: how far ahead and how far down.
+pub fn foot_from_hip(thigh: f64, shin: f64) -> [f64; 2] {
+    [-(UPPER_LEG * std.f64.sin(thigh) + LOWER_LEG * std.f64.sin(thigh + shin)), UPPER_LEG * std.f64.cos(thigh) + LOWER_LEG * std.f64.cos(thigh + shin)]
+}
+
+/// [thigh, shin] that put a foot so far ahead and so far down. Unlike `leg_angles` it lets a leg be quite straight,
+/// so that a pose comes out as it was written.
+fn leg_to(ahead: f64, down: f64) -> [f64; 2] {
+    let far = clamp(std.f64.hypot(down, ahead), 0.12, UPPER_LEG + LOWER_LEG)
+    let hip = std.f64.acos(clamp((UPPER_LEG * UPPER_LEG + far * far - LOWER_LEG * LOWER_LEG) / (2.0 * UPPER_LEG * far), -1.0, 1.0))
+    let knee = std.f64.acos(clamp((UPPER_LEG * UPPER_LEG + LOWER_LEG * LOWER_LEG - far * far) / (2.0 * UPPER_LEG * LOWER_LEG), -1.0, 1.0))
+    [-(std.f64.atan2(ahead, down) + hip), HALF_TURN - knee]
+}
+
+/// A channel with these numbers at the given keys, going between them as those keys say.
+fn synth_channel(name: str, like: Vec<bleed_engine.timeline.Key>, values: Vec<Vec<f64>>) -> bleed_engine.timeline.Channel {
+    let keys: Vec<bleed_engine.timeline.Key> = []
+    for i in 0..like.len() {
+        keys.push(bleed_engine.timeline.Key { time: like[i].time, value: bleed_engine.timeline.Sample { numbers: values[i].clone() }, ease: like[i].ease, handles: like[i].handles.clone(), cut: like[i].cut })
+    }
+    bleed_engine.timeline.Channel { name: name.clone(), keys }
+}
+
+/// The keys whose ways the legs follow: those of the first leg channel the track has.
+fn leading_keys(t: bleed_engine.timeline.Track) -> Vec<bleed_engine.timeline.Key> {
+    for name in ["thighs", "shins", "hips", "legsApart"] {
+        for c in 0..t.channels.len() {
+            if t.channels[c].name == name && t.channels[c].keys.len() > 0 { return [k.clone() for k in t.channels[c].keys] }
+        }
+    }
+    []
+}
+
+/// The track with its legs written out moment by moment, as they are when the feet stay. A track that says nothing of
+/// the legs comes back as it was.
+pub fn planted(t: bleed_engine.timeline.Track) -> bleed_engine.timeline.Track {
+    let like = leading_keys(t)
+    if like.len() < 2 { return t.clone() }
+    let ahead: Vec<Vec<f64>> = []
+    let above: Vec<Vec<f64>> = []
+    let heights: Vec<Vec<f64>> = []
+    let aside: Vec<Vec<f64>> = []
+    let spreads = t.has("legsApart")
+    for k in like {
+        let thighs = numbers_at(t, "thighs", k.time)
+        let shins = numbers_at(t, "shins", k.time)
+        let hips = hips_at(t, k.time)
+        let apart = numbers_at(t, "legsApart", k.time)
+        let out: Vec<f64> = []
+        let x: Vec<f64> = []
+        let up: Vec<f64> = []
+        for i in 0..2u64 {
+            let at = foot_from_hip(if thighs.len() > i { thighs[i] } else { 0.0 }, if shins.len() > i { shins[i] } else { 0.0 })
+            x.push(at[0])
+            let turned = if apart.len() > i { apart[i] } else { 0.0 }
+            up.push(hips - at[1] * std.f64.cos(turned))
+            out.push(at[1] * std.f64.sin(turned))
+        }
+        ahead.push(move x)
+        above.push(move up)
+        aside.push(move out)
+        heights.push([hips])
+    }
+    let feet = bleed_engine.timeline.Track { kind: "body", name: "", target: "", channels: [synth_channel("ahead", like, ahead), synth_channel("above", like, above), synth_channel("height", like, heights), synth_channel("aside", like, aside)], clips: [], events: [] }
+    let times: Vec<f64> = []
+    let first = like[0].time
+    let last = like[like.len() - 1].time
+    let n = ((last - first) * PLANT_RATE).ceil().to_u64()
+    for k in 0..n + 1 { times.push((first + k.to_f64() / PLANT_RATE).min(last)) }
+    let thighs: Vec<bleed_engine.timeline.Key> = []
+    let shins: Vec<bleed_engine.timeline.Key> = []
+    let hips: Vec<bleed_engine.timeline.Key> = []
+    let apart: Vec<bleed_engine.timeline.Key> = []
+    for time in times {
+        let x = numbers_at(feet, "ahead", time)
+        let up = numbers_at(feet, "above", time)
+        let height = numbers_at(feet, "height", time)
+        let out: [f64; 2] = [0.0; 2]
+        if spreads { let v = numbers_at(feet, "aside", time); out = [v[0], v[1]] }
+        let left = leg_to(x[0], std.f64.hypot(out[0], height[0] - up[0]))
+        let right = leg_to(x[1], std.f64.hypot(out[1], height[0] - up[1]))
+        if spreads { apart.push(plain_key(time, [std.f64.atan2(out[0], height[0] - up[0]), std.f64.atan2(out[1], height[0] - up[1])])) }
+        thighs.push(plain_key(time, [left[0], right[0]]))
+        shins.push(plain_key(time, [left[1], right[1]]))
+        hips.push(plain_key(time, [height[0] - STANDING_HIPS]))
+    }
+    let out = t.clone()
+    put_channel(mut out, "thighs", move thighs)
+    put_channel(mut out, "shins", move shins)
+    put_channel(mut out, "hips", move hips)
+    if spreads { put_channel(mut out, "legsApart", move apart) }
+    out
+}
+
+fn plain_key(time: f64, numbers: Vec<f64>) -> bleed_engine.timeline.Key {
+    bleed_engine.timeline.Key { time, value: bleed_engine.timeline.Sample { numbers: numbers.clone() }, ease: bleed_engine.timeline.Ease.Line }
+}
+
+fn put_channel(mut t: bleed_engine.timeline.Track, name: str, move keys: Vec<bleed_engine.timeline.Key>) {
+    for c in 0..t.channels.len() {
+        if t.channels[c].name == name { t.channels[c].keys = move keys; return }
+    }
+    t.channels.push(bleed_engine.timeline.Channel { name: name.clone(), keys: move keys })
+}

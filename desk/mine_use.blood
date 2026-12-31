@@ -1,0 +1,804 @@
+namespace desk
+
+// An animation of one's own used somewhere: put on a person or a thing, shown there, set with its dials, kept as a
+// line of the scene's `movements`, and the same for a place that has it already.
+
+pub enum MineMsg {
+    /// The first tile of the shelf.
+    New,
+    /// A tile pressed, pulled and let go, and the pointer over it.
+    Press(u64, f32, f32),
+    Drag(f32, f32),
+    Drop(f32, f32),
+    Over(i64),
+    /// What the chosen one can have done with it.
+    Open,
+    Duplicate,
+    Rename,
+    RenameTo(str),
+    PickPicture,
+    Picture(u64),
+    PutOn(str),
+    More,
+    /// The card of one place of use.
+    DialDown(str, f64),
+    DialMove(str, f64),
+    DialUp,
+    Held(bool),
+    Once(bool),
+    Tick(u64),
+    Keep,
+    Cancel,
+    Remove,
+    ChangeAll,
+    Copy,
+    Go(u64),
+    AskPick(u64),
+    AskOut(u64),
+    /// While it is made: what a row is asked for with, and whether it may be left out.
+    AskSays(u64, str),
+    AskMay(u64),
+    Play
+}
+
+pub enum MineChange {
+    Starts(str),
+    Within(f64),
+    Back(bool),
+    Label(str),
+    Held(bool),
+    Once(bool),
+    Asks(bleed_engine.data.Value)
+}
+
+/// A row of things and the thing that plays it: its record, "" when it is left out.
+pub struct UseRow {
+    pub row: str,
+    pub path: str,
+    pub says: str,
+    pub may: bool,
+    /// The card asks about it.
+    pub asked: bool
+}
+
+/// One line of a scene that uses the animation.
+pub struct UsedPlace {
+    pub scene: str,
+    /// The `who` or `thing` of the line.
+    pub name: str,
+    pub person: bool,
+    pub title: str
+}
+
+pub struct MineUse {
+    pub file: str,
+    /// Not kept yet; else it is a line of the scene.
+    pub fresh: bool,
+    /// Taken with a press: the pointer leaving the tile leaves it.
+    pub taken: bool,
+    /// The record of who or what it is on.
+    pub target: str,
+    pub rows: Vec<UseRow>,
+    pub entry: bleed_engine.moves.Listed,
+    /// The keys as they play with this place's values.
+    pub sequence: bleed_engine.timeline.Sequence,
+    pub playing: bool
+}
+
+pub struct MineUi {
+    /// The file chosen on the shelf.
+    pub chosen: str = "",
+    pub read_stamp: str = "",
+    pub held: Option<u64> = .None,
+    pub from: [f32; 2] = [0.0; 2],
+    pub moved: bool = false,
+    pub renaming: bool = false,
+    pub picking_picture: bool = false,
+    pub more: bool = false,
+    /// The movement that is open to be changed itself, not where it is used.
+    pub changing: str = "",
+    pub drawn: Vec<(u64, str)> = [],
+    /// Who or what of this scene can have the chosen one: record, name, has it already.
+    pub targets: Vec<(str, str, bool)> = [],
+    pub targets_stamp: str = "",
+    pub in_use: Option<MineUse> = .None,
+    pub places: Vec<UsedPlace> = [],
+    pub dial: str = "",
+    /// The row the next click in the view gives a thing to.
+    pub picking_row: Option<u64> = .None,
+    /// The open animation of things that has no builder of its own, "" none: its card is what it asks and offers.
+    pub maker: str = ""
+}
+
+const USE_REST: f64 = 0.7
+/// How near the player comes before a person's movement starts, when it is not said.
+const USE_NEAR: f64 = 2.0
+
+pub fn App.mine_update(mut s: App, msg: MineMsg) needs { bleed_engine.gl.Gl } {
+    match msg {
+        .New => s.mine_new()
+        .Press(i, x, y) => { s.made.ours.held = .Some(i); s.made.ours.from = [x, y]; s.made.ours.moved = false }
+        .Drag(x, y) => s.mine_drag(x, y)
+        .Drop(x, y) => s.mine_drop(x, y)
+        .Over(i) => s.mine_over(i)
+        .Open => if s.mine_at(s.made.ours.chosen) is .Some(i) { s.mine_open(s.made.mine[i].file.clone(), s.made.thing.clone()) }
+        .Duplicate => s.mine_duplicate_chosen()
+        .Rename => s.mine_rename()
+        .RenameTo(name) => s.mine_rename_to(name)
+        .PickPicture => s.made.ours.picking_picture = !s.made.ours.picking_picture
+        .Picture(k) => s.mine_picture_set(k)
+        .PutOn(path) => s.mine_put_on_thing(path)
+        .More => s.made.ours.more = !s.made.ours.more
+        .DialDown(name, share) => { s.made.ours.dial = name.clone(); s.mine_dial(name, share) }
+        .DialMove(name, share) => if s.made.ours.dial == name { s.mine_dial(name, share) }
+        .DialUp => { s.made.ours.dial = ""; s.studio.end_step(s.studio.scene) }
+        .Held(keep) => s.mine_change(MineChange.Held(keep))
+        .Once(once) => s.mine_change(MineChange.Once(once))
+        .Tick(n) => s.mine_tick(n)
+        .Keep => s.mine_keep_use()
+        .Cancel => s.mine_cancel()
+        .Remove => s.mine_remove()
+        .ChangeAll => if s.made.ours.in_use is .Some(u) { s.mine_open(u.file.clone(), u.target.clone()) }
+        .Copy => s.mine_copy_here()
+        .Go(n) => s.mine_go(n)
+        .AskPick(n) => s.made.ours.picking_row = if s.made.ours.picking_row == .Some(n) { .None } else { .Some(n) }
+        .AskOut(n) => s.mine_leave_out(n)
+        .AskSays(n, says) => s.mine_asked(n, .Some(says.clone()))
+        .AskMay(n) => s.mine_asked(n, .None)
+        .Play => s.mine_play()
+    }
+}
+
+/// The keys 1–9: the first tile is "New animation", then the animations as they stand.
+pub fn App.mine_key(mut s: App, tile: u64) needs { bleed_engine.gl.Gl } {
+    if tile == 0 { s.mine_new(); return }
+    let row = tile - 1
+    if row >= s.made.mine.len() || s.mine_unfit(row, s.made.thing).len() > 0 { return }
+    s.mine_choose(row)
+    s.mine_try(row, s.made.thing.clone(), true)
+}
+
+fn App.mine_new(mut s: App) needs { bleed_engine.gl.Gl } {
+    let path = s.made.thing.clone()
+    if path.len() == 0 { s.say("Click a person or a thing in the view first", false); return }
+    s.made_close()
+    if path.starts_with("persons/") { s.start_own_person(path) } else { s.movement_for(path) }
+}
+
+// ---- putting it on ----
+
+/// The name a scene calls the thing or person by; "" for a thing without one yet.
+pub fn App.mine_name_of(s: App, path: str) -> str {
+    if path.starts_with("persons/") { return bleed_engine.data.last_step(path) }
+    if path.len() == 0 { return "" }
+    bleed_engine.editor.track_id(s.studio.value_at(s.studio.scene, path))
+}
+
+pub fn App.mine_record_of(s: App, name: str, person: bool) -> str {
+    if person { return "persons/$name" }
+    s.scene_record(name) ?? ""
+}
+
+/// What a person is called.
+pub fn App.person_title(s: App, path: str) -> str {
+    s.studio.value_at(s.studio.scene, path).text_or("firstName", bleed_engine.moves.readable_name(bleed_engine.data.last_step(path)))
+}
+
+pub fn App.mine_title(s: App, path: str) -> str {
+    if path.starts_with("persons/") { s.person_title(path) } else if path.len() == 0 { "nothing" } else { s.thing_title(path) }
+}
+
+/// The rows of a sequence put on `target`: the main one plays it, the others their old things when they are here.
+fn App.mine_rows(s: App, file: str, target: str, entry: bleed_engine.moves.Listed) -> Vec<UseRow> {
+    let tree = s.studio.value_at(file, "")
+    let out: Vec<UseRow> = []
+    if bleed_engine.timeline.of_person(tree) { return out }
+    let main = bleed_engine.timeline.main_row(tree)
+    let asked = bleed_engine.timeline.asked_rows(tree)
+    for row in bleed_engine.timeline.thing_rows(tree) {
+        let path = if row == main { target.clone() }
+            else if entry.asks.find(row) is .Some(said) { if said.s.len() > 0 { s.scene_record(said.s) ?? "" } else { "" } }
+            else { s.scene_record(row) ?? "" }
+        let one = UseRow { row: row.clone(), path, says: "", may: false, asked: false }
+        for a in asked { if a.row == row { one.says = a.says.clone(); one.may = a.may; one.asked = true } }
+        out.push(move one)
+    }
+    out
+}
+
+pub fn App.mine_sequence(s: App, file: str, dials: bleed_engine.data.Value) -> bleed_engine.timeline.Sequence {
+    bleed_engine.timeline.unrolled(bleed_engine.timeline.read_sequence(bleed_engine.timeline.with_dials(s.studio.value_at(file, ""), dials)))
+}
+
+fn App.mine_use_of(s: App, file: str, target: str, taken: bool) -> MineUse {
+    let person = target.starts_with("persons/")
+    let stem = bleed_engine.project.base_name(file)
+    let name = s.mine_name_of(target)
+    let found: Option<bleed_engine.moves.Listed> = if name.len() > 0 { bleed_engine.moves.listed_for(s.studio.value_at(s.studio.scene, ""), name, stem) } else { .None }
+    let fresh = found is .None
+    let entry = found ?? bleed_engine.moves.Listed {
+        thing: name, sequence: stem, who: person, starts: if person { "near" } else { "press" }, label: "Use", within: if person { USE_NEAR } else { bleed_engine.moves.USUAL_WITHIN }
+    }
+    let rows = s.mine_rows(file, target, entry)
+    let sequence = s.mine_sequence(file, entry.dials)
+    MineUse { file: file.clone(), fresh, taken, target: target.clone(), rows, entry: move entry, sequence, playing: false }
+}
+
+/// Puts the shelf's animation on the chosen thing or person, on trial until it is kept.
+pub fn App.mine_try(mut s: App, i: u64, target: str, taken: bool) {
+    if target.len() == 0 || s.mine_unfit(i, target).len() > 0 { return }
+    let file = s.made.mine[i].file.clone()
+    s.made.draft = .None
+    s.made.ours.in_use = .Some(s.mine_use_of(file, target, taken))
+    s.made.clock = 0.0
+    s.mine_places(file)
+}
+
+fn App.mine_over(mut s: App, i: i64) {
+    if !s.made_open() || s.made.ours.held is .Some(_) { return }
+    if s.made.ours.in_use is .Some(u) && u.taken { return }
+    if i < 0 { s.made.ours.in_use = .None; return }
+    let row = i.to_u64()
+    if row >= s.made.mine.len() || s.mine_unfit(row, s.made.thing).len() > 0 { return }
+    if s.made.ours.in_use is .Some(u) && u.file == s.made.mine[row].file { return }
+    s.mine_try(row, s.made.thing.clone(), false)
+}
+
+/// The person or thing under this place of the view that can have the animation, "" when none.
+fn App.mine_under(s: App, row: u64, at: [f64; 2]) -> str {
+    if !s.made.mine[row].person {
+        let path = s.studio.pointed(at[0], at[1]).path
+        return if path.len() > 0 && s.can_move(path) { path } else { "" }
+    }
+    let persons = s.studio.value_at(s.studio.scene, "persons")
+    let best = ""
+    let nearest: f64 = 0.06
+    for i in 0..persons.items.len() {
+        let one = persons.items[i].clone()
+        // The body from the feet to the head, as it is seen.
+        for level in 0..5u64 {
+            let y = one.number_or("y", 0.0) + 0.2 + level.to_f64() * 0.38
+            let .Some(on) = s.studio.seen_at(bleed_engine.space.Vec3.new(one.number_or("x", 0.0), y, one.number_or("z", 0.0))) else { continue }
+            let away = std.f64.hypot(on[0] - at[0], on[1] - at[1])
+            if away < nearest { nearest = away; best = "persons/${persons.names[i]}" }
+        }
+    }
+    best
+}
+
+fn App.mine_drag(mut s: App, x: f32, y: f32) {
+    let .Some(row) = s.made.ours.held else { return }
+    if (x - s.made.ours.from[0]).abs() + (y - s.made.ours.from[1]).abs() > 6.0 { s.made.ours.moved = true }
+    if !s.made.ours.moved || row >= s.made.mine.len() { return }
+    let .Some(at) = s.in_view(x, y) else { s.made.ours.in_use = .None; return }
+    let target = s.mine_under(row, at)
+    if target.len() == 0 { s.made.ours.in_use = .None; return }
+    if s.made.ours.in_use is .Some(u) && u.target == target { return }
+    s.mine_try(row, target, false)
+}
+
+fn App.mine_drop(mut s: App, x: f32, y: f32) needs { bleed_engine.gl.Gl } {
+    let .Some(row) = s.made.ours.held else { return }
+    s.made.ours.held = .None
+    if row >= s.made.mine.len() { return }
+    if !s.made.ours.moved {
+        s.mine_choose(row)
+        if s.made_open() && s.mine_unfit(row, s.made.thing).len() == 0 { s.mine_try(row, s.made.thing.clone(), true) }
+        return
+    }
+    s.made.ours.in_use = .None
+    let .Some(at) = s.in_view(x, y) else { return }
+    let target = s.mine_under(row, at)
+    if target.len() == 0 { s.say(if s.made.mine[row].person { "Let it go on somebody." } else { "Let it go on a solid thing." }, false); return }
+    s.mine_choose(row)
+    s.mine_put_on_thing(target)
+}
+
+fn App.mine_choose(mut s: App, row: u64) {
+    let file = s.made.mine[row].file.clone()
+    if s.made.ours.chosen != file {
+        s.made.ours.renaming = false
+        s.made.ours.picking_picture = false
+        s.made.ours.more = false
+    }
+    s.made.ours.chosen = file
+    s.made.ours.targets_stamp = ""
+}
+
+/// A chip or a drop: the drawer turns to that thing or person, with the chosen animation on it.
+fn App.mine_put_on_thing(mut s: App, path: str) needs { bleed_engine.gl.Gl } {
+    let chosen = s.made.ours.chosen.clone()
+    s.made_open_for(path)
+    s.made.shelf = 1
+    s.made.ours.chosen = chosen.clone()
+    s.mine_read()
+    if s.mine_at(chosen) is .Some(i) { s.mine_try(i, s.made.thing.clone(), true) }
+}
+
+fn listed_has(listed: Vec<bleed_engine.moves.Listed>, stem: str, name: str) -> bool {
+    for k in 0..listed.len() { if listed[k].sequence == stem && listed[k].thing == name { return true } }
+    false
+}
+
+/// Who or what of the scene can have the chosen one, for its chips.
+fn App.mine_targets(mut s: App) {
+    let .Some(i) = s.mine_at(s.made.ours.chosen) else { s.made.ours.targets = []; return }
+    let stamp = "${s.made.ours.chosen} ${s.studio.scene} ${s.studio.version_of(s.studio.scene)} ${s.made.thing}"
+    if stamp == s.made.ours.targets_stamp { return }
+    s.made.ours.targets_stamp = stamp
+    let stem = bleed_engine.project.base_name(s.made.mine[i].file)
+    let listed = bleed_engine.moves.listed_in(s.studio.value_at(s.studio.scene, ""))
+    let out: Vec<(str, str, bool)> = []
+    if s.made.mine[i].person {
+        let persons = s.studio.value_at(s.studio.scene, "persons")
+        for name in persons.names { out.push(("persons/$name", s.person_title("persons/$name"), listed_has(listed, stem, name))) }
+    } else {
+        // The chosen thing, those that have it, then the other things that move.
+        let chosen = s.made.thing.clone()
+        if chosen.len() > 0 && !chosen.starts_with("persons/") { out.push((chosen.clone(), s.thing_title(chosen), listed_has(listed, stem, s.mine_name_of(chosen)))) }
+        let actors = s.studio.value_at(s.studio.scene, "actors")
+        for k in 0..actors.items.len() {
+            let path = "actors/$k"
+            if path == chosen || !actors.items[k].truth_or("moving", false) || out.len() >= 40 { continue }
+            out.push((path.clone(), s.thing_title(path), listed_has(listed, stem, s.mine_name_of(path))))
+        }
+    }
+    s.made.ours.targets = move out
+}
+
+// ---- where it is used ----
+
+fn App.mine_places(mut s: App, file: str) {
+    let stem = bleed_engine.project.base_name(file)
+    let out: Vec<UsedPlace> = []
+    for f in s.files {
+        if !f.name.starts_with("scenes/") || !s.studio.has_file(f.name) { continue }
+        let tree = s.studio.value_at(f.name, "")
+        for l in bleed_engine.moves.listed_in(tree) {
+            if l.sequence != stem { continue }
+            let title = if l.who {
+                tree.find("persons/${l.thing}").map({ move v => v.text_or("firstName", "") }) ?? ""
+            } else { "" }
+            let name = if title.len() > 0 { title } else { bleed_engine.moves.readable_name(l.thing) }
+            out.push(UsedPlace { scene: f.name.clone(), name: l.thing.clone(), person: l.who, title: "$name in the ${bleed_engine.things.readable(bleed_engine.project.base_name(f.name)).lower()}" })
+        }
+    }
+    s.made.ours.places = move out
+}
+
+fn App.mine_go(mut s: App, n: u64) needs { bleed_engine.gl.Gl } {
+    if n >= s.made.ours.places.len() { return }
+    let scene = s.made.ours.places[n].scene.clone()
+    let name = s.made.ours.places[n].name.clone()
+    let person = s.made.ours.places[n].person
+    s.made_close()
+    s.made.ours.in_use = .None
+    s.show_file(scene)
+    let path = s.mine_record_of(name, person)
+    if path.len() > 0 { s.studio.choose([path]) }
+}
+
+/// The movement of one's own that the scene gives the chosen person or thing: its track names it "self", so the
+/// movements read by what they move do not know it is theirs.
+pub fn App.mine_listed(s: App, path: str) -> Option<str> {
+    let person = path.starts_with("persons/")
+    let name = s.mine_name_of(if person { path.clone() } else { s.thing_record(path) })
+    if name.len() == 0 { return .None }
+    for l in bleed_engine.moves.listed_in(s.studio.value_at(s.studio.scene, "")) {
+        if l.thing != name || l.who != person { continue }
+        let file = movement_path(l.sequence)
+        if s.studio.has_file(file) && s.studio.value_at(file, "").truth_or("mine", false) { return .Some(l.sequence.clone()) }
+    }
+    .None
+}
+
+// ---- the line of a place ----
+
+/// Changes what this place says; a kept line is written at once.
+pub fn App.mine_change(mut s: App, move change: MineChange) {
+    let .Some(u) = s.made.ours.in_use else { return }
+    let entry = u.entry.duplicate()
+    let title = "When does it start"
+    match change {
+        .Starts(word) => entry.starts = word
+        .Within(by) => entry.within = (entry.within + by).max(0.5).min(8.0)
+        .Back(on) => entry.back = on
+        .Label(word) => entry.label = word
+        .Held(keep) => { entry.held = if keep { "keep" } else { "" }; title = "Held things" }
+        .Once(once) => { entry.once = once; title = "Only the first time" }
+        .Asks(asks) => { entry.asks = asks; title = "Which thing plays it" }
+    }
+    s.mine_set_entry(move entry, title, false)
+}
+
+fn App.mine_set_entry(mut s: App, move entry: bleed_engine.moves.Listed, title: str, more: bool) {
+    let .Some(u) = s.made.ours.in_use else { return }
+    let file = u.file.clone()
+    let fresh = u.fresh
+    let dialled = entry.dials.write_short() != u.entry.dials.write_short()
+    if !fresh {
+        let list = bleed_engine.moves.listed_with(s.studio.value_at(s.studio.scene, ""), entry)
+        let _ = s.studio.put(s.studio.scene.clone(), "movements", move list, title, more)
+    }
+    let .Some(v) = std.mem.replace(mut s.made.ours.in_use, .None) else { return }
+    v.entry = move entry
+    s.made.ours.in_use = .Some(move v)
+    if dialled { s.mine_replay(file) }
+}
+
+fn App.mine_replay(mut s: App, file: str) {
+    let .Some(u) = s.made.ours.in_use else { return }
+    let sequence = s.mine_sequence(file, u.entry.dials)
+    let .Some(v) = std.mem.replace(mut s.made.ours.in_use, .None) else { return }
+    v.sequence = move sequence
+    s.made.ours.in_use = .Some(move v)
+}
+
+/// The dials of the file, for the sliders.
+pub fn App.mine_dials(s: App, file: str) -> Vec<bleed_engine.timeline.SetDial> {
+    bleed_engine.timeline.read_dials(s.studio.value_at(file, ""))
+}
+
+fn App.mine_dial(mut s: App, name: str, share: f64) {
+    let .Some(u) = s.made.ours.in_use else { return }
+    for d in s.mine_dials(u.file) {
+        if d.name != name { continue }
+        let step: f64 = if d.kind == "times" || d.kind == "side" { 1.0 } else { 0.05 }
+        let value = (((d.from + (d.to - d.from) * share.max(0.0).min(1.0)) / step).round() * step * 1000.0).round() / 1000.0
+        let entry = u.entry.duplicate()
+        if entry.dials.kind != bleed_engine.data.Kind.Record { entry.dials = bleed_engine.data.record() }
+        if entry.dials.number_or(name, d.is) == value { return }
+        if (value - d.is).abs() < 0.001 { let _ = entry.dials.take(name) } else { let _ = entry.dials.put(name, bleed_engine.data.number(value)) }
+        s.mine_set_entry(move entry, "Turn a dial", true)
+        return
+    }
+}
+
+/// Ticked dials are part of the animation itself: they are offered wherever it is used.
+fn App.mine_tick(mut s: App, n: u64) {
+    let file = s.mine_card_file()
+    if file.len() == 0 { return }
+    let tree = s.studio.value_at(file, "")
+    let offered = bleed_engine.timeline.offered_dials(tree)
+    if n >= offered.len() { return }
+    let list = bleed_engine.timeline.ticked(tree, offered[n])
+    if list.len() == 0 { let _ = s.studio.take(file.clone(), ["dials"]) }
+    else { let _ = s.studio.put(file.clone(), "dials", bleed_engine.data.list(move list), "What can be set later", false) }
+    s.mine_replay(file)
+}
+
+/// The animation whose card is on the right: the one being used, else the open one.
+pub fn App.mine_card_file(s: App) -> str {
+    if s.made.ours.in_use is .Some(u) { u.file.clone() } else { s.line.file.clone() }
+}
+
+/// The names the things will be found by, and the line of the scene: one step.
+fn App.mine_keep_use(mut s: App) needs { bleed_engine.gl.Gl } {
+    let .Some(u) = s.made.ours.in_use else { return }
+    if !u.fresh { return }
+    for r in u.rows {
+        if r.asked && r.path.len() == 0 && !r.may { s.say("Choose first: ${r.says}", false); return }
+    }
+    let entry = u.entry.duplicate()
+    let target = u.target.clone()
+    let file = u.file.clone()
+    let rows: Vec<(str, str, bool)> = [(r.row.clone(), r.path.clone(), r.asked) for r in u.rows]
+    let tree = s.studio.value_at(file, "")
+    let main = bleed_engine.timeline.main_row(tree)
+    let scene = s.studio.scene.clone()
+    entry.thing = if entry.who { bleed_engine.data.last_step(target) } else { s.loosen(target) }
+    let asks = bleed_engine.data.record()
+    for (row, path, asked) in rows {
+        if row == main { continue }
+        let who = if path.len() > 0 { s.loosen(path) } else { "" }
+        if who != row { let _ = asks.put(row, bleed_engine.data.text(who)) }
+    }
+    entry.asks = move asks
+    let list = bleed_engine.moves.listed_with(s.studio.value_at(scene, ""), entry)
+    let _ = s.studio.put(scene.clone(), "movements", move list, "Add a movement", true)
+    s.studio.end_step(scene)
+    let title = s.mine_title(target)
+    let label = tree.text_or("label", "the animation")
+    s.made.ours.in_use = .None
+    s.made_close()
+    s.studio.choose([target])
+    s.moving.chosen_seen = ""
+    s.say("Kept: $title does “$label”. Save writes it to the project.", false)
+}
+
+pub fn App.mine_cancel(mut s: App) {
+    s.made.ours.in_use = .None
+    s.made.ours.picking_row = .None
+    s.made_unshow()
+}
+
+/// This place no longer has it; the animation stays in Mine.
+fn App.mine_remove(mut s: App) {
+    let .Some(u) = s.made.ours.in_use else { return }
+    let scene = s.studio.scene.clone()
+    let list = s.studio.value_at(scene, "movements")
+    let kept: Vec<bleed_engine.data.Value> = []
+    for one in list.items {
+        let l = bleed_engine.moves.listed_of(one)
+        if !(l.thing == u.entry.thing && l.who == u.entry.who && l.sequence == u.entry.sequence) { kept.push(one.clone()) }
+    }
+    let _ = s.studio.put(scene.clone(), "movements", bleed_engine.data.list(move kept), "Take the movement off", false)
+    s.mine_cancel()
+}
+
+// ---- changing the animation itself ----
+
+/// Opens it in the builder it was made with: a change works everywhere it is used.
+fn App.mine_open(mut s: App, file: str, target: str) needs { bleed_engine.gl.Gl } {
+    let person = bleed_engine.timeline.of_person(s.studio.value_at(file, ""))
+    let who = if person && !target.starts_with("persons/") { s.first_person() } else { target.clone() }
+    s.made_close()
+    s.made.ours.in_use = .None
+    s.made.ours.changing = file.clone()
+    let name = bleed_engine.project.base_name(file)
+    if person {
+        if who.len() > 0 { s.studio.choose([who.clone()]); s.moving.chosen_seen = who.clone() }
+        s.open_movement(name)
+        s.line.own.who = who
+        s.line.own.stamp = ""
+        s.line.own.drawn = []
+    } else {
+        s.open_with_its_thing(name)
+    }
+}
+
+fn App.first_person(s: App) -> str {
+    let persons = s.studio.value_at(s.studio.scene, "persons")
+    if persons.names.len() > 0 { "persons/${persons.names[0]}" } else { "" }
+}
+
+/// A copy of the file under a new name.
+fn App.mine_copy_file(mut s: App, file: str, label: str) -> str {
+    let tree = s.studio.value_at(file, "")
+    let stem = bleed_engine.project.base_name(file)
+    let n: u64 = 2
+    let copy = "sequences/$stem-copy.json"
+    while s.file_number(copy) is .Some(_) || s.studio.has_file(copy) { copy = "sequences/$stem-copy-$n.json"; n += 1 }
+    let _ = tree.put("label", bleed_engine.data.text(label.clone()))
+    let _ = tree.put("mine", bleed_engine.data.truth(true))
+    s.studio.create(copy, move tree)
+    s.files.push(File { name: copy.clone(), size: 0, loaded: true })
+    copy
+}
+
+fn App.mine_duplicate_chosen(mut s: App) {
+    let .Some(i) = s.mine_at(s.made.ours.chosen) else { return }
+    let name = s.made.mine[i].name.clone()
+    let copy = s.mine_copy_file(s.made.mine[i].file.clone(), "$name copy")
+    s.mine_read()
+    s.made.ours.chosen = copy
+    s.made.ours.targets_stamp = ""
+    s.say("A copy is in Mine: change it without touching “$name”.", false)
+}
+
+/// This place gets an animation of its own, a copy.
+fn App.mine_copy_here(mut s: App) needs { bleed_engine.gl.Gl } {
+    let .Some(u) = s.made.ours.in_use else { return }
+    let file = u.file.clone()
+    let target = u.target.clone()
+    let entry = u.entry.duplicate()
+    let fresh = u.fresh
+    let label = s.studio.value_at(file, "").text_or("label", "Animation")
+    let who = s.mine_title(target)
+    let copy = s.mine_copy_file(file, "$label ($who)")
+    if !fresh {
+        let scene = s.studio.scene.clone()
+        let list = s.studio.value_at(scene, "movements")
+        for i in 0..list.items.len() {
+            let l = bleed_engine.moves.listed_of(list.items[i])
+            if l.thing == entry.thing && l.who == entry.who && l.sequence == entry.sequence { let _ = list.items[i].put("sequence", bleed_engine.data.text(bleed_engine.project.base_name(copy))) }
+        }
+        let _ = s.studio.put(scene.clone(), "movements", move list, "Make a copy", false)
+    }
+    entry.sequence = bleed_engine.project.base_name(copy)
+    if s.made.ours.in_use is .Some(_) {
+        let .Some(v) = std.mem.replace(mut s.made.ours.in_use, .None) else { return }
+        v.file = copy.clone()
+        v.entry = move entry
+        s.made.ours.in_use = .Some(move v)
+    }
+    s.mine_read()
+    s.made.ours.chosen = copy.clone()
+    s.mine_places(copy)
+    if s.moving.opened.len() > 0 && !s.made_open() { s.open_movement(bleed_engine.project.base_name(copy)) }
+    s.say("$who has a copy now: changes to it stay here.", false)
+}
+
+fn App.mine_rename(mut s: App) {
+    s.made.ours.renaming = !s.made.ours.renaming
+    if !s.made.ours.renaming { s.studio.end_step(s.made.ours.chosen) }
+}
+
+fn App.mine_rename_to(mut s: App, name: str) {
+    let file = s.made.ours.chosen.clone()
+    if !s.studio.has_file(file) { return }
+    let _ = s.studio.put(file, "label", bleed_engine.data.text(name.clone()), "Rename", true)
+    s.mine_read()
+}
+
+fn App.mine_picture_set(mut s: App, k: u64) {
+    let .Some(i) = s.mine_at(s.made.ours.chosen) else { return }
+    if k >= s.made.mine[i].moments.len() { return }
+    let _ = s.studio.put(s.made.ours.chosen.clone(), "picture", bleed_engine.data.number(s.made.mine[i].moments[k]), "Other picture", false)
+    s.made.ours.picking_picture = false
+    s.mine_read()
+}
+
+// ---- which thing plays which row ----
+
+pub fn App.mine_picks_row(s: App) -> bool { s.made.ours.picking_row is .Some(_) && s.made.ours.in_use is .Some(_) && s.moving_tab() }
+
+/// A click in the view gives the waiting row its thing.
+pub fn App.mine_row_point(mut s: App, x: f64, y: f64) {
+    let .Some(n) = s.made.ours.picking_row else { return }
+    let path = s.studio.pointed(x, y).path
+    if path.len() == 0 || !s.can_move(path) { s.say("Click a solid thing.", false); return }
+    s.mine_row_set(n, path)
+    s.made.ours.picking_row = .None
+}
+
+fn App.mine_row_set(mut s: App, n: u64, path: str) {
+    let .Some(u) = s.made.ours.in_use else { return }
+    if n >= u.rows.len() { return }
+    let .Some(v) = std.mem.replace(mut s.made.ours.in_use, .None) else { return }
+    v.rows[n].path = path.clone()
+    s.made.ours.in_use = .Some(move v)
+    s.made.clock = 0.0
+    let .Some(now) = s.made.ours.in_use else { return }
+    if now.fresh { return }
+    // A kept line says it at once.
+    let asks = if now.entry.asks.kind == bleed_engine.data.Kind.Record { now.entry.asks.clone() } else { bleed_engine.data.record() }
+    let row = now.rows[n].row.clone()
+    let who = if path.len() > 0 { s.loosen(path) } else { "" }
+    let _ = asks.put(row, bleed_engine.data.text(who))
+    s.mine_change(MineChange.Asks(asks))
+}
+
+fn App.mine_leave_out(mut s: App, n: u64) { s.mine_row_set(n, "") }
+
+// ---- while it is made ----
+
+/// What the rows are asked for with is part of the file: `says` changes the words, without them "may be left out".
+fn App.mine_asked(mut s: App, n: u64, says: Option<str>) {
+    let file = if s.made.ours.maker.len() > 0 { s.made.ours.maker.clone() } else { s.line.file.clone() }
+    if !s.studio.has_file(file) { return }
+    let asked = bleed_engine.timeline.asked_rows(s.studio.value_at(file, ""))
+    if n >= asked.len() { return }
+    let typed = says is .Some(_)
+    let list: Vec<bleed_engine.data.Value> = []
+    for i in 0..asked.len() {
+        let words = if i == n && says is .Some(w) { w.clone() } else { asked[i].says.clone() }
+        let may = if i == n && !typed { !asked[i].may } else { asked[i].may }
+        let one = bleed_engine.data.record().with("row", bleed_engine.data.text(asked[i].row.clone())).with("says", bleed_engine.data.text(words))
+        list.push(if may { one.with("may", bleed_engine.data.truth(true)) } else { one })
+    }
+    let _ = s.studio.put(file, "asks", bleed_engine.data.list(move list), "What it asks", typed)
+}
+
+fn App.mine_find_maker(mut s: App) {
+    let file = s.line.file.clone()
+    let found = !s.made_open() && s.made.ours.in_use is .None && file.len() > 0 && s.studio.has_file(file) && is_loose_mine(s.studio.value_at(file, ""))
+    s.made.ours.maker = if found { file } else { "" }
+}
+
+/// An animation of things of one's own that neither the pieces nor the ready movements build.
+fn is_loose_mine(tree: bleed_engine.data.Value) -> bool {
+    tree.truth_or("mine", false) && !tree.has("parts") && !tree.has("made") && !bleed_engine.timeline.of_person(tree)
+}
+
+// ---- the view ----
+
+fn App.mine_play(mut s: App) {
+    let .Some(v) = std.mem.replace(mut s.made.ours.in_use, .None) else { return }
+    v.playing = !v.playing
+    let playing = v.playing
+    s.made.ours.in_use = .Some(move v)
+    s.line_stop()
+    s.made.clock = 0.0
+    if !playing { s.made_unshow() }
+}
+
+/// After any message: the use follows what is chosen; true while it is what the view shows.
+pub fn App.mine_after(mut s: App) -> bool needs { bleed_engine.gl.Gl } {
+    s.mine_keep_up()
+    s.mine_targets()
+    s.mine_find_maker()
+    let chosen = if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }
+    if s.made.ours.changing.len() > 0 && (s.line.file != s.made.ours.changing || s.made_open()) { s.made.ours.changing = "" }
+    if s.made_open() {
+        if s.made.draft is .Some(_) { s.made.ours.in_use = .None }
+    } else {
+        s.mine_follow(chosen)
+    }
+    let .Some(u) = s.made.ours.in_use else { return false }
+    // A kept line shows itself only while it is played; else the strip shows its file.
+    if !u.fresh && !u.playing { return false }
+    s.mine_preview()
+    true
+}
+
+/// The shelf is read again when one of its files changed (an undo, a rename) or it came on the screen.
+fn App.mine_keep_up(mut s: App) {
+    if !s.mine_shown() && !s.moving_sheet_shown() { return }
+    let stamp = "${s.files.len()} ${s.moving.moves.len()}"
+    for r in s.made.mine { stamp = "$stamp ${s.studio.version_of(r.file)}" }
+    if stamp == s.made.ours.read_stamp { return }
+    s.made.ours.read_stamp = stamp
+    s.mine_read()
+    s.made.ours.targets_stamp = ""
+}
+
+/// With a movement of one's own open for the chosen one, the card speaks of this place of use.
+fn App.mine_follow(mut s: App, chosen: str) {
+    let file = s.line.file.clone()
+    let target = if chosen.starts_with("persons/") || chosen.len() == 0 { chosen } else { s.thing_record(chosen) }
+    if file.len() == 0 || target.len() == 0 || file == s.made.ours.changing || !s.studio.has_file(file) || file == s.line.own.draft || !s.studio.value_at(file, "").truth_or("mine", false) {
+        s.made.ours.in_use = .None
+        return
+    }
+    let name = s.mine_name_of(target)
+    if name.len() == 0 || bleed_engine.moves.listed_for(s.studio.value_at(s.studio.scene, ""), name, bleed_engine.project.base_name(file)) is .None { s.made.ours.in_use = .None; return }
+    let stamp = "$file ${s.studio.version_of(file)} $target ${s.studio.version_of(s.studio.scene)}"
+    if stamp == s.made.ours.targets_stamp && s.made.ours.in_use is .Some(_) { return }
+    let playing = s.made.ours.in_use is .Some(u) && u.playing && u.file == file && u.target == target
+    let found = s.mine_use_of(file, target, true)
+    found.playing = playing
+    s.made.ours.in_use = .Some(move found)
+    s.mine_read()
+    s.mine_places(file)
+}
+
+fn mine_moment(clock: f64, length: f64) -> f64 { clock.min(length) }
+
+/// Shows the use at its moment: the person as a figure, the things where their rows have them.
+fn App.mine_preview(mut s: App) {
+    let .Some(u) = s.made.ours.in_use else { return }
+    let time = mine_moment(s.made.clock, u.sequence.length)
+    s.line.motion.strokes = []
+    s.line.motion.spots = []
+    s.line.motion.labels = []
+    s.line.motion.grips = []
+    s.line.motion.note = ""
+    if u.target.starts_with("persons/") {
+        let person = s.studio.value_at(s.studio.scene, u.target)
+        let at = [person.number_or("x", 0.0), person.number_or("y", 0.0), person.number_or("z", 0.0)]
+        let turn = person.number_or("rotation", person.number_or("turn", 0.0))
+        let m = bleed_engine.people.Movement.of(u.sequence)
+        if !s.record_adapts(u.target) { m.limbs_adapt = false }
+        let figure = s.studio.figure_of(person.text_or("character", ""), at, turn, m, time, false)
+        s.studio.show_motion([], [], [figure], [])
+    } else {
+        let tree_rows = bleed_engine.timeline.thing_rows(s.studio.value_at(u.file, ""))
+        let poses: Vec<bleed_engine.editor.ThingPose> = []
+        for r in u.rows {
+            if r.path.len() == 0 { continue }
+            let record = s.studio.value_at(s.studio.scene, r.path)
+            let place = record.point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+            let home = bleed_engine.timeline.Stand3 { at: [place.x, place.y, place.z], turn: record.number_or("turn", 0.0), pitch: record.number_or("pitch", 0.0), roll: record.number_or("roll", 0.0) }
+            for t in 0..u.sequence.tracks.len() {
+                if u.sequence.tracks[t].kind != "actor" || u.sequence.tracks[t].target != r.row { continue }
+                let now = bleed_engine.timeline.played_stand(u.sequence.tracks[t], home, time, s.mine_name_of(r.path) != r.row)
+                poses.push(bleed_engine.editor.ThingPose { path: r.path.clone(), at: now.at, turn: now.turn, pitch: now.pitch, roll: now.roll })
+            }
+        }
+        s.studio.show_motion(move poses, [], [], [])
+    }
+    s.made.shown = true
+    s.view_changed = true
+}
+
+/// A frame of the use on show; true while it moves.
+pub fn App.mine_frame(mut s: App, passed: f64) -> bool needs { bleed_engine.gl.Gl } {
+    if !s.moving_tab() { return false }
+    let .Some(u) = s.made.ours.in_use else { return false }
+    if !u.fresh && !u.playing { return false }
+    s.made.clock += passed
+    if s.made.clock > u.sequence.length + USE_REST { s.made.clock = 0.0 }
+    s.mine_preview()
+    true
+}

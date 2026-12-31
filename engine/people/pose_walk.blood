@@ -1,0 +1,78 @@
+namespace bleed_engine.people
+
+// Walking somewhere during an animation made pose by pose: a "person" track that only moves and turns them in a
+// straight line. Whatever plays sequences walks their legs while the place changes. Turns are in radians.
+
+/// Metres a second.
+pub const WALK_SPEED: f64 = 1.0
+
+/// The track that takes the person of this name from one place to another, turned `yaw` at the start.
+pub fn walk_track(name: str, from: [f64; 3], to: [f64; 3], yaw: f64) -> bleed_engine.data.Value {
+    let far = std.f64.hypot(to[0] - from[0], to[2] - from[2])
+    let took = hundredths((far / WALK_SPEED).max(0.4))
+    let heading = std.f64.atan2(to[0] - from[0], to[2] - from[2])
+    let at = bleed_engine.data.list([walk_key(0.0, place(from)), walk_key(took, place(to))])
+    let turn = bleed_engine.data.list([walk_key(0.0, bleed_engine.data.number(hundredths(yaw))), walk_key((took * 0.5).min(0.3), bleed_engine.data.number(hundredths(heading)))])
+    bleed_engine.data.record().with("kind", bleed_engine.data.text("person")).with("name", bleed_engine.data.text(name.clone()))
+        .with("target", bleed_engine.data.text(name.clone())).with("channels", bleed_engine.data.record().with("at", move at).with("turn", move turn))
+}
+
+fn hundredths(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+fn place(p: [f64; 3]) -> bleed_engine.data.Value { bleed_engine.data.list([bleed_engine.data.number(hundredths(p[0])), bleed_engine.data.number(hundredths(p[1])), bleed_engine.data.number(hundredths(p[2]))]) }
+
+fn walk_key(time: f64, move value: bleed_engine.data.Value) -> bleed_engine.data.Value {
+    bleed_engine.data.record().with("time", bleed_engine.data.number(time)).with("value", move value).with("ease", bleed_engine.data.text("line"))
+}
+
+/// The number of the track that walks someone, when the sequence has one.
+pub fn walk_of(q: bleed_engine.timeline.Sequence) -> Option<u64> {
+    for t in 0..q.tracks.len() { if q.tracks[t].kind == "person" && q.tracks[t].has("at") { return .Some(t) } }
+    .None
+}
+
+/// Where the walk is at a moment.
+pub struct Walked {
+    pub at: [f64; 3]
+    pub yaw: f64
+    /// Metres gone by then.
+    pub gone: f64
+    /// When the walk ends.
+    pub end: f64
+    pub moving: bool
+}
+
+pub fn walked_at(t: bleed_engine.timeline.Track, time: f64) -> Option<Walked> {
+    let now = t.at("at", time)?
+    if now.numbers.len() < 3 { return .None }
+    let at: [f64; 3] = [now.numbers[0], now.numbers[1], now.numbers[2]]
+    let yaw: f64 = 0.0
+    if t.at("turn", time) is .Some(v) && v.numbers.len() > 0 { yaw = v.numbers[0] }
+    let gone: f64 = 0.0
+    let end: f64 = 0.0
+    let start: f64 = 0.0
+    if t.at("at", 0.0) is .Some(first) && first.numbers.len() >= 3 { gone = std.f64.hypot(at[0] - first.numbers[0], at[2] - first.numbers[2]); start = 0.0 }
+    for c in 0..t.channels.len() {
+        if t.channels[c].name == "at" && t.channels[c].keys.len() > 0 { end = t.channels[c].keys[t.channels[c].keys.len() - 1].time }
+    }
+    .Some(Walked { at, yaw, gone, end, moving: time > start && time < end })
+}
+
+/// The body of a pose while walking: the legs step, and arms the pose leaves at rest swing.
+pub fn Shape.walking(s: Shape, person: Mat, frame: Frame, gone: f64) -> Posed {
+    let b = Body.of(s.angles())
+    b.head_turn = s.head[0]
+    b.head_down = s.head[1]
+    b.walk(gone * 4.5, 1.0, 0.0, false)
+    let still = Shape.standing()
+    for i in 0..2 {
+        let held = false
+        for k in 0..3 { if (s.arms[i][k] - still.arms[i][k]).abs() > 0.0005 { held = true } }
+        if held { b.arms[i] = s.arms[i] }
+    }
+    let trunk = b.trunk(person, 0.0, 0.0, 0.0, 0.0)
+    let straight = Mat.identity()
+    let arms = [b.arm(0, trunk.chest, straight, frame.shoulder(0)), b.arm(1, trunk.chest, straight, frame.shoulder(1))]
+    let legs = [b.leg(0, trunk.hips, frame.girth, 0.0), b.leg(1, trunk.hips, frame.girth, 0.0)]
+    Posed { trunk, arms, legs }
+}

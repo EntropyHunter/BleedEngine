@@ -1,0 +1,249 @@
+namespace bleed_engine.people
+
+// What the hands hold in an animation made pose by pose. A hand keeps to a point of a thing for a stretch of the
+// movement. Both ends are counted from a pose, so that they stay with their poses when those are moved, added or taken
+// away. In the file the stretches are the keys of "touch" tracks, one for each thing.
+
+/// A moment of an animation of poses: so many seconds after a pose.
+@derive(Copy)
+pub struct Anchor { pub pose: u64, pub after: f64 }
+
+pub struct Hold {
+    /// 0 the left hand, 1 the right one.
+    pub hand: u64,
+    /// The id of the held thing; "" for a place of the scene.
+    pub thing: str,
+    /// The point held, in the frame of the thing.
+    pub at: [f64; 3],
+    pub from: Anchor,
+    /// Nothing: held to the end.
+    pub to: Option<Anchor> = .None
+}
+
+/// The end of a stretch that is held to the end.
+pub const HELD_ON: f64 = 1.0e9
+
+/// Moments nearer to each other than this are one.
+const AT_ONCE: f64 = 0.0015
+
+fn Hold.again(h: Hold) -> Hold { Hold { hand: h.hand, thing: h.thing.clone(), at: h.at, from: h.from, to: h.to } }
+
+pub fn PoseRun.moment(r: PoseRun, a: Anchor) -> f64 {
+    let times = r.times_at()
+    if a.pose >= times.len() { return a.after }
+    seconds(times[a.pose] + a.after)
+}
+
+pub fn PoseRun.anchor(r: PoseRun, time: f64) -> Anchor {
+    let pose = r.pose_at(time)
+    Anchor { pose, after: seconds(time - r.times_at()[pose]) }
+}
+
+fn seconds(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+
+/// When stretch `k` begins and ends; `HELD_ON` for one that lasts to the end.
+pub fn PoseRun.hold_span(r: PoseRun, k: u64) -> (f64, f64) {
+    let to = if r.holds[k].to is .Some(a) { r.moment(a) } else { HELD_ON }
+    (r.moment(r.holds[k].from), to)
+}
+
+/// The stretch in which a hand holds something at a moment.
+pub fn PoseRun.holding(r: PoseRun, hand: u64, time: f64) -> Option<u64> {
+    for k in 0..r.holds.len() {
+        if r.holds[k].hand != hand { continue }
+        let (from, to) = r.hold_span(k)
+        if time >= from - AT_ONCE && time < to - AT_ONCE { return .Some(k) }
+    }
+    .None
+}
+
+/// Puts a stretch from one moment to another; nothing when it has no length.
+fn PoseRun.lay_hold(mut r: PoseRun, hand: u64, thing: str, at: [f64; 3], from: f64, to: f64) {
+    if to <= from + AT_ONCE { return }
+    let end: Option<Anchor> = if to < HELD_ON { Option.Some(r.anchor(to)) } else { Option.None }
+    r.holds.push(Hold { hand, thing: thing.clone(), at, from: r.anchor(from), to: end })
+}
+
+/// Frees a hand between two moments; what it held before and after stays.
+fn PoseRun.free_hand(mut r: PoseRun, hand: u64, a: f64, b: f64) {
+    let all: Vec<(Hold, f64, f64)> = []
+    for k in 0..r.holds.len() {
+        let (from, to) = r.hold_span(k)
+        all.push((r.holds[k].again(), from, to))
+    }
+    r.holds = []
+    for one in all {
+        if one.0.hand != hand || one.2 <= a + AT_ONCE || one.1 >= b - AT_ONCE { r.holds.push(one.0.again()); continue }
+        r.lay_hold(hand, one.0.thing.clone(), one.0.at, one.1, a)
+        r.lay_hold(hand, one.0.thing.clone(), one.0.at, b, one.2)
+    }
+}
+
+/// A hand takes hold at a pose and keeps it until it next takes hold of something.
+pub fn PoseRun.hold_from(mut r: PoseRun, pose: u64, hand: u64, thing: str, at: [f64; 3]) {
+    if pose >= r.steps.len() { return }
+    let from = r.times_at()[pose]
+    let to = HELD_ON
+    for k in 0..r.holds.len() {
+        let (begins, ends) = r.hold_span(k)
+        if r.holds[k].hand == hand && begins > from + AT_ONCE && begins < to { to = begins }
+    }
+    r.free_hand(hand, from, to)
+    r.lay_hold(hand, thing, at, from, to)
+}
+
+/// The hand lets go at a pose of what it holds there; what it takes hold of later stays.
+pub fn PoseRun.let_go(mut r: PoseRun, pose: u64, hand: u64) {
+    if pose >= r.steps.len() { return }
+    let now = r.times_at()[pose]
+    let .Some(k) = r.holding(hand, now) else { return }
+    let (from, to) = r.hold_span(k)
+    r.free_hand(hand, now, to)
+}
+
+/// Swaps what the two hands hold in one pose.
+pub fn PoseRun.mirror_hands(mut r: PoseRun, pose: u64) {
+    if pose >= r.steps.len() { return }
+    let times = r.times_at()
+    let from = times[pose]
+    let to = if pose + 1 < times.len() { times[pose + 1] } else { HELD_ON }
+    let held: [Option<Hold>; 2] = [.None, .None]
+    for hand in 0..2u64 { if r.holding(hand, from) is .Some(k) { held[hand] = .Some(r.holds[k].again()) } }
+    for hand in 0..2u64 { r.free_hand(hand, from, to) }
+    for hand in 0..2u64 {
+        if held[1 - hand] is .Some(h) { r.lay_hold(hand, h.thing.clone(), h.at, from, to) }
+    }
+}
+
+/// Moves one end of a stretch. It stops at the hand's other stretches.
+pub fn PoseRun.move_hold(mut r: PoseRun, k: u64, end: bool, time: f64) {
+    if k >= r.holds.len() { return }
+    let (from, to) = r.hold_span(k)
+    let low: f64 = 0.0
+    let high = HELD_ON
+    for n in 0..r.holds.len() {
+        if n == k || r.holds[n].hand != r.holds[k].hand { continue }
+        let (a, b) = r.hold_span(n)
+        if b <= from + AT_ONCE && b > low { low = b }
+        if a >= from + AT_ONCE && a < high { high = a }
+    }
+    if end {
+        let at = time.max(from + 0.05).min(high)
+        // Past the last pose there is nothing to let go for.
+        r.holds[k].to = if at >= r.length() - AT_ONCE && high >= HELD_ON { Option.None } else { Option.Some(r.anchor(at)) }
+    } else {
+        let at = time.max(low).min(if to < HELD_ON { to - 0.05 } else { r.length() })
+        r.holds[k].from = r.anchor(at)
+    }
+}
+
+pub fn PoseRun.drop_hold(mut r: PoseRun, k: u64) {
+    let out: Vec<Hold> = []
+    for n in 0..r.holds.len() { if n != k { out.push(r.holds[n].again()) } }
+    r.holds = move out
+}
+
+/// The stretches go with the poses when a copy of one is put after `at`.
+fn PoseRun.holds_make_room(mut r: PoseRun, at: u64) {
+    for k in 0..r.holds.len() {
+        if r.holds[k].from.pose > at { r.holds[k].from.pose += 1 }
+        if r.holds[k].to is .Some(a) && a.pose > at { r.holds[k].to = .Some(Anchor { pose: a.pose + 1, after: a.after }) }
+    }
+}
+
+/// And when pose `i` goes: what only it held goes with it, an end that was counted from it moves to the next pose.
+/// Called before the pose is taken out.
+fn PoseRun.holds_close_up(mut r: PoseRun, i: u64) {
+    let times = r.times_at()
+    let last = i + 1 == times.len()
+    let out: Vec<Hold> = []
+    for k in 0..r.holds.len() {
+        let (from, to) = r.hold_span(k)
+        let h = r.holds[k].again()
+        let here = times[i] >= from - AT_ONCE && times[i] < to - AT_ONCE
+        let before = i > 0 && times[i - 1] >= from - AT_ONCE && times[i - 1] < to - AT_ONCE
+        let after = !last && times[i + 1] >= from - AT_ONCE && times[i + 1] < to - AT_ONCE
+        if here && !before && !after { continue }
+        if h.from.pose > i { h.from.pose -= 1 }
+        else if h.from.pose == i { h.from.after = 0.0 }
+        if h.to is .Some(a) {
+            if a.pose > i { h.to = .Some(Anchor { pose: a.pose - 1, after: a.after }) }
+            else if a.pose == i { h.to = if last { Option.None } else { Option.Some(Anchor { pose: i, after: 0.0 }) } }
+        }
+        out.push(move h)
+    }
+    r.holds = move out
+}
+
+// ---- the file ----
+
+/// The stretches the "touch" tracks of a sequence give, counted from the poses already read.
+pub fn PoseRun.read_holds(mut r: PoseRun, q: bleed_engine.timeline.Sequence) {
+    r.holds = []
+    for t in 0..q.tracks.len() {
+        if q.tracks[t].kind != "touch" { continue }
+        for hand in 0..2u64 {
+            for c in 0..q.tracks[t].channels.len() {
+                if q.tracks[t].channels[c].name != TOUCH_NAMES[hand] { continue }
+                r.read_hand(q.tracks[t].target.clone(), hand, q.tracks[t].channels[c].keys.clone())
+            }
+        }
+    }
+}
+
+fn PoseRun.read_hand(mut r: PoseRun, thing: str, hand: u64, keys: Vec<bleed_engine.timeline.Key>) {
+    let k: u64 = 0
+    while k < keys.len() {
+        if keys[k].value.numbers.len() < 3 { k += 1; continue }
+        let at: [f64; 3] = [keys[k].value.numbers[0], keys[k].value.numbers[1], keys[k].value.numbers[2]]
+        let next = k + 1
+        // Keys that say the same place again are one stretch.
+        while next < keys.len() && keys[next].value.numbers.len() >= 3 && same_place(keys[next].value.numbers, at) { next += 1 }
+        let to = if next < keys.len() { keys[next].time } else { HELD_ON }
+        r.lay_hold(hand, thing.clone(), at, keys[k].time, to)
+        k = next
+    }
+}
+
+fn same_place(a: Vec<f64>, b: [f64; 3]) -> bool { (a[0] - b[0]).abs() < 0.001 && (a[1] - b[1]).abs() < 0.001 && (a[2] - b[2]).abs() < 0.001 }
+
+/// The things held during the animation, each with the channels of its "touch" track.
+pub fn PoseRun.touch_channels(r: PoseRun) -> Vec<(str, bleed_engine.data.Value)> {
+    let things: Vec<str> = []
+    for k in 0..r.holds.len() { if !things.contains(r.holds[k].thing) { things.push(r.holds[k].thing.clone()) } }
+    let out: Vec<(str, bleed_engine.data.Value)> = []
+    for thing in things {
+        let channels = bleed_engine.data.record()
+        for hand in 0..2u64 {
+            let keys = r.hand_keys(thing.clone(), hand)
+            if keys.len() > 0 { channels = (move channels).with(TOUCH_NAMES[hand], bleed_engine.data.list(move keys)) }
+        }
+        out.push((thing.clone(), move channels))
+    }
+    out
+}
+
+fn PoseRun.hand_keys(r: PoseRun, thing: str, hand: u64) -> Vec<bleed_engine.data.Value> {
+    let spans: Vec<(f64, f64, [f64; 3])> = []
+    for k in 0..r.holds.len() {
+        if r.holds[k].hand != hand || r.holds[k].thing != thing { continue }
+        let (from, to) = r.hold_span(k)
+        spans.push((from, to, r.holds[k].at))
+    }
+    spans.sort_by_key { s => s.0 }
+    let keys: Vec<bleed_engine.data.Value> = []
+    // Before its first key a channel says what that key says: a hand that is free at the start needs a word for it.
+    if spans.len() > 0 && spans[0].0 > AT_ONCE { keys.push(free_key(0.0)) }
+    for n in 0..spans.len() {
+        let (from, to, at) = spans[n]
+        keys.push(bleed_engine.data.record().with("time", bleed_engine.data.number(from))
+            .with("value", bleed_engine.data.list([bleed_engine.data.number(seconds(at[0])), bleed_engine.data.number(seconds(at[1])), bleed_engine.data.number(seconds(at[2]))]))
+            .with("ease", bleed_engine.data.text("hold")))
+        if to < HELD_ON && !(n + 1 < spans.len() && spans[n + 1].0 <= to + AT_ONCE) { keys.push(free_key(to)) }
+    }
+    keys
+}
+
+fn free_key(time: f64) -> bleed_engine.data.Value {
+    bleed_engine.data.record().with("time", bleed_engine.data.number(time)).with("value", bleed_engine.data.nothing())
+}

@@ -1,0 +1,272 @@
+namespace desk
+
+// The left panel while an own animation is made: ready poses, the ones kept by hand, and the poses of another
+// movement, each with its picture. A click puts the pose on the pose at the playhead.
+
+/// A pose offered in the panel: its name in the file of poses, what it is called and the body.
+pub struct PoseTile { pub name: str, pub label: str, pub shape: bleed_engine.people.Shape }
+
+const POSES_GAP: f64 = 6.0
+const SECTION_HEAD: f64 = 28.0
+const MOVE_ROW: f64 = 26.0
+const MOVES_SHOWN: u64 = 6
+
+/// What stands where in the panel, counted before scrolling.
+enum LeftPlace {
+    Head { title: str }
+    Ready { i: u64 }
+    Mine { i: u64 }
+    Keep
+    Taken { i: u64 }
+    Movement { file: str, name: str }
+    Note { text: str }
+}
+
+struct LeftItem { pub what: LeftPlace, pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// The tiles of one section, three in a row.
+struct TileRow { pub column: u64, pub y: f64, pub wide: f64, pub tall: f64 }
+
+fn TileRow.put(mut r: TileRow, mut out: Vec<LeftItem>, move what: LeftPlace) {
+    out.push(LeftItem { what, x: 8.0 + r.column.to_f64() * (r.wide + POSES_GAP), y: r.y, w: r.wide, h: r.tall })
+    r.column += 1
+    if r.column == 3 { r.column = 0; r.y += r.tall + POSES_GAP }
+}
+
+/// Where the next section starts.
+fn TileRow.end(mut r: TileRow) -> f64 {
+    if r.column > 0 { r.column = 0; r.y += r.tall + POSES_GAP }
+    r.y
+}
+
+/// Reads the lists of poses again when the files they come from have changed.
+pub fn App.own_lists(mut s: App) {
+    let poses = s.studio.poses_file() ?? ""
+    let from = s.line.own.from.clone()
+    let stamp = "$poses ${s.studio.version_of(poses)} $from ${if from.len() > 0 && s.studio.has_file(from) { s.studio.version_of(from) } else { 0u64 }} ${from.len() > 0 && s.studio.has_file(from)}"
+    if stamp == s.line.own.lists_stamp { return }
+    s.line.own.lists_stamp = stamp
+    s.line.own.ready = []
+    s.line.own.mine = []
+    s.line.own.taken = []
+    if poses.len() > 0 {
+        let all = s.studio.value_at(poses, "")
+        for i in 0..all.names.len() {
+            let entry = all.items[i].clone()
+            let mine = entry.truth_or("mine", false)
+            let label = if mine { entry.text_or("label", all.names[i]) } else { pose_word(all.names[i]) }
+            let tile = PoseTile { name: all.names[i].clone(), label, shape: bleed_engine.people.Shape.from(entry) }
+            if mine { s.line.own.mine.push(move tile) } else { s.line.own.ready.push(move tile) }
+        }
+    }
+    if from.len() > 0 && s.studio.has_file(from) {
+        let run = bleed_engine.people.PoseRun.read(s.studio.value_at(from, ""), s.studio.frame_of(s.own_character()))
+        let seen: Vec<str> = []
+        for i in 0..run.steps.len() {
+            let mark = run.steps[i].shape.stamp()
+            if has_text(seen, mark) { continue }
+            seen.push(move mark)
+            s.line.own.taken.push(PoseTile { name: "", label: "pose ${i + 1}", shape: run.steps[i].shape.again() })
+        }
+    }
+}
+
+/// The movements of a body, those that match the search.
+fn App.own_movements(s: App) -> Vec<(str, str)> {
+    let wanted = s.line.own.search.lower()
+    let out: Vec<(str, str)> = []
+    for m in s.moving.moves {
+        let body = false
+        for t in m.tracks { if t.kind == "body" { body = true } }
+        if !body || movement_path(m.file) == s.line.file { continue }
+        if wanted.len() > 0 && !m.name.lower().contains(wanted) && !m.file.lower().contains(wanted) { continue }
+        out.push((movement_path(m.file), m.name.clone()))
+    }
+    out
+}
+
+fn found_pose(tile: PoseTile, wanted: str) -> bool { wanted.len() == 0 || tile.label.lower().contains(wanted) }
+
+fn App.own_left_items(s: App, width: f64) -> Vec<LeftItem> {
+    let out: Vec<LeftItem> = []
+    let wide = (width - 16.0 - 2.0 * POSES_GAP) / 3.0
+    let tall = wide + 20.0
+    let wanted = s.line.own.search.lower()
+    let y: f64 = 4.0
+    let row = TileRow { column: 0, y: 0.0, wide, tall }
+    out.push(LeftItem { what: LeftPlace.Head { title: "Poses ${s.line.own.ready.len()}" }, x: 8.0, y, w: width - 16.0, h: SECTION_HEAD })
+    y += SECTION_HEAD
+    row.y = y
+    for i in 0..s.line.own.ready.len() { if found_pose(s.line.own.ready[i], wanted) { row.put(mut out, LeftPlace.Ready { i }) } }
+    y = row.end()
+    out.push(LeftItem { what: LeftPlace.Head { title: "My poses" }, x: 8.0, y, w: width - 16.0, h: SECTION_HEAD })
+    y += SECTION_HEAD
+    row.y = y
+    for i in 0..s.line.own.mine.len() { if found_pose(s.line.own.mine[i], wanted) { row.put(mut out, LeftPlace.Mine { i }) } }
+    row.put(mut out, LeftPlace.Keep)
+    y = row.end()
+    out.push(LeftItem { what: LeftPlace.Head { title: "From another movement" }, x: 8.0, y, w: width - 16.0, h: SECTION_HEAD })
+    y += SECTION_HEAD
+    let moves = s.own_movements()
+    // The chosen one stands first with its poses under it.
+    for one in moves {
+        if one.0 != s.line.own.from { continue }
+        out.push(LeftItem { what: LeftPlace.Movement { file: one.0.clone(), name: one.1.clone() }, x: 8.0, y, w: width - 16.0, h: MOVE_ROW })
+        y += MOVE_ROW
+        row.y = y
+        for i in 0..s.line.own.taken.len() { row.put(mut out, LeftPlace.Taken { i }) }
+        y = row.end()
+    }
+    let shown: u64 = 0
+    for one in moves {
+        if one.0 == s.line.own.from { continue }
+        if shown == MOVES_SHOWN { break }
+        out.push(LeftItem { what: LeftPlace.Movement { file: one.0.clone(), name: one.1.clone() }, x: 8.0, y, w: width - 16.0, h: MOVE_ROW })
+        y += MOVE_ROW
+        shown += 1
+    }
+    if moves.len() > shown + 1 { out.push(LeftItem { what: LeftPlace.Note { text: "${moves.len() - shown} more: find one above" }, x: 8.0, y, w: width - 16.0, h: MOVE_ROW }) }
+    out
+}
+
+pub fn own_left_head(s: App, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(HEAD)), clip_children: true })
+    v.row("head", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: HEADER }, gap: 6.0, align: ui.Align.Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        own_choice(mut v, "poses", "Poses", !s.line.own.moves_shown, false)
+        own_choice(mut v, "moves", "What moves here", s.line.own.moves_shown, true)
+    }
+}
+
+fn own_choice(mut v: ui.View<Msg>, key: str, label: str, on: bool, moves: bool) {
+    let style = v.style(ui.Style { bg: .Some(rgb(if on { BLUE } else { 0x454545 })), color: .Some(rgb(0xFFFFFF)), font: face(12.5, false), text_align: .Some(.Center), radius: 4.0, pad: ui.Insets.xy(2.0, 3.0) })
+    v.button_box(key, label.clone(), ui.Sizing.Fixed { pt: text_wide(label, 12.5, false) + 18.0 }, ui.Sizing.Fixed { pt: 22.0 }, style, Msg.Line(LineMsg.Own(OwnMsg.Tab(moves))))
+}
+
+const SEARCH_HIGH: f32 = 30.0
+
+pub fn own_left(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let field = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(8.0, 3.0) })
+    v.row("find", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: SEARCH_HIGH }, align: ui.Align.Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.field("search-poses", "Find a pose or a movement", s.line.own.search, ui.FieldSpec { w: ui.Sizing.Fixed { pt: width - 16.0 }, h: ui.Sizing.Fixed { pt: 22.0 }, style: field }, { move t => Msg.Typed("@line/own/search", t.clone()) })
+    }
+    let high = (height - SEARCH_HIGH).max(20.0)
+    let ground = v.style(ui.Style { clip_children: true })
+    let items = s.own_left_items(width.to_f64())
+    let most = if items.len() > 0 { let last = items.len() - 1; (items[last].y + items[last].h + 8.0 - high.to_f64()).max(0.0) } else { 0.0 }
+    let by = s.line.own.left_scroll.min(most)
+    v.stack("poses", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        v.stack("painted", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+            for one in items {
+                let y = one.y - by
+                if y + one.h < 0.0 || y > high.to_f64() { continue }
+                paint_left_item(s, mut v, one, y)
+            }
+        }
+        // The pictures come last: what is painted after a canvas would be hidden by it.
+        if !s.covered() {
+            for n in 0..items.len() {
+                let y = items[n].y - by
+                if y < -4.0 || y + items[n].w > high.to_f64() + 4.0 { continue }
+                let slot: u64 = match items[n].what { .Ready { i } => own_ready_slot(i), .Mine { i } => own_mine_slot(i), .Taken { i } => own_taken_slot(i), _ => 0u64 }
+                if slot == 0 { continue }
+                v.col_ix(n, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: (items[n].x + 4.0).to_f32(), top: (y + 3.0).to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+                    let side = (items[n].w - 8.0).to_f32()
+                    v.surface("portrait", slot.to_u32(), ui.Sizing.Fixed { pt: side }, ui.Sizing.Fixed { pt: side })
+                }
+            }
+        }
+        // Input goes to the node added last, so one that shows nothing covers the whole panel.
+        v.stack("hits", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v => }
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button, clicks } => if button == .Left { .Send(Msg.Line(LineMsg.Own(OwnMsg.Left(ev.x, ev.y, width, high)))) } else { .Pass }
+                .Wheel { dx, dy, precise } => .Send(Msg.Line(LineMsg.Own(OwnMsg.LeftWheel(dy))))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+fn paint_left_item(s: App, mut v: ui.View<Msg>, one: LeftItem, y: f64) {
+    match one.what {
+        .Head { title } => say(mut v, "▾ $title", one.x, y + 7.0, one.w, 12.5, 0xFFFFFF, true)
+        .Ready { i } => paint_pose_tile(mut v, one, y, s.line.own.ready[i].label)
+        .Mine { i } => paint_pose_tile(mut v, one, y, s.line.own.mine[i].label)
+        .Taken { i } => paint_pose_tile(mut v, one, y, s.line.own.taken[i].label)
+        .Keep => {
+            strip_paint(mut v, one.x, y, one.w, one.h, 0x35547F, 8.0)
+            strip_paint(mut v, one.x + 1.5, y + 1.5, one.w - 3.0, one.h - 3.0, 0x26303F, 7.0)
+            say(mut v, "+", one.x + one.w / 2.0 - 6.0, y + one.h / 2.0 - 28.0, 20.0, 22.0, 0x9CC0F5, false)
+            say(mut v, "Keep this", one.x + 10.0, y + one.h / 2.0 + 2.0, one.w - 14.0, 11.5, 0x9CC0F5, false)
+            say(mut v, "pose", one.x + one.w / 2.0 - 12.0, y + one.h / 2.0 + 18.0, one.w - 14.0, 11.5, 0x9CC0F5, false)
+        }
+        .Movement { file, name } => {
+            let on = file == s.line.own.from
+            strip_paint(mut v, one.x, y + 1.0, one.w, one.h - 2.0, if on { 0x35547F } else { 0x3A3A3A }, 5.0)
+            say(mut v, "${if on { "▾" } else { "▸" }} $name", one.x + 8.0, y + 5.0, one.w - 14.0, 12.0, 0xFFFFFF, false)
+        }
+        .Note { text } => say(mut v, text, one.x + 4.0, y + 6.0, one.w, 11.5, DIM, false)
+    }
+}
+
+fn paint_pose_tile(mut v: ui.View<Msg>, one: LeftItem, y: f64, label: str) {
+    strip_paint(mut v, one.x, y, one.w, one.h, 0x2E333B, 7.0)
+    let shown = fitted_to(label, one.w.to_f32() - 6.0, 11.0)
+    say(mut v, shown, one.x + (one.w - text_wide(shown, 11.0, false).to_f64()) / 2.0, y + one.h - 17.0, one.w, 11.0, 0xE6E9EE, false)
+}
+
+/// A press in the panel.
+pub fn App.own_left_down(mut s: App, x: f64, y: f64, width: f32, high: f32) {
+    let items = s.own_left_items(width.to_f64())
+    let most = if items.len() > 0 { let last = items.len() - 1; (items[last].y + items[last].h + 8.0 - high.to_f64()).max(0.0) } else { 0.0 }
+    let at = y + s.line.own.left_scroll.min(most)
+    s.line.focused = true
+    for one in items {
+        if x < one.x || x > one.x + one.w || at < one.y || at > one.y + one.h { continue }
+        match one.what {
+            .Ready { i } => s.own_take(s.line.own.ready[i].shape.again())
+            .Mine { i } => s.own_take(s.line.own.mine[i].shape.again())
+            .Taken { i } => s.own_take(s.line.own.taken[i].shape.again())
+            .Keep => s.own_keep_pose()
+            .Movement { file, name } => {
+                s.line.own.from = if s.line.own.from == file { "" } else { file.clone() }
+                if s.line.own.from.len() > 0 && !s.studio.has_file(file) && s.file_number(file) is .Some(_) { s.order(file_deed("read", file.clone())) }
+            }
+            _ => ()
+        }
+        return
+    }
+}
+
+/// Puts an offered pose on the pose at the playhead.
+fn App.own_take(mut s: App, move shape: bleed_engine.people.Shape) {
+    if s.line.own.run.len() == 0 { return }
+    s.line_stop()
+    let run = s.line.own.run[0].again()
+    let at = s.own_pose()
+    run.steps[at].shape = move shape
+    s.own_write(move run, "Take a pose", false)
+    s.own_go(at)
+}
+
+/// Keeps the pose at the playhead in the project's file of poses, under a name of its own.
+fn App.own_keep_pose(mut s: App) {
+    if s.line.own.run.len() == 0 { return }
+    let .Some(file) = s.studio.poses_file() else { s.say("This project has no file of poses", true); return }
+    let n: u64 = 1
+    let all = s.studio.value_at(file, "")
+    while all.has("myPose$n") { n += 1 }
+    // A pose taken from the project may still carry the label it had there.
+    let entry = s.line.own.run[0].steps[s.own_pose()].shape.to()
+    let _ = entry.take("label")
+    let _ = entry.put("label", bleed_engine.data.text("My pose $n"))
+    let _ = entry.put("mine", bleed_engine.data.truth(true))
+    let _ = s.studio.put(file, "myPose$n", move entry, "Keep a pose", false)
+    s.say("Kept as “My pose $n”: Save writes it to the file of poses", false)
+}
+
+/// What a pose of the project is called here.
+fn pose_word(name: str) -> str {
+    let known = posture_name(name.clone())
+    if known != name { known } else { bleed_engine.moves.readable_name(name.clone()).lower() }
+}

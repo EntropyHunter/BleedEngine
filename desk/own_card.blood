@@ -1,0 +1,297 @@
+namespace desk
+
+// The card of an own animation: its name, the pose at the playhead, the way to the next one, what repeats, what can
+// be set where the animation is used, and keeping it.
+
+const OWN_PAD: f32 = 10.0
+const HEAD_PICTURE: f32 = 58.0
+const POSE_PICTURE: f32 = 70.0
+const POSE_HIGH_PICTURE: f32 = 92.0
+
+/// Once, a number of times, or until something stops it: the poses that repeat are the last two, until the green bar is dragged.
+pub fn App.own_repeat(mut s: App, times: u64) {
+    if s.line.own.run.len() == 0 { return }
+    let run = s.line.own.run[0].again()
+    if times != 1 && run.steps.len() < 2 { s.say("Add a second pose first: one pose has nothing to go back to", false); return }
+    let last = if run.repeating() { run.last } else if run.steps.len() > 1 { run.steps.len() - 1 } else { 0 }
+    let first = if run.repeating() { run.first } else if last > 0 { last - 1 } else { 0 }
+    run.repeat(times, first, last)
+    s.own_write(move run, "What repeats", false)
+}
+
+/// Whether the person looks at the player from the chosen pose on.
+pub fn App.own_looks(mut s: App) {
+    if s.line.own.run.len() == 0 { return }
+    s.line_stop()
+    let run = s.line.own.run[0].again()
+    let at = s.own_pose()
+    run.steps[at].looks = if run.steps[at].looks.len() > 0 { "" } else { "player" }
+    s.own_write(move run, "Looks at the player", false)
+}
+
+pub fn App.own_ease(mut s: App, n: u64) {
+    if s.line.own.run.len() == 0 { return }
+    let run = s.line.own.run[0].again()
+    let at = s.own_pose()
+    run.steps[at].ease = ease_at(n)
+    run.steps[at].handles = if n == 5 { [0.42, 0.0, 0.58, 1.0] } else { [] }
+    s.own_write(move run, "Easing", false)
+    // An own way is shaped on its curve.
+    if n == 5 { s.line.strip.mode = StripMode.Curves; s.line.strip.stamp = "" }
+}
+
+/// The numbers of the card: "@line/own/gap" and "@line/own/times".
+pub fn App.own_number(s: App, path: str) -> f64 {
+    if s.line.own.run.len() == 0 { return 0.0 }
+    if path == "@line/own/times" { return s.line.own.run[0].times.to_f64() }
+    let run = s.line.own.run[0].again()
+    let at = s.own_pose()
+    if run.repeating() && at == run.last && at + 1 < run.steps.len() { return run.after }
+    if at < run.steps.len() { run.steps[at].gap } else { 0.0 }
+}
+
+pub fn App.set_own_number(mut s: App, path: str, x: f64) {
+    if s.line.own.run.len() == 0 { return }
+    let run = s.line.own.run[0].again()
+    let at = s.own_pose()
+    // A drag or the typing of one number is one step.
+    if !s.line.strip.writing { s.studio.end_step(s.line.file) }
+    s.line.strip.writing = s.dragging == Dragging.Number || s.editing.len() > 0
+    s.line.focused = true
+    if path == "@line/own/times" {
+        run.repeat(x.round().max(2.0).min(20.0).to_u64(), run.first, run.last)
+    } else if run.repeating() && at == run.last && at + 1 < run.steps.len() {
+        run.after = x.max(0.05).min(20.0)
+    } else {
+        run.set_gap(at, x)
+    }
+    s.own_write(move run, "Change a time", true)
+    if !s.line.strip.writing { s.studio.end_step(s.line.file) }
+}
+
+// ---- keeping ----
+
+/// The animation joins the own ones of the project.
+pub fn App.own_keep(mut s: App) {
+    if s.line.own.run.len() == 0 { return }
+    let file = s.line.file.clone()
+    if s.studio.value_at(file, "").text_or("label", "").len() == 0 { let _ = s.studio.put(file, "label", bleed_engine.data.text("My animation"), "Keep it in Mine", true) }
+    s.mine_keep(file)
+    s.line.own.draft = ""
+    s.line.strip.stamp = ""
+}
+
+/// The animation that has not been kept goes away.
+pub fn App.own_cancel(mut s: App) {
+    let file = s.line.own.draft.clone()
+    if file.len() == 0 || s.line.file != file { return }
+    s.line_stop()
+    s.own_unlist(file)
+    let saved = !s.studio.is_changed(file)
+    s.studio.close(file)
+    let left: Vec<File> = []
+    for f in s.files { if saved || f.name != file { left.push(File { name: f.name.clone(), size: f.size, loaded: f.loaded }) } }
+    s.files = move left
+    s.line.own.draft = ""
+    s.own_close()
+    s.moving.chosen_seen = ""
+    if saved { s.say("It was saved already, so its file stays", false) }
+}
+
+/// The animation is no longer the open one; its file stays as it is.
+pub fn App.own_close(mut s: App) {
+    s.line_stop()
+    s.line.own.run = []
+    s.line.own.stamp = ""
+    s.line.file = ""
+    s.line.picks = []
+    s.line.shown = ""
+    s.moving.opened = ""
+    s.motion_clear()
+}
+
+// ---- the card ----
+
+fn own_toggle(mut v: ui.View<Msg>, key: str, label: str, on: bool, width: f32, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(rgb(if on { BLUE } else { 0x4A4E57 })), hover_bg: .Some(rgb(if on { BLUE } else { 0x5A5F6A })), color: .Some(rgb(0xFFFFFF)), font: face(12.0, false), text_align: .Some(.Center), radius: 4.0, pad: ui.Insets.xy(2.0, 3.0) })
+    v.button_box(key, label, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 24.0 }, style, msg)
+}
+
+fn own_message(move what: OwnMsg) -> Msg { Msg.Line(LineMsg.Own(what)) }
+
+pub fn own_card(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.line.own.run.len() == 0 { return }
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
+    v.scroll("own-card", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let wide = width - 20.0
+        v.col("card", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, pad: ui.Insets.xy(10.0, 8.0), gap: 6.0 }) { mut v =>
+            own_name_row(s, mut v, wide)
+            own_pose_block(s, mut v, wide)
+            own_way_block(s, mut v, wide)
+            own_repeat_block(s, mut v, wide)
+            mine_later_block(s, mut v, s.line.file.clone(), wide)
+            own_start_block(s, mut v, wide)
+            own_more_block(s, mut v, wide)
+            own_keep_row(s, mut v, wide)
+        }
+    }
+}
+
+fn own_name_row(s: App, mut v: ui.View<Msg>, width: f32) {
+    let tree = s.studio.value_at(s.line.file, "")
+    let who = if s.line.own.who.len() > 0 { s.person_title(s.line.own.who) } else { "a mannequin" }
+    let draft = s.line.file == s.line.own.draft
+    let under = "${if draft { "New" } else { "In Mine" }} · for any person · tried on $who"
+    let side = width - HEAD_PICTURE - 8.0
+    v.row("name", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: HEAD_PICTURE }, gap: 8.0 }) { mut v =>
+        own_picture_box(s, mut v, own_head_slot(), HEAD_PICTURE, HEAD_PICTURE)
+        v.col("words", ui.Box { w: ui.Sizing.Fixed { pt: side }, h: ui.Sizing.Hug, gap: 6.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            named_field(mut v, "label", "name of the animation", side, tree.text_or("label", ""), "@line/own/label")
+            v.stack("under", ui.Box { w: ui.Sizing.Fixed { pt: side }, h: ui.Sizing.Fixed { pt: 16.0 } }) { mut v => words(mut v, fitted_to(under, side, 11.5), 2.0, 1.0, side, 11.5, rgb(DIM), .Left, false) }
+        }
+    }
+}
+
+/// The chosen pose as a picture.
+fn own_picture_box(s: App, mut v: ui.View<Msg>, slot: u64, width: f32, height: f32) {
+    let side = if width < height { width } else { height } - 4.0
+    v.stack("picture", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        box_mark(mut v, 0.0, 0.0, width, height, rgb(0x2E333B), 6.0)
+        if !s.covered() {
+            v.col("portrait", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: (width - side) / 2.0, top: (height - side) / 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.surface("portrait", slot.to_u32(), ui.Sizing.Fixed { pt: side }, ui.Sizing.Fixed { pt: side })
+            }
+        }
+    }
+}
+
+fn own_pose_block(s: App, mut v: ui.View<Msg>, width: f32) {
+    let at = s.own_pose()
+    let n = s.line.own.run[0].steps.len()
+    let inner = width - 2.0 * OWN_PAD
+    let side = inner - POSE_PICTURE - 10.0
+    let looks = s.line.own.run[0].steps[at].looks.clone()
+    let whom = if looks.len() == 0 || looks == "player" { "the player" } else { bleed_engine.moves.readable_name(looks) }
+    made_block(mut v, "pose", "▾ Pose ${at + 1} of $n", bleed_engine.timeline.seconds_said(s.line.own.run[0].times_at()[at]), width) { mut v =>
+        v.row("pose", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Hug, gap: 10.0 }) { mut v =>
+            own_picture_box(s, mut v, own_card_slot(), POSE_PICTURE, POSE_HIGH_PICTURE)
+            v.col("acts", ui.Box { w: ui.Sizing.Fixed { pt: side }, h: ui.Sizing.Hug, gap: 5.0 }) { mut v =>
+                v.row("row", ui.Box { w: ui.Sizing.Fixed { pt: side }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 4.0 }) { mut v =>
+                    // The three share the row as their words ask.
+                    let unit = (side - 8.0) / 20.0
+                    own_toggle(mut v, "mirror", "Mirror", false, unit * 6.0, own_message(OwnMsg.Mirror))
+                    own_toggle(mut v, "twice", "Duplicate", false, unit * 8.0, own_message(OwnMsg.Duplicate))
+                    own_toggle(mut v, "remove", "Remove", false, unit * 6.0, own_message(OwnMsg.Remove))
+                }
+                check_box(mut v, "feet", if side < 170.0 { "Feet stay down" } else { "Feet stay on the ground" }, s.line.own.run[0].feet_stay, side, own_message(OwnMsg.FeetStay))
+                own_adapts_check(s, mut v, side)
+                check_box(mut v, "looks", "Looks at $whom", looks.len() > 0, side, own_message(OwnMsg.Looks))
+            }
+        }
+        own_hold_rows(s, mut v, inner)
+    }
+}
+
+fn own_way_block(s: App, mut v: ui.View<Msg>, width: f32) {
+    let at = s.own_pose()
+    let run = s.line.own.run[0].again()
+    let back = run.repeating() && at == run.last && at + 1 >= run.steps.len()
+    if at + 1 >= run.steps.len() && !back { return }
+    let inner = width - 2.0 * OWN_PAD
+    let title = if back { "▾ Back to pose ${run.first + 1}" } else { "▾ To pose ${at + 2}" }
+    let now = run.steps[at].ease
+    made_block(mut v, "way", title, "", width) { mut v =>
+        let look = plain_number(inner - 74.0)
+        look.slider = true
+        look.low = 0.05
+        look.high = 2.0
+        look.unit = " s"
+        v.row("long", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: FIELD_ROW }, gap: 6.0 }) { mut v =>
+            v.stack("label", ui.Box { w: ui.Sizing.Fixed { pt: 68.0 }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v => words(mut v, "How long", 0.0, 5.0, 68.0, 12.0, rgb(DIM), .Right, false) }
+            number_field(s, mut v, "gap", "@line/own/gap", (s.own_number("@line/own/gap") * 100.0).round() / 100.0, look)
+        }
+        v.row("eases", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: TILE + 18.0 }, gap: 2.0 }) { mut v =>
+            for n in 0..6u64 { ease_tile(mut v, n, now == ease_at(n), (inner - 10.0) / 6.0, own_message(OwnMsg.Ease(n))) }
+        }
+    }
+}
+
+fn own_repeat_block(s: App, mut v: ui.View<Msg>, width: f32) {
+    let run = s.line.own.run[0].again()
+    let inner = width - 2.0 * OWN_PAD
+    let times = if run.repeating() { run.times } else { 1 }
+    made_block(mut v, "repeat", "▾ Repeat", "", width) { mut v =>
+        v.row("how", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 4.0 }) { mut v =>
+            own_toggle(mut v, "once", "Once", times == 1, 52.0, own_message(OwnMsg.Repeat(1u64)))
+            own_toggle(mut v, "times", if times >= 2 { "$times times" } else { "3 times" }, times >= 2, 66.0, own_message(OwnMsg.Repeat(if times >= 2 { times } else { 3u64 })))
+            // The long words when the panel has room for them.
+            let rest = inner - 126.0
+            own_toggle(mut v, "stopped", if rest >= 160.0 { "Until something stops it" } else { "Until stopped" }, times == 0, rest, own_message(OwnMsg.Repeat(0u64)))
+        }
+        if times >= 2 {
+            let look = plain_number(inner)
+            look.slider = true
+            look.low = 2.0
+            look.high = 10.0
+            look.name = "Times"
+            v.row("count", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v => number_field(s, mut v, "times", "@line/own/times", times.to_f64(), look) }
+        }
+        if run.repeating() { paragraph(mut v, "which", "Poses ${run.first + 1} to ${run.last + 1}. Drag the ends of the green bar to take in more.", inner, DIM) }
+    }
+}
+
+// ---- when it starts ----
+
+/// What starts it in the game, for whom it was tried on; folded until asked for.
+fn own_start_block(s: App, mut v: ui.View<Msg>, width: f32) {
+    if s.line.own.who.len() == 0 { return }
+    let listed = s.listed_now()
+    let said = if listed is .Some(e) { start_said(e.starts) } else { "not chosen yet" }
+    let style = v.style(ui.Style { bg: .Some(rgb(0x3A3A3A)), hover_bg: .Some(rgb(0x454545)), color: .Some(rgb(INK)), font: face(12.5, true), radius: 6.0, pad: ui.Insets.xy(OWN_PAD, 6.0) })
+    if !s.line.own.starts_open {
+        v.button_box("starts", "▸ When does it start?    $said", ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 28.0 }, style, own_message(OwnMsg.Starts))
+        return
+    }
+    let starts = if listed is .Some(e) { e.starts.clone() } else { "" }
+    let label = if listed is .Some(e) { e.label.clone() } else { "" }
+    let within = if listed is .Some(e) { e.within } else { bleed_engine.moves.USUAL_WITHIN }
+    let once = if listed is .Some(e) { e.once } else { false }
+    made_start_block(s, mut v, starts.clone(), label, within, false, bleed_engine.timeline.MadeKind.Nods, width)
+    if starts == "near" || starts == "press" { made_check(mut v, "Only the first time", once, width, own_message(OwnMsg.Once)) }
+}
+
+fn start_said(starts: str) -> str {
+    if starts == "press" { "pressing E" } else if starts == "near" { "when near" } else if starts == "always" { "all the time" } else { "a script says so" }
+}
+
+/// Whether it starts only the first time the player is there.
+pub fn App.own_once(mut s: App) {
+    let .Some(entry) = s.listed_now() else { return }
+    entry.once = !entry.once
+    let list = bleed_engine.moves.listed_with(s.studio.value_at(s.studio.scene, ""), entry)
+    let _ = s.studio.put(s.studio.scene.clone(), "movements", move list, "Only the first time", false)
+}
+
+/// The scene forgets what starts an animation that goes away.
+fn App.own_unlist(mut s: App, file: str) {
+    let sequence = bleed_engine.project.base_name(file)
+    let list = s.studio.value_at(s.studio.scene, "").find("movements") ?? bleed_engine.data.list([])
+    let left = bleed_engine.data.list([])
+    for one in list.items { if one.text_or("sequence", "") != sequence { left.items.push(one.clone()) } }
+    if left.items.len() == list.items.len() { return }
+    if left.items.len() > 0 { let _ = s.studio.put(s.studio.scene.clone(), "movements", move left, "Cancel the animation", false) }
+    else { let _ = s.studio.take(s.studio.scene.clone(), ["movements"]) }
+}
+
+fn own_more_block(s: App, mut v: ui.View<Msg>, width: f32) {
+    let moments = s.line.own.run[0].steps.len()
+    let inner = width - 2.0 * OWN_PAD
+    let style = v.style(ui.Style { bg: .Some(rgb(0x3A3A3A)), hover_bg: .Some(rgb(0x454545)), color: .Some(rgb(INK)), font: face(12.5, true), radius: 6.0, pad: ui.Insets.xy(OWN_PAD, 6.0) })
+    v.button_box("moments", "▸ Moments and curves    $moments ${if moments == 1 { "moment" } else { "moments" }}", ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 28.0 }, style, Msg.Line(LineMsg.Strip(StripMsg.Mode(StripMode.Moments))))
+}
+
+fn own_keep_row(s: App, mut v: ui.View<Msg>, width: f32) {
+    let file = s.line.file.clone()
+    if file != s.line.own.draft { paragraph(mut v, "kept", "In Mine: changes here change it everywhere it is used. Save writes them.", width, DIM); return }
+    mine_keep_row(s, mut v, file, width, Option.Some(own_message(OwnMsg.Cancel)))
+}

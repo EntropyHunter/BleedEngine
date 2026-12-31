@@ -1,0 +1,355 @@
+namespace bleed_engine.people
+
+// An animation of a person made pose by pose: the poses in their order with the time and the way from each to the
+// next. It is read out of a sequence file and written back into it as the ordinary keys of a "body" track, so that
+// whatever plays sequences plays it. A repeated stretch gets one more key at its end with its first pose, which leads
+// softly into the next round.
+
+/// The height of the hips of the standing pose: the channel "hips" counts from it.
+pub const STANDING_HIPS: f64 = 0.845
+
+/// The time a new pose takes.
+pub const POSE_GAP: f64 = 0.4
+
+/// The shortest way between two poses.
+const LEAST_GAP: f64 = 0.05
+
+/// One pose and the way to what comes after it.
+pub struct PoseStep {
+    pub shape: Shape,
+    /// Seconds to the next pose. For the last pose of a repeated stretch: back to its first one.
+    pub gap: f64 = 0.4,
+    pub ease: bleed_engine.timeline.Ease = bleed_engine.timeline.Ease.InOut,
+    pub handles: Vec<f64> = [],
+    /// Whom the person looks at from this pose on: "player", an id, or "".
+    pub looks: str = ""
+}
+
+pub struct PoseRun {
+    pub steps: Vec<PoseStep>,
+    /// How many times the stretch plays: 1 once (no repeat), 0 until something stops it.
+    pub times: u64 = 1,
+    pub first: u64 = 0,
+    pub last: u64 = 0,
+    /// Seconds from the end of the repeated stretch to the pose after it.
+    pub after: f64 = 0.4,
+    pub feet_stay: bool = false,
+    /// What the hands hold, see pose_hold.blood.
+    pub holds: Vec<Hold> = []
+}
+
+pub fn PoseRun.new(move shape: Shape) -> PoseRun { PoseRun { steps: [PoseStep { shape }] } }
+
+pub fn PoseRun.again(r: PoseRun) -> PoseRun {
+    PoseRun { steps: [s.again() for s in r.steps], times: r.times, first: r.first, last: r.last, after: r.after, feet_stay: r.feet_stay, holds: [h.again() for h in r.holds] }
+}
+
+pub fn PoseRun.repeating(r: PoseRun) -> bool { r.times != 1 && r.last >= r.first && r.last < r.steps.len() }
+
+/// When each pose is, in seconds as written.
+pub fn PoseRun.times_at(r: PoseRun) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let at: f64 = 0.0
+    for i in 0..r.steps.len() {
+        out.push(millis(at))
+        at += if r.repeating() && i == r.last { r.steps[i].gap + r.after } else { r.steps[i].gap }
+    }
+    out
+}
+
+/// Where the repeated stretch starts and ends, in seconds.
+pub fn PoseRun.stretch(r: PoseRun) -> Option<(f64, f64)> {
+    if !r.repeating() { return .None }
+    let times = r.times_at()
+    .Some((times[r.first], millis(times[r.last] + r.steps[r.last].gap)))
+}
+
+/// The length of the file: up to the last pose, or to the end of the stretch.
+pub fn PoseRun.length(r: PoseRun) -> f64 {
+    let times = r.times_at()
+    if r.steps.len() == 0 { return 0.0 }
+    let end = times[r.steps.len() - 1]
+    if r.stretch() is .Some(found) { end = end.max(found.1) }
+    end
+}
+
+/// The pose a moment is in: the last one that has begun.
+pub fn PoseRun.pose_at(r: PoseRun, time: f64) -> u64 {
+    let times = r.times_at()
+    let out: u64 = 0
+    for i in 0..times.len() { if times[i] <= time + 0.0005 { out = i } }
+    out
+}
+
+/// A copy of pose `i` after it. The new pose takes the usual time.
+pub fn PoseRun.add_after(mut r: PoseRun, i: u64) -> u64 {
+    if r.steps.len() == 0 { return 0 }
+    let at = if i < r.steps.len() { i } else { r.steps.len() - 1 }
+    let step = PoseStep { shape: r.steps[at].shape.again(), gap: POSE_GAP, ease: r.steps[at].ease, looks: r.steps[at].looks.clone() }
+    // The way that led on from the pose now leads on from the copy.
+    if at + 1 < r.steps.len() || r.repeating() && at == r.last { step.gap = r.steps[at].gap; r.steps[at].gap = POSE_GAP }
+    let out: Vec<PoseStep> = []
+    for k in 0..r.steps.len() {
+        out.push(r.steps[k].again())
+        if k == at { out.push(step.again()) }
+    }
+    r.steps = move out
+    r.holds_make_room(at)
+    if r.times != 1 {
+        if at < r.first { r.first += 1 }
+        if at <= r.last { r.last += 1 }
+    }
+    at + 1
+}
+
+/// Takes pose `i` away; the last one stays.
+pub fn PoseRun.remove(mut r: PoseRun, i: u64) {
+    if r.steps.len() < 2 || i >= r.steps.len() { return }
+    let gap = r.steps[i].gap
+    let ends_stretch = r.repeating() && i == r.last
+    r.holds_close_up(i)
+    let out: Vec<PoseStep> = []
+    for k in 0..r.steps.len() { if k != i { out.push(r.steps[k].again()) } }
+    r.steps = move out
+    if ends_stretch && i > 0 { r.steps[i - 1].gap = gap }
+    if r.times != 1 {
+        if i < r.first { r.first -= 1 }
+        if i <= r.last && r.last > 0 { r.last -= 1 }
+        if r.last < r.first || r.first == r.last { r.times = 1 }
+    }
+}
+
+/// Seconds from pose `i` on, within what a movement can have.
+pub fn PoseRun.set_gap(mut r: PoseRun, i: u64, seconds: f64) {
+    if i >= r.steps.len() { return }
+    r.steps[i].gap = millis(seconds.max(LEAST_GAP).min(20.0))
+}
+
+/// Plays poses `first` to `last` so many times: 1 once, 0 until something stops it. A stretch has two poses at least.
+pub fn PoseRun.repeat(mut r: PoseRun, times: u64, first: u64, last: u64) {
+    let n = r.steps.len()
+    if n < 2 || times == 1 { r.times = 1; return }
+    let to = if last < n { last } else { n - 1 }
+    let from = if first < to { first } else if to > 0 { to - 1 } else { 0 }
+    let new = !r.repeating()
+    r.times = times
+    r.first = from
+    r.last = if to > from { to } else { from + 1 }
+    if new { r.after = POSE_GAP }
+}
+
+/// The number that says whether a picture of the pose still shows it.
+pub fn Shape.stamp(s: Shape) -> str {
+    let out = ""
+    for x in s.angles() { out = "$out ${(x * 100.0).round().to_i64()}" }
+    if s.apart[0] != 0.0 || s.apart[1] != 0.0 { out = "$out apart ${(s.apart[0] * 100.0).round().to_i64()} ${(s.apart[1] * 100.0).round().to_i64()}" }
+    "$out ${(s.head[0] * 100.0).round().to_i64()} ${(s.head[1] * 100.0).round().to_i64()}"
+}
+
+/// A copy of the angles; what a file of poses says of it (sitting, its name) is not carried.
+pub fn Shape.again(s: Shape) -> Shape {
+    let out = Shape.standing()
+    out.label = s.label.clone()
+    out.hips = s.hips
+    out.lean = s.lean
+    out.thighs = s.thighs
+    out.shins = s.shins
+    out.apart = s.apart
+    out.arms = s.arms
+    out.head = s.head
+    out.seat = s.seat
+    out
+}
+
+fn PoseStep.again(p: PoseStep) -> PoseStep { PoseStep { shape: p.shape.again(), gap: p.gap, ease: p.ease, handles: p.handles.clone(), looks: p.looks.clone() } }
+
+/// Whether two poses put the body the same way.
+pub fn same_pose(a: Shape, b: Shape) -> bool { a.stamp() == b.stamp() }
+
+fn millis(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+
+// ---- reading ----
+
+/// The pose a track of the kind "body" gives at a moment, around a standing figure of this build. Hands that the track
+/// leads somewhere are led there.
+pub fn Shape.of_track(t: bleed_engine.timeline.Track, time: f64, frame: Frame) -> Shape {
+    let s = Shape.standing()
+    let hips = numbers_at(t, "hips", time)
+    if hips.len() > 0 { s.hips += hips[0] }
+    let lean = numbers_at(t, "lean", time)
+    if lean.len() > 0 { s.lean = lean[0] }
+    let head = numbers_at(t, "head", time)
+    if head.len() > 1 { s.head = [head[0], head[1]] }
+    let thighs = numbers_at(t, "thighs", time)
+    let shins = numbers_at(t, "shins", time)
+    let apart = numbers_at(t, "legsApart", time)
+    for i in 0..2 {
+        if thighs.len() > 1 { s.thighs[i] += thighs[i] }
+        if shins.len() > 1 { s.shins[i] += shins[i] }
+        if apart.len() > 1 { s.apart[i] = apart[i] }
+    }
+    for i in 0..2 {
+        let arm = numbers_at(t, if i == 0 { "leftArm" } else { "rightArm" }, time)
+        if arm.len() > 2 { s.arms[i] = [arm[0], arm[1], arm[2]] }
+        let hand = numbers_at(t, if i == 0 { "leftHand" } else { "rightHand" }, time)
+        if hand.len() > 2 { s.arms[i] = frame.lead_hand(i, s.arms[i], 0.0, frame.fitted([hand[0], hand[1], hand[2]]), 1.0) }
+    }
+    s
+}
+
+fn numbers_at(t: bleed_engine.timeline.Track, name: str, time: f64) -> Vec<f64> {
+    if t.at(name, time) is .Some(v) { return v.numbers.clone() }
+    []
+}
+
+/// The moments at which any channel of the track has a key, in order.
+pub fn key_times(t: bleed_engine.timeline.Track) -> Vec<f64> {
+    let all: Vec<f64> = []
+    for c in 0..t.channels.len() { for k in 0..t.channels[c].keys.len() { all.push(t.channels[c].keys[k].time) } }
+    all.sort_by_key { x => x }
+    let out: Vec<f64> = []
+    for x in all { if out.len() == 0 || x - out[out.len() - 1] > 0.0015 { out.push(x) } }
+    out
+}
+
+/// The way and its handles of the first channel that has a key at the moment.
+fn way_at(t: bleed_engine.timeline.Track, time: f64) -> (bleed_engine.timeline.Ease, Vec<f64>) {
+    for c in 0..t.channels.len() {
+        for k in 0..t.channels[c].keys.len() {
+            if (t.channels[c].keys[k].time - time).abs() <= 0.0015 { return (t.channels[c].keys[k].ease, t.channels[c].keys[k].handles.clone()) }
+        }
+    }
+    (bleed_engine.timeline.Ease.InOut, [])
+}
+
+fn looks_at_key(t: bleed_engine.timeline.Track, time: f64) -> str {
+    for i in 0..t.looks.len() { if (t.looks[i].0 - time).abs() <= 0.0015 { return t.looks[i].1.clone() } }
+    ""
+}
+
+/// The body track of a sequence: the first one.
+pub fn body_track(q: bleed_engine.timeline.Sequence) -> Option<u64> {
+    for t in 0..q.tracks.len() { if q.tracks[t].kind == "body" { return .Some(t) } }
+    .None
+}
+
+/// The poses of a sequence file. A file with no body track is one standing pose.
+pub fn PoseRun.read(file: bleed_engine.data.Value, frame: Frame) -> PoseRun {
+    let q = bleed_engine.timeline.read_sequence(file)
+    let .Some(t) = body_track(q) else { return PoseRun.new(Shape.standing()) }
+    let times = key_times(q.tracks[t])
+    if times.len() == 0 { return PoseRun.new(Shape.standing()) }
+    let run = PoseRun { steps: [], feet_stay: q.feet_stay }
+    for i in 0..times.len() {
+        let (ease, handles) = way_at(q.tracks[t], times[i])
+        let gap = if i + 1 < times.len() { millis(times[i + 1] - times[i]) } else { POSE_GAP }
+        let looks = looks_at_key(q.tracks[t], times[i])
+        run.steps.push(PoseStep { shape: Shape.of_track(q.tracks[t], times[i], frame), gap, ease, handles, looks })
+    }
+    if file.find("repeat") is .Some(again) && again.kind == bleed_engine.data.Kind.Record {
+        run.read_repeat(times, again.number_or("from", 0.0), again.number_or("to", 0.0), again.number_or("times", 1.0).max(0.0).trunc().to_u64())
+    }
+    run.read_holds(q)
+    run
+}
+
+fn PoseRun.read_repeat(mut r: PoseRun, times: Vec<f64>, from: f64, to: f64, count: u64) {
+    if to <= from || count == 1 { return }
+    let first: u64 = 0
+    let closing: Option<u64> = .None
+    for i in 0..times.len() {
+        if (times[i] - from).abs() <= 0.0015 { first = i }
+        if (times[i] - to).abs() <= 0.0015 { closing = .Some(i) }
+    }
+    // The key at the end that repeats the first pose of the stretch is not a pose of its own.
+    if closing is .Some(c) && c > first + 1 && same_pose(r.steps[c].shape, r.steps[first].shape) {
+        if c + 1 < r.steps.len() { r.after = r.steps[c].gap }
+        let out: Vec<PoseStep> = []
+        for k in 0..r.steps.len() { if k != c { out.push(r.steps[k].again()) } }
+        r.steps = move out
+        r.times = count
+        r.first = first
+        r.last = c - 1
+        return
+    }
+    let last = first
+    for i in 0..times.len() { if times[i] < to - 0.0015 { last = i } }
+    if last <= first { return }
+    r.times = count
+    r.first = first
+    r.last = last
+    r.steps[last].gap = millis(to - times[last])
+    if last + 1 < times.len() { r.after = millis(times[last + 1] - to) }
+}
+
+// ---- writing ----
+
+/// The channels an animation made of poses has, in the order they are written.
+const WRITTEN: [str; 8] = ["head", "lean", "leftArm", "rightArm", "thighs", "shins", "hips", "legsApart"]
+
+fn channel_numbers(s: Shape, channel: u64) -> Vec<f64> {
+    match channel {
+        0u64 => [s.head[0], s.head[1]]
+        1u64 => [s.lean]
+        2u64 => [s.arms[0][0], s.arms[0][1], s.arms[0][2]]
+        3u64 => [s.arms[1][0], s.arms[1][1], s.arms[1][2]]
+        4u64 => [s.thighs[0], s.thighs[1]]
+        5u64 => [s.shins[0], s.shins[1]]
+        6u64 => [s.hips - STANDING_HIPS]
+        _ => [s.apart[0], s.apart[1]]
+    }
+}
+
+/// Whether a channel says anything the standing pose does not. The head, which only adds, is always written: it
+/// carries the moments of the poses when nothing else does.
+fn PoseRun.moves(r: PoseRun, channel: u64) -> bool {
+    if channel == 0 { return true }
+    let still = channel_numbers(Shape.standing(), channel)
+    for i in 0..r.steps.len() {
+        let here = channel_numbers(r.steps[i].shape, channel)
+        for n in 0..here.len() { if (here[n] - still[n]).abs() > 0.0005 { return true } }
+    }
+    false
+}
+
+fn rounded_list(numbers: Vec<f64>) -> bleed_engine.data.Value {
+    if numbers.len() == 1 { return bleed_engine.data.number(millis(numbers[0])) }
+    bleed_engine.data.list([bleed_engine.data.number(millis(x)) for x in numbers])
+}
+
+fn PoseRun.key(r: PoseRun, i: u64, time: f64, channel: u64) -> bleed_engine.data.Value {
+    let out = bleed_engine.data.record().with("time", bleed_engine.data.number(time))
+        .with("value", rounded_list(channel_numbers(r.steps[i].shape, channel)))
+    if r.steps[i].ease != bleed_engine.timeline.Ease.Line { out = (move out).with("ease", bleed_engine.data.text(bleed_engine.timeline.ease_name(r.steps[i].ease))) }
+    if r.steps[i].handles.len() == 4 { out = (move out).with("handles", bleed_engine.data.list([bleed_engine.data.number(x) for x in r.steps[i].handles])) }
+    // The head, always written, also says whom they look at.
+    if channel == 0 && r.steps[i].looks.len() > 0 { out = (move out).with("looks", bleed_engine.data.text(r.steps[i].looks.clone())) }
+    out
+}
+
+/// The channels of the body track that plays these poses.
+pub fn PoseRun.channels(r: PoseRun) -> bleed_engine.data.Value {
+    let times = r.times_at()
+    let out = bleed_engine.data.record()
+    for c in 0..8u64 {
+        if !r.moves(c) { continue }
+        let keys: Vec<bleed_engine.data.Value> = []
+        for i in 0..r.steps.len() {
+            keys.push(r.key(i, times[i], c))
+            // The end of a repeated stretch comes back to its first pose.
+            if r.repeating() && i == r.last {
+                let back = r.key(r.first, millis(times[i] + r.steps[i].gap), c)
+                keys.push(move back)
+            }
+        }
+        out = (move out).with(WRITTEN[c], bleed_engine.data.list(move keys))
+    }
+    out
+}
+
+/// The file's "repeat", when a stretch is repeated.
+pub fn PoseRun.repeat_value(r: PoseRun) -> Option<bleed_engine.data.Value> {
+    let (from, to) = r.stretch()?
+    .Some(bleed_engine.data.record().with("from", bleed_engine.data.number(from)).with("to", bleed_engine.data.number(to))
+        .with("times", bleed_engine.data.number(r.times.to_f64())))
+}

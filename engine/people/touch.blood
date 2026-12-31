@@ -1,0 +1,144 @@
+namespace bleed_engine.people
+
+// Hands that touch things: a movement may lead a hand to a place of a thing and keep it there while the thing or the
+// person moves. The arm bends by itself; when the place is too far for it, the trunk leans and turns and the knees bend.
+
+/// A place in the world a hand is led to, and how much it counts, from 0 to 1.
+@derive(Copy)
+pub struct Touch { pub at: [f64; 3] = [0.0; 3], pub weight: f64 = 0.0 }
+
+/// How far from the shoulder a hand is still at ease; a straight arm is a little longer.
+const AT_EASE: f64 = 0.565
+
+/// The most the trunk leans, turns to the side and goes down, for a person of height 1.
+const MOST_LEAN: f64 = 1.25
+const MOST_TWIST: f64 = 0.7
+const MOST_DROP: f64 = 0.42
+
+/// What a body does so that a hand reaches: more lean, a turn of the chest, lower hips.
+@derive(Copy)
+struct Effort { lean: f64, twist: f64, drop: f64 }
+
+/// Several wishes for one hand as one: they pull it to the middle between their places, each as much as it counts.
+pub fn joined(touches: Vec<Touch>) -> Touch {
+    let at: [f64; 3] = [0.0; 3]
+    let sum: f64 = 0.0
+    for t in touches {
+        for k in 0..3 { at[k] += t.at[k] * t.weight }
+        sum += t.weight
+    }
+    if sum < 1e-6 { return Touch {} }
+    for k in 0..3 { at[k] /= sum }
+    Touch { at, weight: smaller(1.0, sum) }
+}
+
+/// Where a place in the world is in the frame of a part, also when the part is drawn larger or smaller.
+pub fn Mat.within(m: Mat, p: [f64; 3]) -> [f64; 3] {
+    let out = m.inverse_point(p)
+    for j in 0..3 { out[j] /= m.m[j * 4] * m.m[j * 4] + m.m[j * 4 + 1] * m.m[j * 4 + 1] + m.m[j * 4 + 2] * m.m[j * 4 + 2] }
+    out
+}
+
+/// How far a place is from the shoulder of a side.
+fn Frame.from_shoulder(f: Frame, side: u64, chest: Mat, at: [f64; 3]) -> f64 {
+    let p = chest.within(at)
+    length3(p[0] - f.shoulder(side), p[1] - 0.47, p[2])
+}
+
+/// An effort no larger than this body can make.
+fn Body.at_most(b: Body, x: [f64; 3]) -> Effort {
+    Effort {
+        lean: clamp(x[0], 0.0, larger(0.0, MOST_LEAN - b.lean)), twist: clamp(x[1], -MOST_TWIST, MOST_TWIST),
+        drop: if b.standing < 0.5 { 0.0 } else { clamp(x[2], 0.0, MOST_DROP) }
+    }
+}
+
+/// The bones of a leg down to the ankle, which stays where it is while the foot lies flat.
+const TO_KNEE: f64 = 0.41
+const TO_ANKLE: f64 = 0.39
+
+/// Puts the ankle of a leg so far ahead and below its hip; the foot stays as flat as it was.
+fn Body.put_ankle(mut b: Body, leg: u64, ahead: f64, below: f64) {
+    let both = b.thighs[leg] + b.shins[leg]
+    let far = clamp(std.f64.hypot(ahead, below), 0.12, TO_KNEE + TO_ANKLE)
+    let hip = std.f64.acos(clamp((TO_KNEE * TO_KNEE + far * far - TO_ANKLE * TO_ANKLE) / (2.0 * TO_KNEE * far), -1.0, 1.0))
+    let knee = std.f64.acos(clamp((TO_KNEE * TO_KNEE + TO_ANKLE * TO_ANKLE - far * far) / (2.0 * TO_KNEE * TO_ANKLE), -1.0, 1.0))
+    b.thighs[leg] = -(std.f64.atan2(ahead, below) + hip)
+    b.shins[leg] = HALF_TURN - knee
+    b.feet[leg] += both - b.thighs[leg] - b.shins[leg]
+}
+
+/// The body with the hips moved down and back; the ankles stay where they were and the feet as flat.
+fn Body.sunk(b: Body, down: f64, back: f64) -> Body {
+    let out = b.clone()
+    out.hips -= down
+    out.forward -= back
+    for i in 0..2 {
+        let both = b.thighs[i] + b.shins[i]
+        let ahead = back - TO_KNEE * std.f64.sin(b.thighs[i]) - TO_ANKLE * std.f64.sin(both)
+        let below = TO_KNEE * std.f64.cos(b.thighs[i]) + TO_ANKLE * std.f64.cos(both) - down
+        out.put_ankle(i, ahead, below)
+    }
+    out
+}
+
+/// The body with the effort made. The feet stay where they were: hips that go back or down bend the legs.
+fn Body.bent(b: Body, e: Effort) -> Body {
+    let out = b.clone()
+    if b.standing >= 0.5 && (e.lean > 0.0 || e.drop > 0.0) {
+        // Who leans forward keeps the balance with the hips.
+        let back = 0.12 * std.f64.sin(e.lean)
+        let leg = TO_KNEE + TO_ANKLE
+        out = b.sunk(e.drop + leg - (leg * leg - back * back).sqrt(), back)
+    }
+    out.lean += e.lean
+    out.chest_twist += e.twist
+    out
+}
+
+/// How far a hand is from being at ease on what it touches, once the effort is made; 0 when it is.
+fn Body.lacks(b: Body, e: Effort, person: Mat, build: Frame, side: u64, at: [f64; 3]) -> f64 {
+    let chest = b.bent(e).trunk(person, 0.0, 0.0, 0.0, 0.0).chest
+    larger(0.0, build.from_shoulder(side, chest, at) - AT_EASE)
+}
+
+/// How willingly the body leans, turns and goes down.
+const WILLING: [f64; 3] = [10.0, 5.0, 1.2]
+
+/// Makes the hands reach what they touch and sends them there. `person` is the matrix of the whole person.
+pub fn Body.reach_out(mut b: Body, person: Mat, build: Frame, touches: [Touch; 2]) {
+    let most = larger(touches[0].weight, touches[1].weight)
+    if most <= 0.0 { return }
+    let start = b.clone()
+    let e = Effort { lean: 0.0, twist: 0.0, drop: 0.0 }
+    // Steps towards the place, each along the ways that bring the shoulder nearer, as much as each is willing.
+    for _ in 0..10 {
+        let done = true
+        for i in 0..2 {
+            if touches[i].weight <= 0.0 { continue }
+            let lacks = start.lacks(e, person, build, i, touches[i].at)
+            if lacks < 0.002 { continue }
+            done = false
+            let x: [f64; 3] = [e.lean, e.twist, e.drop]
+            let gains: [f64; 3] = [0.0; 3]
+            let whole: f64 = 0.0001
+            for k in 0..3 {
+                let tried = x
+                tried[k] += 0.01
+                gains[k] = (lacks - start.lacks(Effort { lean: tried[0], twist: tried[1], drop: tried[2] }, person, build, i, touches[i].at)) / 0.01
+                whole += WILLING[k] * gains[k] * gains[k]
+            }
+            for k in 0..3 { x[k] += WILLING[k] * gains[k] * lacks / whole }
+            e = start.at_most(x)
+        }
+        if done { break }
+    }
+    b = start.bent(Effort { lean: e.lean * most, twist: e.twist * most, drop: e.drop * most })
+    let chest = b.trunk(person, 0.0, 0.0, 0.0, 0.0).chest
+    for i in 0..2 {
+        if touches[i].weight <= 0.0 { continue }
+        let at = chest.within(touches[i].at)
+        at[1] -= b.breath * 0.003
+        b.goals[i] = .Toward { at, weight: touches[i].weight }
+    }
+}

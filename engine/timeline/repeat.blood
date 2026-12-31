@@ -1,0 +1,112 @@
+namespace bleed_engine.timeline
+
+// A stretch of a sequence that plays a number of times: `repeat: { from, to, times }`. What plays it gets the sequence
+// written out round after round (`unrolled`); the editor keeps showing it once and finds the written moment of a
+// played one with `written_time`. `times: 0` goes round until it is stopped and is read as a loop.
+
+/// Whether a stretch plays more than once and then goes on.
+pub fn Sequence.repeats(s: Sequence) -> bool { s.repeat_times >= 2 && s.repeat_to > s.repeat_from }
+
+fn Sequence.more_rounds(s: Sequence) -> f64 { if s.repeats() { (s.repeat_times - 1).to_f64() * (s.repeat_to - s.repeat_from) } else { 0.0 } }
+
+/// How long the sequence plays, its repeats counted.
+pub fn Sequence.play_length(s: Sequence) -> f64 { s.length + s.more_rounds() }
+
+/// The moment as written that is shown `time` seconds into playing.
+pub fn written_time(s: Sequence, time: f64) -> f64 {
+    if !s.repeats() || time < s.repeat_to { return time }
+    if time >= s.repeat_to + s.more_rounds() - 0.000001 { return time - s.more_rounds() }
+    s.repeat_from + (time - s.repeat_from) % (s.repeat_to - s.repeat_from)
+}
+
+fn key_moved(k: Key, time: f64) -> Key {
+    let out = k.clone()
+    out.time = time
+    out
+}
+
+/// The keys with one at this moment, made from what the channel says there when it has none.
+fn with_key_at(move keys: Vec<Key>, time: f64, angle: bool) -> Vec<Key> {
+    for i in 0..keys.len() { if (keys[i].time - time).abs() < 0.000001 { return keys } }
+    let .Some(value) = value_at(keys, time, angle) else { return keys }
+    let ease: Ease = Ease.Line
+    for i in 0..keys.len() { if keys[i].time < time { ease = keys[i].ease } }
+    keys.push(Key { time, value, ease })
+    keys.sort_by_key { k => k.time }
+    keys
+}
+
+/// The keys round after round. Where a round meets the next, the key that starts the next one speaks.
+fn unrolled_keys(s: Sequence, keys: Vec<Key>, angle: bool) -> Vec<Key> {
+    let span = s.repeat_to - s.repeat_from
+    let whole: Vec<Key> = []
+    for i in 0..keys.len() { whole.push(key_moved(keys[i], keys[i].time)) }
+    whole = with_key_at(with_key_at(move whole, s.repeat_from, angle), s.repeat_to, angle)
+    let out: Vec<Key> = []
+    for i in 0..whole.len() { if whole[i].time < s.repeat_from - 0.000001 { out.push(key_moved(whole[i], whole[i].time)) } }
+    for round in 0..s.repeat_times {
+        let shift = round.to_f64() * span
+        for i in 0..whole.len() {
+            let time = whole[i].time
+            if time < s.repeat_from - 0.000001 || time > s.repeat_to + 0.000001 { continue }
+            if out.len() > 0 && (out[out.len() - 1].time - time - shift).abs() < 0.000001 { let _ = out.try_pop() }
+            out.push(key_moved(whole[i], time + shift))
+        }
+    }
+    for i in 0..whole.len() { if whole[i].time > s.repeat_to + 0.000001 { out.push(key_moved(whole[i], whole[i].time + s.more_rounds())) } }
+    out
+}
+
+/// The keys after the stretch come later by the rounds added; the ones in it stay.
+fn put_off(s: Sequence, keys: Vec<Key>) -> Vec<Key> {
+    [key_moved(keys[i], if keys[i].time > s.repeat_to + 0.000001 { keys[i].time + s.more_rounds() } else { keys[i].time }) for i in 0..keys.len()]
+}
+
+/// The times at which something written at `time` happens when the sequence plays.
+fn played_times(s: Sequence, time: f64) -> Vec<f64> {
+    if time < s.repeat_from - 0.000001 { return [time] }
+    if time >= s.repeat_to - 0.000001 { return [time + s.more_rounds()] }
+    [time + round.to_f64() * (s.repeat_to - s.repeat_from) for round in 0..s.repeat_times]
+}
+
+/// The sequence written out as it plays, with no repeats left in it.
+pub fn unrolled(move s: Sequence) -> Sequence {
+    if !s.repeats() { return s }
+    for t in 0..s.tracks.len() {
+        for c in 0..s.tracks[t].channels.len() {
+            let angle = is_angle(s.tracks[t].channels[c].name)
+            // A walk to a place goes on through the rounds instead of starting over in each.
+            let name = s.tracks[t].channels[c].name.clone()
+            if s.tracks[t].kind == "person" && (name == "at" || name == "turn") { s.tracks[t].channels[c].keys = put_off(s, s.tracks[t].channels[c].keys); continue }
+            s.tracks[t].channels[c].keys = unrolled_keys(s, s.tracks[t].channels[c].keys, angle)
+        }
+        let events: Vec<Event> = []
+        for e in s.tracks[t].events {
+            for time in played_times(s, e.time) {
+                events.push(Event { time, call: e.call.clone(), arguments: e.arguments.clone(), wait: e.wait, seconds: e.seconds })
+            }
+        }
+        let looks: Vec<(f64, str)> = []
+        for l in s.tracks[t].looks {
+            for time in played_times(s, l.0) { looks.push((time, l.1.clone())) }
+        }
+        looks.sort_by_key { l => l.0 }
+        s.tracks[t].looks = move looks
+        events.sort_by_key { e => e.time }
+        s.tracks[t].events = move events
+        let clips: Vec<Clip> = []
+        for c in s.tracks[t].clips {
+            for time in played_times(s, c.start) {
+                let again = c.clone()
+                again.start = time
+                clips.push(move again)
+            }
+        }
+        clips.sort_by_key { c => c.start }
+        s.tracks[t].clips = move clips
+    }
+    s.length = s.play_length()
+    s.told = s.length
+    s.repeat_times = 0
+    s
+}

@@ -466,8 +466,20 @@ takes it back, the new file too (a file already saved to disk stays), and redo b
 **Esc** leaves everything as it was. **Goes with it** adds a recording to the movement, on a Bounces at every
 landing. *Stops at walls and furniture* ends a movement where the thing would run into a collider.
 The first tile, **New animation**, starts an empty sequence; **Record it** is below. *From the game* lists the
-project's own movements. **Keep it in Mine**, on the card of a kept movement, names it and puts it on the drawer's
-shelf **Mine**, from which it is opened and changed.
+project's own movements. **Keep it in Mine**, on the card of a kept movement, names it and puts it on the shelf
+**Mine**.
+
+**Mine** (a shelf of the drawer, and a chip among *All movements of the game*) shows your own animations as tiles: a
+picture, the name, who does it and how long it takes. A tile that does not fit the chosen thing or person is grey and
+says why. Under the chosen tile are its sentence and poses, **Open and change**, **Duplicate**, **Rename**, **Other
+picture…** (then press a pose) and **Put it on** with the people or things of the scene, those that have it ticked.
+A tile can also be dragged onto somebody or something in the view.
+
+Putting one on shows it there at once; nothing is written until **Keep it**, and **Esc** or **Cancel** leave all as it
+was. The card has the sliders the animation offers for this place alone, what to do with what a person holds, which
+thing plays which row (*may be left out* where so), **When does it start?** with *Only the first time*, **What can
+be set** (a tick makes a slider for everyone who uses it) and **Used in N places** with the way to each. **Change
+all** opens the animation itself, which changes it everywhere; **Make a copy for …** gives this place its own.
 
 A kept movement still has its dials (*Movement: …*). Turning one writes the keys again. If the keys were edited by
 hand, the card says so and offers to make them from the dials again; **Turn into moments** forgets the dials.
@@ -476,6 +488,44 @@ hand, the card says so and offers to make them from the dials again; **Turn into
 back), *A script says so*, *The player comes near* (how near, and whether it goes back after) or *It moves all the
 time*. It is written in the scene's list `movements` (docs/SCENES.md), which the game runs with
 `library/scripts/movements.bleed`.
+
+### A person's own animation
+
+With a person chosen, **+ New animation** (under the view) or the drawer's **New animation** starts an animation made
+pose by pose and tried on that person.
+
+- **The strip** has a ruler of seconds with the playhead, and under it the poses as numbered pictures, placed by their
+  time. Click one to work on it; **P** or **Add pose** puts another one after it, the arrows go to the next one,
+  **Delete** takes it away (the person it is tried on stays). Drag a time between two poses to make the way longer or
+  shorter; what follows moves along. The green bar over the pictures is what repeats: drag its ends.
+- **Under the poses** are the *Place* row (**Walk there…** and a click on the floor, **Stand still** to undo it), the
+  sounds and lines, and **+ Add at … s** for a sound, a line, a lamp, the camera or a script step at the playhead.
+- **In the view** pull the balls (hands, elbows, head, chest, hips, knees, feet): only the chosen pose changes, and
+  one pull is one step back. The pose before is drawn in blue, the one after in orange, each with its number.
+- **On the left** are the project's poses, *My poses* (**+ Keep this pose** adds the chosen one to the project's file
+  of poses) and the poses of any other movement, to take one by one.
+- **On the right** are the name, the chosen pose's picture with *Mirror*, *Duplicate*, *Remove*, *Feet stay on the
+  ground* (a standing foot keeps its place between the poses) and *Looks at the player* (in the running game the head
+  turns after the player as far as the neck reaches), then how long and how softly they go to the next pose, *Repeat*
+  (once, some times or until stopped; the ends of the green bar say which poses), *What can be set later*, the sliders
+  offered where the animation is used, and *When does it start?* (the player presses E at the person, a script says so,
+  the player comes near, or they do it all the time). The head turning after the player is not shown in the editor.
+- **Hands that hold things**: pull a hand's ball onto a thing and let go. From this pose on the hand stays on it, also
+  while the thing moves; the trunk leans and the knees bend by themselves. While the ball is over a thing it is
+  outlined and the status line says what a release would do; hold **Alt** to never take hold. A held ball is green, with
+  the thing's name. Pull it away, or press **Let go** on the card, to free the hand from that pose on. Under the poses
+  each held stretch is a bar: drag its ends (they keep to poses, **Shift** puts them anywhere), or choose it and press
+  **Delete**. *Mirror* swaps the hands. A thing taken hold of is made a moving thing, so that the game can find it.
+- **Hands and feet adapt** (inverse kinematics) can be turned off: for one animation (the check box on the card), for
+  one person (their settings in Layout) or for the whole game (the ☰ menu of the strip). Off, hands do not reach for
+  what they hold and feet do not look for steps and snow: the poses are exactly as set. The held stretches stay in the
+  file, greyed.
+- **Walk there…** (the row *Place*), then a click on the floor: they walk there while the animation plays. The walk
+  is a straight line, and it belongs to the person it was tried on.
+- **Keep it in Mine** keeps the animation; from then on a change in it shows everywhere it is used. **Cancel** drops
+  it. **Save** writes the files.
+- An animation of yours that moves several things opens on the strip; its card has *Used elsewhere, it asks* (the
+  question for each thing, and whether it may be left out) and *What can be set later*.
 
 ### Recording
 

@@ -12,6 +12,7 @@ language is described in [LANGUAGE.md](LANGUAGE.md), the engine in [ARCHITECTURE
 | `data/sequences/<name>.json` | a sequence on the timeline |
 | `data/cues/<name>.json` | a sound cue |
 | `data/effects.json`, `data/weather.json` | particle effects, layers of air and weather |
+| `data/people.json` | what holds for everybody: `inverseKinematics` (see [Sequences](#sequences-and-cues)) |
 | `data/soundEdits.json` | [changed sounds](ARCHITECTURE.md#changed-sounds) |
 
 The examples below come from `examples/cellar/data/scenes/cellar.json`.
@@ -89,7 +90,7 @@ cannot be stood on.
 | `solid` | `from`, `to`: an obstacle |
 | `limit` | `from`, `to`: the edge of the world |
 | `cover` | `from`, `to`: a light blocker |
-| `floor` | `x0`, `z0`, `x1`, `z1`, `y`, `y2`, `axis` (`"x"` or `"z"`), `ground` (what it is made of) |
+| `floor` | `x0`, `z0`, `x1`, `z1`, `y`, `y2`, `axis` (`"x"` or `"z"`), `ground` (what it is made of), `steps` (a slope that stands for stairs: how many, so that people put their feet on them), `sunk` (the slope goes through the upper edges of the steps, not the lower) |
 
 ```json
 {"name": "wallNorth", "box": {"from": [-0.3, 0, -0.3], "to": [9.3, 2.7, 0], "texture": "brick",
@@ -165,6 +166,11 @@ obstacles, floors and light blockers stay in the scene where the file puts them.
 `motion`, `when`, `highlight`, `large` (drawn from far away too), `glowing`, `add` (its colour is added to the picture, as
 that of a flame), `transparency`, `shadowless`, and the sizes `scaling`, `sx` and `sy`, which `motion` and scripts can change.
 
+A thing with `transparency` or `"seeThrough": true` is drawn after the solid ones. One with `"unseen": true` is not seen in
+the game at all, but hides the see-through things behind it: laid on a wall between windows it keeps a silhouette that walks
+behind the panes from coming out onto the wall. Whatever else a game keeps on its things
+goes under `fields` and is handed on as it is: `"fields": {"castsShadow": 1, "shadowHeight": 0.08}`.
+
 ### `movements`
 
 A scene can say itself which sequence a thing makes and what starts it; the editor writes this where it asks "When
@@ -178,16 +184,41 @@ the list names.
 | Field | Meaning |
 |---|---|
 | `thing` | the `id` of a node with `"moving": true` |
-| `sequence` | the file `sequences/<sequence>.json`; the track whose `target` is the thing moves it |
+| `who` | instead of `thing`: the name of a person of the scene who does the movement (their `body` track). A `person` track with `at` takes them that way from where they stand |
+| `sequence` | the file `sequences/<sequence>.json`; every track whose `target` is a moving thing moves it, so a pair of doors is one movement with two tracks |
 | `starts` | `press` (the player, at the thing), `near`, `always`, or `script` (waits for `moving.start(…)`) |
 | `label` | with `press`: what is offered at the thing |
-| `within` | with `near`: how near, in metres (1.5) |
+| `closeLabel` | with `press` and `back`: what is offered while it is open |
+| `at` | with `press`: `[x, y, z]`, where it is offered (else at the thing) |
+| `within` | with `near`: how near, in metres (1.5); with `press`: from how far |
 | `back` | the next press plays it backwards, also from halfway; with `near`, it goes back when the player leaves |
+| `remembers` | the name of a flag that holds whether it is open. It is there at once after a saved game is loaded, and follows the flag when something else sets it |
+| `openSound`, `closeSound` | sound cues (`cues/<name>.json`) played when it sets off to the end and back; a sound track of the sequence is heard only on the way forward |
+
+An animation made to be used in many places (`"mine": true` in its file) names its rows `self`, for whatever the
+entry's `thing` is, or after the things it was made with. An entry may add:
+
+| Field | Meaning |
+|---|---|
+| `who` | instead of `thing`: a person of `persons` does the movement. The game gives `Movements.of` a `person` callback |
+| `asks` | `{"row": "thing"}`: which thing plays a row of the sequence; `""` leaves the row out. A thing that is not the one the row was made with takes the way from where it stands, turned as it is turned |
+| `dials` | `{"name": value}`: this place's values of the dials the sequence lets be set (docs/SCENES.md, "Sequences and cues") |
+| `once` | `true`: it starts by itself or by a press only the first time, kept in the `flags` record |
+| `held` | `"keep"` leaves a person's hands as they are; otherwise what the `holds` callback gives is not seen while the movement lasts |
+
+A person's record may say what they hold in words (`"holds": "a bag in each hand"`); the editor then asks what to do
+with it meanwhile.
+
+The pieces of a movement that stands for one thing, like the two doors of a cupboard, carry the same `"together"` key,
+so that the editor lists and turns them as one.
+
+A script is told when a movement sets off (`turned` of `Movements.of`), for example to say a line when a door opens.
 
 The thing keeps its place in the scene and moves from there as the keys do from their first one.
 
 A sequence made from a ready movement also has `made` (its kind, dials and thing), which only the editor reads: the
-keys are what plays.
+keys are what plays. With `made.twins` (`who`, `start`, `box`, `mirrored`), others do the same as the first, each from
+its own place and, when mirrored, hinged on the other side; a dial changes them all.
 
 ### `motion`
 
@@ -464,14 +495,65 @@ The names of targets, channels, sounds and functions in this example are the gam
 
 | Level | Fields |
 |---|---|
-| sequence | `scene`, `length` (else to the last thing in it), `once`, `loop` (`[from, to]`), `markers` (`time`, `name`), `fade`, `givesWay`, `tracks` |
+| sequence | `scene`, `length` (else to the last thing in it), `once`, `loop` (`[from, to]`), `repeat`, `markers` (`time`, `name`), `fade`, `givesWay`, `tracks` |
 | track | `kind`, `name`, `target`, `mute`, `solo`, `lock`, `pick` (`"one"`: one clip or group plays; `"other"`: never the same twice running), `channels`, `clips`, `events` |
 | key of a channel | `time`, `value` (number, list, word, `null`, or a place only the game knows), `ease` (`hold`, `line`, `smooth`, `in`, `out`, `inOut`, `curve`, `turn`), `handles`, `cut` |
 | clip | `start`, `length` (the whole recording if missing), `sound` (a name or a list to pick from), `from`, `volume`, `speed`, `fadeIn`, `fadeOut`, `side`, `loop`, `volumeKeys`, `who`, `text`, `talk` |
 | event | `time`, `call`, `arguments`, `wait` (time waits until the function is done), `seconds` |
 
-Kinds of track: `camera`, `actor`, `person`, `body`, `held`, `lamp`, `fade`, `property`, `sound`, `voice`, `music`,
+Kinds of track: `camera`, `actor`, `person`, `body`, `held`, `touch`, `lamp`, `fade`, `property`, `sound`, `voice`, `music`,
 `subtitle`, `events`.
+
+`repeat` (`{"from": 1.0, "to": 1.8, "times": 3}`) makes a stretch play that many times before the sequence goes on;
+calls and sounds inside it come every round, and the whole plays `(times - 1) * (to - from)` seconds longer than its
+`length`. A key at `to` with the value of the one at `from` leads softly into the next round. `times: 0` goes round
+until something stops it, like `loop`. The `picture`, `label`, `says` and `mine` of an animation made in the editor
+are for the editor.
+
+`dials` lists what one place of use may set: `{"name", "label", "kind", "from", "to", "is"}`, where `kind` is `times`
+(rounds of the `repeat`), `length` (all of it is stretched), `size` (how far hands, body or things go, within what a
+body can do), `side` (mirrored) or `part` (one piece of an animation made of pieces, with `part` and `dial`).
+`Sequence.load(name, data, {"name": value})` keeps the sequence as it plays with those values and gives back how long
+it plays; without values, or with values equal to `is`, the file plays as it is.
+
+A movement of a body (a `body` track) has channels for the arms, hands, legs, trunk, head and turn. `hips` moves the
+hips of a standing person up or down, as a share of their height: a crouch, or a hop when the feet leave the ground.
+With `"feet": "stay"` on the sequence, what goes from one key to the next is where the feet are, not the angles of the
+legs: a foot that stands in two keys stays where it is all the way between them. `legsApart` turns each leg out to its
+side, `[left, right]` in radians.
+
+People who stand or walk near the viewer put each foot on the ground right under it: a step (a `floor` with `steps`), a
+slope, a drift. The lower foot carries them and the other leg bends.
+
+A `touch` track leads the hands of the one who moves to points of a thing and keeps them there, also while the thing
+or the person moves: a handle, the edge of a table, a railing. `target` is a field of the person or a name the stage's
+`thing(name, person)` knows, usually the id of a thing; without it the points are places of the scene. Its channels
+`leftHand` and `rightHand` hold the point `[x, y, z]` in the frame of the thing; the key with `null` lets go. The arm
+bends by itself. When it is too short, the trunk leans and turns and the knees bend, no more than needed, and the feet
+stay where they are. It goes before the arm and hand channels of the `body` track.
+
+```json
+{"kind": "touch", "target": "door", "channels": {"rightHand": [
+  {"time": 0.4, "value": [0.85, 1.05, 0.04]}, {"time": 1.6, "value": null}]}}
+```
+
+Limbs that bend by themselves (inverse kinematics), feet on the ground and hands that touch, can be turned off with
+`"inverseKinematics": false`. Then the body does only what the pose and the keys say.
+
+| Where | Whom it concerns |
+|---|---|
+| `data/people.json` | everybody in the game; a script passes the file to `Beings.rules(data)`, also while the game runs |
+| a record of `persons` in a scene | that person; in scripts the field `inverseKinematics` of a person or of their options |
+| a sequence | whoever plays that movement, while it lasts |
+
+What a movement holds or leads by itself (`held`, `leftHand`, `rightHand` of a `body` track) is not touched by this.
+
+A walk to a place is a `person` track with `at` and `turn`; the legs go by themselves while the place changes.
+
+A key of the `head` channel may say whom the person looks at from that moment on: `"looks": "player"`, or the id of a
+person or a thing of the scene (a key without it looks at nobody). The head turns there and back softly, no further
+than a neck reaches. A person or a thing is found by the game: the kit it gives `Beings.update` has
+`named(id)`.
 
 A clip of a cue can also leave things to chance. `start`, `volume`, `speed`, `side`, `from` and `variant` may be
 `[low, high]`; `after` and `then` count the start from the start or the end of the clip before; `repeat`, `every`,

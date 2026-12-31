@@ -11,6 +11,10 @@ namespace bleed_engine.vm
 // A track of the kind "held" moves the thing a person has in the field named by the track's `target`: `thing.x/y/z`
 // (and `rx/ry/rz` with a `turn` channel) follow the person, `thing.inHand` says whether they hold it now (for the
 // thing's `condition`), and the hands reach for the points the track gives.
+//
+// A track of the kind "touch" leads hands to points of a thing that stands or moves by itself (a handle, a table):
+// `target` is a field of the person or a name `stage.thing(name, person)` knows; without it the points are places of
+// the scene. See engine/people/touch.blood.
 
 /// What the engine keeps about how people hold themselves and move.
 struct Movements {
@@ -31,6 +35,7 @@ struct Movements {
 @derive(Copy)
 struct Poise {
     angles: [f64; 12]
+    apart: [f64; 2]
     head: [f64; 2]
     seat: bool
     turns: bool
@@ -48,7 +53,7 @@ fn Poise.low(p: Poise) -> bool { p.angles[0] < 0.6 }
 
 fn poise_of(s: bleed_engine.people.Shape, animation: u32) -> Poise {
     Poise {
-        angles: s.angles(), head: s.head, seat: s.seat, turns: s.turns, idle: s.idle, walks: s.walks, flat_feet: s.flat_feet,
+        angles: s.angles(), apart: s.apart, head: s.head, seat: s.seat, turns: s.turns, idle: s.idle, walks: s.walks, flat_feet: s.flat_feet,
         own_lean: s.own_lean, eyes: s.eyes, animation
     }
 }
@@ -138,6 +143,7 @@ fn Vm.animate(mut vm: Vm, person: u64, dt: f64, player: u64, kit: u64) needs { P
     if which >= vm.movements.movements.len() { return }
     let tempo = vm.bor(person, vm.bind.animation_tempo, 1.0)?
     let passed = vm.movements.movers[i].step(vm.movements.movements[which], dt * tempo)
+    vm.find_looked_at(i, player, kit)?
     if playing < 0 { return }
     vm.place_tool(person, i, kit)?
     vm.place_held(person, i, kit)?
@@ -150,6 +156,23 @@ fn Vm.animate(mut vm: Vm, person: u64, dt: f64, player: u64, kit: u64) needs { P
         let given = if d.1 == "null" { UNDEF } else { vm.json_bytes(std.bytes.of_str(d.1))? }
         let _ = vm.on_stage("does", [person, called, given])?
     }
+}
+
+/// Where whom a movement has the person look at is now: the player's head, or what the game's `kit.named(id)` gives (a
+/// person is looked at in the face, a thing where it is).
+fn Vm.find_looked_at(mut vm: Vm, mover: u64, player: u64, kit: u64) needs { Page } fails { Thrown } {
+    if vm.movements.movers[mover].gaze <= 0.0 { return }
+    let whom = vm.movements.movers[mover].gaze_at.clone()
+    let found = if whom == "player" { player } else {
+        let named = if vm.truthy(kit) { vm.get(kit, vm.st.word("named"))? } else { UNDEF }
+        let id = vm.text(whom.clone())
+        if vm.truthy(named) { vm.call(named, kit, [id])? } else { UNDEF }
+    }
+    if !vm.truthy(found) { vm.movements.movers[mover].gaze_point = .None; return }
+    let at = vm.coords(found)?
+    // A person's place is at their feet.
+    let face: f64 = if whom == "player" || vm.truthy(vm.bf(found, vm.bind.pose)?) { 1.5 } else { 0.0 }
+    vm.movements.movers[mover].gaze_point = .Some([at[0], at[1] + face, at[2]])
 }
 
 /// Whether the person has work and nothing keeps them from it.

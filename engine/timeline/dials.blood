@@ -1,0 +1,352 @@
+namespace bleed_engine.timeline
+
+// What can be set later in a sequence (its list `dials`), and the keys as they play with the values of one place of
+// use. The file itself stays as it is; what is returned here is a copy with other keys.
+//
+// A dial is { name, label, kind, from, to, is, part, dial }. `is` is the value the keys of the file stand for.
+//   "times"   how many rounds of the repeated stretch are played (the whole sequence when nothing repeats)
+//   "length"  every moment comes later or sooner by value / is
+//   "size"    the way of the hands (of what moves) from where it rests is longer or shorter by value / is;
+//             `dial: "lean"` is how much the body and the head lean instead
+//   "side"    1: the same thing done with the other side, as in a mirror
+//   "part"    a dial `dial` of the piece number `part` of `parts`
+
+pub struct SetDial {
+    pub name: str,
+    pub label: str,
+    pub kind: str,
+    pub part: u64,
+    pub dial: str,
+    pub from: f64,
+    pub to: f64,
+    pub is: f64
+}
+
+pub fn read_dials(sequence: bleed_engine.data.Value) -> Vec<SetDial> {
+    let out: Vec<SetDial> = []
+    let list = sequence.find("dials") ?? bleed_engine.data.nothing()
+    for d in list.items {
+        let kind = d.text_or("kind", "")
+        out.push(SetDial {
+            name: d.text_or("name", kind.clone()), label: d.text_or("label", kind.clone()), kind: kind.clone(),
+            part: d.number_or("part", 0.0).max(0.0).to_u64(), dial: d.text_or("dial", ""),
+            from: d.number_or("from", 0.0), to: d.number_or("to", 1.0), is: d.number_or("is", if kind == "side" { 0.0 } else { 1.0 })
+        })
+    }
+    out
+}
+
+/// The value of a dial at a place of use: what was set there, within the limits, else what the file stands for.
+pub fn SetDial.value(d: SetDial, set: bleed_engine.data.Value) -> f64 {
+    let asked = set.number_or(d.name, d.is)
+    if asked == d.is { return d.is }
+    let low = d.from.min(d.to)
+    let high = d.from.max(d.to)
+    let held = asked.max(low).min(high)
+    if d.kind == "times" || d.kind == "side" { held.round() } else { held }
+}
+
+/// The sequence as it plays at a place of use that set `set` ({ name of a dial: value }). With nothing set, or every
+/// value as the file has it, it is the file.
+pub fn with_dials(sequence: bleed_engine.data.Value, set: bleed_engine.data.Value) -> bleed_engine.data.Value {
+    let out = sequence.clone()
+    let dials = read_dials(sequence)
+    // The order matters: moments are stretched last, so that the pieces are still where the file says.
+    for kind in ["side", "size", "part", "length", "times"] {
+        for d in dials {
+            if d.kind != kind { continue }
+            let value = d.value(set)
+            if value == d.is { continue }
+            if kind == "side" { mirror(mut out) }
+            else if kind == "times" { set_times(mut out, value) }
+            else if d.is.abs() > 0.000001 {
+                let factor = value / d.is
+                if kind == "size" { enlarge(mut out, d.dial, factor) }
+                else if kind == "part" { turn_piece(mut out, d.part, d.dial, factor) }
+                else { stretch(mut out, 0.0, 1.0e9, factor) }
+            }
+        }
+    }
+    out
+}
+
+fn thousandths(x: f64) -> f64 {
+    let out = (x * 1000.0).round() / 1000.0
+    if out == 0.0 { 0.0 } else { out }
+}
+
+/// Changes the field of a record when it has it.
+fn with_field(mut v: bleed_engine.data.Value, name: str, change: |bleed_engine.data.Value| -> bleed_engine.data.Value) {
+    if v.where_is(name) is .Some(i) { v.items[i] = change(v.items[i].clone()) }
+}
+
+// ---- how many times ----
+
+fn set_times(mut sequence: bleed_engine.data.Value, times: f64) {
+    let again = sequence.find("repeat") ?? bleed_engine.data.record()
+    if !again.has("to") {
+        // Nothing repeats by itself: the whole of it goes round.
+        if times <= 1.0 { return }
+        let length = sequence.number_or("length", content_end(read_sequence(sequence)))
+        let _ = again.put("from", bleed_engine.data.number(0.0))
+        let _ = again.put("to", bleed_engine.data.number(length))
+    }
+    let _ = again.put("times", bleed_engine.data.number(times.max(1.0)))
+    let _ = sequence.put("repeat", move again)
+}
+
+// ---- the other side ----
+
+/// The channels of a body that come in pairs: the left one and the right one.
+const PAIRS: [(str, str); 2] = [("leftArm", "rightArm"), ("leftHand", "rightHand")]
+const PAIRED: [str; 3] = ["thighs", "shins", "feet"]
+
+fn negated(v: bleed_engine.data.Value, at: u64) -> bleed_engine.data.Value {
+    let out = v.clone()
+    if out.kind == bleed_engine.data.Kind.Number && at == 0 { out.x = thousandths(-out.x) }
+    if out.kind == bleed_engine.data.Kind.List && at < out.items.len() { out.items[at].x = thousandths(-out.items[at].x) }
+    out
+}
+
+fn swapped(v: bleed_engine.data.Value) -> bleed_engine.data.Value {
+    let out = v.clone()
+    if out.kind == bleed_engine.data.Kind.List && out.items.len() >= 2 {
+        let first = out.items[0].clone()
+        out.items[0] = out.items[1].clone()
+        out.items[1] = first
+    }
+    out
+}
+
+/// Every value of every key of a channel changed.
+fn each_value(mut channel: bleed_engine.data.Value, change: |bleed_engine.data.Value| -> bleed_engine.data.Value) {
+    for k in 0..channel.items.len() { with_field(mut channel.items[k], "value", change) }
+}
+
+fn renamed(mut channels: bleed_engine.data.Value, left: str, right: str) {
+    for i in 0..channels.names.len() {
+        if channels.names[i] == left { channels.names[i] = right.clone() }
+        else if channels.names[i] == right { channels.names[i] = left.clone() }
+    }
+}
+
+/// The same movement seen in a mirror: the sides of a body change places, a thing goes left instead of right.
+fn mirror(mut sequence: bleed_engine.data.Value) {
+    let .Some(at) = sequence.where_is("tracks") else { return }
+    for t in 0..sequence.items[at].items.len() {
+        let kind = sequence.items[at].items[t].text_or("kind", "")
+        let .Some(c) = sequence.items[at].items[t].where_is("channels") else { continue }
+        let channels = sequence.items[at].items[t].items[c].clone()
+        if kind == "body" {
+            for (left, right) in PAIRS { renamed(mut channels, left, right) }
+            for i in 0..channels.names.len() {
+                let name = channels.names[i].clone()
+                for one in PAIRED { if name == one { each_value(mut channels.items[i], { v => swapped(v) }) } }
+                // To the side: the third angle of an arm, where a hand is across, where the head and the body face.
+                if name == "leftArm" || name == "rightArm" { each_value(mut channels.items[i], { v => negated(v, 2) }) }
+                if name == "leftHand" || name == "rightHand" || name == "head" || name == "turn" { each_value(mut channels.items[i], { v => negated(v, 0) }) }
+            }
+        } else if kind == "actor" {
+            for i in 0..channels.names.len() {
+                let name = channels.names[i].clone()
+                if name == "turn" || name == "roll" { from_first(mut channels.items[i], [-1.0, 1.0, 1.0], []) }
+                if name == "at" { from_first(mut channels.items[i], [-1.0, 1.0, 1.0], []) }
+            }
+        } else { continue }
+        sequence.items[at].items[t].items[c] = move channels
+    }
+}
+
+// ---- how high, how far ----
+
+/// Where an arm of a standing person is: the rest that a larger or smaller way of the arm is measured from.
+const ARM_REST: [f64; 3] = [0.05, -0.14, 0.09]
+/// How far the shoulder and the elbow go; a larger way stops there unless the file itself goes further.
+const ARM_LOW: [f64; 3] = [-3.1, -2.6, -1.6]
+const ARM_HIGH: [f64; 3] = [1.2, 0.0, 1.6]
+
+fn value_of(kind: bleed_engine.data.Kind, numbers: Vec<f64>) -> bleed_engine.data.Value {
+    if kind == bleed_engine.data.Kind.Number { return bleed_engine.data.number(numbers[0]) }
+    bleed_engine.data.list([bleed_engine.data.number(x) for x in numbers])
+}
+
+/// Every key `rest + (value - rest) * factor`, a factor for each number. An empty `rest` is the first key. Keys that
+/// are not numbers (a place the game knows, a silence) stay.
+fn from_first(mut channel: bleed_engine.data.Value, factor: [f64; 3], rest: Vec<f64>) {
+    let from = rest.clone()
+    for k in 0..channel.items.len() {
+        let .Some(at) = channel.items[k].where_is("value") else { continue }
+        let kind = channel.items[k].items[at].kind
+        if kind != bleed_engine.data.Kind.Number && kind != bleed_engine.data.Kind.List { continue }
+        let numbers = numbers_of(channel.items[k].items[at])
+        if numbers.len() == 0 { continue }
+        if from.len() == 0 { from = numbers.clone() }
+        for n in 0..numbers.len() {
+            if n >= from.len() || n >= 3 { break }
+            numbers[n] = thousandths(from[n] + (numbers[n] - from[n]) * factor[n]) }
+        channel.items[k].items[at] = value_of(kind, numbers)
+    }
+}
+
+fn arm(mut channel: bleed_engine.data.Value, factor: f64, side: f64) {
+    for k in 0..channel.items.len() {
+        let .Some(at) = channel.items[k].where_is("value") else { continue }
+        let numbers = numbers_of(channel.items[k].items[at])
+        if numbers.len() != 3 { continue }
+        for n in 0..3u64 {
+            let rest = if n == 2 { ARM_REST[n] * side } else { ARM_REST[n] }
+            let was = numbers[n]
+            numbers[n] = thousandths((rest + (was - rest) * factor).max(ARM_LOW[n].min(was)).min(ARM_HIGH[n].max(was)))
+        }
+        channel.items[k].items[at] = value_of(bleed_engine.data.Kind.List, numbers)
+    }
+}
+
+const HAND_CHANNELS: [str; 4] = ["leftArm", "rightArm", "leftHand", "rightHand"]
+
+/// Whether some body of the sequence moves its arms or hands.
+fn has_hands(tracks: bleed_engine.data.Value) -> bool {
+    for t in tracks.items {
+        if t.text_or("kind", "") != "body" { continue }
+        for name in HAND_CHANNELS { if t.find("channels/$name") is .Some(_) { return true } }
+    }
+    false
+}
+
+fn enlarge(mut sequence: bleed_engine.data.Value, which: str, factor: f64) {
+    let .Some(at) = sequence.where_is("tracks") else { return }
+    let hands = has_hands(sequence.items[at])
+    for t in 0..sequence.items[at].items.len() {
+        let kind = sequence.items[at].items[t].text_or("kind", "")
+        if kind != "body" && kind != "actor" { continue }
+        let .Some(c) = sequence.items[at].items[t].where_is("channels") else { continue }
+        for i in 0..sequence.items[at].items[t].items[c].names.len() {
+            let name = sequence.items[at].items[t].items[c].names[i].clone()
+            let channel = sequence.items[at].items[t].items[c].items[i].clone()
+            if kind == "actor" {
+                if which.len() > 0 { continue }
+                from_first(mut channel, [factor; 3], [])
+            } else if which == "lean" {
+                if name != "lean" && name != "head" { continue }
+                from_first(mut channel, [factor; 3], [0.0, 0.0, 0.0])
+            } else if name == "leftArm" || name == "rightArm" {
+                arm(mut channel, factor, if name == "leftArm" { 1.0 } else { -1.0 })
+            } else if name == "leftHand" || name == "rightHand" {
+                from_first(mut channel, [factor; 3], [])
+            } else if !hands && (name == "thighs" || name == "shins" || name == "feet" || name == "hips" || name == "lean" || name == "head") {
+                from_first(mut channel, [factor; 3], [0.0, 0.0, 0.0])
+            } else { continue }
+            sequence.items[at].items[t].items[c].items[i] = move channel
+        }
+    }
+}
+
+// ---- how long ----
+
+/// The moment `time` when the stretch from `start` to `end` takes `factor` times as long: what follows it moves along.
+fn later(time: f64, start: f64, end: f64, factor: f64) -> f64 {
+    if time <= start { return time }
+    thousandths(if time <= end { start + (time - start) * factor } else { time + (end - start) * (factor - 1.0) })
+}
+
+fn moment(mut record: bleed_engine.data.Value, name: str, start: f64, end: f64, factor: f64) {
+    with_field(mut record, name, { v => if v.kind == bleed_engine.data.Kind.Number { bleed_engine.data.number(later(v.x, start, end, factor)) } else { v.clone() } })
+}
+
+/// The moments of a list of records under `name`.
+fn moments(mut record: bleed_engine.data.Value, list: str, name: str, start: f64, end: f64, factor: f64) {
+    let .Some(at) = record.where_is(list) else { return }
+    for i in 0..record.items[at].items.len() { moment(mut record.items[at].items[i], name, start, end, factor) }
+}
+
+fn stretch_track(mut track: bleed_engine.data.Value, start: f64, end: f64, factor: f64) {
+    moments(mut track, "clips", "start", start, end, factor)
+    moments(mut track, "events", "time", start, end, factor)
+    let .Some(c) = track.where_is("channels") else { return }
+    for i in 0..track.items[c].items.len() {
+        for k in 0..track.items[c].items[i].items.len() { moment(mut track.items[c].items[i].items[k], "time", start, end, factor) }
+    }
+}
+
+/// Every moment of the sequence, stretched between `start` and `end`.
+fn stretch(mut sequence: bleed_engine.data.Value, start: f64, end: f64, factor: f64) {
+    if sequence.number_or("length", 0.0) > 0.0 { moment(mut sequence, "length", start, end, factor) }
+    moment(mut sequence, "picture", start, end, factor)
+    moments(mut sequence, "markers", "time", start, end, factor)
+    if sequence.where_is("repeat") is .Some(r) {
+        moment(mut sequence.items[r], "from", start, end, factor)
+        moment(mut sequence.items[r], "to", start, end, factor)
+    }
+    with_field(mut sequence, "loop", { v =>
+        let out = v.clone()
+        for i in 0..out.items.len() { out.items[i] = bleed_engine.data.number(later(out.items[i].x, start, end, factor)) }
+        out
+    })
+    let .Some(at) = sequence.where_is("tracks") else { return }
+    for t in 0..sequence.items[at].items.len() { stretch_track(mut sequence.items[at].items[t], start, end, factor) }
+}
+
+// ---- a dial of one piece ----
+
+/// Where on the sequence a piece stands: the track of its row and the stretch from its start to the next piece of
+/// that row.
+fn piece_stretch(sequence: bleed_engine.data.Value, part: u64) -> Option<(str, f64, f64)> {
+    let parts = sequence.find("parts") ?? bleed_engine.data.nothing()
+    if part >= parts.items.len() { return .None }
+    let row = parts.items[part].text_or("row", "")
+    let start = parts.items[part].number_or("at", 0.0)
+    let end = sequence.number_or("length", content_end(read_sequence(sequence)))
+    for i in 0..parts.items.len() {
+        if parts.items[i].text_or("row", "") != row { continue }
+        let at = parts.items[i].number_or("at", 0.0)
+        if at > start + 0.000001 && at < end { end = at }
+    }
+    .Some((row, start, end))
+}
+
+/// The keys of the channel from `start` to `end` farther from (or nearer to) where the channel is at `start`; what
+/// comes after goes on from where the stretch now ends.
+fn scale_stretch(mut channel: bleed_engine.data.Value, start: f64, end: f64, factor: f64) {
+    let from: Vec<f64> = []
+    let off: Vec<f64> = []
+    for k in 0..channel.items.len() {
+        let time = channel.items[k].number_or("time", 0.0)
+        let .Some(at) = channel.items[k].where_is("value") else { continue }
+        let kind = channel.items[k].items[at].kind
+        if kind != bleed_engine.data.Kind.Number && kind != bleed_engine.data.Kind.List { continue }
+        let numbers = numbers_of(channel.items[k].items[at])
+        if from.len() == 0 || time <= start + 0.000001 {
+            from = numbers.clone()
+            continue
+        }
+        if time <= end + 0.000001 {
+            off = []
+            for n in 0..numbers.len() {
+                if n >= from.len() { break }
+                let now = thousandths(from[n] + (numbers[n] - from[n]) * factor)
+                off.push(now - numbers[n])
+                numbers[n] = now
+            }
+        } else {
+            for n in 0..numbers.len() { if n < off.len() { numbers[n] = thousandths(numbers[n] + off[n]) } }
+        }
+        channel.items[k].items[at] = value_of(kind, numbers)
+    }
+}
+
+fn turn_piece(mut sequence: bleed_engine.data.Value, part: u64, dial: str, factor: f64) {
+    let .Some((row, start, end)) = piece_stretch(sequence, part) else { return }
+    // A dial about time makes the piece slower or quicker; the others are how much of a movement it makes.
+    if dial == "time" || dial == "seconds" || dial == "length" {
+        stretch(mut sequence, start, end, factor)
+        return
+    }
+    let .Some(at) = sequence.where_is("tracks") else { return }
+    for t in 0..sequence.items[at].items.len() {
+        if sequence.items[at].items[t].text_or("target", "") != row { continue }
+        let .Some(c) = sequence.items[at].items[t].where_is("channels") else { continue }
+        for i in 0..sequence.items[at].items[t].items[c].items.len() {
+            scale_stretch(mut sequence.items[at].items[t].items[c].items[i], start, end, factor)
+        }
+    }
+}

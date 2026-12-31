@@ -1,0 +1,261 @@
+namespace bleed_engine.timeline
+
+// An animation of one's own as it is used somewhere else: what moves in it, which rows ask for a thing, what can be
+// left to be set, the moment its picture shows and where a thing that plays a row stands.
+
+/// A row that asks which thing plays it.
+pub struct Asked {
+    pub row: str,
+    /// "What falls?"
+    pub says: str,
+    /// It may be left out.
+    pub may: bool
+}
+
+fn tracks_of(sequence: bleed_engine.data.Value) -> Vec<bleed_engine.data.Value> {
+    let list = sequence.find("tracks") ?? bleed_engine.data.nothing()
+    [t.clone() for t in list.items]
+}
+
+/// Whether a person does it: it moves a body.
+pub fn of_person(sequence: bleed_engine.data.Value) -> bool {
+    for t in tracks_of(sequence) { if t.text_or("kind", "") == "body" { return true } }
+    false
+}
+
+/// The rows of things it moves, one for each, in the order of the file.
+pub fn thing_rows(sequence: bleed_engine.data.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tracks_of(sequence) {
+        let target = t.text_or("target", "")
+        if t.text_or("kind", "") != "actor" || target.len() == 0 || out.contains(target) { continue }
+        out.push(target.clone())
+    }
+    out
+}
+
+/// Which rows ask for a thing where the animation is used again. A file that says nothing about it asks for every row
+/// when there are several; with one row the chosen thing plays it, and nothing is asked.
+pub fn asked_rows(sequence: bleed_engine.data.Value) -> Vec<Asked> {
+    let out: Vec<Asked> = []
+    let said = sequence.find("asks") ?? bleed_engine.data.nothing()
+    for one in said.items {
+        let row = one.text_or("row", "")
+        if row.len() > 0 { out.push(Asked { row: row.clone(), says: one.text_or("says", ""), may: one.truth_or("may", false) }) }
+    }
+    if out.len() > 0 { return out }
+    let rows = thing_rows(sequence)
+    if rows.len() < 2 { return out }
+    for i in 0..rows.len() { out.push(Asked { row: rows[i].clone(), says: "What moves as “${rows[i]}” did?", may: i > 0 }) }
+    out
+}
+
+/// The row the thing it is put on plays: "self" when the file has it, else the first one.
+pub fn main_row(sequence: bleed_engine.data.Value) -> str {
+    let rows = thing_rows(sequence)
+    if rows.contains("self") { return "self" }
+    if rows.len() > 0 { rows[0].clone() } else { "" }
+}
+
+/// Who plays a row where `asks` ({ row: thing }) is said and `thing` is what it is put on: "" for one left out.
+pub fn plays_row(asks: bleed_engine.data.Value, row: str, main: str, thing: str) -> str {
+    if asks.find(row) is .Some(said) { return said.s.clone() }
+    if row == main || row == "self" { thing.clone() } else { row.clone() }
+}
+
+/// Where a thing that plays a row stands.
+@derive(Copy)
+pub struct Stand3 { pub at: [f64; 3], pub turn: f64, pub pitch: f64, pub roll: f64 }
+
+/// The thing keeps its place and moves from there as the keys do from their first one. With `turned` the way is taken
+/// as the thing is turned rather than as the room lies (a row played by another thing than it was made with).
+/// Angles in degrees. The block of movements of the games does the same (library/scripts/movements.bleed).
+pub fn played_stand(track: Track, home: Stand3, time: f64, turned: bool) -> Stand3 {
+    let out = home
+    if track.at("at", time) is .Some(now) && track.at("at", 0.0) is .Some(first) && now.numbers.len() == 3 && first.numbers.len() == 3 {
+        let dx = now.numbers[0] - first.numbers[0]
+        let dz = now.numbers[2] - first.numbers[2]
+        if turned {
+            let by = (home.turn - angle_at(track, "turn", 0.0, 0.0)) * 0.017453292519943295
+            let c = std.f64.cos(by)
+            let s = std.f64.sin(by)
+            out.at = [home.at[0] + c * dx + s * dz, home.at[1] + now.numbers[1] - first.numbers[1], home.at[2] - s * dx + c * dz]
+        } else {
+            out.at = [home.at[0] + dx, home.at[1] + now.numbers[1] - first.numbers[1], home.at[2] + dz]
+        }
+    }
+    out.turn = home.turn + angle_at(track, "turn", time, 0.0) - angle_at(track, "turn", 0.0, 0.0)
+    out.pitch = home.pitch + angle_at(track, "pitch", time, 0.0) - angle_at(track, "pitch", 0.0, 0.0)
+    out.roll = home.roll + angle_at(track, "roll", time, 0.0) - angle_at(track, "roll", 0.0, 0.0)
+    out
+}
+
+fn angle_at(track: Track, name: str, time: f64, otherwise: f64) -> f64 {
+    if track.at(name, time) is .Some(v) && v.numbers.len() > 0 { v.numbers[0] } else { otherwise }
+}
+
+// ---- its picture ----
+
+fn has_time(times: Vec<f64>, time: f64) -> bool {
+    for t in times { if (t - time).abs() < 0.001 { return true } }
+    false
+}
+
+/// The moments that are keyed, each once.
+pub fn keyed_moments(s: Sequence) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for t in 0..s.tracks.len() {
+        for c in 0..s.tracks[t].channels.len() {
+            for k in s.tracks[t].channels[c].keys {
+                if !has_time(out, k.time) { out.push(k.time) }
+            }
+        }
+    }
+    out.sort_by_key { x => x }
+    out
+}
+
+/// How far everything is from where it began, at a moment: the most telling moment has the largest.
+fn moved_at(s: Sequence, time: f64) -> f64 {
+    let sum: f64 = 0.0
+    for t in 0..s.tracks.len() {
+        for c in 0..s.tracks[t].channels.len() {
+            let name = s.tracks[t].channels[c].name.clone()
+            let .Some(now) = s.tracks[t].at(name, time) else { continue }
+            let .Some(first) = s.tracks[t].at(name, 0.0) else { continue }
+            // Degrees and metres to one measure.
+            let weigh = if s.tracks[t].kind == "actor" && is_angle(name) { 0.02 } else { 1.0 }
+            for n in 0..now.numbers.len() { if n < first.numbers.len() { sum += (now.numbers[n] - first.numbers[n]).abs() * weigh } }
+        }
+    }
+    sum
+}
+
+/// The moment whose picture stands for it when the file says none: the keyed one farthest from the start.
+pub fn picture_moment(s: Sequence) -> f64 {
+    let best: f64 = 0.0
+    let far: f64 = 0.0
+    for time in keyed_moments(s) {
+        let here = moved_at(s, time)
+        if here > far + 0.0001 { far = here; best = time }
+    }
+    best
+}
+
+// ---- what can be ticked ----
+
+fn offered(move name: str, move label: str, move kind: str, move dial: str, from: f64, to: f64, is: f64) -> SetDial {
+    SetDial { name, label, kind, part: 0, dial, from, to, is }
+}
+
+fn has_channel(sequence: bleed_engine.data.Value, names: [str; 4]) -> bool {
+    for t in tracks_of(sequence) {
+        for name in names { if name.len() > 0 && t.find("channels/$name") is .Some(_) { return true } }
+    }
+    false
+}
+
+/// What the maker of an animation may leave to be set: those that would change something in this one, then those it
+/// has already.
+pub fn offered_dials(sequence: bleed_engine.data.Value) -> Vec<SetDial> {
+    let out: Vec<SetDial> = []
+    let times = sequence.find("repeat/times") ?? bleed_engine.data.nothing()
+    let rounds = if times.kind == bleed_engine.data.Kind.Number && times.x >= 1.0 { times.x } else { 1.0 }
+    out.push(offered("times", "How many times", "times", "", 1.0, 10.0, rounds))
+    out.push(offered("length", "How long", "length", "", 0.5, 2.0, 1.0))
+    let person = of_person(sequence)
+    if person && has_channel(sequence, ["leftArm", "rightArm", "leftHand", "rightHand"]) {
+        out.push(offered("size", "How high the hand goes", "size", "", 0.5, 1.5, 1.0))
+        out.push(offered("side", "Which hand", "side", "", 0.0, 1.0, 0.0))
+    } else {
+        out.push(offered("size", "How far it goes", "size", "", 0.5, 1.5, 1.0))
+        out.push(offered("side", "Which way", "side", "", 0.0, 1.0, 0.0))
+    }
+    if person && has_channel(sequence, ["lean", "head", "", ""]) { out.push(offered("lean", "How much the body leans", "size", "lean", 0.0, 2.0, 1.0)) }
+    piece_dials(sequence, mut out)
+    for had in read_dials(sequence) {
+        if !has_dial(out, had.name) { out.push(had.clone()) }
+    }
+    out
+}
+
+fn has_dial(dials: Vec<SetDial>, name: str) -> bool {
+    for d in dials { if d.name == name { return true } }
+    false
+}
+
+/// Every dial of every piece.
+fn piece_dials(sequence: bleed_engine.data.Value, mut out: Vec<SetDial>) {
+    let parts = sequence.find("parts") ?? bleed_engine.data.nothing()
+    for p in 0..parts.items.len() {
+        let kind = made_kind(parts.items[p].text_or("kind", ""))
+        let dials = parts.items[p].find("dials") ?? bleed_engine.data.nothing()
+        for n in 0..dials.names.len() {
+            if dials.items[n].kind != bleed_engine.data.Kind.Number || dials.items[n].x == 0.0 { continue }
+            let name = dials.names[n].clone()
+            let is = dials.items[n].x
+            let title = if kind is .Some(k) { made_title(k) } else { parts.items[p].text_or("kind", "piece") }
+            out.push(SetDial {
+                name: "p$p-$name", label: "$title: $name", kind: "part", part: p, dial: name.clone(),
+                from: thousandths(is * 0.25), to: thousandths(is * 2.0), is
+            })
+        }
+    }
+}
+
+/// The record of a dial in the file.
+pub fn dial_value(d: SetDial) -> bleed_engine.data.Value {
+    let out = bleed_engine.data.record().with("name", bleed_engine.data.text(d.name.clone())).with("label", bleed_engine.data.text(d.label.clone()))
+        .with("kind", bleed_engine.data.text(d.kind.clone()))
+    if d.kind == "part" { let _ = out.put("part", bleed_engine.data.number(d.part.to_f64())) }
+    if d.dial.len() > 0 { let _ = out.put("dial", bleed_engine.data.text(d.dial.clone())) }
+    let _ = out.put("from", bleed_engine.data.number(d.from))
+    let _ = out.put("to", bleed_engine.data.number(d.to))
+    let _ = out.put("is", bleed_engine.data.number(d.is))
+    out
+}
+
+/// The list `dials` with this one ticked or not ticked any more.
+pub fn ticked(sequence: bleed_engine.data.Value, d: SetDial) -> Vec<bleed_engine.data.Value> {
+    let list = sequence.find("dials") ?? bleed_engine.data.nothing()
+    let out: Vec<bleed_engine.data.Value> = []
+    let had = false
+    for one in list.items {
+        if one.text_or("name", one.text_or("kind", "")) == d.name { had = true } else { out.push(one.clone()) }
+    }
+    if !had { out.push(dial_value(d)) }
+    out
+}
+
+// ---- its sentence ----
+
+fn counted(n: u64, one: str, many: str) -> str { if n == 1 { "one $one" } else { "$n $many" } }
+
+/// What it is made of, in a sentence: "4 poses, a sound and a line." or "Slides, then falls over."
+pub fn says_of(sequence: bleed_engine.data.Value) -> str {
+    let s = read_sequence(sequence)
+    let parts = sequence.find("parts") ?? bleed_engine.data.nothing()
+    let first = ""
+    if parts.items.len() > 0 {
+        for i in 0..parts.items.len() {
+            let .Some(kind) = made_kind(parts.items[i].text_or("kind", "")) else { continue }
+            let title = made_title(kind)
+            first = if first.len() == 0 { title } else { "$first, then ${title.lower()}" }
+        }
+    } else if of_person(sequence) {
+        first = counted(keyed_moments(s).len(), "pose", "poses")
+    } else if read_made(sequence) is .Some(found) {
+        first = made_title(found.1.kind)
+    } else {
+        let rows = thing_rows(sequence).len()
+        first = if rows > 1 { "$rows things move" } else { "Moves by hand" }
+    }
+    let sound = false
+    let line = false
+    for t in 0..s.tracks.len() {
+        if s.tracks[t].kind == "sound" && s.tracks[t].clips.len() > 0 { sound = true }
+        if (s.tracks[t].kind == "subtitle" || s.tracks[t].kind == "voice") && s.tracks[t].clips.len() > 0 { line = true }
+    }
+    let extra = if sound && line { " With a sound and a line." } else if sound { " With a sound." } else if line { " With a line." } else { "" }
+    "$first.$extra"
+}

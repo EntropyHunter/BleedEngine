@@ -1,0 +1,83 @@
+namespace bleed_engine.people
+
+fn four_poses() -> PoseRun {
+    let r = PoseRun.new(Shape.standing())
+    for i in 0..3u64 { let _ = r.add_after(i) }
+    r
+}
+
+fn span(r: PoseRun, hand: u64, at: f64) -> (f64, f64) {
+    if r.holding(hand, at) is .Some(k) { return r.hold_span(k) }
+    (-1.0, -1.0)
+}
+
+fn holds_file(r: PoseRun) -> bleed_engine.data.Value {
+    let tracks: Vec<bleed_engine.data.Value> = []
+    for one in r.touch_channels() {
+        tracks.push(bleed_engine.data.record().with("kind", bleed_engine.data.text("touch")).with("target", bleed_engine.data.text(one.0.clone())).with("channels", one.1.clone()))
+    }
+    tracks.push(bleed_engine.data.record().with("kind", bleed_engine.data.text("body")).with("target", bleed_engine.data.text("self")).with("channels", r.channels()))
+    bleed_engine.data.record().with("length", bleed_engine.data.number(r.length())).with("tracks", bleed_engine.data.list(move tracks))
+}
+
+test "a hand holds from a pose on, lets go at a later one, and the file says the same" {
+    let r = four_poses()
+    r.hold_from(1, 1, "door", [0.4, 1.0, 0.05])
+    assert span(r, 1, 0.5) == (0.4, HELD_ON)
+    r.let_go(3, 1)
+    assert span(r, 1, 0.8) == (0.4, 1.2) && r.holding(1, 1.2) is .None && r.holding(0, 0.8) is .None
+    let back = PoseRun.read(holds_file(r), Frame { female: false })
+    assert back.steps.len() == 4 && back.holds.len() == 1 && span(back, 1, 0.5) == (0.4, 1.2)
+    assert back.holds[0].thing == "door" && back.holds[0].at[1] == 1.0
+}
+
+test "another thing takes the hand over, and each keeps its stretch" {
+    let r = four_poses()
+    r.hold_from(2, 0, "rail", [0.0, 0.9, 0.0])
+    r.hold_from(0, 0, "door", [0.4, 1.0, 0.0])
+    assert span(r, 0, 0.0) == (0.0, 0.8) && span(r, 0, 0.8) == (0.8, HELD_ON)
+    let back = PoseRun.read(holds_file(r), Frame { female: false })
+    assert back.holds.len() == 2 && span(back, 0, 0.0) == (0.0, 0.8) && span(back, 0, 0.9) == (0.8, HELD_ON)
+}
+
+test "the stretches stay with their poses" {
+    let r = four_poses()
+    r.hold_from(1, 1, "door", [0.0, 1.0, 0.0])
+    r.let_go(3, 1)
+    r.set_gap(0, 1.0)
+    assert span(r, 1, 1.1) == (1.0, 1.8)
+    let _ = r.add_after(1)
+    assert span(r, 1, 1.1) == (1.0, 2.2)
+    r.remove(0)
+    assert span(r, 1, 0.1) == (0.0, 1.2)
+    r.remove(r.pose_at(1.2))
+    assert span(r, 1, 0.1) == (0.0, HELD_ON)
+}
+
+test "a pose that alone held something takes the stretch along" {
+    let r = four_poses()
+    r.hold_from(2, 1, "door", [0.0, 1.0, 0.0])
+    r.let_go(3, 1)
+    r.remove(2)
+    assert r.holds.len() == 0
+}
+
+test "mirroring a pose swaps what the hands hold in it" {
+    let r = four_poses()
+    r.hold_from(0, 1, "door", [0.0, 1.0, 0.0])
+    r.mirror_hands(1)
+    assert r.holding(1, 0.4) is .None && span(r, 0, 0.4) == (0.4, 0.8)
+    assert span(r, 1, 0.0) == (0.0, 0.4) && span(r, 1, 0.8) == (0.8, HELD_ON)
+}
+
+test "an end of a stretch is dragged, and it stops at the next one" {
+    let r = four_poses()
+    r.hold_from(0, 1, "door", [0.0, 1.0, 0.0])
+    r.hold_from(2, 1, "rail", [0.0, 1.0, 0.0])
+    r.move_hold(r.holding(1, 0.0) ?? 9, true, 1.1)
+    assert span(r, 1, 0.0) == (0.0, 0.8)
+    r.move_hold(r.holding(1, 0.0) ?? 9, false, 0.2)
+    assert r.holding(1, 0.0) is .None && span(r, 1, 0.3) == (0.2, 0.8)
+    r.drop_hold(r.holding(1, 0.3) ?? 9)
+    assert r.holds.len() == 1
+}

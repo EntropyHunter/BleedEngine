@@ -56,7 +56,9 @@ fn Vm.draw_person(mut vm: Vm, person: u64, tints: [u64; 2], parts: u64, around: 
     body.talk(mut motion, talking, clock, at_table, scene_arms, dt)
     vm.scene_wishes(person, state, now, mut motion, mut body)?
     vm.settle_body(person, looks, now, game, motion.phase, mut body)?
+    if !now.poise.seat && vm.mover_of(person)? is .Some(i) { body.rise(vm.movements.movers[i]) }
     vm.glance(person, sitting, dt, mut motion, mut body)?
+    vm.look_where_moved(person, motion.yaw + body.turn, looks, mut body)?
     vm.draw_body(person, state, tints, parts, looks, now, game, motion, mut body)?
     vm.remember(state, motion)?
     UNDEF
@@ -197,10 +199,14 @@ fn Vm.pose_body(mut vm: Vm, person: u64, state: u64, looks: Looks, now: Now) -> 
     }
     let angles = wish.angles()
     let kept = vm.bf(state, vm.bind.pose_angles)?
+    let apart = now.poise.apart
     if !vm.truthy(kept) {
         let l = vm.blist(angles)
+        for x in apart { vm.objs[id_of(l).to_u64()].list.push(num(x)) }
         vm.set(state, vm.bind.pose_angles, l)?
-        return bleed_engine.people.Body.of(angles)
+        let body = bleed_engine.people.Body.of(angles)
+        body.apart = apart
+        return body
     }
     let part = bleed_engine.people.catch_up(now.dt, 7.0)
     let smooth: [f64; 12] = [0.0; 12]
@@ -209,7 +215,13 @@ fn Vm.pose_body(mut vm: Vm, person: u64, state: u64, looks: Looks, now: Now) -> 
         smooth[i] = old + (angles[i] - old) * part
         vm.bset_at(kept, i, smooth[i])?
     }
-    bleed_engine.people.Body.of(smooth)
+    let body = bleed_engine.people.Body.of(smooth)
+    for i in 0..2 {
+        let old = vm.batn(kept, 12 + i)?
+        body.apart[i] = old + (apart[i] - old) * part
+        vm.bset_at(kept, 12 + i, body.apart[i])?
+    }
+    body
 }
 
 /// The movement of the person (`person.animation`, see movements.blood); gives back whether it has the arms.
@@ -354,6 +366,17 @@ fn Vm.glance(mut vm: Vm, person: u64, sitting: bool, dt: f64, mut motion: bleed_
     body.head_down += motion.head_turn[1]
 }
 
+/// The head turns to whom the person's movement says they look at.
+fn Vm.look_where_moved(mut vm: Vm, person: u64, yaw: f64, looks: Looks, mut body: bleed_engine.people.Body) needs { Page } fails { Thrown } {
+    let .Some(i) = vm.mover_of(person)? else { return }
+    if vm.movements.movers[i].gaze <= 0.0 { return }
+    // From the height of their own eyes.
+    let me = [vm.bn(person, vm.bind.x)?, vm.bn(person, vm.bind.y)? + 1.5 * looks.height, vm.bn(person, vm.bind.z)?]
+    let turned = vm.bn(person, vm.bind.head_turn)?
+    let tilted = vm.bn(person, vm.bind.head_tilt)?
+    body.look(vm.movements.movers[i], me, yaw, turned, tilted)
+}
+
 /// Draws one part of a body: its mesh, matrix and the tints of both materials.
 fn Vm.draw_part(mut vm: Vm, part: u64, matrix: bleed_engine.people.Mat, tints: [u64; 2], game: Around) needs { Page } fails { Thrown } {
     let mesh = vm.bf(part, vm.bind.mesh_obj)?
@@ -375,7 +398,11 @@ fn Vm.draw_body(mut vm: Vm, person: u64, state: u64, tints: [u64; 2], parts: u64
         z: vm.bn(person, vm.bind.z)?, yaw: motion.yaw + body.turn, height: looks.height, ceiling: vm.bt(options, vm.bind.ceiling)?,
         pitch: vm.bor(person, vm.bind.tilt_angle, 0.0)?,
     }
+    let adapts = vm.limbs_of(person)?
+    if !now.sitting { vm.step_on_floor(person, state, looks.frame.girth, stance, now, game, adapts, mut body)? }
     let whole = stance.matrix(body.hips)
+    let touches: [bleed_engine.people.Touch; 2] = if adapts { vm.touches(person, game)? } else { [bleed_engine.people.Touch {}; 2] }
+    body.reach_out(whole, looks.frame, touches)
     let trunk = body.trunk(whole, motion.speed, motion.turn_rate, vm.bn(person, vm.bind.head_turn)?, vm.bn(person, vm.bind.head_tilt)?)
     let seated = now.poise.seat && body.thighs[0] < -1.2
     vm.draw_named(parts, if seated { vm.bind.seated_torso } else { vm.bind.torso }, trunk.drawn, tints, game)?
@@ -389,7 +416,7 @@ fn Vm.draw_body(mut vm: Vm, person: u64, state: u64, tints: [u64; 2], parts: u64
         let head = vm.matrix_value(trunk.head)
         let _ = vm.bmethod(game.mouths, vm.bind.paint, [person, looks.value, head, tints[0], tints[1]])?
     }
-    let turns = vm.hands(person, state, looks, now, game, trunk.chest, mut body)?
+    let turns = vm.hands(person, state, looks, now, game, trunk.chest, [touches[0].weight > 0.0, touches[1].weight > 0.0], mut body)?
     let spread = vm.bor(person, vm.bind.stance, 0.0)?
     for i in 0..2 {
         vm.draw_arm(person, parts, options, i, motion.phase, now.stride, trunk.chest, turns[i], looks, tints, game, body)?
@@ -431,14 +458,57 @@ fn Vm.draw_arm(mut vm: Vm, person: u64, parts: u64, options: u64, arm: u64, phas
     if arm == (if kind == num(2.0) { 1 } else { 0 }) || vm.bt(options, vm.bind.two)? { vm.draw_part(bag, body.bag(arm, joints.fore, phase, stride), tints, game)? }
 }
 
+/// Where in the world the hands of a person lie because of their movement.
+fn Vm.touches(mut vm: Vm, person: u64, game: Around) -> [bleed_engine.people.Touch; 2] needs { Page } fails { Thrown } {
+    let out: [bleed_engine.people.Touch; 2] = [bleed_engine.people.Touch {}; 2]
+    let .Some(i) = vm.mover_of(person)? else { return out }
+    if vm.movements.movers[i].rests() { return out }
+    let playing = vm.movements.movers[i].playing
+    let time = vm.movements.movers[i].time
+    let found: [Vec<bleed_engine.people.Touch>; 2] = [[], []]
+    if playing >= 0 {
+        let movement = playing.to_u64()
+        for t in 0..vm.movements.movements[movement].touch_count() {
+            let wishes = [vm.movements.movements[movement].touched(t, 0, time), vm.movements.movements[movement].touched(t, 1, time)]
+            if wishes[0].weight <= 0.0 && wishes[1].weight <= 0.0 { continue }
+            let name = vm.movements.movements[movement].touched_name(t)
+            let matrix = bleed_engine.people.Mat.identity()
+            if name.len() > 0 {
+                let .Some(there) = vm.touched_thing(person, name, game)? else { continue }
+                matrix = there
+            }
+            for hand in 0..2u64 {
+                let p = wishes[hand].value
+                if wishes[hand].weight > 0.0 { found[hand].push(bleed_engine.people.Touch { at: matrix.point(p[0], p[1], p[2]), weight: wishes[hand].weight }) }
+            }
+        }
+    }
+    for hand in 0..2u64 { out[hand] = vm.movements.movers[i].touch(hand, found[hand].clone()) }
+    out
+}
+
+/// The matrix of a thing a movement touches: what the person has in the field of that name, else what `stage.thing`
+/// says is called so.
+fn Vm.touched_thing(mut vm: Vm, person: u64, name: str, game: Around) -> Option<bleed_engine.people.Mat> needs { Page } fails { Thrown } {
+    let field = vm.st.word(name)
+    let thing = vm.get(person, field)?
+    if !is_obj(thing) {
+        let called = vm.text(name)
+        thing = vm.on_stage("thing", [called, person])?
+    }
+    if !is_obj(thing) { return .None }
+    let placed = vm.bcall(game.thing_matrix, UNDEF, [thing])?
+    .Some(vm.matrix_of(placed)?)
+}
+
 /// Puts hands where they have to be (folded in the cold, a gesture, the handle of a tool), then moves the elbows away
 /// from the trunk. Returns the turns of the upper arms.
-fn Vm.hands(mut vm: Vm, person: u64, state: u64, looks: Looks, now: Now, game: Around, chest: bleed_engine.people.Mat, mut body: bleed_engine.people.Body) -> [bleed_engine.people.Mat; 2] needs { Page } fails { Thrown } {
+fn Vm.hands(mut vm: Vm, person: u64, state: u64, looks: Looks, now: Now, game: Around, chest: bleed_engine.people.Mat, touching: [bool; 2], mut body: bleed_engine.people.Body) -> [bleed_engine.people.Mat; 2] needs { Page } fails { Thrown } {
     // Hugging oneself against the wind.
     let hug = vm.bor(state, vm.bind.huddle_weight, 0.0)?
     hug += (vm.bor(person, vm.bind.huddles, 0.0)? - hug) * bleed_engine.people.catch_up(now.dt, 5.0)
     vm.bset(state, vm.bind.huddle_weight, hug)?
-    if hug > 0.02 { for i in 0..2 { body.goals[i] = .Toward { at: looks.frame.folded_hand(i), weight: hug } } }
+    if hug > 0.02 { for i in 0..2 { if !touching[i] { body.goals[i] = .Toward { at: looks.frame.folded_hand(i), weight: hug } } } }
     let spread_list = vm.bf(state, vm.bind.elbow_abduction)?
     for i in 0..2 {
         let grip = vm.grip(person, i)?
