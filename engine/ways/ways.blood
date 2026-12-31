@@ -1,0 +1,183 @@
+namespace bleed_engine.ways
+
+// Finding a way on foot. The ground is a flat grid (`engine/field/`) with a cost for each square: 1 for a metre of easy
+// going, more where it is harder, 0 where one cannot stand. The cheapest way over the squares is found with A*, and then
+// pulled straight like a string.
+
+/// How many squares further on the string is pulled straight at once.
+const AHEAD: u64 = 22
+
+/// How many squares away a start or a goal that lies in an obstacle may be moved to free ground.
+const NEARBY: i64 = 8
+
+/// The square a point lies on; nothing outside the grid.
+pub fn square_at(grid: bleed_engine.field.Grid, x: f64, z: f64) -> Option<u64> {
+    let i = std.f64.floor((x - grid.x0) / grid.side)
+    let j = std.f64.floor((z - grid.z0) / grid.side)
+    if !(i >= 0.0 && j >= 0.0 && i < grid.columns.to_f64() && j < grid.rows.to_f64()) { return .None }
+    .Some(j.to_u64() * grid.columns + i.to_u64())
+}
+
+/// Points along a straight line, close enough together that none steps over a square: how many of them.
+pub fn samples_between(from: [f64; 2], to: [f64; 2], side: f64) -> u64 {
+    let count = std.f64.ceil(std.f64.hypot(to[0] - from[0], to[1] - from[1]) / (side * 0.5))
+    if count > 1.0 { count.to_u64() } else { 1 }
+}
+
+/// Whether one can walk straight from one point to another. The two ends are not looked at.
+pub fn straight(grid: bleed_engine.field.Grid, costs: [f32], from: [f64; 2], to: [f64; 2]) -> bool {
+    let count = samples_between(from, to, grid.side)
+    for i in 1..count {
+        let part = i.to_f64() / count.to_f64()
+        let at = square_at(grid, from[0] + (to[0] - from[0]) * part, from[1] + (to[1] - from[1]) * part)
+        if !(at is .Some(square) && costs[square] != 0.0f32) { return false }
+    }
+    true
+}
+
+/// The cheapest way from one point to another, as the points to walk to one after another. Nothing when there is none.
+pub fn find(grid: bleed_engine.field.Grid, costs: [f32], from: [f64; 2], to: [f64; 2]) -> Option<Vec<[f64; 2]>> {
+    if std.f64.hypot(to[0] - from[0], to[1] - from[1]) < grid.side * 3.0 && straight(grid, costs, from, to) { return .Some([to]) }
+    let .Some(start) = free_square(grid, costs, from) else { return .None }
+    let .Some(goal) = free_square(grid, costs, to) else { return .None }
+    let came_from = cheapest(grid, costs, start, goal)
+    if goal != start && came_from[goal] == NOWHERE { return .None }
+    let points: Vec<[f64; 2]> = []
+    let square = goal
+    while square != start {
+        points.push(middle_of(grid, square))
+        square = came_from[square]
+    }
+    points.reverse()
+    if square_at(grid, to[0], to[1]) is .Some(at) && costs[at] != 0.0f32 { points.push(to) }
+    .Some(pulled_straight(grid, costs, from, points))
+}
+
+const NOWHERE: u64 = 0xffffffff
+
+fn middle_of(grid: bleed_engine.field.Grid, square: u64) -> [f64; 2] {
+    [grid.x0 + ((square % grid.columns).to_f64() + 0.5) * grid.side, grid.z0 + ((square / grid.columns).to_f64() + 0.5) * grid.side]
+}
+
+/// The free square nearest to a point, looked for in wider and wider rings.
+fn free_square(grid: bleed_engine.field.Grid, costs: [f32], point: [f64; 2]) -> Option<u64> {
+    let column = held(std.f64.floor((point[0] - grid.x0) / grid.side), grid.columns)
+    let row = held(std.f64.floor((point[1] - grid.z0) / grid.side), grid.rows)
+    for ring in 0..NEARBY + 1 {
+        let best: Option<u64> = .None
+        let least = 0.0f64
+        for j in -ring..ring + 1 {
+            for i in -ring..ring + 1 {
+                if i.abs() != ring && j.abs() != ring { continue }
+                let (c, r) = (column + i, row + j)
+                if c < 0 || r < 0 || c >= grid.columns.to_i64() || r >= grid.rows.to_i64() { continue }
+                let square = r.to_u64() * grid.columns + c.to_u64()
+                if costs[square] == 0.0f32 { continue }
+                let at = middle_of(grid, square)
+                let away = std.f64.hypot(at[0] - point[0], at[1] - point[1])
+                if best is .None || away < least {
+                    best = .Some(square)
+                    least = away
+                }
+            }
+        }
+        if best is .Some(_) { return best }
+    }
+    .None
+}
+
+fn held(at: f64, count: u64) -> i64 {
+    let last = count.to_i64() - 1
+    if !(at > 0.0) { 0 } else if at > last.to_f64() { last } else { at.to_i64() }
+}
+
+/// A*: for each square, from which neighbour it is cheapest to enter. Corners of obstacles are not cut.
+fn cheapest(grid: bleed_engine.field.Grid, costs: [f32], start: u64, goal: u64) -> Vec<u64> {
+    let count = grid.columns * grid.rows
+    let paid: Vec<f32> = Vec.filled(count, 1e9f32)
+    let done: Vec<bool> = Vec.filled(count, false)
+    let came_from: Vec<u64> = Vec.filled(count, NOWHERE)
+    let columns = grid.columns.to_i64()
+    let goal_at = [(goal % grid.columns).to_i64(), (goal / grid.columns).to_i64()]
+    let waiting = Queue { rows: [] }
+    paid[start] = 0.0f32
+    waiting.push(0.0, start)
+    while waiting.pop() is .Some(square) {
+        if square == goal { break }
+        if done[square] { continue }
+        done[square] = true
+        let so_far = paid[square].to_f64()
+        let i = (square % grid.columns).to_i64()
+        let j = (square / grid.columns).to_i64()
+        for direction in 0..8u64 {
+            let c = i + ASIDE[direction]
+            let r = j + ALONG[direction]
+            if c < 0 || r < 0 || c >= columns || r >= grid.rows.to_i64() { continue }
+            let next = (r * columns + c).to_u64()
+            if costs[next] == 0.0f32 || done[next] { continue }
+            let slanting = direction > 3
+            if slanting && (costs[(j * columns + c).to_u64()] == 0.0f32 || costs[(r * columns + i).to_u64()] == 0.0f32) { continue }
+            let price = so_far + ((if slanting { 1.414 } else { 1.0 }) * (costs[square].to_f64() + costs[next].to_f64())) / 2.0
+            if price < paid[next].to_f64() {
+                paid[next] = price.to_f32()
+                came_from[next] = square
+                waiting.push(price + std.f64.hypot((c - goal_at[0]).to_f64(), (r - goal_at[1]).to_f64()), next)
+            }
+        }
+    }
+    came_from
+}
+
+const ASIDE: [i64; 8] = [1, -1, 0, 0, 1, 1, -1, -1]
+const ALONG: [i64; 8] = [0, 0, 1, -1, 1, -1, 1, -1]
+
+/// A queue that gives the square with the lowest score first.
+struct Queue { rows: Vec<(f64, u64)> }
+
+fn Queue.push(mut q: Queue, score: f64, square: u64) {
+    q.rows.push((score, square))
+    let i = q.rows.len() - 1
+    while i > 0 {
+        let above = (i - 1) / 2
+        if q.rows[above].0 <= q.rows[i].0 { break }
+        q.swap(above, i)
+        i = above
+    }
+}
+
+fn Queue.pop(mut q: Queue) -> Option<u64> {
+    let .Some(last) = (try q.rows.pop()).ok() else { return .None }
+    if q.rows.len() == 0 { return .Some(last.1) }
+    let best = q.rows[0].1
+    q.rows[0] = last
+    let i: u64 = 0
+    while true {
+        let least = i
+        for child in 2 * i + 1..2 * i + 3 { if child < q.rows.len() && q.rows[child].0 < q.rows[least].0 { least = child } }
+        if least == i { break }
+        q.swap(least, i)
+        i = least
+    }
+    .Some(best)
+}
+
+fn Queue.swap(mut q: Queue, a: u64, b: u64) {
+    let kept = q.rows[a]
+    q.rows[a] = q.rows[b]
+    q.rows[b] = kept
+}
+
+/// Leaves out the points that can be passed by walking straight on.
+fn pulled_straight(grid: bleed_engine.field.Grid, costs: [f32], from: [f64; 2], points: [[f64; 2]]) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    let here = from
+    let i: u64 = 0
+    while i < points.len() {
+        let j = if i + AHEAD < points.len() { i + AHEAD } else { points.len() - 1 }
+        while j > i && !straight(grid, costs, here, points[j]) { j -= 1 }
+        out.push(points[j])
+        here = points[j]
+        i = j + 1
+    }
+    out
+}

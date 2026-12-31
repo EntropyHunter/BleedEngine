@@ -7,7 +7,7 @@ cd "$here/engine"
 export PATH="$HOME/.blood/bin:$PATH"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-for part in "${@:-space data gl draw geo people motion physics particles world weather ride shade sound pack editor picture graph project steps suggest textedit timeline importing things pie rooms moves}"; do
+for part in "${@:-space data gl draw geo people motion physics particles world weather ride shade sound pack editor picture graph project steps suggest textedit timeline importing things pie rooms moves ways}"; do
   for folder in $part; do
     [ -d "$folder" ] && cp -r "$folder" "$out/"
     # A recipe for a sound is data.
@@ -15,6 +15,7 @@ for part in "${@:-space data gl draw geo people motion physics particles world w
     [ "$folder" = particles ] && cp -r data space "$out/"
     [ "$folder" = importing ] && cp -r data space "$out/"
     [ "$folder" = rooms ] && cp -r data space "$out/"
+    [ "$folder" = ways ] && cp -r field data space "$out/"
     # Things are read from a scene file.
     [ "$folder" = things ] && cp -r data space moves graph project steps suggest "$out/"
     # The nodes need only the part of the language that reads scripts.

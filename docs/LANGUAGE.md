@@ -330,6 +330,23 @@ yield ..walking(person, [[2, 4.9], [0.6, 5.1]], { speed: 1.05, floor: scene, ste
 wait for Walks.walk(guard, [post], { speed: 1.6, face: -Math.PI / 2 })
 ```
 
+Such a walk goes straight from point to point. When something may stand in the way, let the engine find the points:
+
+```
+let ground = Ways.ground(scene, { x0: 0, z0: 0, side: 0.4, columns: 60, rows: 40 },
+    { radius: 0.3, low: 0.32, high: 1.3, above: 0.3, snow: 2.2, deepest: 0.74 })
+let way = Ways.find(ground, person.x, person.z, 12, 7.5)
+if way { yield ..walking(person, way, { speed: 1.4 }) }
+```
+
+`Ways.ground` looks at the obstacles, floors and snow of a scene once and gives a grid with the cost of each square; keep
+it. Obstacles lower than `low` are stepped over, those above `high` are passed under, each metre of snow makes a square
+dearer by `snow`, and no way leads through snow deeper than `deepest`. `Field.paint(ground.costs, ground, areas, cost)`
+makes a lawn dear or a puddle forbidden (0). `Ways.find` gives the cheapest way as a list of points, or nothing when there
+is none; `Ways.straight` tells whether one can walk straight there, `Ways.cost` what a place costs. In a crowd or a chase
+call `Walks.along(person, ground, way, speed, dt)` every frame: whoever gets stuck finds another way, and
+`Walks.keepOut` and `Walks.giveWay` keep people out of obstacles and of each other.
+
 The block uses two names the game has to define: `stride(person, x, z, speed, dt, turnSpeed)` (one step towards a point,
 true on arrival, as `Beings.stride` does) and `distance(dx, dz)`.
 
@@ -466,6 +483,7 @@ you keep calling it.
 | `Samples` | work on sound samples |
 | `Field` | numbers on a grid seen from above: roofs, shelter, distances, noise |
 | `Ride` | routes, laying things on the floor |
+| `Ways` | where one can walk, the way round obstacles |
 | `Sequence` | timeline and sound cues |
 | `Glides` | smooth passages of numbers |
 | `Conditions` | conditions written as data |

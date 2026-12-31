@@ -29,7 +29,7 @@ Inside `engine/`:
 |---|---|
 | `vm/` | the script machine; `part_*.blood` are the entries from scripts into parts of the engine |
 | `geo/` | solids, cubes, baked light |
-| `world/`, `motion/`, `physics/`, `ride/` | lamps, triggers, walking, motions, ropes, bodies, routes |
+| `world/`, `motion/`, `physics/`, `ride/`, `ways/` | lamps, triggers, walking, motions, ropes, bodies, routes, ways round obstacles |
 | `people/` | bodies of people and animals |
 | `particles/`, `weather/`, `field/` | small pieces, wind and tracks, grids seen from above |
 | `shade/`, `draw/`, `gl/` | light of lamps, the picture, the way to the graphics card |
@@ -226,12 +226,13 @@ Scripts say what is in the game. The loops over all things, lamps, people and fl
 | Bodies that fall, slide and roll | `Bodies.step` | `engine/vm/part_bodies.blood` |
 | The player's walk | `World.stride`, `World.walk` | `engine/vm/walking.blood` |
 | Triggers | `Zones.watch` | `engine/vm/part_triggers.blood` |
+| The way round obstacles | `Ways.ground`, `Ways.find` | `engine/vm/part_ways.blood`, `engine/ways/` |
 | Sources of sound | `Hearing.renew`, `Hearing.conduct` | `engine/vm/hearing.blood` |
 | Sequences and cues | `Sequence.update` | `engine/vm/part_sequence.blood` |
 
 There are also building blocks for scenes and movement: `Field` (numbers on a grid seen from above, which it can
 paint, blur, resample and find edges in), `Geo.sheet` (ground, snow or water over such a grid), `Geo.cut`,
-`Geo.touching`, `Ride` (closed routes with rounded bends, the eyes of a rider), `Rope`, `Hinge` and `Samples`
+`Geo.touching`, `Ride` (closed routes with rounded bends, the eyes of a rider), `Ways` (finding a way on foot), `Rope`, `Hinge` and `Samples`
 (noise, room response and loudness of samples).
 
 ## How scripts and the engine talk
@@ -246,7 +247,7 @@ A part of the engine is an enum with a description above every function (`engine
 From that the compiler makes, through Blood's metaprogramming, the name in scripts (`Geo.box`) and a node with pins,
 a title and a description. The parts are `Geo`, `People`, `Shade`, `Draw`, `Samples`, `Field`, `Conditions`,
 `World`, `Hearing`, `Ride`, `Lamps`, `Beings`, `Winter`, `Particles`, `Air`, `Glides`, `Bodies`, `Rope`, `Hinge`,
-`Sequence` and `Zones`.
+`Sequence`, `Zones` and `Ways`.
 
 Parts work directly on the script's own objects: a script keeps the state and calls a part once a frame.
 

@@ -1,0 +1,105 @@
+namespace bleed_engine.vm
+
+// The global object `Ways` of scripts: where one can walk in a scene and how to get from one place to another. The ground is
+// an object: a grid (`x0`, `z0`, `side`, `columns`, `rows`) with `costs`, a field that `Field.paint` can change. The work is done in `engine/ways/`.
+
+@derive(Copy, Eq, Part)
+pub enum WaysFun {
+    /// ground(scene, grid, walker): The ground of a scene for somebody on foot: `{ …grid, costs, obstacles }`, a cost of 1 for each easy square and 0 where one cannot stand. `walker`: `radius` of the body, obstacles lower than `low` are stepped over and those higher than `high` passed under, `above` from which height the floor is looked for, `snow` how much dearer each metre of its depth makes a square, `deepest` snow one gets through.
+    Ground
+    /// cost(ground, x, z): What it costs to cross the square a point lies on; 0 where one cannot stand.
+    Cost
+    /// straight(ground, fromX, fromZ, toX, toZ): Whether one can walk there in a straight line.
+    Straight
+    /// find(ground, fromX, fromZ, toX, toZ): The cheapest way round obstacles: a list of points [x, z] to walk to one after another, or nothing when there is no way.
+    Find
+}
+
+fn Vm.make_ways(mut vm: Vm) {
+    vm.engine_part("Ways", WaysFun.descriptions(), [Fun.Ways { f } for f in WaysFun.functions()])
+}
+
+fn Vm.native_ways(mut vm: Vm, f: WaysFun, at: u64, n: u64) -> u64 needs { Page } fails { Thrown } {
+    let a = vm.arg(at, n, 0)
+    if f == WaysFun.Ground { return vm.walkable_ground(a, vm.arg(at, n, 1), vm.arg(at, n, 2))? }
+    let grid = vm.read_grid(a)?
+    let costs = vm.field(a, "costs")?
+    let from = [vm.num_arg(at, n, 1)?, vm.num_arg(at, n, 2)?]
+    match f {
+        .Cost => num(vm.cost_at(grid, costs, from)?)
+        .Straight => {
+            let to = [vm.num_arg(at, n, 3)?, vm.num_arg(at, n, 4)?]
+            let count = bleed_engine.ways.samples_between(from, to, grid.side)
+            for i in 1..count {
+                let part = i.to_f64() / count.to_f64()
+                if vm.cost_at(grid, costs, [from[0] + (to[0] - from[0]) * part, from[1] + (to[1] - from[1]) * part])? == 0.0 { return boolean(false) }
+            }
+            boolean(true)
+        }
+        _ => {
+            let field = vm.filled_field(costs, grid)?
+            let .Some(way) = bleed_engine.ways.find(grid, field, from, [vm.num_arg(at, n, 3)?, vm.num_arg(at, n, 4)?]) else { return UNDEF }
+            let points: Vec<u64> = []
+            for point in way { points.push(vm.blist(point)) }
+            vm.array(move points)
+        }
+    }
+}
+
+/// The cost of one square, read where it lies: scripts ask for it many times in a frame.
+fn Vm.cost_at(mut vm: Vm, grid: bleed_engine.field.Grid, costs: u64, point: [f64; 2]) -> f64 needs { Page } fails { Thrown } {
+    if vm.kind_of(costs) != Kind.Typed { fail vm.error("The ground of `Ways` needs `costs`, as `Ways.ground` makes it") }
+    let .Some(square) = bleed_engine.ways.square_at(grid, point[0], point[1]) else { return 0.0 }
+    vm.number_of(vm.typed_get(id_of(costs), square))?
+}
+
+/// How far outside the grid obstacles are still kept, in metres.
+const BESIDE: f64 = 2.0
+
+fn Vm.walkable_ground(mut vm: Vm, scene: u64, grid: u64, walker: u64) -> u64 needs { Page } fails { Thrown } {
+    let g = vm.read_grid(grid)?
+    let radius = vm.figure(walker, "radius")?
+    let low = vm.figure(walker, "low")?
+    let high = vm.figure(walker, "high")?
+    let above = vm.figure(walker, "above")?
+    let dearer = vm.figure(walker, "snow")?
+    let deepest = vm.figure_told(walker, "deepest", 1e9)?
+    let taken: Vec<bool> = Vec.filled(g.columns * g.rows, false)
+    let kept: Vec<u64> = []
+    let builder = vm.bf(scene, vm.walking.builder)?
+    let obstacles = vm.bf(builder, vm.walking.obstacles)?
+    let whole = bleed_engine.field.Area { x0: g.x0, z0: g.z0, x1: g.x0 + g.columns.to_f64() * g.side, z1: g.z0 + g.rows.to_f64() * g.side }
+    for i in 0..vm.list_length(obstacles)? {
+        let one = vm.bat(obstacles, i)?
+        if !(vm.bn(one, vm.around.y1)? > low && vm.bn(one, vm.around.y0)? < high) { continue }
+        let area = vm.read_area(one)?
+        if area.x1 < whole.x0 - BESIDE || area.x0 > whole.x1 + BESIDE || area.z1 < whole.z0 - BESIDE || area.z0 > whole.z1 + BESIDE { continue }
+        kept.push(one)
+        let (first, last, first_row, last_row) = g.squares_in(area, radius)
+        for j in first_row..last_row + 1 {
+            for i in first..last + 1 { taken[j.to_u64() * g.columns + i.to_u64()] = true }
+        }
+    }
+    let costs: Vec<f32> = Vec.filled(g.columns * g.rows, 0.0f32)
+    for j in 0..g.rows {
+        for i in 0..g.columns {
+            let square = j * g.columns + i
+            if taken[square] { continue }
+            let (x, z) = g.middle(i.to_i64(), j.to_i64())
+            let snow = vm.snow_depth(scene, x, z)?
+            if snow > deepest || !vm.truthy(vm.bmethod(scene, vm.cast.floor_y, [num(x), num(z), num(above)])?) { continue }
+            costs[square] = (1.0 + snow * dearer).to_f32()
+        }
+    }
+    let out = vm.plain()
+    vm.give(out, "x0", num(g.x0))
+    vm.give(out, "z0", num(g.z0))
+    vm.give(out, "side", num(g.side))
+    vm.give(out, "columns", int(g.columns))
+    vm.give(out, "rows", int(g.rows))
+    let field = vm.floats32_value(costs)
+    vm.give(out, "costs", field)
+    let list = vm.array(move kept)
+    vm.give(out, "obstacles", list)
+    obj_value(out)
+}

@@ -162,7 +162,8 @@ differences, by path; a part is named by its `name`, or by its number, and `null
 A node with `"moving": true` and an `id` is not baked into the scene. `Geo.scene` returns it in `moving`, around its
 own middle, with its place, and the script keeps it as an object that scripts, sequences or `motion` can move. Its
 obstacles, floors and light blockers stay in the scene where the file puts them. The settings handed on with it are
-`motion`, `when`, `highlight`, `large` and `glowing`.
+`motion`, `when`, `highlight`, `large` (drawn from far away too), `glowing`, `add` (its colour is added to the picture, as
+that of a flame), `transparency`, `shadowless`, and the sizes `scaling`, `sx` and `sy`, which `motion` and scripts can change.
 
 ### `movements`
 
@@ -290,7 +291,7 @@ to the scripts. The cellar uses:
 ```
 
 `follows` makes the halo as bright as that lamp. `Draw.glows` also honours `fadesNear: [goneAt, fullAt]` (the halo
-disappears as the player walks up to it) and a condition.
+disappears as the player walks up to it), a condition and `motion` along `x`, `y` and `z`, for smoke or a firefly.
 
 Shafts of light from windows (`shafts`) are likewise a convention of the scripts. The usual fields are `at`, `width`,
 `height`, `direction`, `tint`, `floor` and `strength`; the editor lists them with the lamps.
