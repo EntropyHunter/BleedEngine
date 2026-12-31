@@ -174,7 +174,7 @@ are the free way to the walls and things around it. Records joined to a thing mo
 
 Click the right button without moving (or tap with two fingers), or hold **Q**, flick towards a place and let go. There
 are six places, chosen with the mouse or **1**–**6**; **Esc** closes. Which they are depends on the kind of thing. A dial
-(turn, size, height, reach…) follows the mouse: turned slowly it leans to its marks, **Shift** stops that, a number can
+(turn, size, height, reach, the brightness of a lamp in lux…) follows the mouse: turned slowly it leans to its marks, **Shift** stops that, a number can
 be typed, **Enter** accepts.
 
 The place below is always **More**: every other command for that kind of thing, with a search field and the keys. Pinned
@@ -491,8 +491,9 @@ With a lamp chosen, the bottom asks **How does the lamp shine?**: a tile for eve
 Pointing at a tile makes the lamp in the view shine so, with sixteen seconds of it floating over the view;
 **Space** stops the light, a click (or **1–9**) keeps the rhythm. On the right are how strongly it wavers, its
 number (two lamps of one rhythm with different numbers do not blink together), its colour, the condition under
-which it shines if it has one, the movements it takes part in, the script lines that name it (**+ Script**), power,
-reach and, folded, its place and technical name. A tile's words come from the rhythm's `says`.
+which it shines if it has one, the movements it takes part in, the script lines that name it (**+ Script**), its
+brightness and reach and, folded, its place and technical name. Brightness is in lux a metre from the lamp, with a
+light one knows beside it ("like a 60 W bulb"). A tile's words come from the rhythm's `says`.
 
 ### The wheel of a thing
 

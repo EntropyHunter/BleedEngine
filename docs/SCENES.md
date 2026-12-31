@@ -218,13 +218,14 @@ with a lamp) or `rhythm` (flickers like one).
 ## Lamps (`lights`)
 
 ```json
-{"id": 2, "name": "candle", "at": [3.55, 1.12, 3.0], "tint": [1, 0.6, 0.25], "range": 2.6, "power": 0.7,
+{"id": 2, "name": "candle", "at": [3.55, 1.12, 3.0], "tint": [1, 0.6, 0.25], "range": 2.6, "lux": 28,
  "rhythm": "flame", "number": 1, "by": 0.3}
 ```
 
 | Field | Meaning |
 |---|---|
-| `at`, `tint`, `range`, `power` | place, colour, reach, strength (white, 5 and 1 when missing) |
+| `at`, `tint`, `range` | place, colour, reach in metres (white and 5 when missing) |
+| `lux` | brightness in lux a metre away from the lamp, 40 when missing; see [Brightness](#brightness) |
 | `shadows`, `bounce` | on unless set to 0: light blockers shade it; the floor throws some of it back |
 | `soft` | softer baked light |
 | `electric` | its light goes with the scene's power |
@@ -236,8 +237,8 @@ with a lamp) or `rhythm` (flickers like one).
 | `crackles` | there is a crackle when it dims: `true`, or the place it comes from |
 | `bare` | only light; the bulb glass and halos nearby are left alone |
 
-A lamp with `"rhythm": "script"` needs a name. A script then sets its brightness, as a number or as a function of
-the moment that returns 0 to 1:
+A lamp with `"rhythm": "script"` needs a name. A script then sets its `power`, the share of its `lux` it
+shines with, as a number or as a function of the moment that returns 0 to 1:
 
 ```bleed
 let shy = stage.lamp("shy")        // a method of the game's own scene class
@@ -248,6 +249,25 @@ shy.power = () => Math.smoothStep(1.6, 3.4, distanceTo(shy))
 after the scene is built, makes their bulb glass and the halos near them flicker with them and applies the lamp
 changes. `World.blinkLamps` computes the brightness every frame.
 
+### Brightness
+
+`lux` is how brightly the lamp lights a surface one metre away from it, before `range` lets the light fade to nothing.
+A lamp can be measured or looked up, so a scene can be lit with the lamps of a real room:
+
+| `lux` | Like |
+|---|---|
+| 1 | a candle |
+| 9 | a 15 W bulb |
+| 33 | a 40 W bulb |
+| 56 | a 60 W bulb |
+| 107 | a 100 W bulb |
+| 172 | a 150 W bulb |
+
+The picture has no eye that gets used to the dark, so small lights look right a good deal brighter than life: the
+candle above has 28. A lamp of 40 lux gives the light of its `tint` as it is; the engine reckons with lux divided by
+40 (`USUAL_LUX`). Lamps that scripts make carry `lux` too. How a lamp flickers, and the `power` a script or a sequence
+gives it, are shares of this brightness.
+
 ### Lamp changes (`lampChanges`)
 
 A change alters the lamps that stand at given places, including those that a model or a script has put up.
@@ -257,7 +277,7 @@ A change alters the lamps that stand at given places, including those that a mod
 ```
 
 `at` is a point, or a list of points that flicker together. `radius` is 0.7 when missing. What can change: `tint`,
-`range`, `power`, `rhythm` (with `number`, `by`, `crackles`, `name`), or `"out": 1`, a burnt-out bulb: its light and
+`range`, `lux`, `rhythm` (with `number`, `by`, `crackles`, `name`), or `"out": 1`, a burnt-out bulb: its light and
 halo are removed and its glass is dark (radius 0.5).
 
 ## Halos and shafts
