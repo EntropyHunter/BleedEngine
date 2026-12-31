@@ -1,0 +1,219 @@
+namespace bleed_engine.editor
+
+// A door, a window or an opening in a wall of the scene's own: everything that lies together in the wall at that place
+// (the planes on both sides, the boxes between them, what stops the player) is cut at once, as one step.
+
+/// The most a wall is thick, with the planes on it.
+const THICKEST: f64 = 0.6
+
+/// A shape of a wall as it stands in the world.
+struct Face { path: str, shape: str, low: bleed_engine.space.Vec3, high: bleed_engine.space.Vec3 }
+
+/// The records a hole changes: what stands at a path afterwards.
+struct Swap { list: str, index: u64, now: Vec<bleed_engine.data.Value> }
+
+fn horizontal(v: bleed_engine.space.Vec3, axis: u64) -> f64 { if axis == 0 { v.x } else { v.z } }
+
+/// Turned by quarters round the upright axis only: then walls stay walls along x or z.
+fn square(p: bleed_engine.geo.Placement) -> bool {
+    let up = p.rotation.way(bleed_engine.space.Vec3.new(0.0, 1.0, 0.0))
+    let side = p.rotation.way(bleed_engine.space.Vec3.new(1.0, 0.0, 0.0))
+    (up.y - 1.0).abs() < 0.001 && (side.x.abs() > 0.999 || side.z.abs() > 0.999)
+}
+
+/// A box that stops nothing and no light is something that hangs on a wall, not the wall (the frame of an opening aside).
+fn part_of_wall(node: bleed_engine.data.Value, shape: str) -> bool {
+    if shape != "box" || node.text_or("of", "") == "Frame" { return true }
+    node.find("box") is .Some(box) && (box.number_or("solid", 0.0) != 0.0 || box.number_or("cover", 0.0) != 0.0)
+}
+
+/// The shapes of a record that can be cut, in the world.
+fn faces_of(path: str, node: bleed_engine.data.Value, place: bleed_engine.geo.Placement, mut out: Vec<Face>) {
+    if !square(place) { return }
+    for shape in bleed_engine.rooms.CUT_SHAPES {
+        let .Some(span) = bleed_engine.rooms.span_of(node, shape) else { continue }
+        let box = bleed_engine.space.Bounds.nothing()
+        box.add(to_world(place, span.low))
+        box.add(to_world(place, span.high))
+        out.push(Face { path: path.clone(), shape: shape.clone(), low: box.low, high: box.high })
+    }
+}
+
+/// Every shape of the building: what belongs to furniture, to people or to a built room is left alone.
+fn Studio.building_faces(s: Studio, node: bleed_engine.data.Value, path: str, home: bleed_engine.geo.Placement, deep: u64, mut out: Vec<Face>) {
+    if deep > 8 || node.has("model") { return }
+    if s.things.of(path) is .Some(i) && s.things.all[i].kind != bleed_engine.things.ThingKind.Building { return }
+    if s.room_of(path) is .Some(_) { return }
+    let place = home.of_node(node)
+    let own: Vec<Face> = []
+    faces_of(path, node, place, mut own)
+    for f in own { if part_of_wall(node, f.shape) { out.push(f.clone()) } }
+    if node.find("parts") is .Some(parts) {
+        for k in 0..parts.items.len() { s.building_faces(parts.items[k], "$path/parts/$k", place, deep + 1, mut out) }
+    }
+}
+
+/// The range across the wall that the faces lying together at a place take up.
+fn thickness(faces: Vec<Face>, clicked: Face, across: u64, along: u64, at: f64) -> (f64, f64) {
+    let low = horizontal(clicked.low, across)
+    let high = horizontal(clicked.high, across)
+    let grew = true
+    while grew {
+        grew = false
+        for f in faces {
+            let a = horizontal(f.low, across)
+            let b = horizontal(f.high, across)
+            // A plane is of the wall only where it lies on it: a picture hangs a little before the wall.
+            let reach: f64 = if f.shape == "quad" { 0.006 } else { 0.03 }
+            if a > high + reach || b < low - reach || b.max(high) - a.min(low) > THICKEST { continue }
+            if horizontal(f.low, along) > at + 0.5 || horizontal(f.high, along) < at - 0.5 { continue }
+            if a < low - 0.0005 { low = a; grew = true }
+            if b > high + 0.0005 { high = b; grew = true }
+        }
+    }
+    (low, high)
+}
+
+/// How far the wall goes on without a break on both sides of a place.
+fn run_of(faces: Vec<Face>, along: u64, at: f64) -> (f64, f64) {
+    let start = at
+    let end = at
+    let grew = true
+    while grew {
+        grew = false
+        for f in faces {
+            if horizontal(f.low, along) > end + 0.02 || horizontal(f.high, along) < start - 0.02 { continue }
+            if horizontal(f.low, along) < start - 0.0005 { start = horizontal(f.low, along); grew = true }
+            if horizontal(f.high, along) > end + 0.0005 { end = horizontal(f.high, along); grew = true }
+        }
+    }
+    (start, end)
+}
+
+/// A wall that meets this one from the side ends the stretch an opening may take.
+fn between_crossings(all: Vec<Face>, across: u64, along: u64, near: f64, far: f64, at: f64, run: (f64, f64)) -> (f64, f64) {
+    let (start, end) = run
+    for f in all {
+        if f.shape == "quad" || horizontal(f.high, along) - horizontal(f.low, along) > 0.35 || f.high.y - f.low.y < 1.0 { continue }
+        let out = horizontal(f.high, across) - horizontal(f.low, across)
+        if out < 0.5 || horizontal(f.low, across) > far + 0.03 || horizontal(f.high, across) < near - 0.03 { continue }
+        if horizontal(f.high, along) <= at { start = start.max(horizontal(f.high, along)) }
+        else if horizontal(f.low, along) >= at { end = end.min(horizontal(f.low, along)) }
+    }
+    (start, end)
+}
+
+/// Whether the wall is whole where the hole and its frame go.
+fn is_whole(faces: Vec<Face>, along: u64, a0: f64, a1: f64, y0: f64, y1: f64) -> bool {
+    for i in 0..7 {
+        let a = a0 + (a1 - a0) * (i.to_f64() / 6.0)
+        for j in 0..7 {
+            let y = y0 + 0.01 + (y1 - y0 - 0.02) * (j.to_f64() / 6.0)
+            let found = false
+            for f in faces {
+                if (f.shape == "box" || f.shape == "quad") && horizontal(f.low, along) <= a + 0.005 && horizontal(f.high, along) >= a - 0.005 && f.low.y <= y && f.high.y >= y { found = true; break }
+            }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+/// A box of the world seen from inside a placement.
+fn span_inside(place: bleed_engine.geo.Placement, low: bleed_engine.space.Vec3, high: bleed_engine.space.Vec3) -> bleed_engine.rooms.Span {
+    let zero = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+    let origin = to_world(place, zero)
+    let box = bleed_engine.space.Bounds.nothing()
+    box.add(way_inside(place, low.minus(origin)))
+    box.add(way_inside(place, high.minus(origin)))
+    bleed_engine.rooms.Span { low: box.low, high: box.high }
+}
+
+/// A point of the world from how far along the wall, how high and how far across it.
+fn in_wall(along: u64, a: f64, y: f64, across: f64) -> bleed_engine.space.Vec3 {
+    if along == 0 { bleed_engine.space.Vec3.new(a, y, across) } else { bleed_engine.space.Vec3.new(across, y, a) }
+}
+
+/// Where a record of the scene stands, with its own place.
+fn Studio.place_of_record(s: Studio, path: str) -> bleed_engine.geo.Placement {
+    s.placement_of_list(bleed_engine.data.parent_path(path)).of_node(s.node(path).unwrap_or(bleed_engine.data.nothing()))
+}
+
+/// Cuts an opening into a wall of the scene at a place of a record. Says why nothing happened; "" when it did.
+pub fn Studio.cut_wall(mut s: Studio, path: str, at: bleed_engine.space.Vec3, kind: str) -> str {
+    let .Some(i) = s.number_of(s.scene) else { return "" }
+    let .Some(node) = s.node(path) else { return "" }
+    let name = s.name_of(path)
+    if node.has("model") { return "$name is a model: an opening is cut only into flat walls and boxes." }
+    if !node.has("box") && !node.has("quad") { return "$name is no flat wall or box: an opening can't be cut into it." }
+    let own: Vec<Face> = []
+    faces_of(path, node, s.place_of_record(path), mut own)
+    let drawn: Vec<Face> = [f.clone() for f in own if f.shape == "box" || f.shape == "quad"]
+    if drawn.len() == 0 { return "$name slopes or stands askew: an opening is cut only into upright walls." }
+    let clicked = drawn[0].clone()
+    let across: u64 = if clicked.high.x - clicked.low.x < clicked.high.z - clicked.low.z { 0 } else { 2 }
+    let along = 2 - across
+    if clicked.high.y - clicked.low.y < 0.2 || horizontal(clicked.high, across) - horizontal(clicked.low, across) > 0.5 { return "$name is no wall: click a wall." }
+    let all: Vec<Face> = []
+    let actors = s.value_at(s.scene, "actors")
+    for k in 0..actors.items.len() { s.building_faces(actors.items[k], "actors/$k", bleed_engine.geo.Placement {}, 0, mut all) }
+    // A plain box somebody added is cut though it stops nothing.
+    for f in drawn { if !part_of_wall(node, f.shape) { all.push(f.clone()) } }
+    let place = horizontal(at, along)
+    let (near, far) = thickness(all, clicked, across, along, place)
+    let wall: Vec<Face> = [f.clone() for f in all if horizontal(f.low, across) >= near - 0.005 && horizontal(f.high, across) <= far + 0.005]
+    let (start, end) = between_crossings(all, across, along, near, far, place, run_of(wall, along, place))
+    let foot: f64 = clicked.low.y
+    let top: f64 = clicked.high.y
+    for f in wall {
+        if horizontal(f.low, along) > place + 0.3 || horizontal(f.high, along) < place - 0.3 { continue }
+        foot = foot.min(f.low.y)
+        top = top.max(f.high.y)
+    }
+    if end - start < 1.0 || top - foot < 1.0 { return "$name is too small for an opening." }
+    let hole = bleed_engine.rooms.fitted(bleed_engine.rooms.usual_hole(kind, place - start), end - start, top - foot)
+    let a0 = start + hole.at - hole.wide / 2.0
+    let a1 = a0 + hole.wide
+    let y0 = foot + hole.sill
+    let y1 = y0 + hole.high
+    if !is_whole(wall, along, a0 - 0.05, a1 + 0.05, y0, y1) { return "There is no room for it there: it would cut into another opening or past the wall." }
+    s.apply_hole(i, path, wall, along, in_wall(along, a0, y0, near - 0.01), in_wall(along, a1, y1, far + 0.01), kind)
+    let texture = s.usual_textures().2
+    let list = bleed_engine.data.parent_path(path)
+    let home = s.placement_of_list(list)
+    for p in bleed_engine.rooms.frame(bleed_engine.rooms.Hole { at: hole.at, wide: hole.wide, high: hole.high, sill: hole.sill }) {
+        let span = span_inside(home, in_wall(along, start + p.a0, foot + p.y0, near - 0.02), in_wall(along, start + p.a1, foot + p.y1, far + 0.02))
+        let size = s.value_at(s.scene, list).size()
+        let _ = s.documents[i].insert("$list/$size", bleed_engine.rooms.frame_part(span.low, span.high, texture.clone()))
+    }
+    s.documents[i].finish()
+    s.chosen = []
+    s.after_change(i)
+    ""
+}
+
+/// Splits every face the hole goes through; the step stays open for the frame.
+fn Studio.apply_hole(mut s: Studio, i: u64, path: str, wall: Vec<Face>, along: u64, low: bleed_engine.space.Vec3, high: bleed_engine.space.Vec3, kind: str) {
+    let changes: Vec<Swap> = []
+    let done: Vec<str> = []
+    for f in wall {
+        if done.contains(f.path) { continue }
+        done.push(f.path.clone())
+        let .Some(node) = s.node(f.path) else { continue }
+        let place = s.place_of_record(f.path)
+        // Which of the record's own axes runs along the wall.
+        let way = way_inside(place, in_wall(along, 1.0, 0.0, 0.0))
+        let local: u64 = if way.x.abs() > way.z.abs() { 0 } else { 2 }
+        if bleed_engine.rooms.split_node(node, span_inside(place, low, high), local, place.scale) is .Some(now) {
+            let .Some(index) = bleed_engine.data.index_of(bleed_engine.data.last_step(f.path)) else { continue }
+            changes.push(Swap { list: bleed_engine.data.parent_path(f.path), index, now })
+        }
+    }
+    // From the end of every list, so that the earlier numbers stay true.
+    changes.sort_by { a, b => if a.index > b.index { Ordering.Less } else if a.index < b.index { Ordering.Greater } else { Ordering.Equal } }
+    s.documents[i].start("New $kind", false)
+    for c in changes {
+        let _ = s.documents[i].take("${c.list}/${c.index}")
+        for k in 0..c.now.len() { let _ = s.documents[i].insert("${c.list}/${c.index + k}", c.now[k].clone()) }
+    }
+}

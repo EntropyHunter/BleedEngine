@@ -518,7 +518,10 @@ const Play = (() => {
       machine.trace({ go: true });
       hold(false);
     },
-    sequence: (message) => script.api.sequence(String(message.name)),
+    sequence: (message) => {
+      const why = script.api.sequence(String(message.name), message.data ?? null, !!message.cue);
+      if (typeof why === 'string') send({ type: 'refused', re: message.id, text: why });
+    },
     changes: (message) => send({ type: 'changes', re: message.id, list: script.api.changes() }),
     people: (message) => send({ type: 'people', re: message.id, ...script.api.people() }),
     sounds: (message) => send({ type: 'sounds', re: message.id, ...script.api.sounds() }),

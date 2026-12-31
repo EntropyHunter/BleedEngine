@@ -16,6 +16,9 @@ pub enum Tab { Scene, Graphs, Data, Models, Textures, Sounds }
 @derive(Copy, Eq)
 pub enum Menu {
     Closed,
+    LeadsScene,
+    DoorTool,
+    LeadsEntrance,
     Scenes,
     Add,
     View,
@@ -61,6 +64,7 @@ pub enum Menu {
     PickTexture,
     PickSequence,
     PickSound,
+    PickTalk,
     PickModel,
     PickEffect,
     NewEffect,
@@ -79,7 +83,7 @@ pub enum Menu {
 
 /// What the question in a dialog is for.
 @derive(Copy, Eq)
-pub enum Question { MakeModel, NewScript, DropChanges, Rename, NewName, Delete, PoseName, NewFrame, FrameName, SpaceName, NewScene }
+pub enum Question { MakeModel, NewScript, DropChanges, Rename, NewName, Delete, PoseName, NewFrame, FrameName, SpaceName, NewScene, RoomSize }
 
 /// What the mouse drags across the window.
 @derive(Copy, Eq)
@@ -120,6 +124,8 @@ pub enum Msg {
     /// A cut scene or cue picked from the list, by its place in it.
     PickSequence(u64),
     PickSound(u64),
+    PickTalk(u64),
+    NewTalk,
     CloseTab(str),
     PlaceModel(str),
     /// A row of the textures: pressed, pulled (the last: with Shift or Alt, one side only) and let go.
@@ -258,6 +264,20 @@ pub enum Msg {
     AddOption(str),
     Dock(Dock),
     DockScroll(bool),
+    /// A door is told where it leads: first the scene, then its entrance.
+    LeadScene(str),
+    LeadTo(str),
+    /// The Door tool, for a door, a window or a plain opening.
+    DoorTool(str),
+    /// A yellow label of a room was clicked: 0 width, 1 depth, 2 height.
+    AskRoom(u32),
+    /// A lamp in the middle of the picture.
+    LampHere, SizeKey(str),
+    /// The keys of the view: opens what happens at the chosen thing, plays from beside it.
+    OpenHappens,
+    TryChosen,
+    /// Shows only what is chosen, or all again.
+    Alone,
     /// A request of the timeline panel (timeline_*.blood).
     Line(LineMsg),
     FindAll,
@@ -420,6 +440,8 @@ pub enum Msg {
     Pointing(u32),
     // The list by things (things_list.blood).
     ListFilter(u32),
+    ListEye(u64),
+    Drawer(DrawerMsg),
     ListPick(u64, bool),
     ListRecords,
     ListMore,
@@ -465,6 +487,14 @@ pub struct App {
     pub shelf_hidden: bool,
     /// When the view was last scrolled, by the clock of the pie.
     scrolled: f64,
+    /// The door that is told where it leads, and the scene chosen for it.
+    lead_door: bleed_engine.space.Vec3,
+    lead_scene: str,
+    /// What the Door tool makes, and which size of a room is being typed.
+    door_kind: str,
+    room_asked: u32,
+    /// The size being typed on a yellow label of the chosen room, "" when none is.
+    size_typed: str,
     /// Which part of the properties is shown: the chosen thing, its material, its motion, the lamps or the scene.
     pub prop_tab: u32,
     pub others_serial: u64,
@@ -613,6 +643,9 @@ pub struct App {
     pub typing_in: str,
     /// The data file that opens as a board once it has been read, and its version on the open board.
     pub wanted_talk: str,
+    pub talk_pick: TalkPick,
+    /// The thing that the next click adds to; "" when none.
+    pub together_for: str,
     pub board_version: u64,
     pub picked_pin: str,
     pub long_stamp: str,
@@ -645,6 +678,7 @@ pub struct App {
     /// The wheel of the view (pie_*.blood).
     pub pie: Pies,
     /// The list of a scene by things (things_list.blood).
+    pub drawer: Drawer,
     pub list: ThingsList
 }
 
@@ -653,7 +687,7 @@ pub fn App.new() -> App needs { bleed_engine.gl.Gl } {
     App {
         spaces: [standard_space(name) for name in space_names()], space: 0, places: [], live_view: 1000000, live_graph: 1000000, main_area: 1000000, active: 1000000,
         full: .None, pointer_x: 0.0, pointer_y: 0.0, cameras: Map.new(), board_seen: Map.new(), menu_area: 0, border_held: .None, corner_held: .None, corner_swaps: false, border_was: 0.5,
-        corner_x: 0.0, corner_y: 0.0, layout_kept: "", layout_saved: "", others_serial: 0, shelf_hidden: false, scrolled: 0.0, prop_tab: 2, other_keys: Map.new(), searches: ["", "", "", "", "", ""], scrolls: [0.0; 6], others: [[], [], [], [], [], []],
+        corner_x: 0.0, corner_y: 0.0, layout_kept: "", layout_saved: "", others_serial: 0, shelf_hidden: false, scrolled: 0.0, lead_door: bleed_engine.space.Vec3.new(0.0, 0.0, 0.0), lead_scene: "", door_kind: "door", room_asked: 0u32, size_typed: "", prop_tab: 2, other_keys: Map.new(), searches: ["", "", "", "", "", ""], scrolls: [0.0; 6], others: [[], [], [], [], [], []],
         right_x: 0.0, right_high: 400.0, left_high: 400.0, view_place: Place { node: 0, x: 0.0, y: 0.0, w: 600.0, h: 400.0 },
         board_place: Place { node: 0, x: 0.0, y: 0.0, w: 600.0, h: 400.0 }, line_place: Place { node: 0, x: 0.0, y: 0.0, w: 600.0, h: 220.0 },
         tip: "", tip_x: 0.0, tip_y: 0.0, nav_hidden: false, nav_held: 0, nav_over: 0, nav_x: 0.0, nav_y: 0.0, nav_moved: 0.0,
@@ -666,7 +700,7 @@ pub fn App.new() -> App needs { bleed_engine.gl.Gl } {
         dragging: Dragging.Nothing, drag_x: 0.0, drag_y: 0.0, drag_from: "", drop_at: .None, picked_texture: "", preview: false, drag_moved: false, drag_to_x: 0.0, drag_to_y: 0.0,
         scrub: Scrub { path: "", start: 0.0, at: 0.0, at_y: 0.0, moved: false, id: ui.Id.none(), by: 0.0, paths: [], starts: [] }, editing: "", typing_joins: false, typed: "", over_field: "", switching: .None, renaming: "", only_chosen: false, adjust_shut: false, copied_value: .None, pinned: "", prop_search: "",
         flight: [false; 6], fast: false, looking: false, view_changed: true, playing: false,
-        items: [], talks_fold: .None, panel_order: [], double: false, writing: [], after_save: "", file_version: 0, unsaved: false, scripts: [], catalog: bleed_engine.graph.Catalog.new(), boards: [], parked: [], script_look: ScriptLook.Steps, steps: StepsState.new(), hints: HintsBox.new(), code: TextState.new(), pasts: Map.new(), kept: bleed_engine.data.record(), canvas: Canvas.new(), typing_in: "", effect_state: "", wanted_talk: "", board_version: 0, picked_pin: "", long_stamp: "", timeline_high: 260.0, whole: Whole.new(), doomed: [], past: Past.new(), trial: Trial.new(), build: Build.new(), view: View.new(), map: MapState.new(), play: Play.new(), paint: Paint.new(), disputes: Disputes.new(), poses: PosePanel.new(), marks: Marks.new(), line: LineState {}, incoming: [], basics: [], notice: [], tune: Tune {}, pie: Pies.new(), list: ThingsList {}
+        items: [], talks_fold: .None, panel_order: [], double: false, writing: [], after_save: "", file_version: 0, unsaved: false, scripts: [], catalog: bleed_engine.graph.Catalog.new(), boards: [], parked: [], script_look: ScriptLook.Steps, steps: StepsState.new(), hints: HintsBox.new(), code: TextState.new(), pasts: Map.new(), kept: bleed_engine.data.record(), canvas: Canvas.new(), typing_in: "", effect_state: "", wanted_talk: "", talk_pick: TalkPick {}, together_for: "", board_version: 0, picked_pin: "", long_stamp: "", timeline_high: 260.0, whole: Whole.new(), doomed: [], past: Past.new(), trial: Trial.new(), build: Build.new(), view: View.new(), map: MapState.new(), play: Play.new(), paint: Paint.new(), disputes: Disputes.new(), poses: PosePanel.new(), marks: Marks.new(), line: LineState {}, incoming: [], basics: [], notice: [], tune: Tune {}, pie: Pies.new(), drawer: Drawer.new(), list: ThingsList {}
     }
 }
 

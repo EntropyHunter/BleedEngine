@@ -1,0 +1,235 @@
+namespace desk
+
+// Over the picture of a room: its outline, the handles of its walls, its sizes on yellow labels that can be typed
+// over, its openings and the way to what stands nearest.
+
+const ROOM_YELLOW: u32 = 0xFFD35C
+const ROOM_BLUE: u32 = 0x5C9DFF
+
+fn App.on_view(s: App, at: bleed_engine.space.Vec3, width: f32, height: f32) -> Option<[f32; 2]> {
+    let .Some(p) = s.studio.seen_at(at) else { return .None }
+    .Some([p[0].to_f32() * width, p[1].to_f32() * height])
+}
+
+fn room_edge(mut v: ui.View<Msg>, i: u64, a: [f32; 2], b: [f32; 2], ink: u32, width: f32, height: f32) {
+    v.col_at("stroke", i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        v.canvas("line", ui.Size.new(width, height)) { mut c, t => c.line(ui.canvas.Pt.new(a[0], a[1]), ui.canvas.Pt.new(b[0], b[1]), ui.canvas.StrokeStyle { width: 2.0, ink: rgb(ink) }) }
+    }
+}
+
+fn room_dashed(mut v: ui.View<Msg>, i: u64, a: [f32; 2], b: [f32; 2], width: f32, height: f32) {
+    let long = std.f32.sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]))
+    let n = (long / 11.0).floor().max(1.0).min(60.0).to_u64()
+    v.col_at("dashed", i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        v.canvas("line", ui.Size.new(width, height)) { mut c, t =>
+            for k in 0..n {
+                let from = k.to_f32() / n.to_f32()
+                let to = from + 0.6 / n.to_f32()
+                c.line(ui.canvas.Pt.new(a[0] + (b[0] - a[0]) * from, a[1] + (b[1] - a[1]) * from), ui.canvas.Pt.new(a[0] + (b[0] - a[0]) * to, a[1] + (b[1] - a[1]) * to), ui.canvas.StrokeStyle { width: 2.0, ink: rgb(ROOM_BLUE) })
+            }
+        }
+    }
+}
+
+/// A yellow label that asks for a new number when it is clicked.
+fn size_label(mut v: ui.View<Msg>, i: u64, said: str, at: [f32; 2], move msg: Msg, width: f32, height: f32) {
+    let w = wide(said) + 14.0
+    v.col_at("size", i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad: ui.Insets { left: (at[0] - w / 2.0).max(0.0), top: (at[1] - 10.0).max(0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(rgb(ROOM_YELLOW)), color: .Some(rgb(0x1A1A1A)), font: face(12.0, true), text_align: .Some(.Center), radius: 4.0, hover_bg: .Some(rgb(0xFFE08A)) })
+        v.button_box("say", said, ui.Sizing.Fixed { pt: w }, ui.Sizing.Fixed { pt: 20.0 }, style, move msg)
+    }
+}
+
+/// The corners of a rectangle at a level, as they are seen.
+fn App.corners_seen(s: App, r: bleed_engine.editor.RoomDraft, level: f64, width: f32, height: f32) -> Vec<[f32; 2]> {
+    let out: Vec<[f32; 2]> = []
+    for grip in [0u64, 2, 4, 6] {
+        if s.on_view(bleed_engine.editor.grip_at(r, grip, level), width, height) is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+fn App.outline_room(s: App, mut v: ui.View<Msg>, r: bleed_engine.editor.RoomDraft, high: f64, width: f32, height: f32) {
+    let top = s.corners_seen(r, high, width, height)
+    let foot = s.corners_seen(r, 0.0, width, height)
+    if top.len() == 4 { for k in 0..4 { room_edge(mut v, k, top[k], top[(k + 1) % 4], ROOM_BLUE, width, height) } }
+    if top.len() == 4 && foot.len() == 4 {
+        for k in 0..4 {
+            room_edge(mut v, k + 4, top[k], foot[k], ROOM_BLUE, width, height)
+            room_dashed(mut v, k + 8, foot[k], foot[(k + 1) % 4], width, height)
+        }
+    }
+}
+
+/// The width, the depth and the height, at the sides they measure.
+fn App.room_sizes(s: App, mut v: ui.View<Msg>, r: bleed_engine.editor.RoomDraft, high: f64, width: f32, height: f32) {
+    let said: [str; 3] = [metres(r.x1 - r.x0), metres(r.z1 - r.z0), "height ${metres(high)}"]
+    // A size being typed stands on its label.
+    let typed = if s.size_typed.len() > 0 { "${s.size_typed}| m" } else { "" }
+    let at = if s.room_asked < 3u32 { s.room_asked.to_u64() } else { 0 }
+    for which in 0..3u64 {
+        let grip: u64 = if which == 0 { 1 } else if which == 1 { 3 } else { 4 }
+        let level = if which == 2 { high / 2.0 } else { high }
+        let .Some(p) = s.on_view(bleed_engine.editor.grip_at(r, grip, level), width, height) else { continue }
+        let place: [f32; 2] = if which == 0 { [p[0], p[1] - 22.0] } else if which == 1 { [p[0] + 36.0, p[1]] } else { [p[0] + 52.0, p[1]] }
+        let words = if typed.len() > 0 && which == at { typed.clone() } else { said[which].clone() }
+        size_label(mut v, which, words, place, Msg.AskRoom(which.to_u32()), width, height)
+    }
+}
+
+fn App.room_handles(s: App, mut v: ui.View<Msg>, r: bleed_engine.editor.RoomDraft, high: f64, width: f32, height: f32) {
+    for grip in 0..8 {
+        let .Some(p) = s.on_view(bleed_engine.editor.grip_at(r, grip, high), width, height) else { continue }
+        v.col_at("grip", grip, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+            box_mark(mut v, p[0] - 6.0, p[1] - 6.0, 12.0, 12.0, rgb(ROOM_BLUE), 2.0)
+            box_mark(mut v, p[0] - 4.0, p[1] - 4.0, 8.0, 8.0, rgb(0xFFFFFF), 1.0)
+        }
+    }
+}
+
+/// The corners of an opening in the middle of its wall, as they are seen: low, low, high, high.
+fn App.hole_seen(s: App, shell: bleed_engine.data.Value, o: bleed_engine.data.Value, width: f32, height: f32) -> Option<Vec<[f32; 2]>> {
+    let wall = o.text_or("wall", "north")
+    let x = shell.number_or("x", 0.0)
+    let z = shell.number_or("z", 0.0)
+    let half = shell.number_or("thick", 0.15) / 2.0
+    let a = o.number_or("at", 0.0) - o.number_or("wide", 0.9) / 2.0
+    let b = a + o.number_or("wide", 0.9)
+    let low = shell.number_or("floor", 0.0) + o.number_or("sill", 0.0)
+    let high = low + o.number_or("high", 2.0)
+    let across = if wall == "north" { z - half } else if wall == "south" { z + shell.number_or("deep", 4.0) + half } else if wall == "west" { x - half } else { x + shell.number_or("wide", 4.0) + half }
+    let out: Vec<[f32; 2]> = []
+    for (along, y) in [(a, low), (b, low), (b, high), (a, high)] {
+        let at = if wall == "north" || wall == "south" { bleed_engine.space.Vec3.new(x + along, y, across) } else { bleed_engine.space.Vec3.new(across, y, z + along) }
+        let .Some(p) = s.on_view(at, width, height) else { return .None }
+        out.push(p)
+    }
+    .Some(move out)
+}
+
+/// Each opening tinted, a door green and a window blue, with what it is beside it.
+fn App.opening_labels(s: App, mut v: ui.View<Msg>, n: u64, width: f32, height: f32) {
+    let shell = s.studio.value_at(s.studio.scene, "editor/rooms/$n/shell")
+    let all = shell.find("openings") ?? bleed_engine.data.list([])
+    for k in 0..all.items.len() {
+        let o = all.items[k]
+        let kind = o.text_or("kind", "door")
+        let .Some(c) = s.hole_seen(shell, o, width, height) else { continue }
+        let door = kind == "door"
+        let tint: u32 = if door { 0x5BB98Bu32 } else if kind == "window" { 0x9AD0F0u32 } else { 0xD0D0D0u32 }
+        let corners = c.clone()
+        v.col_at("hole", k, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+            v.canvas("tint", ui.Size.new(width, height)) { mut c, t =>
+                let p = [ui.canvas.Pt.new(corners[0][0], corners[0][1]), ui.canvas.Pt.new(corners[1][0], corners[1][1]), ui.canvas.Pt.new(corners[2][0], corners[2][1]), ui.canvas.Pt.new(corners[3][0], corners[3][1])]
+                c.tri_solid(p[0], p[1], p[2], ui.Color.from_rgb(tint, 0.3), 0u32)
+                c.tri_solid(p[0], p[2], p[3], ui.Color.from_rgb(tint, 0.3), 0u32)
+                for i in 0..4 { c.line(p[i], p[(i + 1) % 4], ui.canvas.StrokeStyle { width: 2.0, ink: rgb(tint) }) }
+            }
+        }
+        let said = "${bleed_engine.things.readable(kind)} ${bleed_engine.data.number_text(o.number_or("wide", 0.9))} × ${metres(o.number_or("high", 2.0))}"
+        let w = wide(said) + 30.0
+        let right = c[0][0].max(c[1][0]).max(c[2][0]).max(c[3][0])
+        let bottom = c[0][1].max(c[1][1]).max(c[2][1]).max(c[3][1])
+        let middle = (c[0][0] + c[1][0] + c[2][0] + c[3][0]) / 4.0
+        let level = (c[0][1] + c[1][1] + c[2][1] + c[3][1]) / 4.0
+        // Beside a door, under a window.
+        let at: [f32; 2] = if door { [right + 10.0, level - 11.0] } else { [middle - w / 2.0, bottom + 8.0] }
+        let icon = if door { bleed_engine.things.RowIcon.Door } else if kind == "window" { bleed_engine.things.RowIcon.Window } else { bleed_engine.things.RowIcon.Part }
+        v.col_at("opening", k, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+            box_mark(mut v, at[0], at[1], w, 22.0, ui.Color.from_rgb(0x161616, 0.85), 11.0)
+            words(mut v, said, at[0] + 24.0, at[1] + 4.0, w - 28.0, 11.5, rgb(0xF0F0F0), .Left, false)
+            v.col_at("picture", k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: (at[0] + 6.0).max(0.0), top: (at[1] + 3.0).max(0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.canvas("icon", ui.Size.new(16.0, 16.0)) { mut c, t => row_picture(mut c, icon, 8.0, 8.0) }
+            }
+        }
+    }
+}
+
+/// A dashed line to what stands nearest to the room, with the free way.
+fn App.room_nearest(s: App, mut v: ui.View<Msg>, n: u64, width: f32, height: f32) {
+    let .Some(near) = s.studio.nearest_to_room(n) else { return }
+    let .Some(a) = s.on_view(near.from, width, height) else { return }
+    let .Some(b) = s.on_view(near.to, width, height) else { return }
+    v.stack("near", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        v.canvas("dashes", ui.Size.new(width, height)) { mut c, t => dashes(mut c, a[0], a[1], b[0], b[1]) }
+    }
+    v.col("near-words", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        tag(mut v, "${metres(near.gap)} from ${near.name}", (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0 - 24.0, 0x1A1A1Au32, ROOM_YELLOW, 1.0)
+    }
+}
+
+/// Everything written over a room that is chosen or being drawn.
+pub fn room_marks(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.playing { return }
+    let shown: Option<u64> = s.studio.shown_room()
+    let draft = s.studio.room_draft
+    if draft is .None && shown is .None {
+        if s.studio.handles.tool == bleed_engine.editor.Tool.Room && s.menu == Menu.Closed && s.studio.chosen.len() == 0 { room_tip(mut v, width, height) }
+        return
+    }
+    v.stack("roomMarks", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        if draft is .Some(r) {
+            let high = if shown is .Some(n) { s.studio.room_height(n) } else { 2.5 }
+            s.outline_room(mut v, r, high, width, height)
+            s.room_sizes(mut v, r, high, width, height)
+        } else if shown is .Some(n) && s.studio.room_rect(n) is .Some(r) {
+            let high = s.studio.room_height(n)
+            let way = s.studio.room_moving()
+            if way.length() > 0.001 {
+                // While it is moved only its frame goes along.
+                let moved = bleed_engine.editor.RoomDraft { x0: r.x0 + way.x, z0: r.z0 + way.z, x1: r.x1 + way.x, z1: r.z1 + way.z, floor: r.floor + way.y }
+                s.outline_room(mut v, moved, high, width, height)
+                s.room_sizes(mut v, moved, high, width, height)
+                return
+            }
+            s.outline_room(mut v, r, high, width, height)
+            s.room_handles(mut v, r, high, width, height)
+            s.opening_labels(mut v, n, width, height)
+            s.room_nearest(mut v, n, width, height)
+            s.room_sizes(mut v, r, high, width, height)
+            if s.studio.room_under(n) is .Some(other) { over_note(mut v, other, width, height) }
+        }
+    }
+}
+
+const ROOM_TIP: str = "Floor, four walls and a lamp appear at once. Then right-click a wall to put a door or a window, or type a size on the yellow label."
+
+/// What the Room tool does, said while nothing is drawn yet.
+fn room_tip(mut v: ui.View<Msg>, width: f32, height: f32) {
+    let w = (width - 40.0).min(408.0).max(120.0)
+    let lines = wrap_words(ROOM_TIP, w - 30.0)
+    let high = 44.0 + lines.len().to_f32() * 20.0
+    let x = (width - w) / 2.0
+    let y = (height * 0.66).min(height - high - 12.0).max(0.0)
+    v.stack("tip", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        box_mark(mut v, x - 1.0, y - 1.0, w + 2.0, high + 2.0, rgb(0x3C3C3C), 8.0)
+        box_mark(mut v, x, y, w, high, rgb(0x1D1D1D), 7.0)
+        words(mut v, "Drag on the floor: a room is ready", x + 13.0, y + 13.0, w - 26.0, 13.0, rgb(0xFFFFFF), .Left, true)
+        for i in 0..lines.len() {
+            v.col_at("line", i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => words(mut v, lines[i], x + 13.0, y + 34.0 + i.to_f32() * 20.0, w - 26.0, 12.5, rgb(0xAAAAAA), .Left, false) }
+        }
+    }
+}
+
+/// Said under a room that lies over another one.
+fn over_note(mut v: ui.View<Msg>, other: str, width: f32, height: f32) {
+    v.col("over", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        let said = "This room is drawn over $other: what stands between its walls now belongs to it."
+        tag(mut v, said, (width / 2.0).max(wide(said) / 2.0 + 56.0), height - 34.0, 0xFFE9A8u32, 0x161616u32, 0.9)
+    }
+}
+
+/// Said over a picture that is almost black, with the two ways out.
+pub fn dark_note(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.playing || s.pie.open is .Some(_) || s.studio.shown.shade != 0u32 || !s.studio.dark_here() { return }
+    v.col("dark", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, justify: ui.Justify.End, align: ui.Align.Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 56.0 } }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(rgb(0x1D1D1D)), radius: 8.0 })
+        v.row("note", ui.Box { style: back, w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: 10.0, align: ui.Align.Center, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+            let said = v.style(ui.Style { color: .Some(rgb(INK)), font: face(13.0, false) })
+            v.text_box("said", "No light here.", ui.Sizing.Fixed { pt: 96.0 }, ui.Sizing.Hug, said)
+            let button = v.style(ui.Style { bg: .Some(rgb(BLUE)), color: .Some(rgb(0xFFFFFF)), font: face(12.5, true), text_align: .Some(.Center), radius: 5.0, hover_bg: .Some(rgb(0x5585CB)) })
+            v.button_box("lamp", "Add a lamp", ui.Sizing.Fixed { pt: 100.0 }, ui.Sizing.Fixed { pt: 26.0 }, button, Msg.LampHere)
+            v.button_box("plain", "Show textured", ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Fixed { pt: 26.0 }, button, Msg.Shade(2u32))
+        }
+    }
+}

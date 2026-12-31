@@ -26,10 +26,24 @@ function stride(person, x, z, speed, dt, turnSpeed) {
 }
 `;
 
+/** The block that brings in what a scene file marks as coming by itself. */
+const PLACED = fs.readFileSync(path.join(__dirname, '../library/scripts/placed.bleed'), 'utf8');
+
 /** The rhythms of lamps of the script library, as code. */
 const RHYTHMS = JSON.stringify(JSON.parse(fs.readFileSync(path.join(__dirname, '../library/data/lampRhythms.json'), 'utf8')));
 
 const TESTS = {
+    'people and spots marked as coming by themselves are brought in, the others are left to scripts': {
+        code: PLACED + `
+            let got = []
+            Placed.bring({
+                persons: { ann: { appears: "by itself" }, bob: {} },
+                places: { bell: { appears: "by itself" }, well: { label: "Well" } },
+            }, { person: (name) => got.push(name), spot: (name) => got.push(name) })
+            Placed.bring({}, { person: (name) => got.push(name), spot: (name) => got.push(name) })
+            log(got.join(" "))`,
+        expect: ['ann bell'],
+    },
     'conditions written as data hold, or not, by what the game told their fields mean': {
         code: `let facts = { stage: 3, money: 0, stuff: { key: 1, torch: 0 }, flags: { rang: true, met: 2, name: "ola" } }
             let place = "yard"

@@ -17,6 +17,7 @@ fn find_rooms(mut out: Things, scene: bleed_engine.data.Value) {
         place_in_rooms(mut out)
         name_rooms(mut out, written)
     }
+    keep_built_rooms(mut out)
     drop_empty(mut out)
 }
 
@@ -33,7 +34,15 @@ fn read_rooms(mut out: Things, scene: bleed_engine.data.Value) {
                 b.add(bleed_engine.space.Vec3.new(room.items[k].items[0].x, 0.0, room.items[k].items[1].x))
             }
         }
-        if !b.is_nothing() { b.high.y = 3.0; out.rooms.push(Room { name: room.text_or("name", "Room"), bounds: b }) }
+        if b.is_nothing() { continue }
+        b.high.y = 3.0
+        let shell = ""
+        if room.find("shell") is .Some(s) {
+            shell = s.text_or("key", "")
+            b.low.y = s.number_or("floor", 0.0)
+            b.high.y = b.low.y + s.number_or("height", 2.5)
+        }
+        out.rooms.push(Room { name: room.text_or("name", "Room"), bounds: b, shell, entry: i })
     }
 }
 
@@ -118,6 +127,7 @@ fn rooms_from_floors(mut out: Things, scene: bleed_engine.data.Value) -> bool {
         for j in 0..floors.len() { if i != j && inside(a, floors[j]) > 0.85 && (size_of(floors[j]) > size_of(a) || j < i) { taken = true; break } }
         // A room written by hand stands where this one was guessed.
         for k in 0..written {
+            if out.rooms[k].shell.len() > 0 { continue }
             let b = out.rooms[k].bounds
             if inside(a, Area { x0: b.low.x, z0: b.low.z, x1: b.high.x, z1: b.high.z, skin: "" }) > 0.5 { taken = true }
         }
@@ -131,6 +141,28 @@ fn rooms_from_floors(mut out: Things, scene: bleed_engine.data.Value) -> bool {
     out.rooms.len() > 0
 }
 
+/// The record of a built room stands in that room.
+fn keep_built_rooms(mut out: Things) {
+    for i in 0..out.all.len() {
+        if !out.all[i].built { continue }
+        for k in 0..out.rooms.len() {
+            if out.rooms[k].shell.len() > 0 && out.rooms[k].name == out.all[i].name { out.all[i].room = .Some(k) }
+        }
+    }
+}
+
+/// The name of the room a point stands in, or nothing.
+pub fn room_name_at(t: Things, p: bleed_engine.space.Vec3) -> str {
+    if room_at(t.rooms, p) is .Some(i) { return t.rooms[i].name.clone() }
+    ""
+}
+
+/// The floor of the room a point stands in; `.None` outside every room.
+pub fn room_floor_at(t: Things, p: bleed_engine.space.Vec3) -> Option<f64> {
+    if room_at(t.rooms, p) is .Some(i) && !t.rooms[i].bounds.is_nothing() { return .Some(t.rooms[i].bounds.low.y) }
+    .None
+}
+
 /// The smallest room that a point stands in, or nearly does: things on a wall stick out of it.
 fn room_at(rooms: Vec<Room>, p: bleed_engine.space.Vec3) -> Option<u64> {
     let best: Option<u64> = .None
@@ -139,7 +171,9 @@ fn room_at(rooms: Vec<Room>, p: bleed_engine.space.Vec3) -> Option<u64> {
         let b = rooms[i].bounds
         let dx = (b.low.x - p.x).max(p.x - b.high.x).max(0.0)
         let dz = (b.low.z - p.z).max(p.z - b.high.z).max(0.0)
-        if dx > 0.3 || dz > 0.3 { continue }
+        // A built room takes only what is really between its walls; a guessed one also what sticks out of them.
+        if rooms[i].shell.len() > 0 { if dx > 0.0 || dz > 0.0 || p.y < b.low.y - 0.1 || p.y > b.high.y + 0.1 { continue } }
+        else if dx > 0.3 || dz > 0.3 { continue }
         let size = (dx + dz) * 1000.0 + (b.high.x - b.low.x) * (b.high.z - b.low.z)
         if size < score { score = size; best = .Some(i) }
     }
@@ -240,7 +274,9 @@ fn drop_empty(mut out: Things) {
     let kept: Vec<Room> = []
     for k in 0..out.rooms.len() {
         number.push(kept.len())
-        if used[k] > 0 || !out.rooms[k].guessed { kept.push(Room { name: out.rooms[k].name.clone(), bounds: out.rooms[k].bounds, guessed: out.rooms[k].guessed }) }
+        if used[k] > 0 || !out.rooms[k].guessed {
+            kept.push(Room { name: out.rooms[k].name.clone(), bounds: out.rooms[k].bounds, guessed: out.rooms[k].guessed, shell: out.rooms[k].shell.clone(), entry: out.rooms[k].entry })
+        }
     }
     out.rooms = kept
     for i in 0..out.all.len() { if out.all[i].room is .Some(k) { out.all[i].room = .Some(number[k]) } }

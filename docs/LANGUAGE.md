@@ -330,6 +330,12 @@ wait for Walks.walk(guard, [post], { speed: 1.6, face: -Math.PI / 2 })
 The block uses two names the game has to define: `stride(person, x, z, speed, dt, turnSpeed)` (one step towards a point,
 true on arrival, as `Beings.stride` does) and `distance(dx, dz)`.
 
+### People and spots that come by themselves
+
+`Placed.bring(description, { person, spot })` from `library/scripts/placed.bleed` calls `person(name, record)` and
+`spot(name, record)` for the records of a scene file marked `"appears": "by itself"` (the editor writes it for what is
+added from its drawer). The game decides what the calls make.
+
 ### A light on a time switch
 
 A switched-on light shines, warns before the end and goes out. How it starts and how it warns is data

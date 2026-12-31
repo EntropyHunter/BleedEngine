@@ -46,7 +46,7 @@ pub fn Studio.choose_up(mut s: Studio) -> bool {
 
 /// What a click where the mouse is would choose: its name and the point of the view, nothing over nothing.
 pub fn Studio.hovered(s: Studio) -> Option<(str, [f64; 2])> {
-    if s.hover_thing.len() == 0 || s.chosen.contains(s.hover_thing) || s.hold != Hold.Nothing || s.modal is .Some(_) { return .None }
+    if s.handles.tool == Tool.Room || s.hover_thing.len() == 0 || s.chosen.contains(s.hover_thing) || s.hold != Hold.Nothing || s.modal is .Some(_) { return .None }
     .Some((s.name_of(s.hover_thing), s.mouse))
 }
 
@@ -72,6 +72,7 @@ fn corner_of(b: bleed_engine.space.Bounds, n: u64) -> bleed_engine.space.Vec3 {
 
 /// The name a person calls a record by.
 pub fn Studio.name_of(s: Studio, path: str) -> str {
+    if s.side_of_room(path) is .Some(side) { return side }
     if s.things.itself(path) is .Some(i) { return s.things.all[i].name.clone() }
     if s.node(path) is .Some(node) {
         let own = node.text_or("name", "")
@@ -79,6 +80,17 @@ pub fn Studio.name_of(s: Studio, path: str) -> str {
         return kind_of(node)
     }
     bleed_engine.data.last_step(path)
+}
+
+/// "North wall", "Floor", "North frame" for a part of a built room.
+fn Studio.side_of_room(s: Studio, path: str) -> Option<str> {
+    if !path.contains("/parts/") || s.room_of(path) is .None { return .None }
+    let said = (s.node(path) ?? bleed_engine.data.record()).text_or("of", "")
+    if said.len() == 0 { return .None }
+    // The number of a further piece of a wall or of a frame is nothing to read.
+    let end = said.len()
+    while end > 0 && (said.byte(end - 1) >= '0' && said.byte(end - 1) <= '9' || said.byte(end - 1) == '.' || said.byte(end - 1) == ' ') { end -= 1 }
+    .Some(said[0..end].clone())
 }
 
 /// One step of the path over the view.
@@ -91,10 +103,13 @@ pub fn Studio.crumbs(s: Studio) -> Vec<Crumb> {
     if s.chosen.len() > 1 { out.push(Crumb { words: "${s.chosen.len()} things", path: "" }); return out }
     let path = s.chosen[0].clone()
     let thing = s.thing_around(path)
+    // A built room is its own first step.
+    let built = false
     if s.things.of(thing) is .Some(i) && s.things.all[i].room is .Some(r) && r < s.things.rooms.len() {
-        out.push(Crumb { words: s.things.rooms[r].name.clone(), path: "", room: true })
+        built = s.things.all[i].built
+        out.push(Crumb { words: s.things.rooms[r].name.clone(), path: if built { thing.clone() } else { "" }, room: true })
     }
-    out.push(Crumb { words: s.name_of(thing), path: thing.clone() })
+    if !built { out.push(Crumb { words: s.name_of(thing), path: thing.clone() }) }
     if path.starts_with("$thing/") {
         let at = bleed_engine.data.steps(thing).len() + 2
         let all = bleed_engine.data.steps(path).len()
@@ -105,7 +120,7 @@ pub fn Studio.crumbs(s: Studio) -> Vec<Crumb> {
         }
     }
     let node = s.node(path).unwrap_or(bleed_engine.data.nothing())
-    if node.find("parts") is .Some(parts) && parts.items.len() > 0 { out.push(Crumb { words: "${parts.items.len()} parts", path: "$path/parts/0" }) }
+    if !(built && path == thing) && node.find("parts") is .Some(parts) && parts.items.len() > 0 { out.push(Crumb { words: "${parts.items.len()} parts", path: "$path/parts/0" }) }
     out
 }
 
@@ -128,18 +143,20 @@ pub fn Studio.gaps(s: Studio) -> Vec<Gap> {
     if s.drag is .Some(d) && d.last is .By { way } { moved = way }
     let middle = box.middle().plus(moved)
     let half = box.high.minus(box.low).times(0.5)
-    let buts = s.chosen_roots()
+    let buts = s.moving_roots()
     let sides: [[f64; 2]; 4] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]]
     for side in sides {
         let way = bleed_engine.space.Vec3.new(side[0], 0.0, side[1])
         let from = middle.plus(bleed_engine.space.Vec3.new(side[0] * half.x, 0.0, side[1] * half.z))
         let .Some(hit) = s.surface_without(from, way, buts.clone()) else { continue }
         let far = hit.at.minus(from).length()
-        if far < 0.01 || far > NEAR { continue }
+        // While it is being moved, what it has come to touch is said as well.
+        let touching = far < 0.02
+        if far > NEAR || touching && moved.length() < 0.001 { continue }
         let other = s.thing_around(hit.path)
         let wall = s.things.itself(other) is .Some(k) && s.things.all[k].piece == bleed_engine.things.Piece.Wall
-        let beside = if wall { "wall" } else { s.name_of(other).lower() }
-        let words = "$beside ${bleed_engine.pie.fixed(far, 2u32)} m"
+        let beside = if wall { "wall" } else { said_name(s.name_of(other)) }
+        let words = if touching && wall { "against the wall" } else if touching { "side of the $beside" } else { "$beside ${bleed_engine.pie.fixed(far, 2u32)} m" }
         out.push(Gap { from, to: hit.at, words })
     }
     nearest_two(move out)

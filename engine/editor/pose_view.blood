@@ -43,6 +43,7 @@ fn Build.frame(b: Build) -> bleed_engine.people.Frame { bleed_engine.people.Fram
 pub struct Mannequin { bone: bleed_engine.draw.Drawable, ball: bleed_engine.draw.Drawable, made: bool = false }
 
 const BODY_TINT: [f64; 3] = [0.8, 0.76, 0.7]
+const SKIN_TINT: [f64; 3] = [0.95, 0.72, 0.56]
 const LEFT_TINT: [f64; 3] = [0.5, 0.65, 0.9]
 const RIGHT_TINT: [f64; 3] = [0.9, 0.65, 0.45]
 const WRONG_TINT: [f64; 3] = [1.2, 0.12, 0.08]
@@ -54,6 +55,45 @@ const KNOB: f64 = 0.012
 pub fn Posing.none() -> Posing {
     let zero = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
     Posing { name: "", person: "", base: zero, yaw: 0.0, offset: zero }
+}
+
+/// The open file of looks, "" when there is none.
+pub fn Studio.looks_file(s: Studio) -> str {
+    for name in s.names { if name == "looks.json" || name.ends_with("/looks.json") { return name.clone() } }
+    ""
+}
+
+/// What colour a character's sleeves are, to tell the figures apart.
+fn Studio.clothes_of(s: Studio, character: str) -> [f64; 3] {
+    let file = s.looks_file()
+    if file.len() > 0 && s.value_at(file, "").find(character) is .Some(look) {
+        if colour_of_words(look.text_or("sleeve", "")) is .Some(c) { return [c[0] * 1.2, c[1] * 1.2, c[2] * 1.2] }
+    }
+    BODY_TINT
+}
+
+/// "#5f6f8a" as parts from 0 to 1.
+fn colour_of_words(text: str) -> Option<[f64; 3]> {
+    if text.len() != 7 || text.byte(0) != '#' { return .None }
+    let all: [u64; 6] = [digit_of(text.byte(1)), digit_of(text.byte(2)), digit_of(text.byte(3)), digit_of(text.byte(4)), digit_of(text.byte(5)), digit_of(text.byte(6))]
+    for d in all { if d > 15 { return .None } }
+    .Some([(all[0] * 16 + all[1]).to_f64() / 255.0, (all[2] * 16 + all[3]).to_f64() / 255.0, (all[4] * 16 + all[5]).to_f64() / 255.0])
+}
+
+/// The value of a hexadecimal digit; 16 for another letter.
+fn digit_of(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    16
+}
+
+/// A standing figure of this character at a place, turned as said.
+fn Studio.draw_person(mut s: Studio, character: str, at: bleed_engine.space.Vec3, turn: f64) needs { bleed_engine.gl.Gl } {
+    let build = s.build_of(character)
+    let stance = bleed_engine.people.Mat.translation(at.x, at.y, at.z).times(bleed_engine.people.Mat.turn_y(turn * 0.017453292519943295))
+        .times(bleed_engine.people.Mat.scaling(build.height, build.height, build.height))
+    s.draw_figure(bleed_engine.people.Shape.standing(), build.frame(), stance, .Some(s.clothes_of(character)))
 }
 
 /// The open file that keeps the poses.
@@ -344,30 +384,39 @@ fn Studio.part(mut s: Studio, mesh: bleed_engine.draw.Drawable, frame: bleed_eng
 
 fn Studio.draw_mannequin(mut s: Studio) needs { bleed_engine.gl.Gl } {
     let .Some(shape) = s.shown_shape() else { return }
-    let frame = s.posing.build.frame()
+    s.draw_figure(shape, s.posing.build.frame(), s.stance(), .None)
+}
+
+/// A figure in this pose, standing where `stance` says.
+fn Studio.draw_figure(mut s: Studio, shape: bleed_engine.people.Shape, frame: bleed_engine.people.Frame, stance: bleed_engine.people.Mat, clothes: Option<[f64; 3]>) needs { bleed_engine.gl.Gl } {
     s.make_mannequin()
     let bone = s.mannequin.bone
     let ball = s.mannequin.ball
-    let body = shape.posed(s.stance(), frame)
+    let body = shape.posed(stance, frame)
     let wrong = shape.inside(frame)
+    // A person wears the colour of their sleeves; the legs are darker and the head is bare.
+    let tint = clothes ?? BODY_TINT
+    let legs: [f64; 3] = if clothes is .Some(c) { [c[0] * 0.55, c[1] * 0.55, c[2] * 0.55] } else { BODY_TINT }
+    let skin: [f64; 3] = if clothes is .Some(_) { SKIN_TINT } else { BODY_TINT }
     // The trunk has the sizes that decide whether an arm is inside it.
     let chest = frame.outline(0.4) ?? [0.2, 0.15]
     let waist = frame.outline(0.0) ?? [0.2, 0.15]
     let thick = frame.girth.sqrt()
-    s.part(bone, body.trunk.drawn, [0.0, 0.52, 0.0], [chest[0] * 0.92, 0.48, chest[1] * 0.9], BODY_TINT)
-    s.part(bone, body.trunk.hips, [0.0, 0.08, 0.0], [waist[0] * 0.92, 0.15, waist[1] * 0.9], BODY_TINT)
-    if frame.skirt > 0.0 && shape.thighs[0] > -0.8 { s.part(bone, body.trunk.hips, [0.0, 0.0, 0.0], [waist[0] * 1.1, frame.skirt, waist[1] * 1.05], BODY_TINT) }
-    s.part(ball, body.trunk.head, [0.0, 0.11, 0.0], [0.11, 0.13, 0.12], BODY_TINT)
-    s.part(ball, body.trunk.head, [0.0, 0.09, 0.12], [0.022, 0.022, 0.03], BODY_TINT)
+    s.part(bone, body.trunk.drawn, [0.0, 0.52, 0.0], [chest[0] * 0.92, 0.48, chest[1] * 0.9], tint)
+    s.part(bone, body.trunk.hips, [0.0, 0.08, 0.0], [waist[0] * 0.92, 0.15, waist[1] * 0.9], legs)
+    if frame.skirt > 0.0 && shape.thighs[0] > -0.8 { s.part(bone, body.trunk.hips, [0.0, 0.0, 0.0], [waist[0] * 1.1, frame.skirt, waist[1] * 1.05], tint) }
+    s.part(ball, body.trunk.head, [0.0, 0.11, 0.0], [0.11, 0.13, 0.12], skin)
+    s.part(ball, body.trunk.head, [0.0, 0.09, 0.12], [0.022, 0.022, 0.03], skin)
     for i in 0..2 {
-        let own = if i == 0 { LEFT_TINT } else { RIGHT_TINT }
+        let own = if clothes is .Some(_) { tint } else if i == 0 { LEFT_TINT } else { RIGHT_TINT }
+        let leg = if clothes is .Some(_) { legs } else { own }
         let arm = if wrong.contains(if i == 0 { "left arm" } else { "right arm" }) { WRONG_TINT } else { own }
         s.part(bone, body.arms[i].upper, [0.0, 0.0, 0.0], [0.05 * thick, 0.29, 0.05 * thick], arm)
         s.part(bone, body.arms[i].fore, [0.0, 0.0, 0.0], [0.042 * thick, 0.29, 0.042 * thick], arm)
-        s.part(ball, body.arms[i].fore, [0.0, -0.32, 0.0], [0.045, 0.055, 0.03], arm)
-        s.part(bone, body.legs[i].thigh, [0.0, 0.0, 0.0], [0.075 * thick, 0.41, 0.075 * thick], own)
-        s.part(bone, body.legs[i].shin, [0.0, 0.0, 0.0], [0.058 * thick, 0.39, 0.058 * thick], own)
-        s.part(ball, body.legs[i].shin, [0.0, -0.405, 0.05], [0.055, 0.035, 0.11], own)
+        s.part(ball, body.arms[i].fore, [0.0, -0.32, 0.0], [0.045, 0.055, 0.03], if clothes is .Some(_) { skin } else { arm })
+        s.part(bone, body.legs[i].thigh, [0.0, 0.0, 0.0], [0.075 * thick, 0.41, 0.075 * thick], leg)
+        s.part(bone, body.legs[i].shin, [0.0, 0.0, 0.0], [0.058 * thick, 0.39, 0.058 * thick], leg)
+        s.part(ball, body.legs[i].shin, [0.0, -0.405, 0.05], [0.055, 0.035, 0.11], leg)
     }
 }
 

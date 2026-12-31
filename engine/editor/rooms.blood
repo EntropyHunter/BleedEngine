@@ -1,0 +1,393 @@
+namespace bleed_engine.editor
+
+// Rooms built with the Room tool: their boxes are in "actors", what they were built from in "editor/rooms". Every
+// change of a room writes its boxes anew and is one step back.
+
+fn Studio.shell_of(s: Studio, n: u64) -> Option<bleed_engine.data.Value> {
+    s.value_at(s.scene, "editor/rooms/$n").find("shell")
+}
+
+/// The record that holds the boxes built from a shell.
+pub fn Studio.room_record(s: Studio, n: u64) -> Option<str> {
+    let .Some(shell) = s.shell_of(n) else { return .None }
+    let key = shell.text_or("key", "")
+    let actors = s.value_at(s.scene, "actors")
+    for k in 0..actors.items.len() {
+        if actors.items[k].text_or("name", "") == key { return .Some("actors/$k") }
+    }
+    .None
+}
+
+/// The number of the built room that a record belongs to.
+pub fn Studio.room_of(s: Studio, path: str) -> Option<u64> {
+    let parts = bleed_engine.data.steps(path)
+    if parts.len() < 2 || parts[0] != "actors" { return .None }
+    // Most scenes have no built room; the record, which may be large, is then not copied.
+    let rooms = s.value_at(s.scene, "editor/rooms")
+    if rooms.items.len() == 0 { return .None }
+    let name = s.value_at(s.scene, "actors/${parts[1]}").text_or("name", "")
+    if name.len() == 0 { return .None }
+    for n in 0..rooms.items.len() {
+        if rooms.items[n].find("shell") is .Some(shell) && shell.text_or("key", "") == name { return .Some(n) }
+    }
+    .None
+}
+
+// ---- the textures a new room gets ----
+
+/// Names with how much is covered with each; the one that covers most wins.
+struct Votes { pub names: Vec<str> = [], pub areas: Vec<f64> = [] }
+
+fn Votes.add(mut v: Votes, name: str, area: f64) {
+    if name.len() == 0 { return }
+    for k in 0..v.names.len() { if v.names[k] == name { v.areas[k] += area; return } }
+    v.names.push(name.clone())
+    v.areas.push(area)
+}
+
+fn Votes.first(v: Votes, otherwise: str) -> str {
+    let best: f64 = 0.0
+    let name = otherwise.clone()
+    for k in 0..v.names.len() { if v.areas[k] > best { best = v.areas[k]; name = v.names[k].clone() } }
+    name
+}
+
+fn texture_of(shape: bleed_engine.data.Value) -> str {
+    let t = shape.find("texture") ?? bleed_engine.data.nothing()
+    if t.kind == bleed_engine.data.Kind.Text { t.s.clone() } else { t.text_or("all", "") }
+}
+
+/// Goes through the planes and notes what walls, floors and ceilings are covered with. The boxes of a wall are its
+/// core; what is seen of it are the planes on them.
+fn look_over(node: bleed_engine.data.Value, deep: u64, mut walls: Votes, mut floors: Votes, mut ceilings: Votes) {
+    if deep > 6 { return }
+    if node.find("quad") is .Some(q) {
+        let corners = q.find("corners") ?? bleed_engine.data.list([])
+        if corners.items.len() == 4 {
+            let a = corners.items[0].as_point()
+            let way = corners.items[1].as_point().minus(a).cross(corners.items[2].as_point().minus(a))
+            let area = way.length()
+            if way.y.abs() > way.x.abs() + way.z.abs() {
+                if way.y > 0.0 && a.y.abs() < 0.3 { floors.add(texture_of(q), area) }
+                if way.y < 0.0 && a.y > 1.8 { ceilings.add(texture_of(q), area) }
+            } else { walls.add(texture_of(q), area) }
+        }
+    }
+    if node.find("parts") is .Some(parts) { for p in parts.items { look_over(p, deep + 1, mut walls, mut floors, mut ceilings) } }
+}
+
+/// What walls, floors and ceilings of this scene mostly have.
+pub fn Studio.usual_textures(s: Studio) -> (str, str, str) {
+    let walls = Votes {}
+    let floors = Votes {}
+    let ceilings = Votes {}
+    let actors = s.value_at(s.scene, "actors")
+    for a in actors.items { look_over(a, 0, mut walls, mut floors, mut ceilings) }
+    let ground = floors.first("white")
+    (walls.first(ground), ground, ceilings.first("white"))
+}
+
+// ---- making and changing ----
+
+fn number(x: f64) -> bleed_engine.data.Value { bleed_engine.data.number(tidy(x)) }
+
+fn word(x: str) -> bleed_engine.data.Value { bleed_engine.data.text(x.clone()) }
+
+fn corner(x: f64, z: f64) -> bleed_engine.data.Value { bleed_engine.data.list([number(x), number(z)]) }
+
+/// A key that no record and no room of the scene has.
+fn Studio.free_key(s: Studio) -> str {
+    let actors = s.value_at(s.scene, "actors")
+    let rooms = s.value_at(s.scene, "editor/rooms")
+    let n: u64 = 1
+    loop {
+        let key = "room-$n"
+        let taken = false
+        for a in actors.items { if a.text_or("name", "") == key { taken = true } }
+        for r in rooms.items { if r.find("shell") is .Some(shell) && shell.text_or("key", "") == key { taken = true } }
+        if !taken { return key }
+        n += 1
+    }
+}
+
+fn Studio.free_room_name(s: Studio) -> str {
+    let rooms = s.value_at(s.scene, "editor/rooms")
+    let n: u64 = 1
+    loop {
+        let name = if n == 1 { "New room" } else { "New room $n" }
+        let taken = false
+        for r in rooms.items { if r.text_or("name", "") == name { taken = true } }
+        if !taken { return name }
+        n += 1
+    }
+}
+
+fn lamp_at(shell: bleed_engine.data.Value) -> bleed_engine.space.Vec3 {
+    bleed_engine.space.Vec3.new(shell.number_or("x", 0.0) + shell.number_or("wide", 4.0) / 2.0,
+        shell.number_or("floor", 0.0) + shell.number_or("height", 2.5) - 0.4, shell.number_or("z", 0.0) + shell.number_or("deep", 4.0) / 2.0)
+}
+
+fn Document.make_list(mut d: Document, path: str) {
+    if d.value.find(path) is .None { let _ = d.put(path, bleed_engine.data.list([])) }
+}
+
+/// The lamp a room is built with, under its ceiling in the middle.
+fn room_lamp(shell: bleed_engine.data.Value, id: f64, name: str) -> bleed_engine.data.Value {
+    let reach = shell.number_or("wide", 4.0).max(shell.number_or("deep", 4.0)) * 0.9 + 1.6
+    bleed_engine.data.record().with("id", number(id)).with("name", word(name)).with("at", tidy_point(lamp_at(shell)))
+        .with("tint", bleed_engine.data.list([number(1.0), number(0.8), number(0.52)])).with("range", number(reach)).with("power", number(1.5))
+}
+
+fn Studio.free_lamp_id(s: Studio) -> f64 {
+    let most: f64 = 0.0
+    for l in s.value_at(s.scene, "lights").items { most = most.max(l.number_or("id", 0.0)) }
+    most + 1.0
+}
+
+/// Hangs the lamp of a room again, after it was taken away.
+pub fn Studio.light_room(mut s: Studio, n: u64) {
+    let .Some(i) = s.number_of(s.scene) else { return }
+    let .Some(shell) = s.shell_of(n) else { return }
+    let light = room_lamp(shell, s.free_lamp_id(), shell.text_or("light", "lamp-room"))
+    s.documents[i].start("Lamp", false)
+    s.documents[i].make_list("lights")
+    let _ = s.documents[i].insert("lights/${s.value_at(s.scene, "lights").size()}", light)
+    s.documents[i].finish()
+    s.after_change(i)
+}
+
+/// Builds a room over a rectangle of the floor: walls, floor, ceiling and a lamp. Gives its number.
+pub fn Studio.add_room(mut s: Studio, x: f64, z: f64, wide: f64, deep: f64, floor: f64) -> Option<u64> {
+    let .Some(i) = s.number_of(s.scene) else { return .None }
+    let (walls, ground, ceiling) = s.usual_textures()
+    let key = s.free_key()
+    let name = s.free_room_name()
+    let id = s.free_lamp_id()
+    let lamp = "lamp-$key"
+    let shell = bleed_engine.data.record().with("key", word(key)).with("x", number(x)).with("z", number(z))
+        .with("wide", number(wide.max(bleed_engine.rooms.LEAST))).with("deep", number(deep.max(bleed_engine.rooms.LEAST)))
+        .with("floor", number(floor)).with("height", number(2.5)).with("thick", number(0.15))
+        .with("walls", word(walls)).with("ground", word(ground)).with("ceiling", word(ceiling)).with("frame", word(ceiling))
+        .with("openings", bleed_engine.data.list([])).with("light", word(lamp))
+    let light = room_lamp(shell, id, lamp)
+    let entry = bleed_engine.data.record().with("name", word(name)).with("from", corner(x, z))
+        .with("to", corner(x + shell.number_or("wide", 4.0), z + shell.number_or("deep", 4.0))).with("shell", shell.clone())
+    s.documents[i].start("Room", false)
+    s.documents[i].make_list("actors")
+    s.documents[i].make_list("lights")
+    if s.documents[i].value.find("editor") is .None { let _ = s.documents[i].put("editor", bleed_engine.data.record()) }
+    s.documents[i].make_list("editor/rooms")
+    let record = s.value_at(s.scene, "actors").size()
+    let _ = s.documents[i].insert("actors/$record", bleed_engine.rooms.build(shell))
+    let _ = s.documents[i].insert("lights/${s.value_at(s.scene, "lights").size()}", light)
+    let n = s.value_at(s.scene, "editor/rooms").size()
+    let done = s.documents[i].insert("editor/rooms/$n", entry)
+    s.documents[i].finish()
+    if done { s.chosen = ["actors/$record"] }
+    s.after_change(i)
+    if done { Option.Some(n) } else { Option.None }
+}
+
+/// The built rooms a change of this place of the scene is about.
+fn room_named_by(path: str) -> Option<u64> {
+    let parts = bleed_engine.data.steps(path)
+    if parts.len() < 4 || parts[0] != "editor" || parts[1] != "rooms" || parts[3] != "shell" { return .None }
+    bleed_engine.data.index_of(parts[2])
+}
+
+/// Writes the boxes, the bounds and the lamp of a room after its shell changed from `was`, inside the open step.
+fn Studio.remake_room(mut s: Studio, i: u64, n: u64, was: bleed_engine.data.Value) {
+    let .Some(shell) = s.shell_of(n) else { return }
+    let actors = s.documents[i].value.find("actors") ?? bleed_engine.data.list([])
+    for k in 0..actors.items.len() {
+        if actors.items[k].text_or("name", "") != shell.text_or("key", "") { continue }
+        let old = actors.items[k].clone()
+        let fresh = bleed_engine.rooms.keep_hand_work(old, bleed_engine.rooms.build(was), bleed_engine.rooms.build(shell))
+        let _ = s.documents[i].put("actors/$k", fresh)
+    }
+    let x = shell.number_or("x", 0.0)
+    let z = shell.number_or("z", 0.0)
+    let _ = s.documents[i].put("editor/rooms/$n/from", corner(x, z))
+    let _ = s.documents[i].put("editor/rooms/$n/to", corner(x + shell.number_or("wide", 4.0), z + shell.number_or("deep", 4.0)))
+    // The lamp goes along as long as it hangs where the room put it.
+    let lights = s.documents[i].value.find("lights") ?? bleed_engine.data.list([])
+    for k in 0..lights.items.len() {
+        if lights.items[k].text_or("name", "") != shell.text_or("light", "") { continue }
+        let zero = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+        if lights.items[k].point_or("at", zero).minus(lamp_at(was)).length() < 0.02 { let _ = s.documents[i].put("lights/$k/at", tidy_point(lamp_at(shell))) }
+    }
+}
+
+/// Changes what a room is built from, as one step.
+fn Studio.change_room(mut s: Studio, n: u64, title: str, change: |bleed_engine.data.Value| -> bleed_engine.data.Value) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    let .Some(was) = s.shell_of(n) else { return false }
+    s.documents[i].start(title, false)
+    let done = s.documents[i].put("editor/rooms/$n/shell", change(was.clone()))
+    s.remake_room(i, n, was)
+    s.documents[i].finish()
+    s.after_change(i)
+    done
+}
+
+/// Sets the rectangle of a room, kept large enough.
+pub fn Studio.set_room(mut s: Studio, n: u64, x: f64, z: f64, wide: f64, deep: f64) -> bool {
+    s.change_room(n, "Size of a room") { shell =>
+        let out = shell.clone()
+        let _ = out.put("x", number(x))
+        let _ = out.put("z", number(z))
+        let _ = out.put("wide", number(wide.max(bleed_engine.rooms.LEAST)))
+        let _ = out.put("deep", number(deep.max(bleed_engine.rooms.LEAST)))
+        out
+    }
+}
+
+/// Puts an opening into a wall of a built room, its middle `at` metres from the low end. Says why not; "" when done.
+pub fn Studio.add_opening(mut s: Studio, n: u64, wall: str, at: f64, kind: str) -> str {
+    let .Some(shell) = s.shell_of(n) else { return "That is not a room built here." }
+    let length = bleed_engine.rooms.length_of(shell, wall)
+    let hole = bleed_engine.rooms.fitted(bleed_engine.rooms.usual_hole(kind, at), length, shell.number_or("height", 2.5))
+    for other in bleed_engine.rooms.holes_on(shell, wall) {
+        if bleed_engine.rooms.meet(other, hole) { return "There is no room for it there: it would cut into another opening." }
+    }
+    let one = bleed_engine.data.record().with("wall", word(wall)).with("kind", word(kind)).with("at", number(hole.at))
+        .with("wide", number(hole.wide)).with("high", number(hole.high)).with("sill", number(hole.sill))
+    let _ = s.change_room(n, "New $kind") { was =>
+        let out = was.clone()
+        let all = out.find("openings") ?? bleed_engine.data.list([])
+        all.items.push(one.clone())
+        let _ = out.put("openings", all)
+        out
+    }
+    ""
+}
+
+pub fn Studio.remove_opening(mut s: Studio, n: u64, k: u64) -> bool {
+    s.change_room(n, "Remove opening") { shell =>
+        let out = shell.clone()
+        let _ = out.take("openings/$k")
+        out
+    }
+}
+
+/// Forgets that the boxes are a room: they stay as they are, plain.
+pub fn Studio.break_room(mut s: Studio, n: u64) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    let record = s.room_record(n)
+    let name = s.value_at(s.scene, "editor/rooms/$n").text_or("name", "Room")
+    s.documents[i].start("Break into boxes", false)
+    // The boxes keep the name of the room, not the key they were kept under.
+    if record is .Some(path) { let _ = s.documents[i].put("$path/name", word(name)) }
+    let done = s.documents[i].take("editor/rooms/$n/shell") is .Some(_)
+    s.documents[i].finish()
+    s.after_change(i)
+    done
+}
+
+/// Takes a built room away with its lamp.
+pub fn Studio.delete_room(mut s: Studio, n: u64) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    let .Some(shell) = s.shell_of(n) else { return false }
+    let record = s.room_record(n)
+    s.documents[i].start("Delete room", false)
+    if record is .Some(path) { let _ = s.documents[i].take(path) }
+    let lights = s.value_at(s.scene, "lights")
+    for k in 0..lights.items.len() {
+        if lights.items[k].text_or("name", "") == shell.text_or("light", "") { let _ = s.documents[i].take("lights/$k"); break }
+    }
+    let done = s.documents[i].take("editor/rooms/$n") is .Some(_)
+    s.documents[i].finish()
+    s.chosen = []
+    s.after_change(i)
+    done
+}
+
+/// A record of a room that was moved by hand says "at"; the move goes into the shell, inside the open step.
+fn Studio.settle_rooms(mut s: Studio, i: u64) {
+    for path in s.chosen.clone() {
+        let .Some(n) = s.room_of(path) else { continue }
+        if s.room_record(n) is .Some(record) && record == path {
+            let .Some(was) = s.shell_of(n) else { continue }
+            let node = s.value_at(s.scene, path)
+            let zero = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+            let at = node.point_or("at", zero)
+            if at.length() < 0.001 { continue }
+            let _ = s.documents[i].take("$path/at")
+            // With the grid on a room lands on its steps, as when it is drawn.
+            let step = s.handles.step
+            for (field, way) in [("x", at.x), ("z", at.z)] {
+                let to = was.number_or(field, 0.0) + way
+                let _ = s.documents[i].put("editor/rooms/$n/shell/$field", number(if step > 0.0 { (to / step).round() * step } else { to }))
+            }
+            // A free move across the view drifts a little up or down; only a move straight up lifts a room.
+            if at.x.abs() < 0.001 && at.z.abs() < 0.001 { let _ = s.documents[i].put("editor/rooms/$n/shell/floor", number(was.number_or("floor", 0.0) + at.y)) }
+            s.remake_room(i, n, was)
+        }
+    }
+}
+
+// ---- what stands nearest ----
+
+/// The free way from a room to the nearest thing outside it.
+pub struct Nearby { pub name: str, pub gap: f64, pub from: bleed_engine.space.Vec3, pub to: bleed_engine.space.Vec3 }
+
+/// The two nearest points of two stretches of a line.
+fn nearest_along(a0: f64, a1: f64, b0: f64, b1: f64) -> (f64, f64) {
+    if b0 > a1 { return (a1, b0) }
+    if b1 < a0 { return (a0, b1) }
+    let middle = (a0.max(b0) + a1.min(b1)) / 2.0
+    (middle, middle)
+}
+
+/// What the way from a room leads to: the room that the far end stands in; "the flat" where several rooms meet
+/// there, "the building" where there are none.
+fn Studio.far_side_called(s: Studio, n: u64, at: bleed_engine.space.Vec3) -> str {
+    let best = ""
+    let least: f64 = 1.0
+    let next: f64 = 1.0
+    for room in s.things.rooms {
+        if room.shell.len() > 0 && room.entry == n { continue }
+        let b = room.bounds
+        if b.is_nothing() { continue }
+        let dx = (b.low.x - at.x).max(at.x - b.high.x).max(0.0)
+        let dz = (b.low.z - at.z).max(at.z - b.high.z).max(0.0)
+        let off = std.f64.sqrt(dx * dx + dz * dz)
+        if off < least { next = least; least = off; best = room.name.clone() } else if off < next { next = off }
+    }
+    if best.len() == 0 { return "the building" }
+    if next - least < 0.2 { "the flat" } else { best }
+}
+
+/// A room that a built one is drawn over, when a good part of the floor is common to both.
+pub fn Studio.room_under(s: Studio, n: u64) -> Option<str> {
+    let .Some(r) = s.room_rect(n) else { return .None }
+    for room in s.things.rooms {
+        if room.shell.len() > 0 && room.entry == n { continue }
+        let b = room.bounds
+        if b.is_nothing() { continue }
+        let x = r.x1.min(b.high.x) - r.x0.max(b.low.x)
+        let z = r.z1.min(b.high.z) - r.z0.max(b.low.z)
+        if x > 0.3 && z > 0.3 && x * z > 0.5 { return .Some(room.name.clone()) }
+    }
+    .None
+}
+
+pub fn Studio.nearest_to_room(s: Studio, n: u64) -> Option<Nearby> {
+    let .Some(r) = s.room_rect(n) else { return .None }
+    let record = s.room_record(n) ?? ""
+    let best: Option<Nearby> = .None
+    let least: f64 = 30.0
+    for thing in s.things.all {
+        let b = thing.bounds
+        if b.is_nothing() || thing.path == record || thing.path.starts_with("$record/") || b.low.y > r.floor + 2.0 || b.high.y < r.floor - 0.5 { continue }
+        let (ax, bx) = nearest_along(r.x0, r.x1, b.low.x, b.high.x)
+        let (az, bz) = nearest_along(r.z0, r.z1, b.low.z, b.high.z)
+        let gap = std.f64.sqrt((bx - ax) * (bx - ax) + (bz - az) * (bz - az))
+        // The thickness of the wall between is not a way.
+        if gap <= 0.2 || gap >= least { continue }
+        least = gap
+        let name = s.far_side_called(n, bleed_engine.space.Vec3.new(bx, r.floor, bz))
+        best = Option.Some(Nearby { name, gap, from: bleed_engine.space.Vec3.new(ax, r.floor + 0.05, az), to: bleed_engine.space.Vec3.new(bx, r.floor + 0.05, bz) })
+    }
+    best
+}

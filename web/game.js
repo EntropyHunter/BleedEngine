@@ -61,17 +61,19 @@ const Game = {
   },
 
   /**
-   * scripts.json with every model file of the game on its list of models, so that a model made or imported in the
-   * editor is there when the game reads the list.
+   * scripts.json with every model and talk file of the game on its lists, so that a model made or imported in the
+   * editor, or a talk file it started, is there when the game reads the list.
    */
   async lists(address, options) {
     const given = Game.files['scripts.json'];
     const answer = given === undefined ? await fetch(address, options) : new Response(given);
     if (!answer.ok) return answer;
     const lists = await answer.json();
-    if (Array.isArray(lists.models)) {
-      const files = [...Packs.list('data/models/'), ...Object.keys(Game.files)].filter((file) => file.startsWith('data/models/') && file.endsWith('.json'));
-      lists.models = [...new Set([...lists.models, ...files.map((file) => file.slice('data/models/'.length, -'.json'.length))])];
+    for (const kind of ['models', 'talks']) {
+      if (!Array.isArray(lists[kind])) continue;
+      const folder = `data/${kind}/`;
+      const files = [...Packs.list(folder), ...Object.keys(Game.files)].filter((file) => file.startsWith(folder) && file.endsWith('.json'));
+      lists[kind] = [...new Set([...lists[kind], ...files.map((file) => file.slice(folder.length, -'.json'.length))])];
     }
     return new Response(JSON.stringify(lists));
   },

@@ -23,6 +23,8 @@ pub struct ListRow {
     pub open_first: bool = false,
     /// The records a click chooses.
     pub picks: Vec<str> = [],
+    /// What the eye of a heading hides, when that is not what it picks.
+    pub hides: Vec<str> = [],
     /// The record has parts of its own, so that others can be dragged into it.
     pub group: bool = false
 }
@@ -85,16 +87,34 @@ fn is_toggled(ask: ListAsk, key: str) -> bool {
     false
 }
 
+/// Whether a room stands open before anything was folded: the one with the most in it, unless a room was built,
+/// which then is the one worked on.
+fn opens_first(t: Things, r: u64) -> bool {
+    for room in t.rooms { if room.shell.len() > 0 { return false } }
+    r == first_open(t)
+}
+
+/// The rooms in the order of the list: the one that stands open at first leads (a room that was built, else the one
+/// with the most in it), the others keep their order.
+fn room_order(t: Things) -> Vec<u64> {
+    let lead = first_open(t)
+    for r in 0..t.rooms.len() { if t.rooms[r].shell.len() > 0 { lead = r; break } }
+    let order: Vec<u64> = []
+    if lead < t.rooms.len() { order.push(lead) }
+    for r in 0..t.rooms.len() { if r != lead { order.push(r) } }
+    order
+}
+
 pub fn list_rows(scene: bleed_engine.data.Value, t: Things, ask: ListAsk) -> Vec<ListRow> {
     let out: Vec<ListRow> = []
     if ask.words.len() > 0 { found(scene, t, ask, mut out); return out }
     let held = held_by(t)
-    let first = first_open(t)
-    for r in 0..t.rooms.len() {
+    for r in room_order(t) {
         let members: Vec<u64> = [i for i in 0..t.all.len() if in_room(t, i, .Some(r), ask.filter, held)]
         let count = room_count(t, .Some(r), ask.filter)
+        if t.rooms[r].shell.len() > 0 && ask.filter == 0u32 { built_section(scene, t, ask, mut out, r, members, held); continue }
         if count == 0 { continue }
-        section(scene, t, ask, mut out, "@room/$r", t.rooms[r].name, RowIcon.Room, count, ask.filter > 0u32 || r == first, members, held)
+        section(scene, t, ask, mut out, "@room/$r", t.rooms[r].name, RowIcon.Room, count, ask.filter > 0u32 || opens_first(t, r), members, held)
     }
     let outside: Vec<u64> = [i for i in 0..t.all.len() if in_room(t, i, .None, ask.filter, held)]
     let count = room_count(t, .None, ask.filter)
@@ -142,18 +162,49 @@ fn order() -> [ThingKind; 9] {
     [ThingKind.Thing, ThingKind.Spot, ThingKind.Text, ThingKind.Trigger, ThingKind.Person, ThingKind.Lamp, ThingKind.Glow, ThingKind.Entrance, ThingKind.Effect]
 }
 
+/// The things of a room and what lies under them.
+fn all_of_room(t: Things, members: Vec<u64>) -> Vec<str> {
+    if members.len() == 0 { return [] }
+    let room = t.all[members[0]].room
+    [t.all[i].path.clone() for i in 0..t.all.len() if t.all[i].kind != ThingKind.Building && same_room(t.all[i].room, room)]
+}
+
 /// A heading with its records under it.
 fn section(scene: bleed_engine.data.Value, t: Things, ask: ListAsk, mut out: Vec<ListRow>, key: str, title: str, icon: RowIcon, count: u64, open_first: bool, members: Vec<u64>, held: Vec<Vec<u64>>) {
     let open = is_toggled(ask, key) != open_first
-    out.push(ListRow { key: key.clone(), title: title.clone(), icon, count, folds: true, open, open_first })
-    if !open { return }
+    out.push(ListRow { key: key.clone(), title: title.clone(), icon, count, folds: true, open, open_first, hides: all_of_room(t, members) })
+    if open { member_rows(scene, t, ask, mut out, key, members, held) }
+}
+
+/// The most rows of one room before "Show more".
+const ROOM_ROWS: u64 = 40
+
+/// The records of a room, kind by kind; a long room shows the first of them until it is asked for the rest.
+fn member_rows(scene: bleed_engine.data.Value, t: Things, ask: ListAsk, mut out: Vec<ListRow>, key: str, members: Vec<u64>, held: Vec<Vec<u64>>) {
+    let from = out.len()
+    let all = is_toggled(ask, "@all/$key")
     for kind in order() {
-        let these: Vec<u64> = [i for i in members if t.all[i].kind == kind]
+        let these: Vec<u64> = [i for i in members if t.all[i].kind == kind && !is_shape(t.all[i], held[i])]
         for copies in gather(t, these) {
             if copies.of.len() < 2 { thing_row(scene, t, ask, mut out, copies.of[0], 1, held) }
             else { copies_row(scene, t, ask, mut out, key, copies, 1, held) }
         }
     }
+    if !all && ask.filter == 0u32 { cut_short(mut out, from, "@all/$key") }
+    sounds_folder(scene, t, ask, mut out, key, members, held)
+    // The shapes nobody named come last, out of the way of the things.
+    let shapes: Vec<u64> = [i for i in members if is_shape(t.all[i], held[i])]
+    if shapes.len() == 0 { return }
+    let folder = "@shapes/$key"
+    let shown = is_toggled(ask, folder)
+    out.push(ListRow { key: folder.clone(), title: "Shapes", icon: RowIcon.Part, count: shapes.len(), depth: 1, folds: true, open: shown, picks: [t.all[i].path.clone() for i in shapes] })
+    if shown { for i in shapes { thing_row(scene, t, ask, mut out, i, 2, held) } }
+}
+
+/// A shape nobody named and with nothing of its own: no words, no lamp.
+fn is_shape(thing: Thing, held: [u64]) -> bool { thing.kind == ThingKind.Thing && held.len() == 0 && only_a_shape(thing.name) }
+
+fn sounds_folder(scene: bleed_engine.data.Value, t: Things, ask: ListAsk, mut out: Vec<ListRow>, key: str, members: Vec<u64>, held: Vec<Vec<u64>>) {
     let sounds: Vec<u64> = [i for i in members if t.all[i].kind == ThingKind.Sound]
     if sounds.len() == 0 { return }
     if ask.filter == 6u32 { for i in sounds { thing_row(scene, t, ask, mut out, i, 1, held) }; return }
@@ -161,6 +212,89 @@ fn section(scene: bleed_engine.data.Value, t: Things, ask: ListAsk, mut out: Vec
     let shown = is_toggled(ask, folder)
     out.push(ListRow { key: folder.clone(), title: "Sounds", icon: RowIcon.Sound, count: sounds.len(), depth: 1, folds: true, open: shown, picks: [t.all[i].path.clone() for i in sounds] })
     if shown { for i in sounds { thing_row(scene, t, ask, mut out, i, 2, held) } }
+}
+
+/// Leaves the first `ROOM_ROWS` rows from `from` on and says how many more there are.
+fn cut_short(mut out: Vec<ListRow>, from: u64, key: str) {
+    if out.len() <= from + ROOM_ROWS { return }
+    let left: u64 = 0
+    while out.len() > from + ROOM_ROWS { let _ = out.try_pop(); left += 1 }
+    out.push(ListRow { key: key.clone(), title: "Show more ($left left)", icon: RowIcon.More, depth: 1 })
+}
+
+// ---- a room built with the Room tool ----
+
+/// A built room: what it was made of by its names, then what was put into it.
+fn built_section(scene: bleed_engine.data.Value, t: Things, ask: ListAsk, mut out: Vec<ListRow>, r: u64, members: Vec<u64>, held: Vec<Vec<u64>>) {
+    let key = "@room/$r"
+    let room = t.rooms[r].clone()
+    let record = ""
+    for i in 0..t.all.len() { if t.all[i].built && t.all[i].room is .Some(k) && k == r { record = t.all[i].path.clone() } }
+    let shell = scene.find("editor/rooms/${room.entry}/shell") ?? bleed_engine.data.record()
+    let lamp = lamp_of(scene, shell)
+    let rest: Vec<u64> = [i for i in members if t.all[i].path != lamp.0]
+    // It stands open: it is what is being worked on.
+    let open = !is_toggled(ask, key)
+    let hides = all_of_room(t, members)
+    if record.len() > 0 { hides.push(record.clone()) }
+    let picks: Vec<str> = []
+    if record.len() > 0 { picks.push(record.clone()) }
+    out.push(ListRow { key: key.clone(), title: room.name.clone(), icon: RowIcon.Room, count: room_count(t, .Some(r), 0u32), folds: true, open,
+        open_first: true, picks, hides })
+    if !open { return }
+    if record.len() > 0 { shell_rows(scene, shell, record, key, mut out) }
+    if lamp.0.len() > 0 { out.push(ListRow { key: lamp.0.clone(), title: "Lamp", dim: lamp.1.clone(), icon: RowIcon.Lamp, depth: 1, picks: [lamp.0.clone()] }) }
+    member_rows(scene, t, ask, mut out, key, rest, held)
+}
+
+/// The record of the lamp the room came with and where it hangs.
+fn lamp_of(scene: bleed_engine.data.Value, shell: bleed_engine.data.Value) -> (str, str) {
+    let lights = scene.find("lights") ?? bleed_engine.data.list([])
+    for k in 0..lights.items.len() {
+        if lights.items[k].text_or("name", "") != shell.text_or("light", "-") { continue }
+        let at = lights.items[k].point_or("at", bleed_engine.space.Vec3.new(0.0, 0.0, 0.0))
+        let x = shell.number_or("x", 0.0) + shell.number_or("wide", 4.0) / 2.0
+        let z = shell.number_or("z", 0.0) + shell.number_or("deep", 4.0) / 2.0
+        let middle = std.f64.abs(at.x - x) < 0.05 && std.f64.abs(at.z - z) < 0.05
+        return ("lights/$k", if middle { "in the middle" } else { "" })
+    }
+    ("", "")
+}
+
+/// The parts of the record whose side begins with these words.
+fn sides(scene: bleed_engine.data.Value, record: str, begins: str, holds: str) -> Vec<str> {
+    let parts = scene.find("$record/parts") ?? bleed_engine.data.list([])
+    let out: Vec<str> = []
+    for i in 0..parts.items.len() {
+        let of = parts.items[i].text_or("of", "")
+        if of.starts_with(begins) && of.contains(holds) { out.push("$record/parts/$i") }
+    }
+    out
+}
+
+fn shell_row(key: str, title: str, dim: str, icon: RowIcon, count: u64, move picks: Vec<str>, mut out: Vec<ListRow>) {
+    if picks.len() == 0 { return }
+    let hides = picks.clone()
+    out.push(ListRow { key: key.clone(), title: title.clone(), dim: dim.clone(), icon, count, depth: 1, picks: move picks, hides })
+}
+
+/// Walls, each opening, floor and ceiling.
+fn shell_rows(scene: bleed_engine.data.Value, shell: bleed_engine.data.Value, record: str, key: str, mut out: Vec<ListRow>) {
+    let walls: Vec<str> = []
+    for side in ["North", "East", "South", "West"] { for p in sides(scene, record, side, " wall") { walls.push(p.clone()) } }
+    shell_row("@drawn/$key/walls", "Walls", shell.text_or("walls", ""), RowIcon.Building, 4, move walls, mut out)
+    let openings = shell.find("openings") ?? bleed_engine.data.list([])
+    for k in 0..openings.items.len() {
+        let wall = openings.items[k].text_or("wall", "north")
+        let kind = openings.items[k].text_or("kind", "door")
+        // Its frame is numbered among the openings of the same wall.
+        let n: u64 = 1
+        for j in 0..k { if openings.items[j].text_or("wall", "north") == wall { n += 1 } }
+        let icon = if kind == "door" { RowIcon.Door } else if kind == "window" { RowIcon.Window } else { RowIcon.Part }
+        shell_row("@drawn/$key/opening/$k", readable(kind), "$wall wall", icon, 0, sides(scene, record, "${readable(wall)} frame $n.", ""), mut out)
+    }
+    shell_row("@drawn/$key/floor", "Floor", shell.text_or("ground", ""), RowIcon.Building, 0, sides(scene, record, "Floor", ""), mut out)
+    shell_row("@drawn/$key/ceiling", "Ceiling", "", RowIcon.Building, 0, sides(scene, record, "Ceiling", ""), mut out)
 }
 
 /// Several of one name in one row.
@@ -227,7 +361,7 @@ fn part_rows(scene: bleed_engine.data.Value, ask: ListAsk, mut out: Vec<ListRow>
         let inside = parts.items[i].has("parts")
         let key = "@in/$own"
         let open = inside && is_toggled(ask, key)
-        out.push(ListRow { key: own.clone(), title: if name.len() > 0 { readable(name) } else { describe(parts.items[i], bleed_engine.space.Bounds.nothing()) },
+        out.push(ListRow { key: own.clone(), title: if name.len() > 0 { thing_name(name) } else { describe(parts.items[i], bleed_engine.space.Bounds.nothing()) },
             icon: RowIcon.Part, depth, folds: inside, open, picks: [own.clone()], group: inside })
         if open { part_rows(scene, ask, mut out, own, depth + 1) }
     }
@@ -235,10 +369,10 @@ fn part_rows(scene: bleed_engine.data.Value, ask: ListAsk, mut out: Vec<ListRow>
 
 /// Walls, floors and the other parts without a name, those of one kind together.
 fn building(t: Things, ask: ListAsk, mut out: Vec<ListRow>) {
-    let these: Vec<u64> = [i for i in 0..t.all.len() if t.all[i].kind == ThingKind.Building]
+    let these: Vec<u64> = [i for i in 0..t.all.len() if t.all[i].kind == ThingKind.Building && !t.all[i].built]
     if these.len() == 0 { return }
     let open = is_toggled(ask, "@building")
-    out.push(ListRow { key: "@building", title: "Building", dim: "walls, floors, windows", icon: RowIcon.Building, count: these.len(), folds: true, open })
+    out.push(ListRow { key: "@building", title: "Building", dim: "walls, floors, windows", icon: RowIcon.Building, count: these.len(), folds: true, open , hides: [t.all[i].path.clone() for i in these] })
     if !open { return }
     let none: Vec<Vec<u64>> = [[] for i in 0..t.all.len()]
     let nothing = bleed_engine.data.record()
@@ -351,8 +485,10 @@ pub fn keys_to_open(t: Things, path: str, filter: u32) -> Vec<(str, bool)> {
         }
     }
     let own = t.all[k].path.clone()
+    if t.all[k].built && t.all[k].room is .Some(r) { out.push(("@room/$r", true)); return out }
     if path != own { inner_keys(own, path, mut out) }
     let heading = heading_of(t, top, filter)
+    if t.all[top].kind == ThingKind.Thing && only_a_shape(t.all[top].name) { out.push(("@shapes/$heading", false)) }
     if t.all[top].kind == ThingKind.Sound && filter != 6u32 { out.push(("@sounds/$heading", false)) }
     let same: u64 = 0
     for i in 0..t.all.len() {
@@ -360,7 +496,7 @@ pub fn keys_to_open(t: Things, path: str, filter: u32) -> Vec<(str, bool)> {
             && (t.all[i].kind == ThingKind.Building || filter > 0u32 || t.all[i].under is .None) { same += 1 }
     }
     if same > 1 { out.push(("@copies/$heading/${base_name(t.all[top].name)}", false)) }
-    out.push((heading, t.all[top].kind != ThingKind.Building && (filter > 0u32 || t.all[top].room is .Some(r) && r == first_open(t))))
+    out.push((heading, t.all[top].kind != ThingKind.Building && (filter > 0u32 || t.all[top].room is .Some(r) && opens_first(t, r))))
     out
 }
 

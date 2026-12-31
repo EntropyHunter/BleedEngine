@@ -32,8 +32,8 @@ fn side_number(name: str) -> Option<u64> {
 pub fn Studio.wall_trouble(s: Studio, x: f64, y: f64) -> str {
     let .Some(surface) = s.surface(x, y) else { return "" }
     let .Some(node) = s.node(surface.path) else { return "" }
-    if node.has("box") { return "" }
-    "The wall tool pulls the sides of boxes; ${s.name_of(surface.path)} is not a box."
+    if node.has("box") || node.has("quad") { return "" }
+    "Face works on the sides of boxes and on planes; ${s.name_of(surface.path)} is neither."
 }
 
 /// Finds the side of a box under the mouse and lights it up.
@@ -42,6 +42,7 @@ fn Studio.find_wall(mut s: Studio, x: f64, y: f64) -> bool {
     s.pulled = 0.0
     let .Some(surface) = s.surface(x, y) else { return false }
     let .Some(node) = s.node(surface.path) else { return false }
+    if node.has("quad") { return s.find_plane(surface) }
     let .Some(shape) = node.find("box") else { return false }
     // The box may be turned: its place says how.
     let home = s.placement_of_list(bleed_engine.data.join(surface.path, "parts"))
@@ -51,6 +52,19 @@ fn Studio.find_wall(mut s: Studio, x: f64, y: f64) -> bool {
     let world: [bleed_engine.space.Vec3; 4] = [zero, zero, zero, zero]
     for k in 0..4 { world[k] = to_world(home, bleed_engine.space.Vec3.new(corners[k][0], corners[k][1], corners[k][2])) }
     s.wall = .Some(Wall { path: surface.path, side, corners: world, normal: surface.normal, at: surface.at })
+    true
+}
+
+/// A plane is a face of its own: all of it is taken.
+fn Studio.find_plane(mut s: Studio, surface: Surface) -> bool {
+    let .Some(node) = s.node(surface.path) else { return false }
+    let corners = node.find("quad/corners") ?? bleed_engine.data.list([])
+    if corners.items.len() != 4 { return false }
+    let home = s.placement_of_list(bleed_engine.data.join(surface.path, "parts"))
+    let zero = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+    let world: [bleed_engine.space.Vec3; 4] = [zero, zero, zero, zero]
+    for k in 0..4 { world[k] = to_world(home, corners.items[k].as_point()) }
+    s.wall = .Some(Wall { path: surface.path.clone(), side: 0, corners: world, normal: surface.normal, at: surface.at })
     true
 }
 
@@ -66,6 +80,7 @@ fn Studio.leave_wall(mut s: Studio) {
     let .Some(w) = s.wall.take() else { return }
     let by = s.pulled
     s.pulled = 0.0
+    if s.is_plane(w.path) { let _ = s.pull_plane(w.path, w.normal.times(by)); return }
     let _ = s.pull_side(w.path, bleed_engine.geo.BOX_SIDES[w.side], by)
 }
 
@@ -103,6 +118,34 @@ pub fn Studio.pull_side(mut s: Studio, path: str, side: str, by: f64) -> bool {
     s.change_box(path, "Move face") { shape => box_pulled(shape, k, by / scale) }
 }
 
+fn Studio.is_plane(s: Studio, path: str) -> bool { s.node(path) is .Some(node) && node.has("quad") }
+
+/// Changes the plane of a record.
+fn Studio.change_plane(mut s: Studio, path: str, title: str, change: |bleed_engine.data.Value| -> bleed_engine.data.Value) -> bool {
+    let .Some(i) = s.number_of(s.scene) else { return false }
+    let .Some(node) = s.node(path) else { return false }
+    let .Some(shape) = node.find("quad") else { return false }
+    s.documents[i].start(title, false)
+    let done = s.documents[i].put(bleed_engine.data.join(path, "quad"), change(shape))
+    s.documents[i].finish()
+    s.after_change(i)
+    done
+}
+
+/// Moves a plane the way it faces.
+fn Studio.pull_plane(mut s: Studio, path: str, way: bleed_engine.space.Vec3) -> bool {
+    if way.length() == 0.0 { return false }
+    let home = s.placement_of_list(bleed_engine.data.join(path, "parts"))
+    let by = way_inside(home, way)
+    s.change_plane(path, "Move face") { shape =>
+        let out = shape.clone()
+        for k in 0..4 {
+            if out.find("corners/$k") is .Some(c) { let _ = out.put("corners/$k", tidy_point(c.as_point().plus(by))) }
+        }
+        out
+    }
+}
+
 /// The box with this texture on one side.
 fn box_painted(shape: bleed_engine.data.Value, side: str, texture: str) -> bleed_engine.data.Value {
     let out = shape.clone()
@@ -114,13 +157,29 @@ fn box_painted(shape: bleed_engine.data.Value, side: str, texture: str) -> bleed
 }
 
 pub fn Studio.paint_side(mut s: Studio, path: str, side: str, texture: str) -> bool {
-    if side_number(side) is .None || texture.len() == 0 { return false }
+    if texture.len() == 0 { return false }
+    if s.is_plane(path) {
+        return s.change_plane(path, "Face texture") { shape =>
+            let out = shape.clone()
+            let _ = out.put("texture", bleed_engine.data.text(texture.clone()))
+            out
+        }
+    }
+    if side_number(side) is .None { return false }
     s.change_box(path, "Face texture") { shape => box_painted(shape, side, texture) }
 }
 
 /// Changes a setting of one side: `tile`, `shift`, `tint`… Nothing as the value takes the setting away.
 pub fn Studio.set_side(mut s: Studio, path: str, side: str, name: str, value: bleed_engine.data.Value) -> bool {
-    if side_number(side) is .None || name.len() == 0 { return false }
+    if name.len() == 0 { return false }
+    if s.is_plane(path) {
+        return s.change_plane(path, "Set face") { shape =>
+            let out = shape.clone()
+            if value.kind == bleed_engine.data.Kind.Nothing { let _ = out.take(name) } else { let _ = out.put(name, value.clone()) }
+            out
+        }
+    }
+    if side_number(side) is .None { return false }
     s.change_box(path, "Set face") { shape =>
         let out = shape.clone()
         if !out.has("faces") { let _ = out.put("faces", bleed_engine.data.record()) }
@@ -139,7 +198,8 @@ pub fn Studio.wall_at(mut s: Studio, x: f64, y: f64) -> bleed_engine.data.Value 
     let .Some(w) = s.wall else { return yes(false) }
     let side = bleed_engine.geo.BOX_SIDES[w.side].clone()
     let path = w.path.clone()
-    let shape = s.node(path).unwrap_or(bleed_engine.data.record()).find("box").unwrap_or(bleed_engine.data.record())
+    let node = s.node(path).unwrap_or(bleed_engine.data.record())
+    let shape = node.find("box") ?? node.find("quad") ?? bleed_engine.data.record()
     let texture = shape.find("texture").unwrap_or(bleed_engine.data.nothing())
     let name = if texture.kind == bleed_engine.data.Kind.Text { texture.s.clone() } else { texture.text_or(side, texture.text_or("all", "")) }
     yes(true).with("path", bleed_engine.data.text(path)).with("side", bleed_engine.data.text(side.clone())).with("texture", bleed_engine.data.text(name))

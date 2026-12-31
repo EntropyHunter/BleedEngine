@@ -4,6 +4,7 @@ namespace desk
 
 /// Messages of the rest of the window that the timeline takes over while it has the keys. True: nothing more to do.
 pub fn App.line_takes(mut s: App, msg: Msg) -> bool needs { bleed_engine.gl.Gl } {
+    s.line_pointer(msg)
     // A click elsewhere accepts keys that are following the mouse.
     if s.line.grabbed {
         match msg {
@@ -29,7 +30,8 @@ pub fn App.line_takes(mut s: App, msg: Msg) -> bool needs { bleed_engine.gl.Gl }
     match msg {
         .Undo => s.line_act(.Undo)
         .Redo => s.line_act(.Redo)
-        .Take => s.line_act(.Delete)
+        // Over the view with nothing chosen here, Delete is for the things of the scene.
+        .Take => if s.line.over || s.line.picks.len() > 0 { s.line_act(.Delete) } else { return false }
         .Escape => if s.line.grabbed { s.end_grab(false) } else { s.line.menu = []; s.line.trimming = false; s.line.picks = []; s.line.focused = false }
         .SelectAll(all) => s.choose_all_keys(all)
         .LookAll => s.show_whole_line()
@@ -42,6 +44,8 @@ pub fn App.line_takes(mut s: App, msg: Msg) -> bool needs { bleed_engine.gl.Gl }
 /// After any message: auto key, and the view follows the timeline.
 pub fn App.line_after(mut s: App) needs { bleed_engine.gl.Gl } {
     s.line_measure()
+    // The panel has its real width only once it is laid out.
+    if s.line.fit && s.line_place.w > 300.0 && s.studio.has_file(s.line.file) { s.line.fit = false; s.show_whole_line() }
     if s.line.released {
         s.line.released = false
         if s.line_shown() && s.line.auto_key && s.line.file.len() > 0 { s.auto_key() }
@@ -63,6 +67,8 @@ pub fn App.line_shown(s: App) -> bool { s.docked(Dock.Timeline) }
 pub fn App.sequence(s: App) -> bleed_engine.timeline.Sequence { s.resolved(bleed_engine.timeline.read_sequence(s.studio.value_at(s.line.file, ""))) }
 
 pub fn App.line_update(mut s: App, msg: LineMsg) needs { bleed_engine.gl.Gl } {
+    // Coming over the panel takes the letters, not Undo or Delete: those follow the last click.
+    if msg is .Over { s.line.over = true; return }
     s.line.focused = true
     s.line_measure()
     // An entry of a menu of the header has been chosen: its menu is done with.
@@ -143,6 +149,7 @@ pub fn App.line_open(mut s: App, file: str) needs { bleed_engine.gl.Gl } {
     s.line.curves = false
     s.line.shown = ""
     s.line.focused = true
+    s.line.fit = true
     if s.studio.has_file(file) { s.line_scene(); s.ask_waves(); return }
     let .Some(i) = s.file_number(file) else { return }
     if !s.files[i].loaded {
@@ -165,7 +172,15 @@ fn App.line_file_menu(mut s: App) {
         if f.name.starts_with("sequences/") || f.name.starts_with("cues/") { names.push(f.name.clone()) }
     }
     if names.len() == 0 { s.say("There are no sequences yet.", false); return }
+    // Movements first, then the sound cues; each by the words of its file where it has some.
+    names.sort_by_key { name => name.starts_with("cues/") }
+    let shown: Vec<str> = []
+    for name in names {
+        let words = s.studio.value_at(name, "").text_or("label", "")
+        shown.push(if words.len() > 0 { "$words · ${short_name(name)}" } else { name.clone() })
+    }
     s.line.menu_files = move names
+    s.line.menu_shown = move shown
     s.answer = ""
     s.menu = Menu.PickSequence
 }
@@ -182,7 +197,11 @@ pub fn App.line_sound_menu(mut s: App) {
 /// A recording picked from the list goes on the track as soon as its length is known.
 pub fn App.put_sound(mut s: App, i: u64) {
     if i >= s.line.menu_files.len() { return }
-    s.line.sound = s.line.menu_files[i].clone()
+    s.put_recording(s.line.menu_files[i].clone())
+}
+
+pub fn App.put_recording(mut s: App, move name: str) {
+    s.line.sound = move name
     s.order(file_deed("sound", s.line.sound.clone()))
     if s.wave_number(s.line.sound) is .Some(_) { s.line_change(30u32); return }
     s.line.waiting_for_sound = true
@@ -225,11 +244,21 @@ fn App.convert_steps(mut s: App) needs { bleed_engine.gl.Gl } {
     if chosen.len() == 0 { s.say("Select a cutscene's step list in the outliner", true); return }
     let steps = s.studio.value_at(s.file, chosen[0])
     if steps.kind != bleed_engine.data.Kind.List { s.say("This is not a list of steps", true); return }
-    let result = bleed_engine.timeline.sequence_of_steps(steps, short_name(s.studio.scene))
+    // A list of steps often says beside it which scene it happens in.
+    let beside = s.studio.value_at(s.file, beside_path(chosen[0], "scene"))
+    let scene = if beside.kind == bleed_engine.data.Kind.Text { beside.s.clone() } else { short_name(s.studio.scene) }
+    let result = bleed_engine.timeline.sequence_of_steps(steps, scene)
     let notes = result.notes.len()
     let file = s.free_name("sequences", "${short_name(s.file)}-steps")
     if notes > 0 { s.say("Converted; check: ${result.notes[0]} (notes: $notes)", false) }
     s.create_file(file, result.sequence.clone())
+}
+
+/// The path of another field of the record the path is in.
+fn beside_path(path: str, field: str) -> str {
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i + 1 } }
+    "${path[0..cut]}$field"
 }
 
 // ---- keys, clips ----
@@ -306,7 +335,7 @@ fn rounded(x: f64) -> f64 { std.f64.floor(x * 1000.0 + 0.5) / 1000.0 }
 
 /// Stores where the chosen thing is, or else the view's camera, as keys at the playhead.
 pub fn App.key_here(mut s: App) {
-    if s.in_scene() && s.studio.chosen.len() > 0 { s.key_thing(s.studio.chosen[0]) } else { s.key_camera() }
+    if s.in_scene() && s.studio.chosen.len() > 0 { let path = s.studio.chosen[0].clone(); s.key_thing(path) } else { s.key_camera() }
 }
 
 fn App.key_camera(mut s: App) {
@@ -329,15 +358,20 @@ fn App.key_camera(mut s: App) {
     s.give_line(move d)
 }
 
-pub fn App.key_thing(mut s: App, path: str) {
-    let node = s.studio.value_at(s.studio.scene, path)
+pub fn App.key_thing(mut s: App, path: str) { s.key_node(path, s.studio.value_at(s.studio.scene, path)) }
+
+/// A key of the thing at the path, with the place and the turn that `node` gives it.
+fn App.key_node(mut s: App, path: str, node: bleed_engine.data.Value) {
     let lamp = path.starts_with("lights/")
     let person = path.starts_with("persons/")
-    let id = bleed_engine.editor.track_id(node)
+    if !lamp && !person {
+        if !s.can_move(path) { s.say("This cannot be animated: pick a person, a lamp or a solid.", true); return }
+        s.let_move(path)
+    }
+    let id = bleed_engine.editor.track_id(s.studio.value_at(s.studio.scene, path))
     // People go by their name in the scene file.
     if person { id = path[8..].clone() }
     if lamp && id.len() == 0 { id = node.text_or("name", "") }
-    if !lamp && !person && !s.moves(path) { s.say("First turn on “Animatable in sequences” for this object (right panel).", true); return }
     if id.len() == 0 { s.say("This cannot be animated: pick a person, a lamp or a solid with a number", true); return }
     let name = node.text_or("name", node.text_or("firstName", id))
     let .Some(d) = s.lend_line("Object key") else { return }
@@ -393,8 +427,11 @@ fn App.auto_key(mut s: App) {
     if !s.in_scene() && s.studio.chosen.len() == 0 { return }
     let now = s.studio.version_of(s.studio.scene)
     if s.studio.chosen.len() > 0 && now != s.line.scene_seen {
-        s.key_thing(s.studio.chosen[0])
+        let path = s.studio.chosen[0].clone()
+        let moved = s.studio.value_at(s.studio.scene, path)
+        // Taken back first: switching the thing to moving is a change that stays.
         let _ = s.studio.undo(s.studio.scene)
+        s.key_node(path, moved)
         s.line.shown = ""
     }
 }
@@ -632,7 +669,9 @@ fn App.add_channel(mut s: App, name: str) {
     let path = s.studio.chosen[0].clone()
     let node = s.studio.value_at(s.studio.scene, path)
     if !turns_all_ways(node, path) { s.say("People and lamps turn only around the upright axis.", false); return }
-    if !s.moves(path) { s.say("First turn on “Animatable in sequences” for this object (right panel).", true); return }
+    if !s.can_move(path) { s.say("Only solids, groups and models turn all ways.", false); return }
+    s.let_move(path)
+    let node = s.studio.value_at(s.studio.scene, path)
     let id = bleed_engine.editor.track_id(node)
     let label = node.text_or("name", id)
     let .Some(d) = s.lend_line("Add channel") else { return }

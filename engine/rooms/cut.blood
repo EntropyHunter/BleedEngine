@@ -1,0 +1,208 @@
+namespace bleed_engine.rooms
+
+// Cutting a hole through what already stands: the boxes, planes and colliders of a record are split into the rectangles
+// round the hole. Every face shows the part of its texture it showed before. All of it is in the record's own frame,
+// where walls run along x or z.
+
+/// The shapes a hole is cut through; the last two only stop the player or the light.
+pub const CUT_SHAPES: [str; 4] = ["box", "quad", "solid", "cover"]
+
+/// What a record's shape takes up, in its own frame.
+@derive(Copy)
+pub struct Span { pub low: bleed_engine.space.Vec3, pub high: bleed_engine.space.Vec3 }
+
+fn part_of(v: bleed_engine.space.Vec3, axis: u64) -> f64 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+fn close(a: f64, b: f64) -> bool { (a - b).abs() < 0.002 }
+
+/// A plane that stands upright along x or z: its corners, lower left first. Nothing else can be cut.
+fn upright(shape: bleed_engine.data.Value) -> Option<[bleed_engine.space.Vec3; 4]> {
+    let list = shape.find("corners") ?? bleed_engine.data.list([])
+    if list.items.len() != 4 { return .None }
+    let zero = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+    let c: [bleed_engine.space.Vec3; 4] = [zero, zero, zero, zero]
+    for k in 0..4 { c[k] = list.items[k].as_point() }
+    let level = close(c[0].y, c[1].y) && close(c[2].y, c[3].y) && close(c[0].x, c[3].x) && close(c[0].z, c[3].z) && close(c[1].x, c[2].x) && close(c[1].z, c[2].z)
+    if level && (close(c[0].x, c[1].x) || close(c[0].z, c[1].z)) { .Some(c) } else { .None }
+}
+
+/// What a shape of a record takes up; nothing for a shape that can't be cut (a sloping plane, say).
+pub fn span_of(node: bleed_engine.data.Value, shape: str) -> Option<Span> {
+    let .Some(v) = node.find(shape) else { return .None }
+    let bounds = bleed_engine.space.Bounds.nothing()
+    if shape == "quad" {
+        let .Some(c) = upright(v) else { return .None }
+        for k in 0..4 { bounds.add(c[k]) }
+    } else {
+        if !v.has("from") || !v.has("to") { return .None }
+        let zero = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+        bounds.add(v.point_or("from", zero))
+        bounds.add(v.point_or("to", zero))
+    }
+    .Some(Span { low: bounds.low, high: bounds.high })
+}
+
+/// The rectangles of a face that stay round a hole, along the wall and upwards.
+fn around(a0: f64, a1: f64, y0: f64, y1: f64, hole: Piece) -> Vec<Piece> {
+    let left = hole.a0.max(a0)
+    let right = hole.a1.min(a1)
+    let out: Vec<Piece> = []
+    if left - a0 > 0.001 { out.push(Piece { a0, a1: left, y0, y1 }) }
+    if hole.y0 - y0 > 0.001 { out.push(Piece { a0: left, a1: right, y0, y1: hole.y0.min(y1) }) }
+    if y1 - hole.y1 > 0.001 { out.push(Piece { a0: left, a1: right, y0: hole.y1.max(y0), y1 }) }
+    if a1 - right > 0.001 { out.push(Piece { a0: right, a1, y0, y1 }) }
+    out
+}
+
+fn meets_hole(span: Span, hole: Span) -> bool {
+    for axis in 0..3 {
+        if part_of(span.high, axis) < part_of(hole.low, axis) + 0.001 && part_of(span.high, axis) - part_of(span.low, axis) > 0.001 { return false }
+        if part_of(span.low, axis) > part_of(hole.high, axis) - 0.001 && part_of(span.high, axis) - part_of(span.low, axis) > 0.001 { return false }
+        if part_of(span.low, axis) > part_of(hole.high, axis) || part_of(span.high, axis) < part_of(hole.low, axis) { return false }
+    }
+    true
+}
+
+/// The axes of one side of a box: along the picture to the right and downwards (0 x, 1 y, 2 z), and whether each runs
+/// towards smaller numbers. In the order "pz nz px nx py ny".
+const SIDE_AXES: [(u64, bool, u64, bool); 6] = [(0, false, 1, true), (0, true, 1, true), (2, true, 1, true), (2, false, 1, true),
+    (0, false, 2, false), (0, false, 2, true)]
+const SIDE_NAMES: [str; 6] = ["pz", "nz", "px", "nx", "py", "ny"]
+
+/// What one side of a box says, else what the box says.
+fn said(shape: bleed_engine.data.Value, side: str, name: str) -> Option<bleed_engine.data.Value> {
+    if shape.find("faces/$side/$name") is .Some(v) { return .Some(v) }
+    shape.find(name)
+}
+
+/// The piece of its texture a side of a box shows: u left, v top, u right, v bottom.
+fn face_uv(shape: bleed_engine.data.Value, side: u64, span: Span, scale: f64) -> [f64; 4] {
+    let name = SIDE_NAMES[side]
+    if said(shape, name, "uv") is .Some(uv) && uv.items.len() >= 4 { return [uv.items[0].x, uv.items[1].x, uv.items[2].x, uv.items[3].x] }
+    if shape.number_or("whole", 0.0) != 0.0 || shape.text_or("whole", "").contains(name) { return [0.0, 0.0, 1.0, 1.0] }
+    let tile = if said(shape, name, "tile") is .Some(t) && t.x != 0.0 { t.x } else { 2.0 }
+    let (u, _, v, _) = SIDE_AXES[side]
+    let wide = (part_of(span.high, u) - part_of(span.low, u)) * scale / tile
+    let high = (part_of(span.high, v) - part_of(span.low, v)) * scale / tile
+    if said(shape, name, "shift") is .Some(shift) && shift.items.len() >= 2 {
+        return [shift.items[0].x, shift.items[1].x, shift.items[0].x + wide, shift.items[1].x + high]
+    }
+    [0.0, 0.0, wide, high]
+}
+
+fn number_list(all: [f64; 4]) -> bleed_engine.data.Value {
+    let out: Vec<bleed_engine.data.Value> = []
+    for x in all { out.push(bleed_engine.data.number((x * 10000.0).round() / 10000.0)) }
+    bleed_engine.data.list(move out)
+}
+
+/// Where a part from `low` to `high` of a side from `from` to `to` lies, 0 at its first edge.
+fn share(from: f64, to: f64, low: f64, high: f64, backwards: bool) -> (f64, f64) {
+    let size = to - from
+    if size < 0.0001 { return (0.0, 1.0) }
+    if backwards { ((to - high) / size, (to - low) / size) } else { ((low - from) / size, (high - from) / size) }
+}
+
+/// Writes on every drawn side of a cut box the piece of texture it had at that place.
+fn keep_box_texture(mut shape: bleed_engine.data.Value, was: bleed_engine.data.Value, old: Span, now: Span, scale: f64) {
+    for side in 0..6 {
+        let name = SIDE_NAMES[side]
+        if was.text_or("skip", "").contains(name) { continue }
+        let (u, u_back, v, v_back) = SIDE_AXES[side]
+        let all = face_uv(was, side, old, scale)
+        let (left, right) = share(part_of(old.low, u), part_of(old.high, u), part_of(now.low, u), part_of(now.high, u), u_back)
+        let (top, bottom) = share(part_of(old.low, v), part_of(old.high, v), part_of(now.low, v), part_of(now.high, v), v_back)
+        let uv = [all[0] + (all[2] - all[0]) * left, all[1] + (all[3] - all[1]) * top, all[0] + (all[2] - all[0]) * right, all[1] + (all[3] - all[1]) * bottom]
+        let plain = face_uv(shape, side, now, scale)
+        let same = true
+        for k in 0..4 { if (plain[k] - uv[k]).abs() > 0.0005 { same = false } }
+        if same { continue }
+        if !shape.has("faces") { let _ = shape.put("faces", bleed_engine.data.record()) }
+        if shape.find("faces/$name") is .None { let _ = shape.put("faces/$name", bleed_engine.data.record()) }
+        let _ = shape.put("faces/$name/uv", number_list(uv))
+    }
+}
+
+/// The boxes a box becomes round a hole.
+fn split_box(was: bleed_engine.data.Value, old: Span, hole: Span, along: u64, scale: f64, drawn: bool) -> Vec<bleed_engine.data.Value> {
+    let rect = Piece { a0: part_of(hole.low, along), a1: part_of(hole.high, along), y0: hole.low.y, y1: hole.high.y }
+    let out: Vec<bleed_engine.data.Value> = []
+    for p in around(part_of(old.low, along), part_of(old.high, along), old.low.y, old.high.y, rect) {
+        let low = if along == 0 { bleed_engine.space.Vec3.new(p.a0, p.y0, old.low.z) } else { bleed_engine.space.Vec3.new(old.low.x, p.y0, p.a0) }
+        let high = if along == 0 { bleed_engine.space.Vec3.new(p.a1, p.y1, old.high.z) } else { bleed_engine.space.Vec3.new(old.high.x, p.y1, p.a1) }
+        let one = was.clone()
+        let _ = one.put("from", triple(low.x, low.y, low.z))
+        let _ = one.put("to", triple(high.x, high.y, high.z))
+        if drawn { keep_box_texture(mut one, was, old, Span { low, high }, scale) }
+        out.push(move one)
+    }
+    out
+}
+
+/// A corner of a plane at a place along its wall.
+fn corner(first: bleed_engine.space.Vec3, along: u64, place: f64, y: f64) -> bleed_engine.data.Value {
+    triple(if along == 0 { place } else { first.x }, y, if along == 2 { place } else { first.z })
+}
+
+/// The planes a plane becomes round a hole, each with its piece of the texture.
+fn split_quad(was: bleed_engine.data.Value, hole: Span, along: u64, scale: f64) -> Vec<bleed_engine.data.Value> {
+    let out: Vec<bleed_engine.data.Value> = []
+    let .Some(c) = upright(was) else { return out }
+    let from = part_of(c[0], along)
+    let way: f64 = if part_of(c[1], along) >= from { 1.0 } else { -1.0 }
+    let length = (part_of(c[1], along) - from).abs()
+    let foot = c[0].y.min(c[3].y)
+    let height = (c[3].y - c[0].y).abs()
+    let tile = was.number_or("tile", 0.0)
+    let repeat = was.find("repeat") ?? bleed_engine.data.list([bleed_engine.data.number(1.0), bleed_engine.data.number(1.0)])
+    let all: [f64; 4] = if was.find("uv") is .Some(uv) && uv.items.len() >= 4 { [uv.items[0].x, uv.items[1].x, uv.items[2].x, uv.items[3].x] }
+        else if tile != 0.0 { [0.0, 0.0, length * scale / tile, height * scale / tile] }
+        else { [0.0, 0.0, repeat.items[0].x, repeat.items[1].x] }
+    // The hole measured from the lower left corner.
+    let s0 = (part_of(hole.low, along) - from) * way
+    let s1 = (part_of(hole.high, along) - from) * way
+    let rect = Piece { a0: s0.min(s1), a1: s0.max(s1), y0: hole.low.y, y1: hole.high.y }
+    for p in around(0.0, length, foot, foot + height, rect) {
+        let one = was.clone()
+        let _ = one.put("corners", bleed_engine.data.list([corner(c[0], along, from + way * p.a0, p.y0), corner(c[0], along, from + way * p.a1, p.y0), corner(c[0], along, from + way * p.a1, p.y1),
+            corner(c[0], along, from + way * p.a0, p.y1)]))
+        let (left, right) = (p.a0 / length, p.a1 / length)
+        let (low, high) = ((p.y0 - foot) / height, (p.y1 - foot) / height)
+        let _ = one.put("uv", number_list([all[0] + (all[2] - all[0]) * left, all[3] + (all[1] - all[3]) * high, all[0] + (all[2] - all[0]) * right, all[3] + (all[1] - all[3]) * low]))
+        out.push(move one)
+    }
+    out
+}
+
+/// A record with a hole through it, as the records that stand there afterwards. The first keeps the name, the id and
+/// everything that is not cut; the others are only the shapes. `None`: the hole misses it.
+pub fn split_node(node: bleed_engine.data.Value, hole: Span, along: u64, scale: f64) -> Option<Vec<bleed_engine.data.Value>> {
+    let first = node.clone()
+    let more: Vec<bleed_engine.data.Value> = []
+    let hit = false
+    for shape in CUT_SHAPES {
+        let .Some(span) = span_of(node, shape) else { continue }
+        if !meets_hole(span, hole) { continue }
+        hit = true
+        let was = node.find(shape) ?? bleed_engine.data.record()
+        let pieces = if shape == "quad" { split_quad(was, hole, along, scale) } else { split_box(was, span, hole, along, scale, shape == "box") }
+        if pieces.len() == 0 { let _ = first.take(shape) } else { let _ = first.put(shape, pieces[0].clone()) }
+        for k in 1..pieces.len() {
+            let one = bleed_engine.data.record().with(shape, pieces[k].clone())
+            for keep in ["at", "turn", "scale", "detail", "of", "when"] { if node.find(keep) is .Some(v) { let _ = one.put(keep, v.clone()) } }
+            more.push(move one)
+        }
+    }
+    if !hit { return .None }
+    let out: Vec<bleed_engine.data.Value> = []
+    let left = false
+    for shape in ["box", "quad", "solid", "cover", "parts", "model", "floor", "lathe", "tube", "cross", "mesh"] { if first.has(shape) { left = true } }
+    if left { out.push(move first) }
+    for one in more { out.push(one.clone()) }
+    .Some(out)
+}
+
+/// A box of the frame of a hole, from its low corner to its high one.
+pub fn frame_part(low: bleed_engine.space.Vec3, high: bleed_engine.space.Vec3, texture: str) -> bleed_engine.data.Value {
+    box_part("Frame", low, high, texture, false)
+}

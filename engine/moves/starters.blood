@@ -1,0 +1,107 @@
+namespace bleed_engine.moves
+
+// Who names the files of movement, in scripts and in data, and in which scene that seems to happen.
+
+/// What one place says: which file, who, and the scenes spoken of around it.
+struct Found { name: str, starter: Starter, scenes: Vec<str> }
+
+/// A file that names more than half of all movements is an index of them, not somebody who starts them.
+fn is_index(found: Vec<Found>, names: u64) -> bool {
+    let seen: Map<str, bool> = Map.new()
+    let n: u64 = 0
+    for f in found {
+        if seen.contains(f.name) { continue }
+        let _ = seen.insert(f.name.clone(), true)
+        n += 1
+    }
+    n > 10 && n * 2 > names
+}
+
+fn token_text(src: [u8], t: bleed_engine.vm.Token) -> str {
+    std.text.from_utf8_lossy(src[t.from..t.to])
+}
+
+/// The text inside the quotes.
+fn inner(src: [u8], t: bleed_engine.vm.Token) -> str {
+    if t.to < t.from + 2 { return "" }
+    std.text.from_utf8_lossy(src[t.from + 1..t.to - 1])
+}
+
+/// How the text at token `k` is used: given to a call, made somebody's work, or only written down.
+fn how_named(src: [u8], tokens: Vec<bleed_engine.vm.Token>, k: u64) -> How {
+    if k >= 2 {
+        let before = token_text(src, tokens[k - 1])
+        if before == "(" && tokens[k - 2].kind == bleed_engine.vm.Tok.Name { return How.Called }
+        if (before == "=" || before == ":") && token_text(src, tokens[k - 2]) == "work" { return How.Always }
+    }
+    How.Named
+}
+
+/// `scene.id == "yard"` and `scene("yard", …)` speak of a scene.
+fn scene_spoken(src: [u8], tokens: Vec<bleed_engine.vm.Token>, k: u64, scenes: Map<str, bool>) -> Option<str> {
+    if k < 2 || tokens[k].kind != bleed_engine.vm.Tok.Str { return .None }
+    let name = inner(src, tokens[k])
+    if !scenes.contains(name) { return .None }
+    let before = token_text(src, tokens[k - 1])
+    let two = token_text(src, tokens[k - 2])
+    let compared = (before == "==" || before == "===") && two == "id"
+    let built = before == "(" && two == "scene"
+    if compared || built { .Some(name) } else { .None }
+}
+
+fn add_once(mut list: Vec<str>, name: str) {
+    for n in list { if n == name { return } }
+    list.push(name.clone())
+}
+
+/// The name of the function around the byte, the nearest one that has a name.
+fn function_at(script: bleed_engine.graph.Script, piece: u64) -> str {
+    let k = piece
+    while k > 0 && k < script.pieces.len() {
+        if script.pieces[k].title.len() > 0 { return script.pieces[k].title.clone() }
+        k = script.pieces[k].parent
+    }
+    ""
+}
+
+/// Every place of one script that names a movement.
+fn found_in_script(file: Script, names: Map<str, bool>, scenes: Map<str, bool>) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let src = std.bytes.of_str(file.text)
+    let tokens = bleed_engine.project.script_tokens(src)
+    let hits: Vec<u64> = [k for k in 0..tokens.len() if tokens[k].kind == bleed_engine.vm.Tok.Str && names.contains(inner(src, tokens[k]))]
+    if hits.len() == 0 { return out }
+    let .Some(source) = (try bleed_engine.steps.Source.open(file.text)).ok() else { return out }
+    let .Some(script) = (try bleed_engine.graph.Script.open(file.text)).ok() else { return out }
+    for k in hits {
+        let piece = source.piece_at(tokens[k].from)
+        let (from, to) = source.range(piece)
+        // The scenes spoken of in the function; in the whole file when it speaks of none.
+        let near: Vec<str> = []
+        let whole: Vec<str> = []
+        for i in 0..tokens.len() {
+            let .Some(scene) = scene_spoken(src, tokens, i, scenes) else { continue }
+            add_once(mut whole, scene)
+            if tokens[i].from >= from && tokens[i].from < to { add_once(mut near, scene) }
+        }
+        let starter = Starter { file: file.path.clone(), how: how_named(src, tokens, k), function: function_at(script, piece), line: source.line_of(tokens[k].from) }
+        out.push(Found { name: inner(src, tokens[k]), starter, scenes: if near.len() > 0 { move near } else { move whole } })
+    }
+    out
+}
+
+/// Every value of a data file that is the name of a movement.
+fn found_in_data(v: bleed_engine.data.Value, file: str, path: str, field_name: str, names: Map<str, bool>, scene: str, mut out: Vec<Found>) {
+    if v.kind == bleed_engine.data.Kind.Text && names.contains(v.s) {
+        let how = if field_name == "work" || field_name == "animation" { How.Always } else { How.Named }
+        let scenes: Vec<str> = if scene.len() > 0 { [scene.clone()] } else { [] }
+        out.push(Found { name: v.s.clone(), starter: Starter { file: file.clone(), how, path: path.clone() }, scenes })
+        return
+    }
+    for i in 0..v.items.len() {
+        let record = v.kind == bleed_engine.data.Kind.Record && i < v.names.len()
+        let step = if record { v.names[i].clone() } else { "$i" }
+        let inside = bleed_engine.data.join(path, step)
+        found_in_data(v.items[i], file, inside, if record { step } else { field_name.clone() }, names, scene, mut out)
+    }
+}

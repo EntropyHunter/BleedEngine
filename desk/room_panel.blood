@@ -1,0 +1,238 @@
+namespace desk
+
+// The right panel of a room built with the Room tool.
+
+/// The room the panel is about: the one chosen as a whole.
+pub fn App.panel_room(s: App) -> Option<u64> {
+    if !s.in_scene() || s.playing { return .None }
+    s.studio.shown_room()
+}
+
+fn metres(x: f64) -> str { "${bleed_engine.data.number_text((x * 100.0).round() / 100.0)} m" }
+
+fn counted_openings(shell: bleed_engine.data.Value) -> str {
+    let doors: u64 = 0
+    let windows: u64 = 0
+    let others: u64 = 0
+    for o in (shell.find("openings") ?? bleed_engine.data.list([])).items {
+        let kind = o.text_or("kind", "")
+        if kind == "door" { doors += 1 } else if kind == "window" { windows += 1 } else { others += 1 }
+    }
+    let out = ""
+    if doors > 0 { out = "$out, ${counted(doors, "door", "doors")}" }
+    if windows > 0 { out = "$out, ${counted(windows, "window", "windows")}" }
+    if others > 0 { out = "$out, ${counted(others, "opening", "openings")}" }
+    out
+}
+
+pub fn App.room_rows(s: App, n: u64, mut out: Vec<PropRow>) {
+    let entry = s.studio.value_at(s.studio.scene, "editor/rooms/$n")
+    let shell = entry.find("shell") ?? bleed_engine.data.record()
+    let base = "editor/rooms/$n/shell"
+    let head = card_row(PropKind.Head, "", "", entry.text_or("name", "Room"))
+    head.path = "editor/rooms/$n/name"
+    head.n[0] = icon_number(bleed_engine.things.RowIcon.Room)
+    out.push(move head)
+    s.room_words(shell, mut out)
+    s.room_size(base, shell, mut out)
+    s.room_look(base, shell, mut out)
+    s.room_openings(n, shell, mut out)
+    s.room_light(shell, mut out)
+    s.room_place(base, shell, mut out)
+    s.room_technical(n, shell, mut out)
+}
+
+/// "Room · 4 × 4 m, 1 door, 1 window", on two lines where the panel is narrow.
+fn App.room_words(s: App, shell: bleed_engine.data.Value, mut out: Vec<PropRow>) {
+    let size = "Room · ${bleed_engine.data.number_text(two_places(shell.number_or("wide", 4.0)))} × ${metres(shell.number_or("deep", 4.0))}"
+    let counts = counted_openings(shell)
+    if text_wide("$size$counts", 12.0, false) < s.right_width - 110.0 {
+        out.push(card_row(PropKind.Sub, "", "", "$size$counts"))
+        note("", mut out)
+        return
+    }
+    out.push(card_row(PropKind.Sub, "", "", size))
+    out.push(card_row(PropKind.Sub, "", "", if counts.len() > 2 { counts[2..counts.len()].clone() } else { "" }))
+}
+
+/// Metres side by side in one row, each with its field.
+fn metre_row(label: str, paths: str, a: f64, b: f64, mut out: Vec<PropRow>) {
+    let r = card_row(PropKind.Triple, "", label, paths)
+    r.n[0] = a
+    r.n[1] = b
+    out.push(move r)
+}
+
+fn App.room_size(s: App, base: str, shell: bleed_engine.data.Value, mut out: Vec<PropRow>) {
+    if !s.section("card:room-size", "Size", mut out) { return }
+    let from = out.len()
+    metre_row("Width, depth", "$base/wide\t$base/deep", shell.number_or("wide", 4.0), shell.number_or("deep", 4.0), mut out)
+    metre_row("Height", "$base/height", shell.number_or("height", 2.5), 0.0, mut out)
+    metre_row("Walls", "$base/thick", shell.number_or("thick", 0.15), 0.0, mut out)
+    let last = out.len() - 1
+    out[last].path = "thick"
+    end_panel(mut out, from)
+}
+
+fn App.room_look(s: App, base: str, shell: bleed_engine.data.Value, mut out: Vec<PropRow>) {
+    if !s.section("card:room-look", "Look", mut out) { return }
+    let from = out.len()
+    for (field, label) in [("walls", "Walls"), ("ground", "Floor"), ("ceiling", "Ceiling")] {
+        out.push(card_row(PropKind.Texture, "$base/$field", label, shell.text_or(field, "")))
+    }
+    for part in wrap_words("One wall can have its own: double-click it in the view.", s.right_width - 80.0) { note(part, mut out) }
+    end_panel(mut out, from)
+}
+
+/// A line of a list in the panel: a picture, what it is, what is said faintly, and up to two buttons.
+fn room_line(icon: bleed_engine.things.RowIcon, title: str, dim: str, press: str, leads: str, remove: str, mut out: Vec<PropRow>) {
+    let from = out.len()
+    let r = card_row(PropKind.RoomLine, press, title, "$dim\t$leads\t$remove")
+    r.n[0] = icon_number(icon)
+    out.push(move r)
+    end_card(mut out, from)
+}
+
+fn App.room_openings(s: App, n: u64, shell: bleed_engine.data.Value, mut out: Vec<PropRow>) {
+    if !s.section("card:room-openings", "Doors and windows", mut out) { return }
+    let from = out.len()
+    let all = shell.find("openings") ?? bleed_engine.data.list([])
+    if all.items.len() > 0 { panel_note("${all.items.len()}", from, mut out) }
+    for k in 0..all.items.len() {
+        let o = all.items[k]
+        let kind = o.text_or("kind", "door")
+        let icon = if kind == "door" { bleed_engine.things.RowIcon.Door } else if kind == "window" { bleed_engine.things.RowIcon.Window } else { bleed_engine.things.RowIcon.Part }
+        let said = "${bleed_engine.things.readable(kind)} ${bleed_engine.data.number_text(two_places(o.number_or("wide", 0.9)))} × ${metres(o.number_or("high", 2.0))}"
+        room_line(icon, said, o.text_or("wall", ""), "", if kind == "door" { "room:leads:$k" } else { "" }, "room:remove:$k", mut out)
+    }
+    buttons([("+ Door", "room:add:door"), ("+ Window", "room:add:window"), ("+ Opening", "room:add:opening")], mut out)
+    end_panel(mut out, from)
+}
+
+fn App.room_light(s: App, shell: bleed_engine.data.Value, mut out: Vec<PropRow>) {
+    if !s.section("card:room-light", "Light", mut out) { return }
+    let from = out.len()
+    let name = shell.text_or("light", "")
+    let lights = s.studio.value_at(s.studio.scene, "lights")
+    for k in 0..lights.items.len() {
+        if lights.items[k].text_or("name", "") != name { continue }
+        room_line(bleed_engine.things.RowIcon.Lamp, "Lamp in the middle", "so the room is not black", "pick:lights/$k", "", "", mut out)
+        panel_note("1", from, mut out)
+    }
+    if out.len() == from { note("No lamp of its own.", mut out) }
+    end_panel(mut out, from)
+}
+
+fn App.room_place(s: App, base: str, shell: bleed_engine.data.Value, mut out: Vec<PropRow>) {
+    let x = shell.number_or("x", 0.0)
+    let z = shell.number_or("z", 0.0)
+    let open = s.section("shut:place", "Place", mut out)
+    let from = out.len()
+    panel_note("x ${bleed_engine.data.number_text(two_places(x))}, z ${bleed_engine.data.number_text(two_places(z))}", from, mut out)
+    if !open { return }
+    metre_row("West, north", "$base/x\t$base/z", x, z, mut out)
+    end_panel(mut out, from)
+}
+
+fn App.room_technical(s: App, n: u64, shell: bleed_engine.data.Value, mut out: Vec<PropRow>) {
+    let open = s.section("shut:technical", "Technical", mut out)
+    let from = out.len()
+    let record = s.studio.room_record(n) ?? ""
+    let parts = s.studio.value_at(s.studio.scene, "$record/parts")
+    let boxes: u64 = 0
+    for p in parts.items { if p.has("box") { boxes += 1 } }
+    panel_note("$boxes boxes, colliders ·", from, mut out)
+    // The head also offers to break the room, without being opened.
+    out[from - 1].n[0] = 1.0
+    if !open { return }
+    buttons([("Break into boxes", "room:break:"), ("Delete room", "room:delete:")], mut out)
+    end_panel(mut out, from)
+}
+
+/// Draws a line of a list: the whole of it can be pressed where it names something.
+pub fn room_line_cells(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let said = s.props[i].text.split("\t")
+    let icon = icon_of_number(s.props[i].n[0])
+    let label = s.props[i].label.clone()
+    let press = s.props[i].path.clone()
+    let buttons_wide: f32 = if said[1].len() > 0 { 100.0 } else if said[2].len() > 0 { 22.0 } else { 0.0 }
+    let room = width - 22.0 - buttons_wide
+    v.canvas("icon", ui.Size.new(16.0, FIELD_ROW)) { mut c, t => row_picture(mut c, icon, 8.0, FIELD_ROW / 2.0) }
+    let name = (text_wide(label, 12.5, false) + 6.0).min(room)
+    let style = v.style(ui.Style { color: .Some(rgb(INK)), font: face(12.5, false), clip_children: true })
+    v.text_box("name", label, ui.Sizing.Fixed { pt: name }, ui.Sizing.Hug, style)
+    // What does not fit is left out, not cut.
+    let dim = said[0].clone()
+    let needs = text_wide(dim, 12.0, false) + 4.0
+    if room - name > needs + 6.0 {
+        let faint = v.style(ui.Style { color: .Some(rgb(DIM)), font: face(12.0, false), clip_children: true })
+        v.text_box("dim", dim, ui.Sizing.Fixed { pt: room - name - 6.0 }, ui.Sizing.Hug, faint)
+    }
+    else { v.spacer("dim", ui.Sizing.Fixed { pt: (room - name - 6.0).max(1.0) }, ui.Sizing.Fixed { pt: 1.0 }) }
+    let small = v.style(ui.Style { radius: 4.0, font: face(12.0, false), text_align: .Some(.Center), color: .Some(rgb(INK)), bg: .Some(rgb(FIELD)), hover_bg: .Some(rgb(0x656565)) })
+    if said[1].len() > 0 { v.button_box("leads", "Leads to…", ui.Sizing.Fixed { pt: 72.0 }, ui.Sizing.Fixed { pt: 20.0 }, small, Msg.Card(said[1].clone())) }
+    if said[2].len() > 0 { v.button_box("remove", "×", ui.Sizing.Fixed { pt: 20.0 }, ui.Sizing.Fixed { pt: 20.0 }, small, Msg.Card(said[2].clone())) }
+    if press.len() > 0 { v.on_click(Msg.Card(press)) }
+}
+
+fn two_places(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+// ---- what the buttons do ----
+
+/// A wall that still has room for an opening, the one asked for first.
+fn App.add_somewhere(mut s: App, n: u64, kind: str) {
+    let trouble = ""
+    // A window is tried across from the doors first.
+    let walls: [str; 4] = if kind == "window" { ["south", "east", "west", "north"] } else { ["north", "east", "south", "west"] }
+    for wall in walls {
+        let shell = s.studio.value_at(s.studio.scene, "editor/rooms/$n/shell")
+        let length = bleed_engine.rooms.length_of(shell, wall)
+        for part in [0.5f64, 0.2, 0.8] {
+            trouble = s.studio.add_opening(n, wall, length * part, kind)
+            if trouble.len() == 0 { return }
+        }
+    }
+    s.say(move trouble, false)
+}
+
+/// Where the middle of an opening is, at the height of a hand.
+fn App.door_middle(s: App, n: u64, k: u64) -> bleed_engine.space.Vec3 {
+    let shell = s.studio.value_at(s.studio.scene, "editor/rooms/$n/shell")
+    let o = shell.find("openings/$k") ?? bleed_engine.data.record()
+    let x = shell.number_or("x", 0.0)
+    let z = shell.number_or("z", 0.0)
+    let y = shell.number_or("floor", 0.0) + 1.1
+    let at = o.number_or("at", 0.0)
+    let wall = o.text_or("wall", "north")
+    if wall == "north" { return bleed_engine.space.Vec3.new(x + at, y, z) }
+    if wall == "south" { return bleed_engine.space.Vec3.new(x + at, y, z + shell.number_or("deep", 4.0)) }
+    if wall == "west" { return bleed_engine.space.Vec3.new(x, y, z + at) }
+    bleed_engine.space.Vec3.new(x + shell.number_or("wide", 4.0), y, z + at)
+}
+
+pub fn App.room_act(mut s: App, what: str) needs { bleed_engine.gl.Gl } {
+    let .Some(n) = s.studio.shown_room() else { return }
+    let cut = what.len()
+    for k in 0..what.len() { if what.byte(k) == ':' { cut = k; break } }
+    if cut == what.len() { return }
+    let verb = what[0..cut].clone()
+    let rest = what[cut + 1..what.len()].clone()
+    let k = bleed_engine.data.index_of(rest) ?? 0
+    match verb {
+        "add" => s.add_somewhere(n, rest)
+        "remove" => { let _ = s.studio.remove_opening(n, k) }
+        "leads" => { s.lead_door = s.door_middle(n, k); s.menu_at_mouse(Menu.LeadsScene) }
+        "break" => { let _ = s.studio.break_room(n); s.say("The room is plain boxes now.", false) }
+        "delete" => { let _ = s.studio.delete_room(n) }
+        _ => ()
+    }
+}
+
+/// A number typed for one of the yellow labels: 0 the width, 1 the depth, 2 the height.
+pub fn App.answer_room(mut s: App, what: str) {
+    let .Some(n) = s.studio.shown_room() else { return }
+    let .Some(x) = bleed_engine.editor.sum_of(what) else { s.say("That is not a number.", true); return }
+    let field = if s.room_asked == 0u32 { "wide" } else if s.room_asked == 1u32 { "deep" } else { "height" }
+    let least = if s.room_asked == 2u32 { 1.0 } else { bleed_engine.rooms.LEAST }
+    let _ = s.studio.put(s.studio.scene.clone(), "editor/rooms/$n/shell/$field", bleed_engine.data.number(x.max(least)), "Size of a room", false)
+}

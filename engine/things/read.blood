@@ -11,11 +11,11 @@ const HOLDER_WIDE: f64 = 3.5
 const NEAR: f64 = 0.25
 
 /// The walk through the records. What was built follows the same order, so its boxes are found by going forward.
-struct Reader { seen: Vec<Seen>, next: u64, keys: Vec<(u64, str)> }
+struct Reader { seen: Vec<Seen>, next: u64, keys: Vec<(u64, str)>, built: Map<str, str> }
 
 /// All things of a scene. `seen` are the boxes of what was built from it.
 pub fn read_things(scene: bleed_engine.data.Value, move seen: Vec<Seen>) -> Things {
-    let r = Reader { seen: move seen, next: 0, keys: [] }
+    let r = Reader { seen: move seen, next: 0, keys: [], built: built_rooms(scene) }
     let out = Things.none()
     out.outdoors = scene.has("outdoors")
     if scene.where_is("actors") is .Some(a) {
@@ -27,6 +27,16 @@ pub fn read_things(scene: bleed_engine.data.Value, move seen: Vec<Seen>) -> Thin
     find_rooms(mut out, scene)
     join_by_key(mut out, r.keys)
     suggest(mut out)
+    out
+}
+
+/// The names of the records that the Room tool built, each with the name of its room.
+fn built_rooms(scene: bleed_engine.data.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(rooms) = scene.find("editor/rooms") else { return out }
+    for room in rooms.items {
+        if room.find("shell") is .Some(shell) { let _ = out.insert(shell.text_or("key", ""), room.text_or("name", "Room")) }
+    }
     out
 }
 
@@ -53,6 +63,11 @@ fn Reader.record(mut r: Reader, mut out: Things, node: bleed_engine.data.Value, 
     if node.has("floor") || node.has("item") { r.note_key(out, node); plain(mut out, node, path, home, mark_box(node)); return }
     let bounds = r.box_of(path)
     let name = own_name(node)
+    if (try r.built.get(node.text_or("name", ""))).ok() is .Some(said) {
+        r.note_key(out, node)
+        out.add(Thing { path: path.clone(), kind: ThingKind.Building, name: said.clone(), label: "", parts: count_shapes(node), bounds, built: true })
+        return
+    }
     if node.where_is("parts") is .Some(p) && is_holder(node.items[p], name, bounds) {
         let inside = if name.len() > 0 { name.clone() } else { home.clone() }
         for i in 0..node.items[p].items.len() { r.record(mut out, node.items[p].items[i], "$path/parts/$i", inside) }
@@ -60,7 +75,7 @@ fn Reader.record(mut r: Reader, mut out: Things, node: bleed_engine.data.Value, 
     }
     r.note_key(out, node)
     if name.len() == 0 { plain(mut out, node, path, home, bounds); return }
-    let said = readable(name)
+    let said = thing_name(name)
     let piece = if has_word(said, "door") { Piece.Door } else if has_word(said, "window") { Piece.Window } else { Piece.None }
     out.add(Thing { path: path.clone(), kind: ThingKind.Thing, name: said, label: node.text_or("label", ""), parts: count_shapes(node), bounds, piece, home: home.clone() })
 }
@@ -156,6 +171,8 @@ fn mark_name(node: bleed_engine.data.Value, key: str, kind: ThingKind) -> str {
         .Spot => if label.len() > 0 { label } else { readable(key) }
         .Text => if label.len() > 0 { label } else { "Look-at text" }
         .Person => if name.len() > 0 { name } else { readable(key) }
+        // A particle source is told by its effect.
+        .Effect => if node.text_or("effect", "").len() > 0 { readable(node.text_or("effect", "")) } else { readable(key) }
         .Trigger => if index_of(key) is .Some(_) { "Trigger ${(index_of(key) ?? 0) + 1}" } else { readable(key) }
         _ => if name.len() > 0 { readable(name) } else { readable(key) }
     }
@@ -169,6 +186,8 @@ fn join_by_key(mut out: Things, noted: Vec<(u64, str)>) {
     let members: Vec<Vec<u64>> = []
     for n in 0..noted.len() {
         let (i, key) = (noted[n].0, noted[n].1.clone())
+        out.all[i].listed = true
+        if key == ALONE { out.all[i].alone = true; continue }
         let found = false
         for k in 0..keys.len() { if keys[k] == key { members[k].push(i); found = true; break } }
         if !found { keys.push(key); members.push([i]) }
@@ -179,6 +198,7 @@ fn join_by_key(mut out: Things, noted: Vec<(u64, str)>) {
 fn lead(mut out: Things, members: Vec<u64>) {
     let first = members[0]
     for i in members { if out.all[i].kind == ThingKind.Thing { first = i; break } }
+    out.all[first].listed = true
     for i in members {
         if i == first { continue }
         let path = out.all[i].path.clone()
@@ -212,16 +232,26 @@ fn by_square(t: Things, hosts: Vec<u64>) -> Map<u64, Vec<u64>> {
     out
 }
 
+fn by_an_opening(t: Things, openings: Vec<u64>, at: bleed_engine.space.Vec3, far: f64) -> bool {
+    for o in openings { if t.all[o].bounds.distance(at) <= far { return true } }
+    false
+}
+
 /// What lies on a thing or right beside it may belong to it: it is listed under the nearest one.
 fn suggest(mut out: Things) {
     let hosts: Vec<u64> = []
+    let openings: Vec<u64> = []
     for i in 0..out.all.len() {
-        if out.all[i].kind == ThingKind.Thing && !out.all[i].joined && !out.all[i].bounds.is_nothing() && width_of(out.all[i].bounds) <= HOLDER_WIDE { hosts.push(i) }
+        if out.all[i].kind != ThingKind.Thing || out.all[i].bounds.is_nothing() { continue }
+        if out.all[i].piece == Piece.Window || out.all[i].piece == Piece.Door { openings.push(i); continue }
+        if !out.all[i].joined && !out.all[i].listed && width_of(out.all[i].bounds) <= HOLDER_WIDE { hosts.push(i) }
     }
     let near = by_square(out, hosts)
     for i in 0..out.all.len() {
         let kind = out.all[i].kind
         if !(kind == ThingKind.Text || kind == ThingKind.Lamp || kind == ThingKind.Glow || kind == ThingKind.Spot) || out.all[i].joined || out.all[i].bounds.is_nothing() { continue }
+        // A shaft of daylight is its window's, whatever stands in it.
+        if out.all[i].path.starts_with("shafts/") { continue }
         let at = out.all[i].bounds.low
         let best: Option<u64> = .None
         let score = 1.0e9
@@ -235,6 +265,8 @@ fn suggest(mut out: Things) {
             if size < score { score = size; best = .Some(h) }
         }
         let .Some(h) = best else { continue }
+        // Words and spots as near to a window or a door as to the thing are about the opening.
+        if (kind == ThingKind.Text || kind == ThingKind.Spot) && by_an_opening(out, openings, at, out.all[h].bounds.distance(at)) { continue }
         let path = out.all[i].path.clone()
         out.all[h].perhaps.push(path)
         out.all[i].under = .Some(h)

@@ -62,6 +62,21 @@ fn row_chosen(s: App, i: u64) -> bool {
     true
 }
 
+/// Every record that the row stands for is hidden.
+fn all_hidden(s: App, picks: [str]) -> bool {
+    for i in 0..picks.len() { if !s.studio.is_hidden(picks[i]) { return false } }
+    true
+}
+
+/// The eye of a heading: hides all it stands for, or shows it all again.
+pub fn App.eye_of_row(mut s: App, i: u64) {
+    if i >= s.list.rows.len() { return }
+    let picks = if s.list.rows[i].hides.len() > 0 { s.list.rows[i].hides.clone() } else { s.list.rows[i].picks.clone() }
+    let hide = !all_hidden(s, picks)
+    for p in picks { s.studio.set_hidden(p, hide) }
+    s.view_changed = true
+}
+
 /// Something chosen is inside this row.
 fn row_holds(s: App, i: u64) -> bool {
     let picks = s.list.rows[i].picks.clone()
@@ -74,17 +89,19 @@ pub fn thing_line(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
     let row = s.list.rows[i].clone()
     let path = row.key.clone()
     let record = !path.starts_with("@")
-    let chosen = row_chosen(s, i)
+    let chosen = path == "@adding" || row_chosen(s, i)
     let target = s.drop_at is .Some(at) && at == i
     let indent = 8.0 + row.depth.to_f32() * 16.0
-    let hidden = record && s.studio.is_hidden(path)
+    let shuts = if row.hides.len() > 0 { row.hides.clone() } else { row.picks.clone() }
+    let seen = record || shuts.len() > 0
+    let hidden = if record { s.studio.is_hidden(path) } else { seen && all_hidden(s, shuts) }
     let locked = record && s.studio.is_locked(path)
     let style = v.style(ui.Style {
         bg: .Some(rgb(if target { 0x4A3E1E } else if chosen { BLUE } else if i % 2 == 1 { STRIPE } else { PANEL })),
         hover_bg: .Some(rgb(if chosen { BLUE } else { HOVER })), clip_children: true
     })
     // What stands at the right: the switches and before them how many there are.
-    let count_at = width - if record { if locked || chosen { 52.0 } else { 28.0 } } else { 12.0 }
+    let count_at = width - if record && (locked || chosen) { 52.0 } else { 28.0 }
     let room = count_at - indent - 34.0 - if row.count > 0 { 24.0 } else { 0.0 }
     v.stack_ix(i, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: ROW } }) { mut v =>
         if row.folds { words(mut v, if row.open { "▾" } else { "▸" }, indent, 4.0, 14.0, 10.0, rgb(0xBBBBBB), .Left, false) }
@@ -99,7 +116,7 @@ pub fn thing_line(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
         // The pictures come last: what is painted after a canvas would be hidden by it.
         v.canvas("kind", ui.Size.new(width, ROW)) { mut c, t =>
             row_picture(mut c, row.icon, indent + 22.0, ROW / 2.0)
-            if record { row_marks(mut c, width, hidden, locked, chosen) }
+            if seen { row_marks(mut c, width, hidden, locked, record && chosen) }
         }
     }
     row_input(s, mut v, i, row, indent, width)
@@ -108,13 +125,13 @@ pub fn thing_line(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
 /// The name of a row and, faint beside it, what is said about it; the name keeps its room first.
 fn row_words(mut v: ui.View<Msg>, row: bleed_engine.things.ListRow, x: f32, room: f32, chosen: bool, hidden: bool) {
     if room <= 8.0 { return }
-    let title = fitted(mut v, row.title, room)
+    let title = fitted_to(row.title, room, 13.0)
     let colour: u32 = if chosen { 0xFFFFFF } else if hidden { 0x808080 } else { 0xD6D6D6 }
     words(mut v, title, x, 3.0, room, 13.0, rgb(colour), .Left, false)
     if row.dim.len() == 0 { return }
-    let taken = v.measure_text(title, face(13.0, false)) + 5.0
+    let taken = text_wide(title, 13.0, false) + 8.0
     if room - taken < 16.0 { return }
-    let said = fitted(mut v, row.dim, room - taken)
+    let said = fitted_to(row.dim, room - taken, 12.0)
     words(mut v, said, x + taken, 4.0, room - taken, 12.0, rgb(if chosen { 0xE4ECF7 } else { 0x9A9A9A }), .Left, false)
 }
 
@@ -131,6 +148,7 @@ fn row_input(s: App, mut v: ui.View<Msg>, i: u64, row: bleed_engine.things.ListR
     let fold_key = if record { "@in/$path" } else { path.clone() }
     let folds = row.folds
     let picks = row.picks.len() > 0
+    let eyed = picks || row.hides.len() > 0
     let dragging = s.dragging == Dragging.Rows
     v.on_input({ move ev =>
         match ev.kind {
@@ -139,6 +157,8 @@ fn row_input(s: App, mut v: ui.View<Msg>, i: u64, row: bleed_engine.things.ListR
                 if record && button == .Left && ev.x >= width - 28.0 { return .Send(Msg.SwitchDown(path.clone(), 0u32)) }
                 if record && button == .Left && ev.x >= width - 52.0 { return .Send(Msg.SwitchDown(path.clone(), 1u32)) }
                 if path == "@more" { return .Send(Msg.ListMore) }
+                if path.starts_with("@all/") { return .Send(Msg.Fold(path.clone())) }
+                if !record && eyed && button == .Left && ev.x >= width - 28.0 { return .Send(Msg.ListEye(i)) }
                 let on_arrow = button == .Left && ev.x >= indent - 4.0 && ev.x < indent + 13.0
                 if folds && (on_arrow || !picks && !record) { return .Send(Msg.Fold(fold_key.clone())) }
                 if !record { return .Send(Msg.ListPick(i, cmd || ev.mods.shift)) }
@@ -167,20 +187,29 @@ fn picture_colour(icon: bleed_engine.things.RowIcon) -> u32 {
 }
 
 /// A line through points given on a square of 16, with its middle at `x`, `y`.
+/// The pen of a picture tells how large it is drawn, so that the shapes below are written once.
+fn row_size(style: ui.canvas.StrokeStyle) -> f32 { (style.width - 0.7) / 0.6 }
+
 fn row_stroke(mut c: ui.canvas.Ctx, x: f32, y: f32, points: [[f32; 2]], style: ui.canvas.StrokeStyle) {
+    let k_size = row_size(style)
+    let (left, top, unit) = (x - 7.0 * k_size, y - 7.0 * k_size, 0.875 * k_size)
     for k in 1..points.len() {
         let a = points[k - 1]
         let b = points[k]
-        c.line(ui.canvas.Pt.new(x - 7.0 + a[0] * 0.875, y - 7.0 + a[1] * 0.875), ui.canvas.Pt.new(x - 7.0 + b[0] * 0.875, y - 7.0 + b[1] * 0.875), style)
+        c.line(ui.canvas.Pt.new(left + a[0] * unit, top + a[1] * unit), ui.canvas.Pt.new(left + b[0] * unit, top + b[1] * unit), style)
     }
 }
 
 fn row_ring(mut c: ui.canvas.Ctx, x: f32, y: f32, at: [f32; 2], radius: f32, style: ui.canvas.StrokeStyle) {
-    c.arc(ui.canvas.Pt.new(x - 7.0 + at[0] * 0.875, y - 7.0 + at[1] * 0.875), radius * 0.875, 0.0, 6.28318, style)
+    let k_size = row_size(style)
+    let unit = 0.875 * k_size
+    c.arc(ui.canvas.Pt.new(x - 7.0 * k_size + at[0] * unit, y - 7.0 * k_size + at[1] * unit), radius * unit, 0.0, 6.28318, style)
 }
 
-pub fn row_picture(mut c: ui.canvas.Ctx, icon: bleed_engine.things.RowIcon, x: f32, y: f32) {
-    let s = ui.canvas.StrokeStyle { width: 1.3, ink: rgb(picture_colour(icon)) }
+pub fn row_picture(mut c: ui.canvas.Ctx, icon: bleed_engine.things.RowIcon, x: f32, y: f32) { row_picture_sized(mut c, icon, x, y, 1.0) }
+
+pub fn row_picture_sized(mut c: ui.canvas.Ctx, icon: bleed_engine.things.RowIcon, x: f32, y: f32, k_size: f32) {
+    let s = ui.canvas.StrokeStyle { width: 0.7 + 0.6 * k_size, ink: rgb(picture_colour(icon)) }
     match icon {
         .Thing | .Part => {
             row_stroke(mut c, x, y, [[8.0, 2.0], [13.5, 5.0], [13.5, 11.0], [8.0, 14.0], [2.5, 11.0], [2.5, 5.0], [8.0, 2.0]], s)

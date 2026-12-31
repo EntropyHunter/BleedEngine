@@ -1,0 +1,456 @@
+namespace bleed_engine.editor
+
+// A thing on its way into the scene: it is seen where the mouse points, standing as it will stand, and nothing is
+// written until it is put down. Every kind of record is placed this way; which way it behaves is its list's.
+
+/// How what is added behaves. A solid has a shape; the rest has a mark of its kind.
+@derive(Copy, std.Eq)
+pub enum Ghost {
+    Solid,
+    /// Stands on its feet and can be turned: a person, a place where the player comes in.
+    Person, Entrance,
+    /// Hangs in the air or on a wall: a lamp, a glow, a window shaft.
+    Hung,
+    /// A point something is looked at or heard from.
+    Spot, Sound, Source,
+    /// A ring on the floor.
+    Trigger
+}
+
+/// The kind of what goes into a list of the scene.
+pub fn ghost_of(list: str) -> Ghost {
+    match list {
+        "persons" => Ghost.Person
+        "entrances" => Ghost.Entrance
+        "lights" | "lampChanges" | "halos" | "shafts" => Ghost.Hung
+        "places" | "things" => Ghost.Spot
+        "sounds" => Ghost.Sound
+        "sources" => Ghost.Source
+        "triggers" => Ghost.Trigger
+        _ => Ghost.Solid
+    }
+}
+
+/// Whether what goes into this list has a turn.
+pub fn turns(g: Ghost) -> bool { g == Ghost.Solid || g == Ghost.Person || g == Ghost.Entrance }
+
+/// Whether it stands on what is below it and comes to rest against what is beside it.
+pub fn stands_on(g: Ghost) -> bool { turns(g) }
+
+pub struct Adding {
+    /// The record as it is written, at the start of the world.
+    node: bleed_engine.data.Value,
+    /// The list of the scene it goes into and, where the list is a record, how its key begins.
+    pub list: str,
+    name: str,
+    pub ghost: Ghost,
+    mesh: bleed_engine.draw.Drawable,
+    /// Its box around its place with the turn it has now.
+    size: bleed_engine.space.Bounds,
+    /// The turn the mesh was made with.
+    made: f64 = 0.0,
+    /// The quarter turns made with the key, and the turn it has where it stands.
+    pub by_hand: f64 = 0.0,
+    pub turn: f64 = 0.0,
+    pub at: bleed_engine.space.Vec3 = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0),
+    /// The mouse is over the view, so the thing is seen there.
+    pub over: bool = false,
+    /// It has a place: the mouse was over the view once, or one was typed.
+    pub placed: bool = false,
+    /// The place was typed, so it stays in sight while the mouse is away from the view.
+    typed: bool = false,
+    /// What it will do there: "stands on the floor", "hangs 2.2 m above the floor".
+    pub stands: str = "",
+    /// Where the mouse was last and whether it was pointed freely, to do it again after a turn.
+    mouse: [f64; 2] = [0.5, 0.5],
+    free: bool = false
+}
+
+/// Half the size of the box of a point, and how far a point keeps from the wall it is put on.
+const MARK: f64 = 0.12
+const OFF_WALL: f64 = 0.08
+const TALL: f64 = 1.75
+
+pub fn Studio.begin_adding(mut s: Studio, list: str, name: str, node: bleed_engine.data.Value) needs { bleed_engine.gl.Gl } {
+    s.end_adding()
+    let ghost = ghost_of(list)
+    let made = s.shape_of_new(node, ghost)
+    s.adding = .Some(Adding { node: node.clone(), list: list.clone(), name: name.clone(), ghost, mesh: made.0, size: made.1 })
+    s.scene_version = 0
+}
+
+pub fn Studio.end_adding(mut s: Studio) needs { bleed_engine.gl.Gl } {
+    let .Some(a) = s.adding.take() else { return }
+    bleed_engine.gl.Gl.drop_mesh(a.mesh.gl)
+}
+
+fn around(across: f64, low: f64, high: f64) -> bleed_engine.space.Bounds {
+    let out = bleed_engine.space.Bounds.nothing()
+    out.add(bleed_engine.space.Vec3.new(-across, low, -across))
+    out.add(bleed_engine.space.Vec3.new(across, high, across))
+    out
+}
+
+/// The mesh and the box of the thing, built alone at the start of the world.
+fn Studio.shape_of_new(s: Studio, node: bleed_engine.data.Value, ghost: Ghost) -> (bleed_engine.draw.Drawable, bleed_engine.space.Bounds) needs { bleed_engine.gl.Gl } {
+    if ghost == Ghost.Person || ghost == Ghost.Entrance { return (no_mesh(), around(0.25, 0.0, TALL)) }
+    if ghost == Ghost.Trigger { return (no_mesh(), around(node.number_or("radius", 1.5), 0.0, 0.1)) }
+    if ghost != Ghost.Solid { return (no_mesh(), around(MARK, -MARK, MARK)) }
+    let scene = bleed_engine.data.record().with("actors", bleed_engine.data.list([node.clone()]))
+    let built = bleed_engine.geo.build(scene, s.models(), s.textures)
+    let box = bleed_engine.space.Bounds.nothing()
+    for p in built.pieces { if p.path == "actors/0" { box = p.bounds } }
+    // What is not drawn (a collider, a floor) has the box of its points.
+    if box.is_nothing() { for p in shape_points(node) { box.add(p) } }
+    let size = if box.is_nothing() { around(0.15, 0.0, 0.3) } else { box }
+    (drawable(bleed_engine.geo.bake_model(built.mesh.vertices)), size)
+}
+
+/// Gives the thing this turn, making its mesh again when it has another.
+fn Studio.turn_new(mut s: Studio, turn: f64) needs { bleed_engine.gl.Gl } {
+    let .Some(a) = s.adding.take() else { return }
+    if a.ghost == Ghost.Solid && (turn - a.made).abs() > 0.01 {
+        bleed_engine.gl.Gl.drop_mesh(a.mesh.gl)
+        let made = s.shape_of_new(with_turn(a.node, turn), a.ghost)
+        a.mesh = made.0
+        a.size = made.1
+        a.made = turn
+    }
+    a.turn = if turns(a.ghost) { turn } else { 0.0 }
+    s.adding = .Some(move a)
+}
+
+fn with_turn(node: bleed_engine.data.Value, turn: f64) -> bleed_engine.data.Value {
+    if turn == 0.0 { node.clone() } else { turned(node, turn) }
+}
+
+/// Stands the thing where the mouse points, as the switches of the magnet say; `free` leaves them out.
+pub fn Studio.adding_move(mut s: Studio, x: f64, y: f64, free: bool) needs { bleed_engine.gl.Gl } {
+    let .Some(a) = s.adding else { return }
+    let (by_hand, ghost) = (a.by_hand, a.ghost)
+    let eye = s.viewer.lens().at
+    let way = s.ray(x, y)
+    let up = bleed_engine.space.Vec3.new(0.0, 1.0, 0.0)
+    let ground = ray_to_plane(eye, way, bleed_engine.space.Vec3.new(0.0, 0.0, 0.0), up).unwrap_or(eye.plus(way.times(4.0)))
+    let found = s.surface(x, y)
+    let surface = if found is .Some(f) { Surface { path: f.path.clone(), at: f.at, normal: f.normal } } else { Surface { path: "", at: ground, normal: up } }
+    let wall = surface.normal.y.abs() < 0.5
+    let from_wall = if wall && s.snap_walls && !free && turns(ghost) { tidy(std.f64.atan2(surface.normal.x, surface.normal.z) * 57.29577951308232) } else { 0.0 }
+    s.turn_new(from_wall + by_hand)
+    let place = if ghost == Ghost.Solid { s.seat_solid(surface, ground, free) } else { s.seat_mark(surface, free) }
+    // Pulled against a wall that the mouse does not point at, it turns its back to that one as well.
+    if !wall && !free && s.snap_walls && ghost == Ghost.Solid {
+        if back_to(gaps(s.box_at(place), s.neighbours([]))) is .Some(back) && (back + by_hand - s.adding_turn()).abs() > 0.01 {
+            s.turn_new(back + by_hand)
+            place = s.seat_solid(surface, ground, free)
+        }
+    }
+    s.put_ghost(place, wall)
+    if s.adding.take() is .Some(b) {
+        b.over = true
+        b.typed = false
+        b.mouse = [x, y]
+        b.free = free
+        s.adding = .Some(move b)
+    }
+}
+
+/// The thing is now at this place; says what it does there.
+fn Studio.put_ghost(mut s: Studio, place: bleed_engine.space.Vec3, wall: bool) {
+    let .Some(a) = s.adding.take() else { return }
+    a.at = place
+    a.placed = true
+    let ghost = a.ghost
+    let reach = a.node.number_or("radius", 1.5)
+    s.adding = .Some(move a)
+    let words = if ghost == Ghost.Solid && wall && !s.snap_floor { "hangs on the wall" } else if stands_on(ghost) && ghost != Ghost.Entrance { s.stands_at(place) } else {
+        let floor = bleed_engine.things.room_floor_at(s.things, place) ?? 0.0
+        let high = "${bleed_engine.pie.fixed((place.y - floor).max(0.0), 2u32)} m above the floor"
+        match ghost {
+            .Entrance => "the player comes in here"
+            .Trigger => "goes off within ${bleed_engine.data.number_text(reach)} m"
+            .Hung => if wall { "on the wall, $high" } else { "hangs $high" }
+            .Sound => "heard from $high"
+            _ => high
+        }
+    }
+    if s.adding.take() is .Some(b) {
+        b.stands = words
+        s.adding = .Some(move b)
+    }
+}
+
+/// A typed number: 0, 1, 2 for x, y, z, 3 for the turn. The thing stays there until the mouse moves it again.
+pub fn Studio.adding_set(mut s: Studio, axis: u32, value: f64) {
+    if s.adding.take() is .Some(b) { b.over = true; b.typed = true; s.adding = .Some(move b) }
+    let .Some(a) = s.adding else { return }
+    if axis == 3u32 {
+        // The shape is made with the new turn when it is drawn next.
+        let (place, by) = (a.at, value - a.turn)
+        if s.adding.take() is .Some(b) {
+            b.by_hand = (b.by_hand + by) % 360.0
+            b.turn = value % 360.0
+            s.adding = .Some(move b)
+        }
+        s.put_ghost(place, false)
+        return
+    }
+    let p = a.at
+    s.put_ghost(bleed_engine.space.Vec3.new(if axis == 0u32 { value } else { p.x }, if axis == 1u32 { value } else { p.y }, if axis == 2u32 { value } else { p.z }), false)
+}
+
+fn Studio.adding_turn(s: Studio) -> f64 { if s.adding is .Some(a) { a.turn } else { 0.0 } }
+
+fn Studio.box_at(s: Studio, at: bleed_engine.space.Vec3) -> bleed_engine.space.Bounds {
+    let .Some(a) = s.adding else { return bleed_engine.space.Bounds.nothing() }
+    bleed_engine.space.Bounds { low: a.size.low.plus(at), high: a.size.high.plus(at) }
+}
+
+/// Where the start of a shape comes for this surface under the mouse.
+fn Studio.seat_solid(s: Studio, surface: Surface, ground: bleed_engine.space.Vec3, free: bool) -> bleed_engine.space.Vec3 {
+    let .Some(a) = s.adding else { return surface.at }
+    let size = a.size
+    let n = surface.normal
+    let step = if free { 0.0 } else { s.handles.step }
+    let place = rounded_place(surface.at, step)
+    if n.y > 0.7 {
+        // With "stand on a surface" off it stays on the ground of the scene, whatever is below the mouse.
+        place = if s.snap_floor || free { bleed_engine.space.Vec3.new(place.x, surface.at.y - size.low.y, place.z) } else {
+            let flat = rounded_place(ground, step)
+            bleed_engine.space.Vec3.new(flat.x, -size.low.y, flat.z)
+        }
+    } else if n.y < -0.7 {
+        place = bleed_engine.space.Vec3.new(place.x, surface.at.y - size.high.y, place.z)
+    } else {
+        let reach_x = if n.x > 0.0 { -size.low.x } else { -size.high.x }
+        let reach_z = if n.z > 0.0 { -size.low.z } else { -size.high.z }
+        place = bleed_engine.space.Vec3.new(if n.x.abs() > 0.7 { surface.at.x } else { place.x }, place.y, if n.z.abs() > 0.7 { surface.at.z } else { place.z })
+        place = place.plus(bleed_engine.space.Vec3.new(n.x.abs() * reach_x, -(size.low.y + size.high.y) * 0.5, n.z.abs() * reach_z))
+        if s.snap_floor { if s.below_wall(surface) is .Some(y) { place = bleed_engine.space.Vec3.new(place.x, y - size.low.y, place.z) } }
+    }
+    if free { return place }
+    place.plus(s.drawn_in(s.box_at(place), []))
+}
+
+/// The floor in front of the point of a wall the mouse is on.
+fn Studio.below_wall(s: Studio, surface: Surface) -> Option<f64> {
+    let n = surface.normal
+    let from = bleed_engine.space.Vec3.new(surface.at.x + n.x * 0.1, surface.at.y, surface.at.z + n.z * 0.1)
+    if s.surface_without(from, bleed_engine.space.Vec3.new(0.0, -1.0, 0.0), []) is .Some(floor) { return .Some(floor.at.y) }
+    .None
+}
+
+/// Where the place of a record without a shape comes: feet on the floor, a lamp at its height, a point on what is
+/// pointed at.
+fn Studio.seat_mark(s: Studio, surface: Surface, free: bool) -> bleed_engine.space.Vec3 {
+    let .Some(a) = s.adding else { return surface.at }
+    let n = surface.normal
+    let wall = n.y.abs() < 0.5
+    let flat = rounded_place(surface.at, if free { 0.0 } else { s.handles.step })
+    // Along a wall the grid holds, away from it the wall does.
+    let out = if wall { if a.ghost == Ghost.Person || a.ghost == Ghost.Entrance { 0.3 } else { OFF_WALL } } else { 0.0 }
+    let x = (if n.x.abs() > 0.7 && wall { surface.at.x } else { flat.x }) + n.x * out
+    let z = (if n.z.abs() > 0.7 && wall { surface.at.z } else { flat.z }) + n.z * out
+    let under = if wall { s.below_wall(surface) ?? surface.at.y } else { surface.at.y }
+    match a.ghost {
+        .Person | .Entrance | .Trigger => bleed_engine.space.Vec3.new(x, if s.snap_floor || free { under } else { 0.0 }, z)
+        .Hung => {
+            if wall { return bleed_engine.space.Vec3.new(x, surface.at.y, z) }
+            // Its height is counted from the floor of the room, not from the table under the mouse.
+            let floor = bleed_engine.things.room_floor_at(s.things, bleed_engine.space.Vec3.new(x, surface.at.y + 0.1, z)) ?? surface.at.y
+            let high = floor + (place_of(a.node) ?? bleed_engine.space.Vec3.new(0.0, 2.2, 0.0)).y
+            let above = bleed_engine.space.Vec3.new(x, surface.at.y + 0.05, z)
+            if s.surface_without(above, bleed_engine.space.Vec3.new(0.0, 1.0, 0.0), []) is .Some(ceiling) && ceiling.at.y - 0.15 < high && ceiling.at.y - 0.15 > surface.at.y {
+                return bleed_engine.space.Vec3.new(x, ceiling.at.y - 0.15, z)
+            }
+            bleed_engine.space.Vec3.new(x, high, z)
+        }
+        _ => {
+            if wall { return bleed_engine.space.Vec3.new(x, surface.at.y, z) }
+            // On the floor a spot and a sound are a step up, so that they are seen and heard there.
+            let floor = bleed_engine.things.room_floor_at(s.things, bleed_engine.space.Vec3.new(x, surface.at.y + 0.1, z)) ?? 0.0
+            let lift = if a.ghost == Ghost.Source || surface.at.y - floor > 0.15 { 0.05 } else { 1.0 }
+            bleed_engine.space.Vec3.new(x, surface.at.y + lift, z)
+        }
+    }
+}
+
+/// What is under the new thing where it has come to be.
+fn Studio.stands_at(s: Studio, at: bleed_engine.space.Vec3) -> str {
+    let box = s.box_at(at)
+    let middle = box.middle()
+    let from = bleed_engine.space.Vec3.new(middle.x, box.low.y + 0.05, middle.z)
+    let found = s.surface_without(from, bleed_engine.space.Vec3.new(0.0, -1.0, 0.0), [])
+    if found is .Some(below) {
+        // With a gap under it, it doesn't stand on anything.
+        if box.low.y - below.at.y > 0.2 { return "${bleed_engine.pie.fixed(box.low.y - below.at.y, 2u32)} m above what is under it" }
+        return s.standing_words(below.path)
+    }
+    "stands on the floor"
+}
+
+fn Studio.standing_words(s: Studio, path: str) -> str {
+    let .Some(i) = s.things.of(path) else { return "stands on the floor" }
+    let piece = s.things.all[i].piece
+    if piece == bleed_engine.things.Piece.Floor || piece == bleed_engine.things.Piece.None && s.things.all[i].kind == bleed_engine.things.ThingKind.Building { return "stands on the floor" }
+    if piece == bleed_engine.things.Piece.Wall { return "stands by the wall" }
+    let said = said_name(s.things.all[i].name)
+    "stands on the ${if said == "thing" { "floor" } else { said }}"
+}
+
+/// The mouse left the view: the thing is not seen until it comes back.
+pub fn Studio.adding_out(mut s: Studio) {
+    let .Some(a) = s.adding.take() else { return }
+    if !a.typed { a.over = false }
+    s.adding = .Some(move a)
+}
+
+/// A quarter turn more.
+pub fn Studio.adding_quarter(mut s: Studio) needs { bleed_engine.gl.Gl } {
+    let .Some(a) = s.adding else { return }
+    if !turns(a.ghost) { return }
+    let (over, mouse, free, turn) = (a.over, a.mouse, a.free, a.turn + 90.0)
+    if s.adding.take() is .Some(b) { b.by_hand = (b.by_hand + 90.0) % 360.0; s.adding = .Some(move b) }
+    if over { s.adding_move(mouse[0], mouse[1], free) } else { s.turn_new(turn % 360.0) }
+}
+
+/// Writes the thing where it is seen, as one step; its path, or "" when it could not be.
+pub fn Studio.adding_drop(mut s: Studio) -> str needs { bleed_engine.gl.Gl } {
+    let .Some(a) = s.adding else { return "" }
+    if !a.placed { return "" }
+    let at = bleed_engine.space.Vec3.new(tidy(a.at.x), tidy(a.at.y), tidy(a.at.z))
+    let record = if a.ghost == Ghost.Solid { with_turn(a.node, a.turn) } else { a.node.clone() }
+    if a.ghost == Ghost.Person || a.ghost == Ghost.Entrance { let _ = record.put("rotation", bleed_engine.data.number(tidy(a.turn))) }
+    // A shape is made at the start of the world; a mark has a place of its own in its pattern.
+    let base = if a.ghost == Ghost.Solid { bleed_engine.space.Vec3.new(0.0, 0.0, 0.0) } else { place_of(record) ?? bleed_engine.space.Vec3.new(0.0, 0.0, 0.0) }
+    let v = shifted(record, at.minus(base))
+    let (list, name) = (a.list.clone(), a.name.clone())
+    let .Some(i) = s.number_of(s.scene) else { return "" }
+    s.documents[i].start("New object", false)
+    if !s.documents[i].value.has(list) { let _ = s.documents[i].put(list, if name.len() > 0 { bleed_engine.data.record() } else { bleed_engine.data.list([]) }) }
+    let all = s.documents[i].value.find(list).unwrap_or(bleed_engine.data.nothing())
+    let path = bleed_engine.data.join(list, if name.len() > 0 { free_name(all, name) } else { "${all.size()}" })
+    let done = s.documents[i].insert(path, v)
+    s.documents[i].finish()
+    if done { s.chosen = [path.clone()] }
+    s.after_change(i)
+    if done { s.remember_placed(Operation.Added) }
+    if done { path } else { "" }
+}
+
+/// What stands around, by its box, without `but` and what is inside those.
+fn Studio.neighbours(s: Studio, but: Vec<str>) -> Vec<Neighbour> {
+    let out: Vec<Neighbour> = []
+    for i in 0..s.things.all.len() {
+        let t = s.things.all[i].clone()
+        if t.bounds.is_nothing() || t.parts == 0 || t.under is .Some(_) || is_under(but, t.path) { continue }
+        if t.piece == bleed_engine.things.Piece.Floor || t.piece == bleed_engine.things.Piece.Ceiling { continue }
+        let wall = t.piece == bleed_engine.things.Piece.Wall
+        out.push(Neighbour { name: if wall { "wall" } else { said_name(t.name) }, bounds: t.bounds, wall })
+    }
+    out
+}
+
+/// What to say over the view about the room around the new thing.
+pub fn Studio.near_words(s: Studio) -> Vec<GapWords> {
+    let .Some(a) = s.adding else { return [] }
+    if !a.over || !stands_on(a.ghost) { return [] }
+    gap_words(gaps(s.box_at(a.at), s.neighbours([])))
+}
+
+/// Where the top of the box of the new thing is, for the words beside it.
+pub fn Studio.adding_top(s: Studio) -> Option<bleed_engine.space.Vec3> {
+    let .Some(a) = s.adding else { return .None }
+    if !a.over { return .None }
+    let box = s.box_at(a.at)
+    .Some(bleed_engine.space.Vec3.new(box.high.x, box.high.y, box.middle().z))
+}
+
+/// The new thing itself, drawn with the scene: its shape or its figure, and the yellow ground under it.
+fn Studio.draw_adding(mut s: Studio) needs { bleed_engine.gl.Gl } {
+    let .Some(wanted) = s.adding else { return }
+    // A typed turn has not reached the mesh yet.
+    s.turn_new(wanted.turn)
+    let .Some(a) = s.adding else { return }
+    if !a.over { return }
+    let (mesh, at, ghost, turn) = (a.mesh, a.at, a.ghost, a.turn)
+    if ghost == Ghost.Solid && mesh.count > 0 { s.renderer.draw(mesh, bleed_engine.space.Matrix.shift(at), [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]) }
+    if ghost == Ghost.Person { s.draw_person(s.adding_character(), at, turn) }
+}
+
+fn Studio.adding_character(s: Studio) -> str { if s.adding is .Some(a) { a.node.text_or("character", "") } else { "" } }
+
+/// The ground it takes, its box, or the mark of its kind.
+fn Studio.add_adding_lines(mut s: Studio) {
+    let .Some(a) = s.adding else { return }
+    if !a.over { return }
+    let (ghost, at, turn) = (a.ghost, a.at, a.turn)
+    let box = s.box_at(at)
+    let still = bleed_engine.space.Matrix.identity()
+    let up = bleed_engine.space.Vec3.new(0.0, 1.0, 0.0)
+    if stands_on(ghost) {
+        s.lines.add_box(box, still, YELLOW)
+        s.add_base(box)
+        if ghost != Ghost.Solid {
+            // Which way it looks. Who comes in looks along -z at turn 0, the rest along +z.
+            let angle = turn * 0.017453292519943295
+            let ahead: f64 = if ghost == Ghost.Entrance { -1.0 } else { 1.0 }
+            let nose = bleed_engine.space.Vec3.new(std.f64.sin(angle), 0.0, ahead * std.f64.cos(angle))
+            let low = at.plus(bleed_engine.space.Vec3.new(0.0, 0.03, 0.0))
+            s.lines.add(low, low.plus(nose.times(0.6)), YELLOW)
+            for side in [-1.0f64, 1.0] {
+                let back = bleed_engine.space.Vec3.new(-nose.x * 0.16 + side * nose.z * 0.1, 0.0, -nose.z * 0.16 - side * nose.x * 0.1)
+                s.lines.add(low.plus(nose.times(0.6)), low.plus(nose.times(0.6)).plus(back), YELLOW)
+            }
+        }
+        return
+    }
+    if ghost == Ghost.Trigger { s.lines.add_circle(at, up, box.high.x - at.x, YELLOW); let spot = around(0.12, 0.0, 0.1); s.add_base(bleed_engine.space.Bounds { low: spot.low.plus(at), high: spot.high.plus(at) }); return }
+    let colour: u32 = match ghost { .Hung => LAMP_COLOUR, .Spot => 0xF06292, .Sound => 0xF2B63C, _ => 0xC77DFF }
+    let ways: [bleed_engine.space.Vec3; 3] = [bleed_engine.space.Vec3.new(1.0, 0.0, 0.0), up, bleed_engine.space.Vec3.new(0.0, 0.0, 1.0)]
+    for w in ways { s.lines.add_circle(at, w, 0.09, colour) }
+    if ghost == Ghost.Hung { for w in ways { s.lines.add_circle(at, w, 0.13, colour) } }
+    // A plumb line to the floor says how high it is.
+    let floor = bleed_engine.things.room_floor_at(s.things, at) ?? 0.0
+    let high = at.y - floor
+    for k in 0..12 {
+        let from = floor + high * k.to_f64() / 12.0
+        s.lines.add(bleed_engine.space.Vec3.new(at.x, from, at.z), bleed_engine.space.Vec3.new(at.x, from + high / 24.0, at.z), colour)
+    }
+    s.lines.add_circle(bleed_engine.space.Vec3.new(at.x, floor + 0.01, at.z), up, 0.18, YELLOW)
+}
+
+/// The edge of the base, three strokes thick.
+fn Studio.add_base(mut s: Studio, box: bleed_engine.space.Bounds) {
+    let y = box.low.y + 0.008
+    for k in 0..3 {
+        let in_by = k.to_f64() * 0.006
+        let a = bleed_engine.space.Vec3.new(box.low.x + in_by, y, box.low.z + in_by)
+        let b = bleed_engine.space.Vec3.new(box.high.x - in_by, y, box.low.z + in_by)
+        let c = bleed_engine.space.Vec3.new(box.high.x - in_by, y, box.high.z - in_by)
+        let d = bleed_engine.space.Vec3.new(box.low.x + in_by, y, box.high.z - in_by)
+        s.lines.add(a, b, YELLOW)
+        s.lines.add(b, c, YELLOW)
+        s.lines.add(c, d, YELLOW)
+        s.lines.add(d, a, YELLOW)
+    }
+}
+
+/// The yellow fill of the base, seen through.
+fn Studio.fill_adding(mut s: Studio) needs { bleed_engine.gl.Gl } {
+    let .Some(a) = s.adding else { return }
+    if !a.over || !stands_on(a.ghost) { return }
+    let box = s.box_at(a.at)
+    let (x0, x1, z0, z1, y) = (box.low.x, box.high.x, box.low.z, box.high.z, box.low.y + 0.005)
+    // A very flat box, built like any other.
+    let plate = bleed_engine.data.record().with("box", bleed_engine.data.record()
+        .with("from", bleed_engine.data.point(bleed_engine.space.Vec3.new(x0, y - 0.004, z0)))
+        .with("to", bleed_engine.data.point(bleed_engine.space.Vec3.new(x1, y, z1)))
+        .with("texture", bleed_engine.data.text("whiteness")))
+    let built = bleed_engine.geo.build(bleed_engine.data.record().with("actors", bleed_engine.data.list([plate])), s.models(), s.textures)
+    let mesh = drawable(bleed_engine.geo.bake_model(built.mesh.vertices))
+    s.renderer.mix(bleed_engine.draw.Mix.SeeThrough, 0.4)
+    s.renderer.draw(mesh, bleed_engine.space.Matrix.identity(), [1.6, 1.25, 0.3], [0.9, 0.65, 0.1])
+    s.renderer.mix(bleed_engine.draw.Mix.Solid, 1.0)
+    bleed_engine.gl.Gl.drop_mesh(mesh.gl)
+}

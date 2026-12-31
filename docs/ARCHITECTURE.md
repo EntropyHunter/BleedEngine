@@ -36,10 +36,12 @@ Inside `engine/`:
 | `sound/`, `timeline/` | work on samples and hearing, sequences and cues |
 | `data/`, `pack/`, `space/` | data files, containers, vectors and boxes |
 | `importing/` | OBJ and glTF files read into model files |
+| `rooms/` | passages of doors, the boxes of the rooms the editor builds, and holes cut through walls |
 | `pie/` | the editor's wheel: its places, dials and the list under More, without drawing |
-| `things/` | a scene read as things in rooms: names, what goes together, the rows of the list, what scripts say of a thing |
+| `things/` | a scene read as things in rooms: names, what goes together (and moves with it), the rows of the list, what scripts say of a thing |
 | `graph/`, `editor/`, `project/`, `picture/` | nodes, scene editing, the whole game as the editor knows it, the texture painter |
 | `steps/` | a function as rows of steps, the outline and card of a script, and changes to its text that touch only what they must |
+| `moves/` | what moves in a game: each sequence with a name, a sentence, who starts it and in which scene; `tools/moves.sh` tells it for a game |
 | `suggest/`, `textedit/` | suggestions and colours for a script being typed; the text, cursor and selection of the text editor |
 
 The layers, from the top:
@@ -266,6 +268,12 @@ light again all happen in Blood.
   and sends the light back in parts, which go to the card a few blocks in a frame (`engine/editor/light_apart.blood`).
   Without a worker the editor counts light itself, a slice in a frame.
 - `engine/editor/`: the open files, the scene being edited, choosing and placing, handles, snapping, relighting.
+- Adding from the drawer: `engine/things/catalogue.blood` says which models are versions of one thing,
+  `engine/things/offers.blood` the people of the project and the order of a search (`engine/things/talk_list.blood`
+  and `desk/talk_pick.blood`: the list of talks to pick from), `engine/editor/gaps.blood` the
+  free way around a box, and `engine/editor/adding.blood` keeps what follows the mouse (by its kind of `Ghost`: a model,
+  a person, a lamp, a mark) and writes it into the scene. `desk/add_*.blood` draws the drawer, its panel and the labels
+  in the view.
 - `desk/`: the window and its panels (outliner, properties, timeline, sounds, painting, play), drawn with the `ui`
   package.
 - `web/desk/`: the page only loads files, passes on the mouse and keys and keeps changes in the browser. `painted.js`

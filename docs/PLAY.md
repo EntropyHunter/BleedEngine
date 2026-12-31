@@ -53,7 +53,7 @@ While `play.js` waits for `launched()` or `placed()`, it runs the scripts' timer
 | `light(at)` | `{ at, color, darkness, shadows }`; `at` may be `null` |
 | `director()` | the fields of the `director` answer |
 | `scare(order)` | `{ shown }` |
-| `sequence(name)` | plays a sequence |
+| `sequence(name, data, isCue)` | plays a sequence or a cue alone; `data` is the file as the editor has it. Gives back `null`, or a sentence that says why it cannot be tried here |
 | `glass(on)` | the game's magnifying lens |
 | `look(look, wires, marks)` | changes what the picture shows |
 | `lamps(on)` | draws the lamps over the picture |
@@ -76,7 +76,7 @@ A game need not offer the functions of features it does not have. The example le
 | `setState` | `state` | Sets the fields given, answer `state`; `refused` when it cannot be done |
 | `watch` | `watch: {file, from, to}`, `stops: [{file, at}]` | Reports what runs (see `engine/vm/trace.blood`); needs `start` with `marks: true`. `at`, `from` and `to` count bytes of the file |
 | `go` | | Goes on after `caught` |
-| `sequence` | `name` | Plays a sequence |
+| `sequence` | `name`, `data`, `cue` | Plays a sequence (or, with `cue`, a sound cue) alone; `refused` with the reason when the game cannot |
 | `changes` | | Answer `changes`: what moved since the start |
 | `people` | | Answer `people` |
 | `sounds` | | Answer `sounds` |

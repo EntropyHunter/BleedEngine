@@ -1,0 +1,152 @@
+namespace desk
+
+// The right panel while something is being added: its version, the magnet, what happens there and where it goes.
+
+fn add_row(kind: PropKind, path: str, label: str, text: str) -> PropRow {
+    let out = row(kind, path, label)
+    out.text = text.clone()
+    out
+}
+
+/// A heading of the panel; its rows follow, closed with `end_panel`.
+fn panel(s: App, name: str, title: str, mut out: Vec<PropRow>) -> bool { s.section(name, title, mut out) }
+
+pub fn App.adding_rows(s: App, mut out: Vec<PropRow>) {
+    let .Some(i) = s.drawer.picked else { return }
+    if i >= s.drawer.tiles.len() { return }
+    let tile_kind = s.drawer.tiles[i].what
+    let title = s.drawer.tiles[i].title.clone()
+    let versions = if tile_kind == 0u32 { s.drawer.tiles[i].names.len() } else { 0 }
+    let head = add_row(PropKind.Head, "", "", title)
+    head.n[0] = icon_number(icon_for(s.tile_list(s.drawer.tiles[i])))
+    head.n[1] = s.head_slot(i).to_f64()
+    out.push(move head)
+    let sub = if tile_kind == 0u32 { if versions > 1 { "model · version ${s.drawer.version + 1} of $versions" } else { "model" } } else { "new in this scene" }
+    out.push(add_row(PropKind.Sub, "", "", sub))
+    out.push(add_row(PropKind.Note, "", "", ""))
+    if versions > 1 && panel(s, "card:version", "Version", mut out) {
+        let from = out.len()
+        let names = ""
+        for name in s.drawer.tiles[i].names { names = if names.len() == 0 { name.clone() } else { "$names\t$name" } }
+        let pictures = add_row(PropKind.Versions, "", "", names)
+        pictures.n[0] = s.drawer.version.to_f64()
+        out.push(move pictures)
+        end_panel(mut out, from)
+    }
+    s.snap_rows(mut out)
+    let .Some(a) = s.studio.adding else { return }
+    happens_rows(s, a.ghost, mut out)
+    new_place_rows(s, a, mut out)
+    if panel(s, "shut:look-new", "Look", mut out) { closing_note("Its textures are set once it is put down.", mut out) }
+    else if a.ghost == bleed_engine.editor.Ghost.Solid { panel_note("textures", out.len(), mut out) }
+    if panel(s, "shut:technical-new", "Technical", mut out) { closing_note("Its records are written once it is put down.", mut out) }
+}
+
+fn closing_note(said: str, mut out: Vec<PropRow>) {
+    let from = out.len()
+    out.push(add_row(PropKind.Note, "", "", said))
+    end_panel(mut out, from)
+}
+
+/// What can be done with it: each button puts it down where it is seen and then does that.
+fn happens_rows(s: App, ghost: bleed_engine.editor.Ghost, mut out: Vec<PropRow>) {
+    let said: str = match ghost {
+        .Solid => "+ Look-at text\tput:text\n+ Talk\tput:talk\n+ Script\tput:script"
+        .Person | .Spot => "+ Talk\tput:talk\n+ Script\tput:script"
+        _ => ""
+    }
+    if said.len() == 0 || !panel(s, "card:happens", "What happens here", mut out) { return }
+    let from = out.len()
+    out.push(add_row(PropKind.Note, "", "", "Nothing yet."))
+    out.push(add_row(PropKind.Buttons, "", "", said))
+    end_panel(mut out, from)
+}
+
+/// The same fields as for a chosen thing; typing in them moves what is being added.
+fn new_place_rows(s: App, a: bleed_engine.editor.Adding, mut out: Vec<PropRow>) {
+    if !panel(s, "card:place", "Place", mut out) { return }
+    let from = out.len()
+    if a.placed {
+        let at = add_row(PropKind.Triple, "at", "X, Y, Z", "@new/0\t@new/1\t@new/2")
+        at.n = [round_cm(a.at.x), round_cm(a.at.y), round_cm(a.at.z)]
+        out.push(move at)
+    } else {
+        out.push(add_row(PropKind.Note, "", "", "Point at the view to see it there."))
+    }
+    if bleed_engine.editor.turns(a.ghost) {
+        let turn = add_row(PropKind.Triple, "turn", "Turn", "@new/3")
+        turn.n[0] = a.turn
+        out.push(move turn)
+    }
+    end_panel(mut out, from)
+}
+
+/// The switches of the magnet: the same as in the header of the view.
+fn App.snap_rows(s: App, mut out: Vec<PropRow>) {
+    if !panel(s, "card:snap", "Snap while placing", mut out) { return }
+    let from = out.len()
+    let step = s.studio.handles.step
+    let lines: [(str, str, bool); 4] = [("floor", "Stand on the floor or a table", s.studio.snap_floor), ("walls", "Back to the wall", s.studio.snap_walls),
+        ("near", "Edges of neighbours", s.studio.snap_near), ("grid", "Grid", step > 0.0)]
+    // Only what has a turn stands on things and comes to rest against them; a lamp finds the wall by itself.
+    let ghost = if s.studio.adding is .Some(a) { a.ghost } else { bleed_engine.editor.Ghost.Solid }
+    for line in lines {
+        if line.0 == "floor" && !bleed_engine.editor.stands_on(ghost) { continue }
+        if (line.0 == "walls" || line.0 == "near") && ghost != bleed_engine.editor.Ghost.Solid { continue }
+        let grid = line.0 == "grid"
+        let said = if grid && step > 0.0 { "${bleed_engine.data.number_text(step)} m" } else if line.2 { "on" } else { "off" }
+        let one = add_row(PropKind.Toggle, line.0, line.1, said)
+        one.n[0] = if line.2 && !grid { 1.0 } else { 0.0 }
+        out.push(move one)
+    }
+    out.push(add_row(PropKind.Note, "", "", "Hold Shift to place freely."))
+    end_panel(mut out, from)
+}
+
+/// Draws a row that only this panel has.
+pub fn add_cells(s: App, mut v: ui.View<Msg>, i: u64, width: f32) -> bool {
+    match s.props[i].kind {
+        .Toggle if s.props[i].path.starts_with("appears:") => {
+            let path = s.props[i].path[8..s.props[i].path.len()].clone()
+            let on = s.props[i].n[0] != 0.0
+            let dim = v.style(ui.Style { color: .Some(rgb(DIM)), font: face(12.0, false), text_align: .Some(.Right), clip_children: true })
+            v.text_box("label", s.props[i].label, ui.Sizing.Fixed { pt: 74.0 }, ui.Sizing.Hug, dim)
+            let room = width - 74.0 - 16.0
+            v.row_ix(0, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => add_pill(mut v, "by", "by itself", on, room * 0.38, 20.0, 4.0, Msg.Card("appears:1|$path")) }
+            v.row_ix(1, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => add_pill(mut v, "asks", "when a script asks", !on, room * 0.62, 20.0, 4.0, Msg.Card("appears:0|$path")) }
+        }
+        .Toggle => {
+            let name = v.style(ui.Style { color: .Some(rgb(INK)), font: face(12.0, false), clip_children: true })
+            v.text_box("label", s.props[i].label, ui.Sizing.Fixed { pt: width - 74.0 }, ui.Sizing.Hug, name)
+            let msg = match s.props[i].path { "floor" => Msg.SnapFloor, "walls" => Msg.Show(22u32), "near" => Msg.Show(23u32), _ => Msg.AtMouse(Menu.Magnet) }
+            let on = s.props[i].n[0] != 0.0
+            // The step of the grid is a number: it stands in a box like the other numbers.
+            if s.props[i].path == "grid" { drop_field(mut v, "toggle", s.props[i].text, 66.0, .None, msg) }
+            else { add_pill(mut v, "toggle", s.props[i].text, on, 66.0, 20.0, 4.0, msg) }
+        }
+        .Versions => version_cells(s, mut v, i, width)
+        _ => return false
+    }
+    true
+}
+
+fn version_cells(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let names = s.props[i].text.split("\t")
+    let shown = if names.len() < 8 { names.len() } else { 8 }
+    let side = ((width - (shown - 1).to_f32() * 6.0) / (if shown > 3 { shown } else { 3 }).to_f32()).min(62.0)
+    for k in 0..shown {
+        let chosen = s.props[i].n[0] == k.to_f64()
+        let slot = VERSION_SLOT + s.model_number(names[k])
+        v.row_ix(k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+            v.stack("version", ui.Box { w: ui.Sizing.Fixed { pt: side }, h: ui.Sizing.Fixed { pt: side } }) { mut v =>
+                box_mark(mut v, 0.0, 0.0, side, side, rgb(if chosen { BLUE } else { 0x4A525F }), 5.0)
+                if !s.covered() {
+                    v.col("picture", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: 2.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.surface("portrait", slot.to_u32(), ui.Sizing.Fixed { pt: side - 4.0 }, ui.Sizing.Fixed { pt: side - 4.0 })
+                    }
+                }
+            }
+            v.on_click(Msg.Drawer(DrawerMsg.Version(k)))
+        }
+    }
+}

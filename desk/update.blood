@@ -5,6 +5,12 @@ namespace desk
 /// Handles one message.
 pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { bleed_engine.gl.Gl } {
     // Moves of the mouse over the view come with every frame: they cost only what they change.
+    if msg is .Move(x, y, shift, ctrl, alt) && s.adding_picked() && !s.drawer.held && !s.looking {
+        if x >= 0.0 && y >= 0.0 { s.studio.adding_move(x.to_f64(), y.to_f64(), shift) } else { s.studio.adding_out() }
+        s.view_changed = true
+        s.refresh()
+        return move cmds
+    }
     if msg is .Move(x, y, shift, ctrl, alt) && s.studio.modal is .None && s.studio.only_looks() {
         if s.looking && (x - s.pie.press[0]).abs() + (y - s.pie.press[1]).abs() > 0.008 { s.pie.moved = true }
         if s.studio.move_mouse(x.to_f64(), y.to_f64(), bleed_engine.editor.Keys { shift, control: ctrl, alt }) { s.view_changed = true }
@@ -33,6 +39,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Menu(m) => { s.menu = m; s.menu_x = 0.0 }
         .CloseMenu => s.menu = Menu.Closed
         .PickSound(i) => { s.menu = Menu.Closed; s.put_sound(i) }
+        .PickTalk(i) => s.pick_talk(i)
+        .NewTalk => s.new_talk()
         .PickSequence(i) => {
             s.menu = Menu.Closed
             if i < s.line.menu_files.len() { s.line_open(s.line.menu_files[i].clone()) }
@@ -41,7 +49,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Steps(what) => s.steps_update(what)
         .EndTyping => { if s.canvas.pin_node.len() > 0 { s.finish_pin() } else { s.editing = "" } }
         .Scene(file) => s.show_file(file)
-        .Tool(n) => { s.studio.handles.tool = match n { 0u32 => bleed_engine.editor.Tool.Choose, 1u32 => bleed_engine.editor.Tool.Move, 2u32 => bleed_engine.editor.Tool.Turn, 4u32 => bleed_engine.editor.Tool.Walls, _ => bleed_engine.editor.Tool.Resize }; s.build.wall = ""; s.view_changed = true; if n == 4u32 { s.prop_tab = PROP_TOOL } }
+        .Tool(n) => { s.studio.handles.tool = match n { 0u32 => bleed_engine.editor.Tool.Choose, 1u32 => bleed_engine.editor.Tool.Move, 2u32 => bleed_engine.editor.Tool.Turn, 4u32 => bleed_engine.editor.Tool.Walls, 5u32 => bleed_engine.editor.Tool.Room, _ => bleed_engine.editor.Tool.Resize }; s.build.wall = ""; s.view_changed = true; if n == 4u32 { s.prop_tab = PROP_TOOL } }
         .MoveStep(x) => s.studio.handles.step = x
         .TurnStep(x) => s.studio.handles.turn_step = x
         .Show(n) => s.toggle_shown(n)
@@ -131,6 +139,15 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .PickPin(name) => s.picked_pin = name
         .AddOption(name) => s.add_option(name)
         .Dock(which) => s.toggle_dock(which)
+        .LeadScene(name) => { s.lead_scene = name.clone(); s.menu = Menu.LeadsEntrance }
+        .LeadTo(entrance) => s.lead_to(entrance)
+        .LampHere => if s.studio.dark_room() is .Some(n) { s.studio.light_room(n) } else { s.pie_add("Light", 0.5, 0.5) }
+        .OpenHappens => s.open_happens()
+        .TryChosen => if s.studio.chosen.len() == 1 { s.try_here(s.studio.chosen[0].clone()) } else { s.say("Choose one thing to try it from beside it.", false) }
+        .Alone => if s.studio.hidden.len() > 0 { s.studio.hidden.clear(); s.studio.scene_version = 0 } else { s.hide_rest() }
+        .DoorTool(kind) => { s.menu = Menu.Closed; s.door_kind = kind.clone(); s.studio.handles.tool = bleed_engine.editor.Tool.Door; s.build.wall = ""; s.view_changed = true }
+        .AskRoom(which) => { s.room_asked = which; s.ask(Question.RoomSize) }
+        .SizeKey(key) => s.size_key(key)
         .DockScroll(down) => s.whole.first = if down { s.whole.first + 3 } else if s.whole.first < 3 { 0 } else { s.whole.first - 3 }
         .FindAll => s.open_search()
         .SearchWords(words) => { s.answer = words.clone(); s.search_for(words) }
@@ -282,8 +299,14 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
             if button == 2u32 { s.pie.press = [x, y]; s.pie.moved = s.studio.modal is .Some(_) }
             // The measure takes the left button.
             if s.studio.modal is .Some(_) { s.looking = false; s.modal_press(button) }
+            else if s.adding_picked() && button == 0u32 { s.put_down(x.to_f64(), y.to_f64(), shift, alt) }
             else if s.poses.seating && button == 0u32 && !alt { s.poses.seating = false; if !s.studio.seat_pose(x.to_f64(), y.to_f64()) { s.say("There is nothing to sit on under the mouse.", true) }; s.pose_seen() }
             else if s.build.measuring && button == 0u32 && !alt { s.measure_click(x.to_f64(), y.to_f64()) }
+            else if button == 0u32 && !alt && s.studio.handles.tool == bleed_engine.editor.Tool.Door {
+                let trouble = s.studio.open_wall_at(x.to_f64(), y.to_f64(), s.door_kind)
+                if trouble.len() > 0 { s.say(move trouble, false) }
+                s.view_changed = true
+            }
             else {
                 if button == 0u32 && s.studio.handles.tool == bleed_engine.editor.Tool.Walls {
                     let trouble = s.studio.wall_trouble(x.to_f64(), y.to_f64())
@@ -349,6 +372,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .SelectAll(all) => s.select_all(all)
         .OnlyChosen => s.only_chosen = !s.only_chosen
         .ListFilter(k) => s.choose_filter(k)
+        .ListEye(i) => s.eye_of_row(i)
+        .Drawer(what) => s.drawer_update(what)
         .ListPick(i, add) => s.pick_row(i, add)
         .ListRecords => s.list_records()
         .ListMore => s.list.most += 100
@@ -373,6 +398,12 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Accept => s.accept()
         .Message(n) => { if n == s.message_number && !s.bad { s.message = "" } }
     } }
+    // Whatever asks for the old menu of additions gets the drawer.
+    if s.menu == Menu.Add { s.menu = Menu.Closed; s.open_drawer() }
+    s.list_drawer()
+    s.finish_adding_to()
+    // A list of talks just opened takes the keyboard.
+    if s.talk_pick.wants_keys { s.talk_pick.wants_keys = false; cmds.focus(talk_search()) }
     // The board of a function follows what changed; its only chosen box shows more.
     s.graph_refresh()
     s.live_refresh()
@@ -489,7 +520,7 @@ pub fn App.take_news(mut s: App) {
     if v.has("chosen") { s.scroll[1] = 0.0; s.reveal() }
 }
 
-fn App.escape(mut s: App) {
+fn App.escape(mut s: App) needs { bleed_engine.gl.Gl } {
     if s.cancel_area_drag() { return }
     if s.dragging == Dragging.Texture { s.drop_cancel(); return }
     if s.preview { s.preview = false; return }
@@ -497,10 +528,18 @@ fn App.escape(mut s: App) {
     if s.studio.boxing { s.studio.boxing = false; return }
     if s.menu != Menu.Closed { s.menu = Menu.Closed; return }
     if s.steps_escape() { return }
+    if s.adding_picked() { s.drawer_update(DrawerMsg.Cancel); return }
+    if s.drawer_shown() && s.studio.chosen.len() == 0 { s.drawer_update(DrawerMsg.Close); return }
     if s.canvas.pin_node.len() > 0 { s.finish_pin(); return }
     if s.graph_shown() { s.canvas.chosen = []; return }
     if s.editing.len() > 0 { s.editing = ""; return }
     s.picked = []
+    if s.studio.handles.tool == bleed_engine.editor.Tool.Room || s.studio.handles.tool == bleed_engine.editor.Tool.Door {
+        s.studio.handles.tool = bleed_engine.editor.Tool.Choose
+        s.studio.room_draft = .None
+        s.view_changed = true
+        return
+    }
     if s.studio.choose_up() { s.view_changed = true }
 }
 
@@ -843,7 +882,9 @@ fn App.toggle_shown(mut s: App, n: u32) {
         18u32 => s.studio.shown.sounds = !s.studio.shown.sounds
         19u32 => { s.studio.shown.particles = !s.studio.shown.particles; s.view_changed = true }
         20u32 => s.studio.shown.rooms = !s.studio.shown.rooms
-        21u32 => { s.studio.shown.spots = !s.studio.shown.spots; s.view_changed = true }
+        21u32 => { s.studio.shown.spots = !s.studio.shown.spots; s.studio.shown.texts = s.studio.shown.spots; s.view_changed = true }
+        24u32 => { s.studio.shown.spots = !s.studio.shown.spots; s.view_changed = true }
+        25u32 => { s.studio.shown.texts = !s.studio.shown.texts; s.view_changed = true }
         22u32 => s.studio.snap_walls = !s.studio.snap_walls
         23u32 => s.studio.snap_near = !s.studio.snap_near
         _ => s.order(deed("blunt"))
@@ -866,7 +907,7 @@ pub fn App.land(mut s: App) {
 // ---- properties ----
 
 fn App.start_typing(mut s: App, move path: str) {
-    let v = if path.starts_with("@angle/") { bleed_engine.data.number(s.angle_number(path)) } else if path.starts_with("@line/") { bleed_engine.data.number(s.line_number(path)) } else if path.starts_with("@last/") { bleed_engine.data.number(s.last_number(path)) } else if path.starts_with("@view/") { bleed_engine.data.number(s.view_number(path)) } else if path.starts_with("@key/") { bleed_engine.data.number(s.key_number(path)) } else if path.starts_with("@mid/") { bleed_engine.data.number(s.field_value(path)) } else if s.is_effect_path(path) { bleed_engine.data.number(s.effect_number(path)) } else { s.studio.value_at(s.file, path) }
+    let v = if path.starts_with("@angle/") { bleed_engine.data.number(s.angle_number(path)) } else if path.starts_with("@line/") { bleed_engine.data.number(s.line_number(path)) } else if path.starts_with("@last/") { bleed_engine.data.number(s.last_number(path)) } else if path.starts_with("@view/") { bleed_engine.data.number(s.view_number(path)) } else if path.starts_with("@key/") { bleed_engine.data.number(s.key_number(path)) } else if path.starts_with("@mid/") || path.starts_with("@new/") { bleed_engine.data.number(s.field_value(path)) } else if s.is_effect_path(path) { bleed_engine.data.number(s.effect_number(path)) } else { s.studio.value_at(s.file, path) }
     s.typed = if v.kind == bleed_engine.data.Kind.Number { bleed_engine.data.number_text(v.x) } else { v.s.clone() }
     s.editing = move path
     s.typing_joins = false
@@ -886,7 +927,7 @@ fn App.type_value(mut s: App, move path: str, move what: str) {
         if bleed_engine.editor.sum_of(what) is .Some(x) { s.set_angle(path, x) }
         return
     }
-    if path.starts_with("@mid/") || path.starts_with("@num/") {
+    if path.starts_with("@mid/") || path.starts_with("@num/") || path.starts_with("@new/") {
         if bleed_engine.editor.sum_of(what) is .Some(x) { s.set_field(path, x) }
         return
     }
@@ -967,6 +1008,7 @@ fn App.accept(mut s: App) needs { bleed_engine.gl.Gl } {
     if s.question == Question.NewName { s.ask_rename(s.answer.clone()) }
     if s.question == Question.NewScript { s.new_script(s.answer.clone()) }
     if s.question == Question.NewScene { s.new_scene(s.answer.clone()) }
+    if s.question == Question.RoomSize { s.answer_room(s.answer.clone()); s.room_asked = 0u32 }
     if s.question == Question.MakeModel {
         if !s.studio.make_model(s.answer) { s.say("A model is made from one selected object, and its name must be free.", true) }
         else {
@@ -982,7 +1024,7 @@ fn App.scroll_drag(mut s: App, side: u32, y: f32) {
     let p = s.place_of(n)
     let top = p.y + p.h - s.scroll_room(side)
     let room = s.scroll_room(side)
-    let total = s.scroll_count(side).to_f32() * s.row_height(side)
+    let total = s.scroll_high(side)
     if room <= 0.0 || total <= room { return }
     s.scroll[side] = (y - top) / room * total - room / 2.0
 }

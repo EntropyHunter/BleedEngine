@@ -24,7 +24,7 @@ pub fn Studio.begin_carry(mut s: Studio, grabbed: bool) -> bool {
     let half = if box.is_nothing() { bleed_engine.space.Vec3.new(0.0, 0.0, 0.0) } else { box.high.minus(box.low).times(0.5) }
     if !s.begin_modal(Shaping.Move) { return false }
     let offset = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
-    if grabbed && s.surface_without(s.viewer.lens().at, s.ray(s.mouse[0], s.mouse[1]), s.chosen_roots()) is .Some(below) {
+    if grabbed && s.surface_without(s.viewer.lens().at, s.ray(s.mouse[0], s.mouse[1]), s.moving_roots()) is .Some(below) {
         // What was taken may hang above the floor: only its place along the floor is kept.
         offset = bleed_engine.space.Vec3.new(rest.x - below.at.x, 0.0, rest.z - below.at.z)
         if below.normal.y < 0.7 { offset = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0) }
@@ -53,14 +53,23 @@ fn Studio.carried(s: Studio, c: Carry, snap: bool) -> bleed_engine.space.Vec3 {
     let step = if snap { s.handles.step } else { 0.0 }
     let way = s.ray(s.mouse[0], s.mouse[1])
     let eye = s.viewer.lens().at
-    let .Some(surface) = s.surface_without(eye, way, s.chosen_roots()) else {
+    // With the floor switch off, what lies flat below does not move them up or down.
+    let found = s.surface_without(eye, way, s.moving_roots())
+    let flat = found is .Some(f) && f.normal.y > 0.7
+    let kept: Option<Surface> = if flat && !s.snap_floor { Option.None } else { found }
+    let .Some(surface) = kept else {
         // Over nothing they stay at their own height.
         let to = ray_to_plane(eye, way, c.rest, bleed_engine.space.Vec3.new(0.0, 1.0, 0.0)).unwrap_or(c.rest)
         return rounded_place(to, step).minus(c.rest)
     }
     if surface.normal.y > 0.7 {
         let at = rounded_place(surface.at.plus(c.offset), step)
-        return if snap { at.plus(s.drawn_to(at, c)).minus(c.rest) } else { at.minus(c.rest) }
+        if !snap { return at.minus(c.rest) }
+        let middle = at.plus(c.middle.minus(c.rest))
+        let there = bleed_engine.space.Bounds.nothing()
+        there.add(middle.minus(c.half))
+        there.add(middle.plus(c.half))
+        return at.plus(s.drawn_in(there, s.moving_roots())).minus(c.rest)
     }
     // A wall or a ceiling: the near side of the things touches it.
     let n = surface.normal
@@ -76,21 +85,22 @@ fn rounded_place(at: bleed_engine.space.Vec3, step: f64) -> bleed_engine.space.V
     bleed_engine.space.Vec3.new((at.x / step).round() * step, at.y, (at.z / step).round() * step)
 }
 
-/// How much further the things resting at `at` are pulled: flat against a wall that is nearly touched, and in line
-/// with the side of what stands beside them.
-fn Studio.drawn_to(s: Studio, at: bleed_engine.space.Vec3, c: Carry) -> bleed_engine.space.Vec3 {
+/// The extra way along the floor that pulls a box standing at `box` flat against a wall it nearly touches, and in
+/// line with what stands beside it, as the switches of the magnet say. `but` is what is being placed.
+pub fn Studio.drawn_in(s: Studio, box: bleed_engine.space.Bounds, but: Vec<str>) -> bleed_engine.space.Vec3 {
     let out = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
-    if !s.snap_walls && !s.snap_near { return out }
-    let middle = at.plus(c.middle.minus(c.rest))
+    if !s.snap_walls && !s.snap_near || box.is_nothing() { return out }
+    let middle = box.middle()
+    let half = box.high.minus(box.low).times(0.5)
     let done: [bool; 2] = [false, false]
     let ways: [[f64; 2]; 4] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]]
     for w in ways {
         let axis: u64 = if w[0] != 0.0 { 0 } else { 1 }
         if done[axis] { continue }
         let way = bleed_engine.space.Vec3.new(w[0], 0.0, w[1])
-        let .Some(hit) = s.surface_without(middle, way, s.chosen_roots()) else { continue }
+        let .Some(hit) = s.surface_without(middle, way, but.clone()) else { continue }
         if hit.normal.y.abs() > 0.3 { continue }
-        let gap = hit.at.minus(middle).length() - (way.x.abs() * c.half.x + way.z.abs() * c.half.z)
+        let gap = hit.at.minus(middle).length() - (way.x.abs() * half.x + way.z.abs() * half.z)
         if gap.abs() > 0.12 { continue }
         let wall = s.things.itself(s.thing_around(hit.path)) is .Some(k) && s.things.all[k].piece == bleed_engine.things.Piece.Wall
         if wall && !s.snap_walls || !wall && !s.snap_near { continue }
@@ -98,6 +108,33 @@ fn Studio.drawn_to(s: Studio, at: bleed_engine.space.Vec3, c: Carry) -> bleed_en
         out = out.plus(way.times(gap))
     }
     out
+}
+
+/// Whether the chosen things stand on something.
+fn Studio.stands(s: Studio) -> bool {
+    let box = s.roots_bounds()
+    if box.is_nothing() { return false }
+    let from = bleed_engine.space.Vec3.new(box.middle().x, box.low.y + 0.05, box.middle().z)
+    let .Some(hit) = s.surface_without(from, bleed_engine.space.Vec3.new(0.0, -1.0, 0.0), s.moving_roots()) else { return false }
+    from.y - hit.at.y < 0.15
+}
+
+/// What a move of the chosen things along the floor comes to with the magnet: what stood on something keeps
+/// standing on what is below, and walls and neighbours draw it in. A lift, and a move with Shift, stay as they are.
+fn Studio.settled(s: Studio, way: bleed_engine.space.Vec3) -> bleed_engine.space.Vec3 {
+    if s.unsnapped || way.y.abs() > 1.0e-6 || way.length() < 1.0e-6 { return way }
+    let box = s.roots_bounds()
+    if box.is_nothing() { return way }
+    let there = bleed_engine.space.Bounds.nothing()
+    there.add(box.low.plus(way))
+    there.add(box.high.plus(way))
+    let pull = s.drawn_in(there, s.moving_roots())
+    // A move along one axis stays on it.
+    let out = way.plus(bleed_engine.space.Vec3.new(if way.x.abs() < 1.0e-9 { 0.0 } else { pull.x }, 0.0, if way.z.abs() < 1.0e-9 { 0.0 } else { pull.z }))
+    if !s.snap_floor || !s.rested { return out }
+    let from = bleed_engine.space.Vec3.new(box.middle().x + out.x, box.low.y + 0.05, box.middle().z + out.z)
+    let .Some(hit) = s.surface_without(from, bleed_engine.space.Vec3.new(0.0, -1.0, 0.0), s.moving_roots()) else { return out }
+    out.plus(bleed_engine.space.Vec3.new(0.0, hit.at.y - box.low.y, 0.0))
 }
 
 /// The box around everything that moves along.
@@ -132,7 +169,7 @@ pub fn Studio.to_wall(mut s: Studio) -> bool {
     let ways: [[f64; 2]; 4] = [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]]
     for w in ways {
         let way = bleed_engine.space.Vec3.new(w[0], 0.0, w[1])
-        let .Some(hit) = s.surface_without(middle, way, s.chosen_roots()) else { continue }
+        let .Some(hit) = s.surface_without(middle, way, s.moving_roots()) else { continue }
         if hit.normal.y.abs() > 0.3 { continue }
         let gap = hit.at.minus(middle).length() - (way.x.abs() * half.x + way.z.abs() * half.z)
         if best is .Some(old) && old.0.abs() <= gap.abs() { continue }

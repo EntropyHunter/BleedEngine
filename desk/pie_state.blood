@@ -15,6 +15,8 @@ pub enum PiePick {
     /// Something of the menu "Add", by its title.
     Add(str),
     Walls,
+    /// An opening cut into the wall under the wheel.
+    Opening(str),
     Colour(f64, f64, f64),
     Posture(str),
     EditPose,
@@ -51,7 +53,9 @@ pub struct PieMenu {
     /// A pinned row that is being dragged, "" none.
     pub dragged: str = "",
     /// What the field held before the dial changed it, for giving up.
-    pub changed: bool = false
+    pub changed: bool = false,
+    /// The slot of the picture of the thing for the middle of the wheel, 0 when it has none.
+    pub picture: u64 = 0
 }
 
 /// What the editor keeps of the wheels: the one open, the pins of every kind, and the right button on its way.
@@ -60,8 +64,13 @@ pub struct Pies {
     pub pins: Vec<(str, str)> = [],
     pub press: [f32; 2] = [0.0, 0.0],
     pub moved: bool = false,
+    /// The wheel that is being opened is the one for adding.
+    pub adding: bool = false,
     /// Milliseconds that have passed, for the dials.
-    pub clock: f64 = 0.0
+    pub clock: f64 = 0.0,
+    /// Pictures of things asked for so far, and the last one drawn.
+    pub pictures: u64 = 0,
+    pub drawn: u64 = 0
 }
 
 pub fn Pies.new() -> Pies { Pies {} }
@@ -79,6 +88,13 @@ pub fn Pies.set_pins(mut p: Pies, kind: str, names: Vec<str>) {
 /// The live view in the window: left, top, width, height.
 pub fn App.view_box(s: App) -> [f32; 4] { [s.view_place.x, s.view_place.y, s.view_place.w, s.view_place.h] }
 
+/// The wheel for adding, whatever lies under the mouse.
+pub fn App.open_adding_pie(mut s: App) needs { bleed_engine.gl.Gl } {
+    s.pie.adding = true
+    s.open_pie(false)
+    s.pie.adding = false
+}
+
 /// Opens the wheel where the mouse is. With `flick` a held key opened it: letting go chooses.
 pub fn App.open_pie(mut s: App, flick: bool) needs { bleed_engine.gl.Gl } {
     let view = s.view_box()
@@ -90,8 +106,9 @@ pub fn App.open_pie(mut s: App, flick: bool) needs { bleed_engine.gl.Gl } {
     let at_x = ((px - view[0]) / view[2]).to_f64()
     let at_y = ((py - view[1]) / view[3]).to_f64()
     let found = s.studio.pointed(at_x, at_y)
-    let target = s.pie_target(found)
-    let z = (view[2] / 1400.0).max(0.82).min(1.15)
+    let target = if s.pie.adding { PieTarget { kind: bleed_engine.pie.PieKind.Floor, path: "", title: "Add here", word: "empty floor", icon: "plus" } } else { s.pie_target(found, at_x, at_y) }
+    // As large as in the mock-ups; smaller only in a view that could not hold it.
+    let z = (view[3].min(view[2]) / 420.0).max(0.75).min(1.0)
     let reach = 200.0 * z
     let mut_x = px.max(view[0] + reach).min(view[0] + view[2] - reach)
     let mut_y = py.max(view[1] + reach.min(view[3] / 2.0)).min(view[1] + view[3] - reach.min(view[3] / 2.0))
@@ -109,6 +126,7 @@ pub fn App.open_pie(mut s: App, flick: bool) needs { bleed_engine.gl.Gl } {
         // A place that would open onto nothing is left empty.
         let needs = item.does == bleed_engine.pie.Does.Under || item.does == bleed_engine.pie.Does.Look || item.does == bleed_engine.pie.Does.DoorWindow || item.does == bleed_engine.pie.Does.Height || item.does == bleed_engine.pie.Does.Width || item.does == bleed_engine.pie.Does.Open
         if needs && subs[k].len() == 0 && dial is .None { slots.push(.None); continue }
+        if item.does == bleed_engine.pie.Does.Talk && s.talk_call(target.path) is .None { slots.push(.None); continue }
         slots.push(.Some(bleed_engine.pie.Slot { pieces: subs[k].len(), dial }))
     }
     let shown: Vec<Option<bleed_engine.pie.Item>> = []
@@ -118,16 +136,40 @@ pub fn App.open_pie(mut s: App, flick: bool) needs { bleed_engine.gl.Gl } {
     }
     let wheel = bleed_engine.pie.Wheel.new(move slots)
     wheel.flick = flick
+    let picture = s.next_wheel_picture(target.path)
     s.pie.open = .Some(PieMenu {
+        picture,
         kind: target.kind, wheel, items: shown, subs, x: mut_x, y: mut_y, z, view, at_x, at_y,
         title: target.title.clone(), word: target.word.clone(), icon: target.icon.clone(), path: target.path.clone()
     })
 }
 
+/// Pictures of things in the wheel take slots after those of the models and of the chosen thing.
+const WHEEL_SLOT: u64 = PORTRAIT_SLOT + 2000000
+
+fn App.next_wheel_picture(mut s: App, path: str) -> u64 {
+    if !path.starts_with("actors/") { return 0 }
+    s.pie.pictures += 1
+    WHEEL_SLOT + s.pie.pictures
+}
+
+/// Draws the picture the open wheel waits for; its slot, or 0.
+pub fn App.wheel_portrait(mut s: App) -> u64 needs { bleed_engine.gl.Gl } {
+    let .Some(m) = s.pie.open.take() else { return 0 }
+    let slot = m.picture
+    let path = m.path.clone()
+    s.pie.open = .Some(move m)
+    if slot == 0 || slot == s.pie.drawn || s.playing || !s.ready { return 0 }
+    s.pie.drawn = slot
+    s.studio.portrait(s.studio.value_at(s.studio.scene, path))
+    s.view_changed = true
+    slot
+}
+
 struct PieTarget { pub kind: bleed_engine.pie.PieKind, pub path: str, pub title: str, pub word: str, pub icon: str }
 
 /// What the wheel is about, from what lies under the mouse.
-fn App.pie_target(s: App, found: bleed_engine.editor.Pointed) -> PieTarget {
+fn App.pie_target(s: App, found: bleed_engine.editor.Pointed, at_x: f64, at_y: f64) -> PieTarget {
     let floor = PieTarget { kind: bleed_engine.pie.PieKind.Floor, path: "", title: "Add here", word: "empty floor", icon: "plus" }
     let .Some(i) = s.studio.things.of(found.path) else { return floor }
     let thing = s.studio.things.all[i]
@@ -139,6 +181,12 @@ fn App.pie_target(s: App, found: bleed_engine.editor.Pointed) -> PieTarget {
     }
     let flat = found.normal.y > 0.7
     let kind = thing.kind
+    // On a room that was built the wheel is about the wall or the floor under the mouse.
+    if s.studio.room_part_at(path, at_x, at_y) is .Some(part) {
+        if flat { return floor }
+        let called = if s.studio.room_of(path) is .Some(n) { s.studio.value_at(s.studio.scene, "editor/rooms/$n").text_or("name", "room") } else { "room" }
+        return PieTarget { kind: bleed_engine.pie.PieKind.Wall, path: part, title: s.studio.name_of(part), word: called, icon: "wall" }
+    }
     if thing.piece == bleed_engine.things.Piece.Door { return PieTarget { kind: bleed_engine.pie.PieKind.Door, path, title: name, word: if room.len() > 0 { room } else { "door" }, icon: "door" } }
     // A floor is where things are put.
     if flat && (thing.piece == bleed_engine.things.Piece.Floor || thing.piece == bleed_engine.things.Piece.Ceiling) { return floor }
@@ -209,12 +257,13 @@ fn App.pie_subs(s: App, does: bleed_engine.pie.Does, path: str, x: f64, y: f64) 
         }
         .Things => {
             for name in ["chair", "stool", "armchair", "bench"] { if s.has_model(name) { out.push(sub(capitalized(name), "cube", .Model(name.clone()))) } }
-            out.push(sub("All models…", "more", .AllModels))
+            out.push(sub("From drawer", "more", .AllModels))
         }
         .AddRoom => ()
         .DoorWindow => {
-            if s.has_model("door") { out.push(sub("Door", "door", .Model("door"))) }
-            if s.has_model("window") { out.push(sub("Window", "window", .Model("window"))) }
+            out.push(sub("Door", "door", .Opening("door")))
+            out.push(sub("Window", "window", .Opening("window")))
+            out.push(sub("Opening", "cube", .Opening("opening")))
             out.push(sub("Pull walls", "only", .Walls))
         }
         .Colour => {

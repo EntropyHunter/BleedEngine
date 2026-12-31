@@ -1,0 +1,112 @@
+namespace desk
+
+// Over the picture of a scene: who stands where, and the bar that says what else is shown.
+
+/// The people whose chips would lie over each other, written as one.
+struct Crowd { pub x: f32, pub y: f32, pub names: Vec<str>, pub paths: Vec<str> }
+
+/// "Mama", "Mama (2)" for two of one name, "Tata + 2" for a crowd.
+fn crowd_words(names: Vec<str>) -> str {
+    let same = true
+    for n in names { if n != names[0] { same = false } }
+    if names.len() == 1 { return names[0].clone() }
+    if same { return "${names[0]} (${names.len()})" }
+    "${names[0]} + ${names.len() - 1}"
+}
+
+fn App.crowds(s: App, width: f32, height: f32) -> Vec<Crowd> {
+    let out: Vec<Crowd> = []
+    for i in 0..s.studio.things.all.len() {
+        let thing = s.studio.things.all[i].clone()
+        if thing.kind != bleed_engine.things.ThingKind.Person || thing.bounds.is_nothing() || s.studio.is_hidden(thing.path) { continue }
+        let .Some(p) = s.studio.seen_at(thing.bounds.middle().plus(bleed_engine.space.Vec3.new(0.0, 1.5, 0.0))) else { continue }
+        let x = p[0].to_f32() * width
+        let y = p[1].to_f32() * height
+        if x < 0.0 || y < 0.0 || x > width || y > height { continue }
+        let joined = false
+        for k in 0..out.len() {
+            if std.f32.abs(out[k].x - x) < 70.0 && std.f32.abs(out[k].y - y) < 24.0 {
+                out[k].names.push(thing.name.clone())
+                out[k].paths.push(thing.path.clone())
+                joined = true
+                break
+            }
+        }
+        if !joined { out.push(Crowd { x, y, names: [thing.name.clone()], paths: [thing.path.clone()] }) }
+    }
+    out
+}
+
+/// The nearest place above or below that is free.
+fn aside(taken: Vec<[f32; 4]>, chip: [f32; 4]) -> [f32; 4] {
+    let x = chip[0]
+    let y = chip[1]
+    let w = chip[2]
+    let h = chip[3]
+    for step in [0.0f32, -1.0, 1.0, -2.0, 2.0, -3.0] {
+        let at = [x, (y + step * 24.0).max(0.0), w, h]
+        if !lies_over(taken, at) { return at }
+    }
+    chip
+}
+
+/// A dark chip with the picture of a person and the name, over each person; a press chooses.
+pub fn people_chips(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.playing { return }
+    let crowds = s.crowds(width, height)
+    // Chips step aside from the room names and from each other.
+    let taken: Vec<[f32; 4]> = [n.at for n in s.name_places(width, height)]
+    let places: Vec<[f32; 2]> = []
+    for k in 0..crowds.len() {
+        let w = text_wide(crowd_words(crowds[k].names), 12.0, false) + 36.0
+        let at = aside(taken, [(crowds[k].x - w / 2.0).max(0.0), (crowds[k].y - 11.0).max(0.0), w, 22.0])
+        taken.push(at)
+        places.push([at[0], at[1]])
+    }
+    v.stack("people", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        for k in 0..crowds.len() {
+            let said = crowd_words(crowds[k].names)
+            let w = text_wide(said, 12.0, false) + 36.0
+            let left = places[k][0]
+            let top = places[k][1]
+            let press = "pick:${crowds[k].paths[0]}"
+            v.col_at("person", k, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad: ui.Insets { left: left, top: top, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x161616, 0.85)), radius: 11.0 })
+                v.stack("chip", ui.Box { style: back, w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: 22.0 } }) { mut v =>
+                    words(mut v, said, 26.0, 4.0, w - 30.0, 12.0, rgb(0xF0F0F0), .Left, false)
+                    v.canvas("picture", ui.Size.new(24.0, 22.0)) { mut c, t => row_picture(mut c, bleed_engine.things.RowIcon.Person, 14.0, 11.0) }
+                    v.on_click(Msg.Card(press))
+                }
+            }
+        }
+    }
+}
+
+/// "Show in the view:" with a switch for each kind, under a scene where nothing is chosen.
+pub fn show_bar(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    if s.playing || !s.in_scene() || s.studio.chosen.len() > 0 || !s.studio.shown.overlays { return }
+    let tool = s.studio.handles.tool
+    if tool == bleed_engine.editor.Tool.Room || tool == bleed_engine.editor.Tool.Door || tool == bleed_engine.editor.Tool.Walls || s.adding_picked() { return }
+    let shown = s.studio.shown
+    let kinds: [(str, bool, u32); 6] = [("Room names", shown.rooms, 20), ("People", shown.points, 2), ("Spots", shown.spots, 24),
+        ("Lamps", shown.lamps, 3), ("Texts", shown.texts, 25), ("Sounds", shown.sounds, 18)]
+    let said = "Show in the view:"
+    let total = text_wide(said, 12.5, false) + 34.0
+    for kind in kinds { total += text_wide(kind.0, 12.0, false) + 24.0 }
+    if width < total + 16.0 || height < 200.0 { return }
+    v.col("show", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, justify: ui.Justify.End, align: ui.Align.Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 12.0 } }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1D1D1D, 0.92)), radius: 8.0 })
+        v.row("bar", ui.Box { style: back, w: ui.Sizing.Fixed { pt: total }, h: ui.Sizing.Fixed { pt: 34.0 }, gap: 4.0, align: ui.Align.Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            let words_style = v.style(ui.Style { color: .Some(rgb(INK)), font: face(12.5, false) })
+            v.text_box("said", said, ui.Sizing.Fixed { pt: text_wide(said, 12.5, false) + 8.0 }, ui.Sizing.Hug, words_style)
+            for i in 0..6u64 {
+                let (name, on, number) = kinds[i]
+                let style = v.style(ui.Style {
+                    radius: 10.0, font: face(12.0, false), text_align: .Some(.Center), color: .Some(rgb(if on { 0xFFFFFFu32 } else { 0xB8B8B8u32 })),
+                    bg: .Some(rgb(if on { BLUE } else { 0x3A3A3Au32 })), hover_bg: .Some(rgb(if on { 0x5585CBu32 } else { 0x4A4A4Au32 }))
+                })
+                v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => v.button_box("kind", name, ui.Sizing.Fixed { pt: text_wide(name, 12.0, false) + 20.0 }, ui.Sizing.Fixed { pt: 20.0 }, style, Msg.Show(number)) }
+            }
+        }
+    }
+}

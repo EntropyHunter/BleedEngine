@@ -1,0 +1,194 @@
+namespace bleed_engine.moves
+
+// A sentence put together from the rows of a file that has no description of its own.
+
+/// Which words stand for the channels of a body.
+fn part_word(channel: str) -> str {
+    match channel {
+        "leftArm" | "rightArm" => "arms"
+        "leftHand" | "rightHand" => "hands"
+        "head" => "head"
+        "lean" => "lean"
+        "thighs" | "shins" | "feet" => "legs"
+        "turn" => "turning"
+        "toolFoot" | "toolTop" => "a tool"
+        _ => ""
+    }
+}
+
+fn joined(words: Vec<str>) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        let between = if i == 0 { "" } else if i + 1 == words.len() { " and " } else { ", " }
+        out = "$out$between${words[i]}"
+    }
+    out
+}
+
+fn once(mut words: Vec<str>, word: str) {
+    if word.len() == 0 { return }
+    for w in words { if w == word { return } }
+    words.push(word.clone())
+}
+
+/// "1.5" for 1.4999, "92" for 92.0.
+pub fn short_number(x: f64) -> str {
+    let hundredths = (x.abs() * 100.0 + 0.5).floor().to_u64()
+    let sign = if x < 0.0 && hundredths > 0 { "-" } else { "" }
+    let rest = hundredths % 100
+    if rest == 0 { "$sign${hundredths / 100}" }
+    else if rest % 10 == 0 { "$sign${hundredths / 100}.${rest / 10}" }
+    else { "$sign${hundredths / 100}.${rest / 10}${rest % 10}" }
+}
+
+fn numbers_of(v: bleed_engine.data.Value) -> Vec<f64> {
+    if v.kind == bleed_engine.data.Kind.Number { return [v.x] }
+    [x.x for x in v.items]
+}
+
+/// How far the values of a channel get from the first: offsets from where the thing stands. `None` when a key names a
+/// place, so that the distance depends on the scene.
+fn reach(keys: bleed_engine.data.Value) -> Option<f64> {
+    let first: Vec<f64> = []
+    let here: Vec<f64> = []
+    let far: f64 = 0.0
+    let relative = false
+    for k in 0..keys.items.len() {
+        let value = field(keys.items[k], "value")
+        let now: Vec<f64> = []
+        if value.kind == bleed_engine.data.Kind.Record {
+            let of = value.text_or("of", "")
+            if of != "now" && of != "held" || k > 0 && !relative { return .None }
+            relative = true
+            let add = numbers_of(field(value, "add"))
+            for i in 0..3 {
+                let before = if of == "held" && i < here.len() { here[i] } else { 0.0 }
+                now.push(before + if i < add.len() { add[i] } else { 0.0 })
+            }
+        } else {
+            if relative { return .None }
+            now = numbers_of(value)
+        }
+        if k == 0 { first = if relative { [0.0, 0.0, 0.0] } else { now.clone() } }
+        let square: f64 = 0.0
+        for i in 0..now.len() { if i < first.len() { square += (now[i] - first[i]) * (now[i] - first[i]) } }
+        far = far.max(square.sqrt())
+        here = now
+    }
+    .Some(far)
+}
+
+fn thing_words(track: bleed_engine.data.Value) -> str {
+    let channels = field(track, "channels")
+    let words: Vec<str> = []
+    for i in 0..channels.items.len() {
+        let keys = channels.items[i]
+        match channels.names[i] {
+            "at" => match reach(keys) {
+                .Some(far) => if far > 0.004 { words.push("moves ${short_number(far)} m") }
+                .None => words.push("moves to a place")
+            }
+            "turn" => if reach(keys) is .Some(far) && far > 0.4 { words.push("turns ${short_number(far)}°") } else { words.push("turns") }
+            "rx" | "rz" => words.push("tips over")
+            "scale" => words.push("changes size")
+            _ => once(mut words, "changes")
+        }
+    }
+    joined(words)
+}
+
+/// Things that do the same are counted: "2 things turn 92°".
+fn things_sentence(tracks: Vec<bleed_engine.data.Value>) -> Vec<str> {
+    let deeds: Vec<str> = []
+    let names: Vec<Vec<str>> = []
+    for track in tracks {
+        let deed = thing_words(track)
+        if deed.len() == 0 { continue }
+        let at: u64 = 0
+        while at < deeds.len() && deeds[at] != deed { at += 1 }
+        if at == deeds.len() { deeds.push(deed.clone()); names.push([]) }
+        once(mut names[at], track.text_or("target", ""))
+    }
+    let out: Vec<str> = []
+    for i in 0..deeds.len() {
+        if names[i].len() > 1 { out.push("${names[i].len()} things: each ${deeds[i]}") }
+        else if names[i].len() == 1 { out.push("${names[i][0]} ${deeds[i]}") }
+        else { out.push("something ${deeds[i]}") }
+    }
+    out
+}
+
+fn property_words(track: bleed_engine.data.Value) -> str {
+    let keys = field(field(track, "channels"), "value")
+    let target = track.text_or("target", "a value")
+    if keys.items.len() == 0 { return "" }
+    let low: f64 = 0.0
+    let high: f64 = 0.0
+    for k in 0..keys.items.len() {
+        let x = field(keys.items[k], "value")
+        if x.kind != bleed_engine.data.Kind.Number { return "$target changes" }
+        low = if k == 0 { x.x } else { low.min(x.x) }
+        high = if k == 0 { x.x } else { high.max(x.x) }
+    }
+    if low == high { "$target is set to ${short_number(low)}" } else { "$target goes between ${short_number(low)} and ${short_number(high)}" }
+}
+
+fn camera_words(track: bleed_engine.data.Value) -> str {
+    let at = field(field(track, "channels"), "at")
+    let shots: u64 = 1
+    for k in 1..at.items.len() { if at.items[k].truth_or("cut", false) { shots += 1 } }
+    if shots > 1 { "the camera shows $shots shots" } else if at.items.len() > 1 { "the camera moves" } else { "the camera looks" }
+}
+
+fn first_said(track: bleed_engine.data.Value) -> str {
+    for clip in field(track, "clips").items {
+        let text = clip.text_or("text", "")
+        if text.len() > 0 { return "says “${bleed_engine.project.shortened(text, 60)}”" }
+    }
+    ""
+}
+
+/// What a person does, then what moves, then what is seen and heard.
+pub fn sentence_from_rows(v: bleed_engine.data.Value) -> str {
+    let parts: Vec<str> = []
+    let actors: Vec<bleed_engine.data.Value> = []
+    let other: Vec<str> = []
+    let scripted = false
+    for track in field(v, "tracks").items {
+        match track.text_or("kind", "") {
+            "body" | "held" | "person" => {
+                let channels = field(track, "channels")
+                for name in channels.names { once(mut parts, part_word(name)) }
+            }
+            "actor" => actors.push(track.clone())
+            "property" => once(mut other, property_words(track))
+            "lamp" => once(mut other, "the lamp ${track.text_or("target", "")} changes")
+            "camera" => once(mut other, camera_words(track))
+            "fade" => once(mut other, "the picture fades")
+            "voice" => once(mut other, first_said(track))
+            "events" => scripted = true
+            _ => if field(track, "clips").items.len() > 0 { once(mut other, "plays a sound") }
+        }
+    }
+    let out: Vec<str> = []
+    if parts.len() > 0 { out.push("somebody moves: ${joined(parts)}") }
+    for words in things_sentence(actors) { out.push(words.clone()) }
+    for words in other { out.push(words.clone()) }
+    if out.len() == 0 && scripted { out.push("only calls steps of a script") }
+    let text = ""
+    for words in out { text = if text.len() == 0 { words.clone() } else { "$text; $words" } }
+    if text.len() == 0 { return "" }
+    let bytes: Vec<u8> = []
+    for b in std.bytes.of_str(text) { bytes.push(b.clone()) }
+    if bytes[0] >= 'a' && bytes[0] <= 'z' && !names_a_thing(v, text) { bytes[0] -= 32 }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// A sentence that begins with the name of a thing keeps its small letter.
+fn names_a_thing(v: bleed_engine.data.Value, text: str) -> bool {
+    for track in field(v, "tracks").items {
+        let target = track.text_or("target", "")
+        if target.len() > 0 && text.starts_with(target) { return true }
+    }
+    false
+}

@@ -313,6 +313,10 @@ These are conventions of the scripts that the editor understands. Each is a reco
 - `persons`: a place, `rotation` and `character`.
 - `places` and `things`: spots where something can be done, and things that can be picked up.
 
+A record of `persons` or `places` with `"appears": "by itself"` is brought in without a script of its own; it may name a
+`talk` or a `script`. `library/scripts/placed.bleed` is the block that finds such records; a game calls it when it
+builds a scene. Without the field a record is there when a script asks for it.
+
 People and entrances always stand upright: they have only `rotation`.
 
 ## Sounds

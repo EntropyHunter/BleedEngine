@@ -1,0 +1,440 @@
+namespace desk
+
+// The drawer under the view: what it offers, what is picked from it, and putting that into the scene.
+
+/// The lists of the drawer.
+const DRAWER_LISTS: [str; 7] = ["Things", "People", "Lamps", "Spots and zones", "Sounds", "Effects", "Rooms and shapes"]
+/// All of the list, what stands in the scene, what was added lately, what was made here.
+const DRAWER_CHIPS: [str; 4] = ["All", "In this scene", "Recent", "Mine"]
+
+/// Slots of the pictures of the panel; the tiles use those of the list of models.
+const HEAD_SLOT: u64 = PORTRAIT_SLOT + 2000000
+const VERSION_SLOT: u64 = PORTRAIT_SLOT + 3000000
+const PERSON_SLOT: u64 = PORTRAIT_SLOT + 4000000
+
+/// The picture of what goes into a list of the scene, the same as in the list of things.
+pub fn icon_for(list: str) -> bleed_engine.things.RowIcon {
+    match list {
+        "persons" => bleed_engine.things.RowIcon.Person
+        "lights" | "lampChanges" => bleed_engine.things.RowIcon.Lamp
+        "halos" | "shafts" => bleed_engine.things.RowIcon.Glow
+        "places" => bleed_engine.things.RowIcon.Spot
+        "triggers" => bleed_engine.things.RowIcon.Trigger
+        "entrances" => bleed_engine.things.RowIcon.Entrance
+        "sounds" => bleed_engine.things.RowIcon.Sound
+        "sources" => bleed_engine.things.RowIcon.Effect
+        _ => bleed_engine.things.RowIcon.Thing
+    }
+}
+
+/// The list of the scene that a tile's record goes into.
+pub fn App.tile_list(s: App, t: Tile) -> str {
+    if t.what == 0u32 { return "actors" }
+    if t.what == 2u32 || t.what == 3u32 { return "sources" }
+    if t.what == 4u32 { return "persons" }
+    let things = new_things()
+    if t.n < things.len() { things[t.n].list.clone() } else { "actors" }
+}
+
+/// One tile: a thing and its versions. `what`: 0 a model, 1 a kind of record, 2 an effect, 3 a way to make one,
+/// 4 a character of the looks, 5 a tool of the shelf.
+pub struct Tile {
+    pub key: str,
+    pub title: str,
+    pub what: u32,
+    /// The models of the versions, or the id of the character; for a kind of record its number among those that
+    /// can be added.
+    pub names: Vec<str> = [],
+    pub n: u64 = 0,
+    /// How many of its kind stand in the scene, said under "In this scene".
+    pub used: u64 = 0
+}
+
+pub struct Drawer {
+    pub open: bool = false,
+    pub list: u32 = 0,
+    pub chip: u32 = 0,
+    pub words: str = "",
+    /// The first tile that is seen.
+    pub first: u64 = 0,
+    pub tiles: Vec<Tile> = [],
+    /// What the tiles were made for.
+    pub listed: str = "",
+    pub counts: Vec<u64> = [],
+    /// The tile that is being added and which of its versions.
+    pub picked: Option<u64> = .None,
+    pub version: u64 = 0,
+    /// The mouse button is down on a tile since that place, and it has moved away.
+    pub held: bool = false,
+    pub from: [f32; 2] = [0.0, 0.0],
+    pub moved: bool = false,
+    /// The keys of what was added lately, the latest first.
+    pub recent: Vec<str> = [],
+    /// Pictures that have been drawn, by their slot.
+    pub drawn: Map<u64, bool>
+}
+
+pub fn Drawer.new() -> Drawer { Drawer { drawn: Map.new() } }
+
+/// What is done with the drawer.
+pub enum DrawerMsg {
+    Open, Close, ListOf(u32), Chip(u32), Words(str), Turned(f64),
+    /// The button went down on a tile, moved, was let go: places are in the window; `free` = without the magnet,
+    /// `keep` = put it down and go on adding.
+    Press(u64, f32, f32), Drag(f32, f32, bool), Drop(f32, f32, bool, bool),
+    Version(u64), Quarter, Cancel
+}
+
+/// The drawer is offered where a scene is being laid out.
+pub fn App.drawer_shown(s: App) -> bool { s.drawer.open && s.in_scene() && !s.playing && !s.graph_shown() && !s.paint.open }
+
+pub fn App.adding_picked(s: App) -> bool { s.drawer.picked is .Some(_) && s.drawer_shown() }
+
+pub fn App.open_drawer(mut s: App) needs { bleed_engine.gl.Gl } {
+    if s.studio.scene.len() == 0 || s.playing { return }
+    if !s.in_scene() { s.show_file(s.studio.scene.clone()) }
+    s.drawer.open = true
+    s.drawer.words = ""
+    s.drawer.listed = ""
+}
+
+fn App.stop_adding(mut s: App) needs { bleed_engine.gl.Gl } {
+    s.drawer.picked = .None
+    s.drawer.held = false
+    s.studio.end_adding()
+    s.view_changed = true
+}
+
+pub fn App.drawer_update(mut s: App, msg: DrawerMsg) needs { bleed_engine.gl.Gl } {
+    match msg {
+        .Open => s.open_drawer()
+        .Close => { s.stop_adding(); s.drawer.open = false }
+        .ListOf(k) => { s.drawer.list = k; s.drawer.first = 0; s.drawer.words = ""; s.stop_adding() }
+        .Chip(k) => { s.drawer.chip = k; s.drawer.first = 0; s.stop_adding() }
+        .Words(words) => { s.drawer.words = words.clone(); s.drawer.first = 0; s.stop_adding() }
+        .Turned(by) => s.roll_drawer(by)
+        .Press(i, x, y) => s.press_tile(i, x, y)
+        .Drag(x, y, free) => s.drag_tile(x, y, free)
+        .Drop(x, y, free, keep) => s.drop_tile(x, y, free, keep)
+        .Version(k) => { s.drawer.version = k; s.begin_picked() }
+        .Quarter => { s.studio.adding_quarter(); s.view_changed = true }
+        .Cancel => s.stop_adding()
+    }
+    s.list_drawer()
+}
+
+fn App.roll_drawer(mut s: App, by: f64) {
+    let n = s.drawer.tiles.len()
+    if by > 0.0 && s.drawer.first + 1 < n { s.drawer.first += 1 }
+    if by < 0.0 && s.drawer.first > 0 { s.drawer.first -= 1 }
+}
+
+fn App.press_tile(mut s: App, i: u64, x: f32, y: f32) needs { bleed_engine.gl.Gl } {
+    if i >= s.drawer.tiles.len() { return }
+    if s.drawer.tiles[i].what == 3u32 { s.menu_at_mouse(Menu.NewEffect); return }
+    if s.drawer.tiles[i].what == 5u32 { s.start_room_tool(); return }
+    s.drawer.picked = .Some(i)
+    s.drawer.version = s.usual_version(i)
+    s.drawer.held = true
+    s.drawer.moved = false
+    s.drawer.from = [x, y]
+    s.begin_picked()
+}
+
+/// The tool "room" of the shelf, as if it were pressed there.
+fn App.start_room_tool(mut s: App) needs { bleed_engine.gl.Gl } {
+    s.stop_adding()
+    s.studio.handles.tool = bleed_engine.editor.Tool.Room
+    s.build.wall = ""
+    s.view_changed = true
+}
+
+/// The version that stands most often in the scene, else the first.
+fn App.usual_version(s: App, i: u64) -> u64 {
+    let used: Vec<str> = []
+    bleed_engine.things.models_in(s.studio.value_at(s.studio.scene, ""), mut used)
+    let best: u64 = 0
+    let most: u64 = 0
+    for k in 0..s.drawer.tiles[i].names.len() {
+        let count: u64 = 0
+        for u in used { if u == s.drawer.tiles[i].names[k] { count += 1 } }
+        if count > most { most = count; best = k }
+    }
+    best
+}
+
+/// The record of what is picked, as it would be written at the start of the world, its list and, where the list is
+/// kept by names, how its name begins.
+fn App.picked_record(s: App) -> Option<(bleed_engine.data.Value, str, str)> {
+    let .Some(i) = s.drawer.picked else { return .None }
+    if i >= s.drawer.tiles.len() { return .None }
+    let tile_kind = s.drawer.tiles[i].what
+    if tile_kind == 0u32 {
+        if s.drawer.version >= s.drawer.tiles[i].names.len() { return .None }
+        let name = s.drawer.tiles[i].names[s.drawer.version].clone()
+        let node = bleed_engine.data.record().with("name", bleed_engine.data.text(name.clone())).with("model", bleed_engine.data.text(name))
+            .with("at", bleed_engine.data.point(bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)))
+        return .Some((move node, "actors", ""))
+    }
+    if tile_kind == 2u32 {
+        let node = bleed_engine.data.record().with("effect", bleed_engine.data.text(s.drawer.tiles[i].title.clone()))
+            .with("x", bleed_engine.data.number(0.0)).with("y", bleed_engine.data.number(0.0)).with("z", bleed_engine.data.number(0.0))
+        return .Some((move node, "sources", ""))
+    }
+    if tile_kind == 4u32 {
+        let node = bleed_engine.data.record().with("character", bleed_engine.data.text(s.drawer.tiles[i].names[0].clone()))
+            .with("firstName", bleed_engine.data.text(s.drawer.tiles[i].title.clone())).with("x", bleed_engine.data.number(0.0))
+            .with("y", bleed_engine.data.number(0.0)).with("z", bleed_engine.data.number(0.0)).with("rotation", bleed_engine.data.number(0.0))
+            .with("appears", bleed_engine.data.text(bleed_engine.things.BY_ITSELF.clone()))
+        return .Some((move node, "persons", "person"))
+    }
+    let things = new_things()
+    let n = s.drawer.tiles[i].n
+    if n >= things.len() { return .None }
+    let .Ok(node) = (try bleed_engine.data.parse(std.bytes.of_str(things[n].value))) else { return .None }
+    .Some((node, things[n].list.clone(), things[n].name.clone()))
+}
+
+fn App.begin_picked(mut s: App) needs { bleed_engine.gl.Gl } {
+    let .Some(found) = s.picked_record() else { return }
+    s.studio.begin_adding(found.1, found.2, found.0.clone())
+    s.view_changed = true
+}
+
+/// The place in the view of a place in the window, in parts of its width and height.
+fn App.in_view(s: App, x: f32, y: f32) -> Option<[f64; 2]> {
+    let (left, top, wide_part, high) = s.view_rect()
+    if x < left || y < top || x > left + wide_part || y > top + high || wide_part <= 0.0 { return .None }
+    .Some([((x - left) / wide_part).to_f64(), ((y - top) / high).to_f64()])
+}
+
+fn App.drag_tile(mut s: App, x: f32, y: f32, free: bool) needs { bleed_engine.gl.Gl } {
+    if !s.drawer.held { return }
+    if (x - s.drawer.from[0]).abs() + (y - s.drawer.from[1]).abs() > 6.0 { s.drawer.moved = true }
+    if !s.drawer.moved { return }
+    if s.in_view(x, y) is .Some(at) { s.studio.adding_move(at[0], at[1], free) } else { s.studio.adding_out() }
+    s.view_changed = true
+}
+
+/// Let go: a click on the tile leaves it picked for a click in the view, a drag into the view puts it down.
+fn App.drop_tile(mut s: App, x: f32, y: f32, free: bool, keep: bool) needs { bleed_engine.gl.Gl } {
+    if !s.drawer.held { return }
+    s.drawer.held = false
+    if !s.drawer.moved { return }
+    if s.in_view(x, y) is .Some(at) { s.put_down(at[0], at[1], free, keep) } else { s.stop_adding() }
+}
+
+/// Puts what is picked at this place of the view. With `keep` it stays picked.
+pub fn App.put_down(mut s: App, x: f64, y: f64, free: bool, keep: bool) needs { bleed_engine.gl.Gl } {
+    s.studio.adding_move(x, y, free)
+    s.drop_picked(keep)
+}
+
+/// Puts what is picked where it is seen now.
+pub fn App.drop_picked(mut s: App, keep: bool) needs { bleed_engine.gl.Gl } {
+    let .Some(i) = s.drawer.picked else { return }
+    if i >= s.drawer.tiles.len() { return }
+    let key = s.drawer.tiles[i].key.clone()
+    if s.studio.adding_drop().len() == 0 { s.say("Could not place it.", true); return }
+    s.remember_added(key)
+    if keep { s.begin_picked() } else { s.stop_adding() }
+    s.view_changed = true
+}
+
+fn App.remember_added(mut s: App, key: str) {
+    let out: Vec<str> = [key.clone()]
+    for k in s.drawer.recent { if k != key && out.len() < 24 { out.push(k.clone()) } }
+    s.drawer.recent = move out
+}
+
+// ---- what the drawer offers ----
+
+/// The model files of the project by their names.
+fn App.model_names(s: App) -> Vec<str> {
+    [bleed_engine.editor.model_name(f.name) for f in s.files if f.name.starts_with("models/") && f.name.ends_with(".json")]
+}
+
+/// Everything one list offers, before the chips and the search.
+fn App.offered(s: App) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    let list = s.drawer.list
+    if list == 0u32 {
+        for v in bleed_engine.things.group_versions(s.model_names()) {
+            out.push(Tile { key: "model:${v.base}", title: bleed_engine.things.thing_name(v.base), what: 0u32, names: v.names.clone() })
+        }
+        return out
+    }
+    // Rooms are drawn with the tool of the shelf; it is offered first.
+    if list == 6u32 { out.push(Tile { key: "tool:room", title: "Room", what: 5u32 }) }
+    let things = new_things()
+    for i in 0..things.len() {
+        let where_to = things[i].list.clone()
+        let goes = if where_to == "persons" { 1u32 } else if where_to == "lights" || where_to == "lampChanges" || where_to == "halos" || where_to == "shafts" { 2u32 }
+            else if where_to == "places" || where_to == "entrances" || where_to == "triggers" { 3u32 } else if where_to == "sounds" { 4u32 }
+            else if where_to == "sources" { 5u32 } else { 6u32 }
+        if goes != list || things[i].title.len() == 0 || list == 5u32 { continue }
+        out.push(Tile { key: "kind:$i", title: if list == 1u32 { "New person" } else { things[i].title.clone() }, what: 1u32, n: i })
+    }
+    if list == 1u32 { s.offer_people(mut out) }
+    if list == 5u32 {
+        if s.studio.effects_file() is .Some(file) {
+            for name in s.studio.value_at(file, "").names { out.push(Tile { key: "effect:$name", title: name.clone(), what: 2u32 }) }
+        }
+        out.push(Tile { key: "new-effect", title: "New effect…", what: 3u32 })
+    }
+    out
+}
+
+/// The people the project describes: its looks, with the names the scenes give them.
+fn App.offer_people(s: App, mut out: Vec<Tile>) {
+    let looks = s.studio.looks_file()
+    if looks.len() == 0 { return }
+    let scenes = [s.studio.value_at(f.name, "") for f in s.files if f.name.starts_with("scenes/")]
+    for one in bleed_engine.things.people_of(s.studio.value_at(looks, ""), scenes) {
+        let title = if one.name.len() > 0 { one.name.clone() } else { capitalized(bleed_engine.things.thing_name(one.character)) }
+        out.push(Tile { key: "person:${one.character}", title, what: 4u32, names: [one.character.clone()] })
+    }
+}
+
+/// How many records of the scene are of this tile's kind; a model counts as 1 when it stands there.
+fn App.used_in_scene(s: App, t: Tile, used: [str], scene: bleed_engine.data.Value) -> u64 {
+    if t.what == 0u32 {
+        for name in t.names { if has_text(used, name) { return 1 } }
+        return 0
+    }
+    let list = s.tile_list(t)
+    let out: u64 = 0
+    let value = if t.what == 1u32 && list == "actors" { new_things()[t.n].value.clone() } else { "" }
+    for node in bleed_engine.things.records_of(scene, list) {
+        let fits = if t.what == 2u32 { node.text_or("effect", "") == t.title }
+            else if t.what == 4u32 { node.text_or("character", "") == t.names[0] }
+            else if list == "lights" { node.has("rhythm") == (t.title == "Blinking lamp") }
+            else if list == "actors" { is_of_kind(node, value) }
+            // "New person" stands for those whose character the looks don't have.
+            else if list == "persons" { !s.has_look(node.text_or("character", "")) }
+            else { true }
+        if fits { out += 1 }
+    }
+    out
+}
+
+fn App.has_look(s: App, character: str) -> bool {
+    let looks = s.studio.looks_file()
+    looks.len() > 0 && s.studio.value_at(looks, "").has(character)
+}
+
+/// Whether a shape of the scene is of the kind written so: the same key says what it is.
+fn is_of_kind(node: bleed_engine.data.Value, value: str) -> bool {
+    let .Ok(kind) = (try bleed_engine.data.parse(std.bytes.of_str(value))) else { return false }
+    for key in kind.names {
+        if key != "name" && key != "at" { return node.has(key) }
+    }
+    false
+}
+
+/// Whether a tile passes the chip.
+fn App.chip_takes(s: App, t: Tile, chip: u32, here: u64, changed: [str]) -> bool {
+    if chip == 0u32 { return true }
+    if chip == 1u32 { return here > 0 }
+    if chip == 2u32 { return has_text(s.drawer.recent, t.key) }
+    if t.what != 0u32 { return false }
+    for name in t.names {
+        if has_text(changed, "models/$name.json") || s.studio.value_at("models/$name.json", "").find("editor/mine") is .Some(_) { return true }
+    }
+    false
+}
+
+/// Makes the tiles again when the list, the words or the scene have changed.
+pub fn App.list_drawer(mut s: App) {
+    if !s.drawer.open { return }
+    let key = "${s.drawer.list}|${s.drawer.chip}|${s.drawer.words}|${s.files.len()}|${s.studio.scene}|${s.studio.version_of(s.studio.scene)}|${s.drawer.recent.len()}"
+    if key == s.drawer.listed { return }
+    s.drawer.listed = key
+    let used: Vec<str> = []
+    let scene = s.studio.value_at(s.studio.scene, "")
+    bleed_engine.things.models_in(scene, mut used)
+    let changed = s.studio.changed_files()
+    let words = s.drawer.words
+    let counts: Vec<u64> = [0, 0, 0, 0]
+    // By how well the name fits what is searched for: itself, beginning so, a later word, anywhere.
+    let found: Vec<(u32, Tile)> = []
+    for offer in s.offered() {
+        let t = copy_tile(offer)
+        t.used = s.used_in_scene(offer, used, scene)
+        for chip in 0..4u64 {
+            if !s.chip_takes(t, chip.to_u32(), t.used, changed) { continue }
+            // Records are counted one by one, so that the number is that of the lamps or sounds of the scene.
+            counts[chip] += if chip == 1 { t.used } else { 1 }
+        }
+        if !s.chip_takes(t, s.drawer.chip, t.used, changed) { continue }
+        let rank = if words.len() == 0 { 0u32 } else { bleed_engine.things.name_rank(t.title, words) ?? 9u32 }
+        if rank < 9u32 { found.push((rank, move t)) }
+    }
+    let tiles: Vec<Tile> = []
+    for rank in 0u32..4u32 {
+        for f in found { if f.0 == rank { tiles.push(copy_tile(f.1)) } }
+    }
+    s.drawer.tiles = move tiles
+    s.drawer.counts = move counts
+}
+
+fn copy_tile(t: Tile) -> Tile { Tile { key: t.key.clone(), title: t.title.clone(), what: t.what, names: t.names.clone(), n: t.n, used: t.used } }
+
+// ---- pictures ----
+
+fn App.model_number(s: App, name: str) -> u64 { s.file_number("models/$name.json") ?? 0 }
+
+fn App.person_number(s: App, character: str) -> u64 {
+    let names = s.studio.value_at(s.studio.looks_file(), "").names
+    for i in 0..names.len() { if names[i] == character { return PERSON_SLOT + i } }
+    0
+}
+
+/// The slot of the large picture of a tile, 0 for one that has only its icon.
+fn App.head_slot(s: App, i: u64) -> u64 {
+    if i >= s.drawer.tiles.len() { return 0 }
+    let what = s.drawer.tiles[i].what
+    // Its own slot: a surface is shown in one place only.
+    if what == 4u32 { return s.person_number(s.drawer.tiles[i].names[0]) + 500000 }
+    if what != 0u32 { return 0 }
+    let k = if s.drawer.version < s.drawer.tiles[i].names.len() { s.drawer.version } else { 0 }
+    HEAD_SLOT + s.model_number(s.drawer.tiles[i].names[k])
+}
+
+/// The pictures the drawer and its panel show now: the slot and the model.
+fn App.pictures_wanted(s: App) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    if !s.drawer_shown() { return out }
+    if s.drawer.picked is .Some(i) && i < s.drawer.tiles.len() && s.drawer.tiles[i].what == 4u32 {
+        out.push((s.head_slot(i), "@${s.drawer.tiles[i].names[0]}"))
+    }
+    if s.drawer.picked is .Some(i) && i < s.drawer.tiles.len() && s.drawer.tiles[i].what == 0u32 {
+        for k in 0..s.drawer.tiles[i].names.len() {
+            let name = s.drawer.tiles[i].names[k].clone()
+            if k == s.drawer.version { out.push((HEAD_SLOT + s.model_number(name), name.clone())) }
+            if k < 8 { out.push((VERSION_SLOT + s.model_number(name), name)) }
+        }
+    }
+    for i in s.drawer.first..s.drawer.tiles.len() {
+        if i >= s.drawer.first + 16 { break }
+        if s.drawer.tiles[i].what == 4u32 { out.push((s.person_number(s.drawer.tiles[i].names[0]), "@${s.drawer.tiles[i].names[0]}")) }
+        if s.drawer.tiles[i].what != 0u32 { continue }
+        let name = s.drawer.tiles[i].names[0].clone()
+        out.push((PORTRAIT_SLOT + s.model_number(name), name))
+    }
+    out
+}
+
+/// Draws the next picture of the drawer that is waited for; its slot, or 0.
+pub fn App.drawer_portrait(mut s: App) -> u64 needs { bleed_engine.gl.Gl } {
+    if s.playing || !s.ready { return 0 }
+    for one in s.pictures_wanted() {
+        let (slot, name) = (one.0, one.1.clone())
+        if s.drawer.drawn.contains(slot) { continue }
+        s.drawer.drawn.insert(slot, true)
+        if name.starts_with("@") { s.studio.portrait_person(name[1..name.len()]) } else { s.studio.portrait(bleed_engine.data.record().with("model", bleed_engine.data.text(name))) }
+        s.view_changed = true
+        return slot
+    }
+    0
+}

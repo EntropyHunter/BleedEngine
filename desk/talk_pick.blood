@@ -1,0 +1,138 @@
+namespace desk
+
+// The list of the project's talks, to give one to a person or a spot, and a new one at its top.
+
+/// What the list of talks holds while it is open.
+pub struct TalkPick {
+    /// The record that gets the talk.
+    pub record: str = "",
+    pub all: Vec<bleed_engine.things.TalkEntry> = [],
+    /// How many talk files `all` was read from.
+    pub files: u64 = 0,
+    pub wants_keys: bool = false
+}
+
+/// How high a talk is in the list: its name and the first thing it says.
+const TALK_HIGH: f32 = 36.0
+
+/// The search field of the open list, so that it can be given the keyboard.
+pub fn talk_search() -> ui.Id { ui.Id.root().child("root").child("popup").child("across").child("menu").child("search") }
+
+fn App.talk_files(s: App) -> Vec<str> { [f.name.clone() for f in s.files if f.name.starts_with("talks/") && f.name.ends_with(".json")] }
+
+/// Opens the list for a record; files of talks not read yet are asked for.
+pub fn App.open_talk_list(mut s: App, record: str) {
+    for f in s.talk_files() { if !s.studio.has(f) { s.order(file_deed("read", f)) } }
+    s.talk_pick = TalkPick { record: record.clone(), wants_keys: true }
+    s.answer = ""
+    s.menu = Menu.PickTalk
+}
+
+/// Reads the talks again when more of their files have come.
+pub fn App.list_talks(mut s: App) {
+    if s.menu != Menu.PickTalk { return }
+    let read: Vec<str> = [f.clone() for f in s.talk_files() if s.studio.has(f)]
+    if read.len() == s.talk_pick.files { return }
+    let all: Vec<bleed_engine.things.TalkEntry> = []
+    for file in read {
+        let data = s.studio.value_at(file, "")
+        let paths: Vec<str> = [t.path.clone() for t in bleed_engine.graph.talks_in(data)]
+        for e in bleed_engine.things.talk_entries(file, bleed_engine.project.base_name(file), data, paths) {
+            all.push(bleed_engine.things.TalkEntry { id: e.id.clone(), name: e.name.clone(), about: e.about.clone(), first: e.first.clone(), file: e.file.clone() })
+        }
+    }
+    s.talk_pick.all = all
+    s.talk_pick.files = read.len()
+}
+
+/// The talks that hold what was typed, in their name, their file or what they say first.
+pub fn talks_found(s: App) -> Vec<u64> {
+    let words = s.answer.lower()
+    let found: Vec<u64> = []
+    for i in 0..s.talk_pick.all.len() {
+        let t = s.talk_pick.all[i].clone()
+        if words.len() == 0 || "${t.name} ${t.about} ${t.first} ${t.id}".lower().contains(words) { found.push(i) }
+    }
+    found
+}
+
+fn talk_rows(s: App, height: f32) -> u64 {
+    let room = ((height - 190.0) / TALK_HIGH).to_u64()
+    let n = talks_found(s).len()
+    if n < room { n } else { room }
+}
+
+pub fn App.talks_high(s: App, height: f32) -> f32 { 26.0 + ROW + talk_rows(s, height).to_f32() * TALK_HIGH + ROW + 14.0 }
+
+pub fn talk_picker(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    v.field("search", "Search talks", s.answer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 26.0 }, font: .Some(face(12.5, false)) }, { move t => Msg.Answer(t.clone()) })
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(0x363C45)), radius: 3.0, clip_children: true })
+    v.row("new", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: ROW }, align: ui.Align.Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        let written = ink(mut v, INK)
+        v.text_box("name", "New talk…", ui.Sizing.Fill, ui.Sizing.Hug, written)
+        v.on_click(Msg.NewTalk)
+    }
+    let found = talks_found(s)
+    let rows = talk_rows(s, height)
+    for r in 0..rows { talk_row(s, mut v, r, found[r], width) }
+    let grey = ink(mut v, DIM)
+    let said = if s.talk_pick.files < s.talk_files().len() { "Reading the talks…" }
+        else if found.len() > rows { "${found.len() - rows} more: type to narrow down" }
+        else if found.len() == 0 { "No talk has those words." } else { "" }
+    v.text_box("rest", said, ui.Sizing.Fixed { pt: width }, ui.Sizing.Hug, grey)
+}
+
+fn talk_row(s: App, mut v: ui.View<Msg>, r: u64, i: u64, width: f32) {
+    let t = s.talk_pick.all[i].clone()
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(0x363C45)), radius: 3.0, clip_children: true })
+    v.col_ix(r, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TALK_HIGH }, pad: ui.Insets.xy(8.0, 2.0) }) { mut v =>
+        talk_line(mut v, "name", "${t.name}  ·  ${t.about}", width - 40.0, INK)
+        talk_line(mut v, "first", t.first, width - 40.0, DIM)
+        v.on_click(Msg.PickTalk(i))
+    }
+}
+
+/// One line of a row, cut short to fit. Its height is set, so a long one cannot push down.
+fn talk_line(mut v: ui.View<Msg>, key: str, what: str, width: f32, colour: u32) {
+    let style = v.style(ui.Style { color: .Some(rgb(colour)), font: face(12.5, false), clip_children: true })
+    v.text_box(key, fitted_to(what, width - 16.0, 12.5), ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 16.0 }, style)
+}
+
+/// Gives the record the talk under the name the talk files and the scene know it by.
+fn App.set_talk(mut s: App, record: str, id: str) needs { bleed_engine.gl.Gl } {
+    let _ = s.studio.set_of_scene("$record/talk", .Some(bleed_engine.data.text(id.clone())), "Talk")
+    s.pick_paths([record.clone()])
+    s.view_changed = true
+}
+
+pub fn App.pick_talk(mut s: App, i: u64) needs { bleed_engine.gl.Gl } {
+    s.menu = Menu.Closed
+    if i >= s.talk_pick.all.len() { return }
+    let t = s.talk_pick.all[i].clone()
+    s.set_talk(s.talk_pick.record.clone(), t.id.clone())
+}
+
+/// Makes an empty talk in the talks of the scene, named after the record, gives it to it and opens it.
+pub fn App.new_talk(mut s: App) needs { bleed_engine.gl.Gl } {
+    s.menu = Menu.Closed
+    let record = s.talk_pick.record.clone()
+    let node = s.studio.value_at(s.studio.scene, record)
+    let who = node.text_or("firstName", node.text_or("label", "Someone"))
+    let base = bleed_engine.project.base_name(s.studio.scene)
+    let file = "talks/$base.json"
+    let exists = s.talk_files().contains(file)
+    if exists && !s.studio.has(file) { s.order(file_deed("read", file)); s.say("The talks of this scene are still being read: try again.", true); return }
+    let data = if exists { s.studio.value_at(file, "") } else { bleed_engine.data.record() }
+    let key = bleed_engine.things.new_talk_key(data, who)
+    let talk = bleed_engine.things.empty_talk(who)
+    if exists { let _ = s.studio.put(file, key.clone(), talk, "New talk", false) }
+    else {
+        s.studio.create(file.clone(), bleed_engine.data.record().with(key, talk))
+        s.files.push(File { name: file.clone(), size: 0, loaded: true })
+    }
+    s.set_talk(record, "$base.$key")
+    // Where talks are written, and there the new one.
+    for i in 0..s.spaces.len() { if s.spaces[i].name == "Talks" { s.go_space(i); break } }
+    let talks = bleed_engine.graph.talks_in(s.studio.value_at(file, ""))
+    for n in 0..talks.len() { if talks[n].path == key { s.open_talks(file, n); s.show_list(Tab.Graphs); return } }
+}

@@ -1,0 +1,157 @@
+namespace bleed_engine.timeline
+
+// What a sequence does as the editor can show it without the game: places that only the game knows are put in from
+// what the editor knows, so that `shown_at` and `view_at` give the values the game would, and the way of a moved thing
+// with a dot for every key.
+
+/// Where one named place is for the editor: "now" (where the thing stands in the scene), a person, a marked spot. An
+/// empty target or channel stands for any.
+pub struct Mark {
+    pub of: str,
+    pub target: str = "",
+    pub channel: str = "",
+    pub numbers: Vec<f64>
+}
+
+fn marked(marks: Vec<Mark>, of: str, target: str, channel: str) -> Option<Vec<f64>> {
+    for exact in [true, false] {
+        for m in marks {
+            if m.of != of { continue }
+            let same = m.target == target && m.channel == channel
+            if same || !exact && (m.target.len() == 0 || m.target == target) && (m.channel.len() == 0 || m.channel == channel) {
+                return .Some(m.numbers.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn added(mut numbers: Vec<f64>, place: bleed_engine.data.Value) {
+    if place.find("add") is .Some(add) {
+        for i in 0..numbers.len() { if i < add.items.len() { numbers[i] += add.items[i].x } }
+    }
+}
+
+/// The sequence with every key that names a place given numbers: the mark and the key's offset; "held" the key before
+/// and the offset, as the game does. A place the editor doesn't know stays where the file says it was shown.
+pub fn placed(s: Sequence, marks: Vec<Mark>) -> Sequence {
+    let out = s.clone()
+    for t in 0..out.tracks.len() {
+        let target = out.tracks[t].target.clone()
+        for c in 0..out.tracks[t].channels.len() {
+            let channel = out.tracks[t].channels[c].name.clone()
+            for k in 0..out.tracks[t].channels[c].keys.len() {
+                let place = out.tracks[t].channels[c].keys[k].place.clone()
+                if place.kind != bleed_engine.data.Kind.Record { continue }
+                let of = place.text_or("of", "")
+                let numbers: Vec<f64> = []
+                if of == "held" {
+                    if k == 0 { continue }
+                    numbers = out.tracks[t].channels[c].keys[k - 1].value.numbers.clone()
+                } else if marked(marks, of, target, channel) is .Some(found) { numbers = found }
+                else { continue }
+                added(mut numbers, place)
+                out.tracks[t].channels[c].keys[k].value = Sample { numbers: move numbers }
+            }
+        }
+    }
+    out
+}
+
+/// One key on the way of a moved thing.
+pub struct Dot { pub key: u64, pub time: f64, pub at: [f64; 3] }
+
+/// The way of one track: points close enough to draw as a line, and a dot for every key.
+pub struct Way {
+    pub track: u64,
+    pub kind: str,
+    pub target: str,
+    pub line: Vec<[f64; 3]>,
+    pub dots: Vec<Dot>
+}
+
+/// Points a second on the line of a way.
+const FINE: f64 = 30.0
+
+/// The longest way drawn, in points.
+const MOST_POINTS: u64 = 2000
+
+fn three(numbers: Vec<f64>) -> [f64; 3] { [numbers[0], numbers[1], numbers[2]] }
+
+/// The ways of everything that is put somewhere: the tracks with a channel "at" of places. A body's own channels and
+/// held things are in the frame of the person and have no way in the scene.
+pub fn ways(s: Sequence) -> Vec<Way> {
+    let out: Vec<Way> = []
+    for t in 0..s.tracks.len() {
+        let kind = s.tracks[t].kind.clone()
+        if kind == "body" || kind == "held" || !track_plays(s, t) { continue }
+        for c in 0..s.tracks[t].channels.len() {
+            if s.tracks[t].channels[c].name != "at" { continue }
+            let dots: Vec<Dot> = []
+            for k in 0..s.tracks[t].channels[c].keys.len() {
+                let numbers = s.tracks[t].channels[c].keys[k].value.numbers.clone()
+                if numbers.len() == 3 { dots.push(Dot { key: k, time: s.tracks[t].channels[c].keys[k].time, at: three(numbers) }) }
+            }
+            if dots.len() == 0 { continue }
+            let from = dots[0].time
+            let span = dots[dots.len() - 1].time - from
+            let steps = (span * FINE).ceil().min(MOST_POINTS.to_f64()).to_u64()
+            let line: Vec<[f64; 3]> = []
+            for i in 0..steps + 1 {
+                let time = from + if steps > 0 { span * i.to_f64() / steps.to_f64() } else { 0.0 }
+                if value_at(s.tracks[t].channels[c].keys, time, false) is .Some(v) && v.numbers.len() == 3 { line.push(three(v.numbers.clone())) }
+            }
+            out.push(Way { track: t, kind: kind.clone(), target: s.tracks[t].target.clone(), line: move line, dots: move dots })
+        }
+    }
+    out
+}
+
+/// The value to write into a key whose dot was dragged: `was` is what the file holds, `shown` the point the dot stood
+/// at, `to` where it was let go. A key that names a place keeps the name and its offset moves as far as the dot did.
+pub fn dragged_value(was: bleed_engine.data.Value, shown: [f64; 3], to: [f64; 3]) -> bleed_engine.data.Value {
+    let point = bleed_engine.data.list([bleed_engine.data.number(shown_round(to[0])), bleed_engine.data.number(shown_round(to[1])), bleed_engine.data.number(shown_round(to[2]))])
+    if was.kind != bleed_engine.data.Kind.Record { return point }
+    let old = was.clone()
+    let _ = old.put("shown", bleed_engine.data.list([bleed_engine.data.number(shown[0]), bleed_engine.data.number(shown[1]), bleed_engine.data.number(shown[2])]))
+    keep_place(old, point)
+}
+
+/// Millimetres are as fine as a file is written.
+fn shown_round(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+
+/// What a track's target is in the scene now: the record of a thing, person or lamp; for a property, its value.
+pub struct Stands { pub target: str, pub record: bleed_engine.data.Value }
+
+fn numbers_of(v: bleed_engine.data.Value) -> Vec<f64> {
+    if v.kind == bleed_engine.data.Kind.Number { return [v.x] }
+    let out: Vec<f64> = []
+    for item in v.items { if item.kind == bleed_engine.data.Kind.Number { out.push(item.x) } }
+    out
+}
+
+/// What a record holds under the name of a channel; a person has x, y, z and "rotation".
+fn held_now(record: bleed_engine.data.Value, channel: str) -> Vec<f64> {
+    if record.find(channel) is .Some(v) { return numbers_of(v) }
+    if channel == "turn" && record.find("rotation") is .Some(v) { return numbers_of(v) }
+    let out: Vec<f64> = []
+    if channel == "at" {
+        for axis in ["x", "y", "z"] { if record.find(axis) is .Some(v) { out.push(v.x) } }
+    }
+    if out.len() == 3 { out } else { [] }
+}
+
+/// Where the things of the tracks stand, as the marks "now" of `placed`.
+pub fn now_marks(s: Sequence, stands: Vec<Stands>) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for t in s.tracks {
+        for stood in stands {
+            if stood.target != t.target { continue }
+            for c in t.channels {
+                let numbers = if t.kind == "property" { numbers_of(stood.record) } else { held_now(stood.record, c.name) }
+                if numbers.len() > 0 { out.push(Mark { of: "now", target: t.target.clone(), channel: c.name.clone(), numbers: move numbers }) }
+            }
+        }
+    }
+    out
+}

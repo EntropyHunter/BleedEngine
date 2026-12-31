@@ -1,0 +1,79 @@
+namespace bleed_engine
+
+// The program of moves.sh: reads the names of a game's scripts and data files from its input and tells what moves.
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let listed = std.sys.Stdio.read_all_bytes(1000000)?
+    let game = bleed_engine.moves.Game.new()
+    let list = false
+    for path in std.text.from_utf8_lossy(listed.view_of()).split("\n") {
+        if path == "--list" { list = true; continue }
+        if path.len() == 0 { continue }
+        let text = std.sys.Fs.read_text(path) catch { e => { std.sys.Stdio.write_out("cannot read $path\n")?; continue } }
+        if path.ends_with(".bleed") {
+            game.scripts.push(bleed_engine.moves.Script { path: path.clone(), text })
+            continue
+        }
+        let value = (try bleed_engine.data.parse(std.bytes.of_str(text))).ok() ?? bleed_engine.data.nothing()
+        if path.starts_with("data/sequences/") || path.starts_with("data/cues/") {
+            // A cue only sounds; nothing in it moves.
+            if path.starts_with("data/sequences/") { game.sequences.push(bleed_engine.moves.Data { path: path.clone(), value }) }
+        } else if path.starts_with("data/scenes/") {
+            game.scenes.push(bleed_engine.moves.Scene { name: bleed_engine.project.base_name(path), value, rooms: Map.new() })
+        } else {
+            game.data.push(bleed_engine.moves.Data { path: path.clone(), value })
+        }
+    }
+    let moves = bleed_engine.moves.moves_of(game)
+    if list { for m in moves { std.sys.Stdio.write_out(line_of(m))? } }
+    std.sys.Stdio.write_out(figures(moves))?
+}
+
+fn line_of(m: bleed_engine.moves.Move) -> str {
+    let starters = ""
+    for s in m.starters {
+        let where_ = if s.path.len() > 0 { "${s.file}:${s.path}" } else { "${s.file}:${s.line} ${s.function}" }
+        starters = "$starters [$where_]"
+    }
+    let places = ""
+    for p in m.places { places = "$places ${p.scene}" }
+    "${m.file} | ${m.name} | ${m.sentence} |$places |$starters\n"
+}
+
+fn figures(moves: Vec<bleed_engine.moves.Move>) -> str {
+    let named: u64 = 0
+    let told: u64 = 0
+    let said: u64 = 0
+    let started: u64 = 0
+    let one: u64 = 0
+    let placed: u64 = 0
+    let by: Vec<u64> = [0, 0, 0, 0]
+    let kinds: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    for m in moves {
+        if m.name.len() > 0 { named += 1 }
+        if m.told { told += 1 }
+        if m.sentence.len() > 0 { said += 1 }
+        if m.starters.len() > 0 { started += 1 }
+        if m.starters.len() == 1 { one += 1 }
+        if m.places.len() > 0 { placed += 1 }
+        if m.places.len() > 0 {
+            let at: u64 = match m.places[0].because {
+                bleed_engine.moves.Because.File => 0
+                bleed_engine.moves.Because.Target => 1
+                bleed_engine.moves.Because.Data => 2
+                bleed_engine.moves.Because.Script => 3
+            }
+            by[at] += 1
+        }
+        let k: u64 = match m.kind {
+            bleed_engine.moves.Kind.Person => 0
+            bleed_engine.moves.Kind.Player => 1
+            bleed_engine.moves.Kind.Thing => 2
+            bleed_engine.moves.Kind.Lamp => 3
+            bleed_engine.moves.Kind.Camera => 4
+            bleed_engine.moves.Kind.Other => 5
+        }
+        kinds[k] += 1
+    }
+    "movements: ${moves.len()}\nwith a name: $named\nwith a sentence: $said (of the file itself: $told)\nwith a known starter: $started (exactly one place: $one)\nwith a scene: $placed (file says: ${by[0]}, its targets: ${by[1]}, data: ${by[2]}, the script: ${by[3]})\nkinds: person ${kinds[0]}, player ${kinds[1]}, thing ${kinds[2]}, lamp ${kinds[3]}, camera ${kinds[4]}, other ${kinds[5]}\n"
+}

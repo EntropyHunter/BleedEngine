@@ -194,9 +194,9 @@ fn App.pie_do(mut s: App, does: bleed_engine.pie.Does, m: PieMenu) needs { bleed
         .AddPerson => s.pie_add("Person", m.at_x, m.at_y)
         .AddLamp => s.pie_add("Lamp", m.at_x, m.at_y)
         .AddSpot => s.pie_add("Action spot", m.at_x, m.at_y)
-        .AddRoom => s.pull_walls()
-        .Talk => s.find_uses(m.path)
-        .LeadsTo => s.choose_passage(m.path)
+        .AddRoom => { s.studio.handles.tool = bleed_engine.editor.Tool.Room; s.say("Drag on the floor to draw the room.", false) }
+        .Talk => s.open_talk_of(m.path)
+        .LeadsTo => s.ask_leads(m)
         _ => ()
     }
     s.view_changed = true
@@ -209,9 +209,13 @@ fn App.pie_sub(mut s: App, m: PieMenu, k: u64, piece: u64) needs { bleed_engine.
         .Texture(name) => s.apply_texture_named(name)
         .AllTextures => s.all_textures()
         .Model(name) => s.put_model(name, m.at_x, m.at_y)
-        .AllModels => s.choose_list(Tab.Models)
+        .AllModels => s.open_drawer()
         .Add(title) => s.pie_add(title, m.at_x, m.at_y)
         .Walls => s.pull_walls()
+        .Opening(kind) => {
+            let trouble = s.studio.open_wall_at(m.at_x, m.at_y, kind)
+            if trouble.len() > 0 { s.say(move trouble, false) }
+        }
         .Colour(r, g, b) => {
             let tint = bleed_engine.data.list([bleed_engine.data.number(r), bleed_engine.data.number(g), bleed_engine.data.number(b)])
             let _ = s.studio.put(s.studio.scene.clone(), "${m.path}/tint", tint, "Change colour", false)
@@ -279,18 +283,48 @@ fn App.find_uses(mut s: App, path: str) needs { bleed_engine.gl.Gl } {
     s.search_for(parts[parts.len() - 1].clone())
 }
 
-/// Chooses the passage that stands at a door.
-fn App.choose_passage(mut s: App, path: str) {
-    let door = s.studio.thing_bounds(path).middle()
-    let all = s.studio.value_at(s.studio.scene, "passages")
-    let best = ""
-    let near: f64 = 1.6
-    for i in 0..all.items.len() {
-        let dx = all.items[i].number_or("x", 0.0) - door.x
-        let dz = all.items[i].number_or("z", 0.0) - door.z
-        let far = std.f64.sqrt(dx * dx + dz * dz)
-        if far < near { near = far; best = "passages/$i" }
+/// Where scripts answer to this record: the file and the line, the talk before a plain script.
+fn App.talk_call(mut s: App, path: str) -> Option<(str, u64)> {
+    let parts = bleed_engine.data.steps(path)
+    if parts.len() == 0 { return .None }
+    s.read_calls()
+    let found: Option<(str, u64)> = .None
+    for c in s.list.calls {
+        if c.name != parts[parts.len() - 1] || !s.of_this_scene(c) { continue }
+        if found is .None || c.talk.len() > 0 { found = Option.Some((c.file.clone(), c.line)) }
+        if c.talk.len() > 0 { break }
     }
-    if best.len() == 0 { s.say("No passage stands at this door; Add one under “passages” to say where it leads.", false); return }
-    s.studio.choose([best])
+    found
+}
+
+fn App.open_talk_of(mut s: App, path: str) needs { bleed_engine.gl.Gl } {
+    if s.talk_call(path) is .Some(at) { s.open_line(at.0.clone(), at.1) }
+}
+
+/// Opens the list of scenes a door can lead to.
+fn App.ask_leads(mut s: App, m: PieMenu) {
+    let box = s.studio.thing_bounds(m.path)
+    s.lead_door = if box.is_nothing() { s.studio.middle_of(m.path) } else { box.middle() }
+    s.menu_at_mouse(Menu.LeadsScene)
+}
+
+/// Makes the passage at the door lead to this entrance, or puts a passage there.
+pub fn App.lead_to(mut s: App, entrance: str) {
+    s.menu = Menu.Closed
+    let scene = s.studio.scene.clone()
+    let all = s.studio.value_at(scene, "passages")
+    let leads = bleed_engine.rooms.leads_to(s.lead_scene, entrance)
+    let label = bleed_engine.things.readable(s.lead_scene)
+    if bleed_engine.rooms.passage_near(all, s.lead_door) is .Some(i) {
+        // The sound and whatever else was said of the old way stays.
+        let kept = all.items[i].find("leadsTo") ?? bleed_engine.data.record()
+        let _ = kept.put("scene", bleed_engine.data.text(s.lead_scene.clone()))
+        let _ = kept.put("entrance", bleed_engine.data.text(entrance.clone()))
+        let _ = s.studio.put(scene, "passages/$i/leadsTo", kept, "Leads to", false)
+    } else if all.kind == bleed_engine.data.Kind.Nothing {
+        let _ = s.studio.put(scene, "passages", bleed_engine.data.list([bleed_engine.rooms.passage(label, s.lead_door, leads)]), "Leads to", false)
+    } else {
+        let _ = s.studio.insert(scene, "passages/${all.size()}", bleed_engine.rooms.passage(label, s.lead_door, leads), "Leads to")
+    }
+    s.say("The door leads to ${label}, ${bleed_engine.things.readable(entrance)}.", false)
 }

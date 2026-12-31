@@ -127,3 +127,112 @@ test "tables by scene and name are found" {
     assert out[0].method == "entry:morning"
     assert out[1].name == "Well"
 }
+
+test "versions of a model are those that differ by a number at the end" {
+    assert version_base("chair-3") == "chair"
+    assert version_base("gazebo-2-2") == "gazebo"
+    assert version_base("block14Steps") == "block14Steps"
+    let all = group_versions(["chair-10", "chairUpsideDown", "chair", "chair-2"])
+    assert all.len() == 2
+    assert all[0].base == "chair" && all[0].names[1] == "chair-2" && all[0].names[2] == "chair-10"
+}
+
+test "the models of a scene are found in groups" {
+    let out: Vec<str> = []
+    models_in(scene("{\"actors\":[{\"model\":\"a\"},{\"parts\":[{\"model\":\"b\"},{\"model\":\"a\"}]}]}"), mut out)
+    assert out.len() == 3 && out[1] == "b"
+}
+
+const BUILT: str = "{\"actors\": [{\"name\": \"room-1\", \"parts\": [{\"of\": \"Floor\", \"quad\": {}}, {\"of\": \"North wall\", \"box\": {}}, {\"of\": \"North wall 2\", \"box\": {}}, {\"of\": \"North frame 1.1\", \"box\": {}}]}], \"lights\": [{\"name\": \"lamp-room-1\", \"at\": [2, 2, 2]}], \"things\": [{\"label\": \"Beside\", \"x\": 4.1, \"y\": 1.0, \"z\": 1.0}, {\"label\": \"Within\", \"x\": 1.0, \"y\": 1.0, \"z\": 1.0}], \"editor\": {\"rooms\": [{\"name\": \"New room\", \"from\": [0, 0], \"to\": [4, 4], \"shell\": {\"key\": \"room-1\", \"x\": 0, \"z\": 0, \"wide\": 4, \"deep\": 4, \"height\": 2.5, \"walls\": \"wallpaper\", \"ground\": \"parquet\", \"light\": \"lamp-room-1\", \"openings\": [{\"wall\": \"north\", \"kind\": \"door\"}]}}]}}"
+
+test "a built room takes only what is between its walls" {
+    let t = read_things(scene(BUILT), [seen("actors/0", 0.0, 0.0, 0.0, 4.2, 2.5, 4.2)])
+    assert t.all[t.of("things/1") ?? 99].room is .Some(_)
+    assert t.all[t.of("things/0") ?? 99].room is .None
+    assert t.all[t.of("actors/0") ?? 99].built
+    assert t.all[t.of("actors/0") ?? 99].name == "New room"
+}
+
+test "the list of a built room says what it was made of" {
+    let file = scene(BUILT)
+    let t = read_things(file, [seen("actors/0", 0.0, 0.0, 0.0, 4.2, 2.5, 4.2)])
+    let rows = list_rows(file, t, ListAsk { toggled: [] })
+    let said = ""
+    for r in rows { if r.depth == 1 { said = "$said|${r.title} ${r.dim}" } }
+    assert said.starts_with("|Walls wallpaper|Door north wall|Floor parquet|Lamp in the middle")
+    assert rows[0].title == "New room" && rows[0].picks.len() == 1
+}
+
+test "a long list of a room is cut short with a row that says how much is left" {
+    let rows: Vec<ListRow> = [ListRow { key: "$k", title: "Chair", icon: RowIcon.Thing, depth: 1 } for k in 0..ROOM_ROWS + 5]
+    cut_short(mut rows, 0, "@all/r")
+    assert rows.len() == ROOM_ROWS + 1
+    assert rows[ROOM_ROWS].title == "Show more (5 left)" && rows[ROOM_ROWS].key == "@all/r"
+}
+
+test "the people of the looks come with the names the scenes give them first" {
+    let .Ok(looks) = (try bleed_engine.data.parse(std.bytes.of_str("{\"a\":{},\"b\":{},\"c\":{}}")))  else { assert false; return }
+    let .Ok(scene) = (try bleed_engine.data.parse(std.bytes.of_str("{\"persons\":{\"x\":{\"character\":\"c\",\"firstName\":\"Cecil\"},\"y\":{\"character\":\"c\",\"firstName\":\"Again\"}}}"))) else { assert false; return }
+    let all = people_of(looks, [scene.clone()])
+    assert all.len() == 3
+    assert all[0].character == "c" && all[0].name == "Cecil"
+    assert all[1].character == "a" && all[1].name == ""
+    assert records_of(scene, "persons").len() == 2
+}
+
+test "a name fits best when it is the word, then when a word of it begins so" {
+    assert (name_rank("Chair", "chair") ?? 9u32) == 0u32
+    assert (name_rank("Chair upside", "chair") ?? 9u32) == 1u32
+    assert (name_rank("Old chair", "chair") ?? 9u32) == 2u32
+    assert (name_rank("Armchair", "chair") ?? 9u32) == 3u32
+    assert name_rank("Telegram", "chair") is .None
+}
+
+test "a name that only says the shape is nobody's" {
+    assert only_a_shape("flatShape-2")
+    assert only_a_shape("Panels")
+    assert only_a_shape("Box · wood")
+    assert !only_a_shape("chair-2")
+    assert !only_a_shape("columnClock")
+}
+
+test "a thing told to move alone leaves what lies near it" {
+    let s = scene(TWO_ROOMS)
+    let paths: Vec<str> = ["actors/1/parts/0", "lights/0"]
+    for e in alone_edits(s, "actors/1/parts/0", paths) { if e.value is .Some(v) { assert s.put(e.path, v.clone()) } }
+    let t = read_things(s, two_rooms())
+    let table = t.of("actors/1/parts/0") ?? 99
+    assert t.all[table].alone
+    assert t.all[table].with.len() == 0
+    assert join_edits(s, paths)[0].value is .Some(v) && v.s != ALONE
+}
+
+test "a written list of what goes with a thing holds wherever it stands, and nothing is added to it" {
+    let s = scene(TWO_ROOMS)
+    let before = read_things(s, two_rooms())
+    let table = before.of("actors/1/parts/0") ?? 99
+    assert before.all[table].perhaps.len() == 2 && !before.all[table].listed
+    for e in list_edits(s, "actors/1/parts/0", ["lights/0"]) { if e.value is .Some(v) { assert s.put(e.path, v.clone()) } }
+    let after = read_things(s, two_rooms())
+    let t = after.of("actors/1/parts/0") ?? 99
+    // The text still lies on the table, but only the list counts now.
+    assert after.all[t].listed && !after.all[t].alone
+    assert after.all[t].with.len() == 1 && after.all[t].with[0] == "lights/0" && after.all[t].perhaps.len() == 0
+    // With the last one taken out the thing moves alone, and no new guess is made for it.
+    for e in list_edits(s, "actors/1/parts/0", []) {
+        if e.value is .Some(v) { assert s.put(e.path, v.clone()) } else { let _ = s.take(e.path) }
+    }
+    let alone = read_things(s, two_rooms())
+    let a = alone.of("actors/1/parts/0") ?? 99
+    assert alone.all[a].alone && alone.all[a].with.len() == 0 && alone.all[a].perhaps.len() == 0
+}
+
+test "the talks of a file are listed by the names scripts know them by, with what they say first" {
+    let data = scene("{\"mum\": {\"description\": \"x\", \"variants\": [{\"steps\": [{\"who\": \"Mum\", \"text\": \"Tea?\"}]}]}, \"neighbours\": {\"oldMan\": [{\"text\": \"Hm.\"}]}}")
+    let all = talk_entries("talks/kitchen.json", "kitchen", data, ["mum/variants", "neighbours/oldMan", "mum/variants"])
+    assert all.len() == 2
+    assert all[0].id == "kitchen.mum" && all[0].name == "Mum" && all[0].first == "Tea?"
+    assert all[1].id == "kitchen.neighbours.oldMan" && all[1].name == "Neighbours · Old man" && all[1].about == "Kitchen"
+    assert new_talk_key(data, "Mum") == "mum2"
+    assert new_talk_key(data, "Pan Janusz") == "panJanusz"
+}

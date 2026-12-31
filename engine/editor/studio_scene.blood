@@ -419,6 +419,7 @@ pub fn Studio.draw(mut s: Studio, passed: f64) needs { bleed_engine.gl.Gl } {
     let alone = effect || s.posing.open && s.posing.person.len() == 0
     if s.shown.shade == 3u32 && !alone { s.wires.draw_kept(s.renderer.view, 0.55) }
     if !alone && s.shown.shade != 3u32 { s.draw_scene(if !s.shown.even { moment.surround_tint(outdoors) } else { [1.0, 1.0, 1.0] }, s.through) }
+    if !alone { s.fill_adding(); s.draw_adding() }
     s.watch_pose()
     if !effect { s.draw_mannequin() }
     s.draw_effects(around)
@@ -426,10 +427,11 @@ pub fn Studio.draw(mut s: Studio, passed: f64) needs { bleed_engine.gl.Gl } {
     let snowfall = if effect { 0.0 } else if s.follow_moment { s.moment.snow } else if outdoors && !s.shown.even { SNOWFALL } else { 0.0 }
     if snowfall > 0.0 && !s.viewer.flat { s.draw_snow(snowfall, around) }
     s.lines.empty()
-    if alone { s.add_grid() } else if s.shown.overlays { s.add_helpers() } else { s.add_measure(); s.add_wall() }
+    if alone { s.add_grid() } else if s.shown.overlays { s.add_helpers() } else { s.add_measure(); s.add_wall(); s.add_draft() }
     let paths = s.shown.overlays && !s.posing.open && !effect
     if paths { s.add_path(s.renderer.view) }
     s.add_drop()
+    s.add_adding_lines()
     s.lines.draw(s.renderer.view, 0.25)
     s.lines.empty()
     s.add_modal_axis()
@@ -472,7 +474,11 @@ fn Studio.draw_scene(mut s: Studio, white: [f64; 3], uncut: bool) needs { bleed_
     let everything = uncut && s.shown.cut != 0.0
     if s.shown.see_through { s.renderer.mix(bleed_engine.draw.Mix.SeeThrough, s.shown.x_ray) }
     match s.drag {
-        .None => s.renderer.draw_seen(if everything { s.whole } else { s.solid }, s.solid_boxes, white, s.lamps())
+        .None => {
+            let walls = s.seen_through_ranges()
+            if walls.len() > 0 { s.draw_through(if everything { s.whole } else { s.solid }, walls, white) }
+            else { s.renderer.draw_seen(if everything { s.whole } else { s.solid }, s.solid_boxes, white, s.lamps()) }
+        }
         .Some(_) => s.draw_dragged()
     }
     if s.shown.see_through { s.renderer.mix(bleed_engine.draw.Mix.Solid, 1.0) }
@@ -481,6 +487,20 @@ fn Studio.draw_scene(mut s: Studio, white: [f64; 3], uncut: bool) needs { bleed_
         s.renderer.draw_seen(if everything { s.whole_glass } else { s.glass }, s.glass_boxes, white, s.lamps())
         s.renderer.mix(bleed_engine.draw.Mix.Solid, 1.0)
     }
+}
+
+/// The mesh with these stretches of it drawn faintly, last, so that what stands behind them is seen.
+fn Studio.draw_through(mut s: Studio, mesh: bleed_engine.draw.Drawable, faint: Vec<(u32, u32)>, white: [f64; 3]) needs { bleed_engine.gl.Gl } {
+    let still = bleed_engine.space.Matrix.identity()
+    let from: u32 = 0
+    for r in faint {
+        s.renderer.draw_part(mesh, from, r.0, still, white, s.lamps())
+        from = r.1
+    }
+    s.renderer.draw_part(mesh, from, mesh.count, still, white, s.lamps())
+    s.renderer.mix(bleed_engine.draw.Mix.SeeThrough, 0.5)
+    for r in faint { s.renderer.draw_part(mesh, r.0, r.1, still, white, s.lamps()) }
+    s.renderer.mix(bleed_engine.draw.Mix.Solid, 1.0)
 }
 
 /// While something is dragged its vertices are drawn moved, and nothing is built again.
@@ -500,7 +520,7 @@ fn Studio.draw_dragged(mut s: Studio) needs { bleed_engine.gl.Gl } {
 fn Studio.dragged_ranges(s: Studio) -> Vec<(u32, u32, bleed_engine.space.Matrix)> {
     let out: Vec<(u32, u32, bleed_engine.space.Matrix)> = []
     let .Some(d) = s.drag else { return out }
-    let roots = s.chosen_roots()
+    let roots = s.moving_roots()
     for i in 0..s.built.pieces.len() {
         for p in roots {
             if s.built.pieces[i].path != p || s.built.pieces[i].from == s.built.pieces[i].to { continue }
@@ -554,6 +574,7 @@ fn Studio.add_helpers(mut s: Studio) {
     }
     s.add_measure()
     s.add_wall()
+    s.add_draft()
     s.add_sight()
     s.add_marks()
     s.add_areas()
@@ -575,8 +596,10 @@ fn Studio.add_grid(mut s: Studio) {
 }
 
 fn Studio.add_marks(mut s: Studio) {
+    let lamp = s.room_lamp_path()
     for i in 0..s.marks.len() {
-        if !s.mark_shown(s.marks[i].path, s.marks[i].is_lamp) { continue }
+        // What is chosen and the lamp of the shown room are drawn whatever is switched off.
+        if !s.mark_shown(s.marks[i].path, s.marks[i].is_lamp) && !s.chosen.contains(s.marks[i].path) && s.marks[i].path != lamp { continue }
         let at = s.marks[i].at
         let range = s.marks[i].range
         // The mannequin stands where this person's mark would be.
@@ -625,7 +648,7 @@ fn Studio.mark_under(s: Studio, ray: bleed_engine.space.Vec3) -> str {
     let best: f64 = 0.18
     let found = ""
     for m in s.marks {
-        if m.is_lamp && !s.shown.lamps || !m.is_lamp && !s.shown.points { continue }
+        if !s.mark_shown(m.path, m.is_lamp) && !s.chosen.contains(m.path) { continue }
         let to = m.at.minus(from)
         let along = to.dot(ray) / ray.dot(ray)
         if along <= 0.0 { continue }
@@ -654,7 +677,9 @@ fn Studio.kind_colour(s: Studio, path: str) -> Option<u32> {
 fn Studio.mark_shown(s: Studio, path: str, is_lamp: bool) -> bool {
     if is_lamp { return s.shown.lamps }
     if path.starts_with("triggers/") { return s.shown.triggers }
-    if path.starts_with("actors/") { return s.shown.points }
+    if path.starts_with("actors/") || path.starts_with("persons/") { return s.shown.points }
+    if path.starts_with("things/") { return s.shown.texts }
+    if path.starts_with("sounds/") { return s.shown.sounds }
     s.shown.spots
 }
 
@@ -673,6 +698,8 @@ fn Studio.add_chosen(mut s: Studio) {
     if s.posing.open { return }
     for i in 0..s.built.pieces.len() {
         if s.built.pieces[i].bounds.is_nothing() || !s.chosen.contains(s.built.pieces[i].path) { continue }
+        // A built room that is chosen has its own frame.
+        if s.shown_room() is .Some(_) { continue }
         let place = if s.drag is .Some(d) { s.preview_matrix(s.built.pieces[i].path, d.last) } else { bleed_engine.space.Matrix.identity() }
         let (box, lean) = s.chosen_box(i)
         s.lines.add_box(box, place.times(lean), CHOSEN_COLOUR)

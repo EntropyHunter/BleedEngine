@@ -1,0 +1,230 @@
+namespace bleed_engine.editor
+
+// The Room tool under the mouse: a drag over the floor makes a room, a drag of a handle moves its walls; a click of
+// the Door tool opens a wall.
+
+/// A rectangle being drawn out, or the one a handle is pulling into shape.
+@derive(Copy)
+pub struct RoomDraft { pub x0: f64, pub z0: f64, pub x1: f64, pub z1: f64, pub floor: f64 }
+
+/// The handles of a room: the corners and the middles of the walls, as how far along x and z they stand (0, 1 or 2).
+pub const ROOM_GRIPS: [[u64; 2]; 8] = [[0, 0], [1, 0], [2, 0], [2, 1], [2, 2], [1, 2], [0, 2], [0, 1]]
+
+/// The built room whose handles are shown: the one chosen as a whole.
+pub fn Studio.shown_room(s: Studio) -> Option<u64> {
+    if s.chosen.len() != 1 { return .None }
+    let .Some(n) = s.room_of(s.chosen[0]) else { return .None }
+    if s.room_record(n) is .Some(record) && record == s.chosen[0] { .Some(n) } else { .None }
+}
+
+/// The place in the scene of the lamp of the shown room, or nothing.
+fn Studio.room_lamp_path(s: Studio) -> str {
+    let .Some(n) = s.shown_room() else { return "" }
+    let .Some(shell) = s.shell_of(n) else { return "" }
+    let lights = s.value_at(s.scene, "lights")
+    for k in 0..lights.items.len() {
+        if lights.items[k].text_or("name", "") == shell.text_or("light", "") { return "lights/$k" }
+    }
+    ""
+}
+
+/// The inner rectangle of a built room and the floor it stands on.
+pub fn Studio.room_rect(s: Studio, n: u64) -> Option<RoomDraft> {
+    let .Some(shell) = s.shell_of(n) else { return .None }
+    let x = shell.number_or("x", 0.0)
+    let z = shell.number_or("z", 0.0)
+    .Some(RoomDraft { x0: x, z0: z, x1: x + shell.number_or("wide", 4.0), z1: z + shell.number_or("deep", 4.0), floor: shell.number_or("floor", 0.0) })
+}
+
+pub fn Studio.room_height(s: Studio, n: u64) -> f64 { (s.shell_of(n) ?? bleed_engine.data.record()).number_or("height", 2.5) }
+
+/// Where a handle of a rectangle stands, at the top of the walls.
+pub fn grip_at(r: RoomDraft, grip: u64, height: f64) -> bleed_engine.space.Vec3 {
+    let g = ROOM_GRIPS[grip]
+    bleed_engine.space.Vec3.new(r.x0 + (r.x1 - r.x0) * g[0].to_f64() / 2.0, r.floor + height, r.z0 + (r.z1 - r.z0) * g[1].to_f64() / 2.0)
+}
+
+/// The handle under the mouse.
+fn Studio.grip_under(s: Studio, x: f64, y: f64) -> Option<u64> {
+    let .Some(n) = s.shown_room() else { return .None }
+    let .Some(r) = s.room_rect(n) else { return .None }
+    let shape = s.renderer.width.to_f64() / s.renderer.height.to_f64()
+    for grip in 0..8 {
+        let .Some(at) = s.seen_at(grip_at(r, grip, s.room_height(n))) else { continue }
+        let dx = (at[0] - x) * shape
+        let dy = at[1] - y
+        if dx * dx + dy * dy < 0.016 * 0.016 { return .Some(grip) }
+    }
+    .None
+}
+
+/// The point of a level under the mouse, on the steps of the grid unless `free`.
+fn Studio.on_level(s: Studio, x: f64, y: f64, level: f64, free: bool) -> Option<bleed_engine.space.Vec3> {
+    let from = s.viewer.lens().at
+    let way = s.ray(x, y)
+    if way.y.abs() < 0.02 { return .None }
+    let far = (level - from.y) / way.y
+    // Without perspective the eye stands very far behind.
+    if far <= 0.0 || far > (if s.viewer.flat { 100000.0 } else { 400.0 }) { return .None }
+    let at = from.plus(way.times(far))
+    let step = if free { 0.001 } else { s.handles.step.max(0.05) }
+    .Some(bleed_engine.space.Vec3.new((at.x / step).round() * step, level, (at.z / step).round() * step))
+}
+
+/// The floor new rooms stand on: that of the first entrance.
+fn Studio.ground_level(s: Studio) -> f64 {
+    let entrances = s.value_at(s.scene, "entrances")
+    if entrances.items.len() > 0 { entrances.items[0].number_or("y", 0.0) } else { 0.0 }
+}
+
+/// A press with the left button that the room takes.
+fn Studio.press_room(mut s: Studio, x: f64, y: f64) -> bool {
+    if s.grip_under(x, y) is .Some(grip) {
+        let .Some(n) = s.shown_room() else { return false }
+        let .Some(r) = s.room_rect(n) else { return false }
+        s.room_grip = grip
+        s.room_level = s.room_height(n)
+        s.room_off = [0.0, 0.0]
+        s.room_from = r
+        s.room_draft = .Some(r)
+        s.hold = Hold.Grip
+        return true
+    }
+    if s.handles.tool != Tool.Room { return false }
+    if s.press_wall_side(x, y) { return true }
+    let .Some(at) = s.on_level(x, y, s.ground_level(), false) else { return false }
+    s.room_from = RoomDraft { x0: at.x, z0: at.z, x1: at.x, z1: at.z, floor: at.y }
+    s.room_draft = .None
+    s.hold = Hold.Draw
+    true
+}
+
+/// A press on a wall of the chosen room holds that side of it.
+fn Studio.press_wall_side(mut s: Studio, x: f64, y: f64) -> bool {
+    let .Some(n) = s.shown_room() else { return false }
+    let .Some(r) = s.room_rect(n) else { return false }
+    let .Some(surface) = s.surface(x, y) else { return false }
+    if s.room_of(surface.path) != .Some(n) { return false }
+    let said = (s.node(surface.path) ?? bleed_engine.data.record()).text_or("of", "")
+    let grip: u64 = if said.starts_with("North") { 1 } else if said.starts_with("East") { 3 } else if said.starts_with("South") { 5 } else if said.starts_with("West") { 7 } else { return false }
+    let level = surface.at.y - r.floor
+    let .Some(at) = s.on_level(x, y, surface.at.y, true) else { return false }
+    let side = grip_at(r, grip, level)
+    s.room_grip = grip
+    s.room_level = level
+    s.room_off = [at.x - side.x, at.z - side.z]
+    s.room_from = r
+    s.room_draft = .Some(r)
+    s.hold = Hold.Grip
+    true
+}
+
+/// The mouse goes on drawing or pulling.
+fn Studio.drag_room(mut s: Studio, x: f64, y: f64, free: bool) {
+    let from = s.room_from
+    if s.hold == Hold.Draw {
+        let .Some(at) = s.on_level(x, y, from.floor, free) else { return }
+        s.room_draft = .Some(RoomDraft { x0: from.x0.min(at.x), z0: from.z0.min(at.z), x1: from.x0.max(at.x), z1: from.z0.max(at.z), floor: from.floor })
+        return
+    }
+    let .Some(hit) = s.on_level(x, y, from.floor + s.room_level, free) else { return }
+    let step = if free { 0.001 } else { s.handles.step.max(0.05) }
+    let at = bleed_engine.space.Vec3.new(((hit.x - s.room_off[0]) / step).round() * step, hit.y, ((hit.z - s.room_off[1]) / step).round() * step)
+    let g = ROOM_GRIPS[s.room_grip]
+    let r = from
+    if g[0] == 0 { r.x0 = at.x.min(from.x1 - bleed_engine.rooms.LEAST) }
+    if g[0] == 2 { r.x1 = at.x.max(from.x0 + bleed_engine.rooms.LEAST) }
+    if g[1] == 0 { r.z0 = at.z.min(from.z1 - bleed_engine.rooms.LEAST) }
+    if g[1] == 2 { r.z1 = at.z.max(from.z0 + bleed_engine.rooms.LEAST) }
+    s.room_draft = .Some(r)
+}
+
+/// The button went up: the room is made or its walls go where they were pulled.
+fn Studio.drop_room(mut s: Studio, hold: Hold) {
+    let .Some(r) = s.room_draft.take() else { return }
+    let wide = r.x1 - r.x0
+    let deep = r.z1 - r.z0
+    if hold == Hold.Draw {
+        if wide >= bleed_engine.rooms.LEAST && deep >= bleed_engine.rooms.LEAST { let _ = s.add_room(r.x0, r.z0, wide, deep, r.floor) }
+        return
+    }
+    if s.shown_room() is .Some(n) { let _ = s.set_room(n, r.x0, r.z0, wide, deep) }
+}
+
+/// The rectangle in the hand, drawn over the picture.
+fn Studio.add_draft(mut s: Studio) {
+    let .Some(r) = s.room_draft else { return }
+    for level in [r.floor + 0.01, r.floor + 2.5] {
+        let c = [bleed_engine.space.Vec3.new(r.x0, level, r.z0), bleed_engine.space.Vec3.new(r.x1, level, r.z0),
+            bleed_engine.space.Vec3.new(r.x1, level, r.z1), bleed_engine.space.Vec3.new(r.x0, level, r.z1)]
+        for k in 0..4 { s.lines.add(c[k], c[(k + 1) % 4], YELLOW) }
+    }
+}
+
+/// Which wall of a room a point of it is nearest to, and how far along from its low end.
+fn wall_near(r: RoomDraft, at: bleed_engine.space.Vec3) -> (str, f64, f64) {
+    let ways = [(at.z - r.z0).abs(), (at.x - r.x1).abs(), (at.z - r.z1).abs(), (at.x - r.x0).abs()]
+    let best: u64 = 0
+    for k in 1..4 { if ways[k] < ways[best] { best = k } }
+    let along = if best == 0 || best == 2 { at.x - r.x0 } else { at.z - r.z0 }
+    (bleed_engine.rooms.WALLS[best].clone(), along, ways[best])
+}
+
+/// The box or plane of a built room under the mouse, when `record` is that room.
+pub fn Studio.room_part_at(s: Studio, record: str, x: f64, y: f64) -> Option<str> {
+    if s.room_of(record) is .None { return .None }
+    let .Some(surface) = s.surface(x, y) else { return .None }
+    if surface.path.starts_with("$record/") { .Some(surface.path.clone()) } else { .None }
+}
+
+/// What the Room tool clicks is the whole room, not one of its boxes.
+fn Studio.choose_whole_room(mut s: Studio) {
+    if s.chosen.len() != 1 { return }
+    let .Some(n) = s.room_of(s.chosen[0]) else { return }
+    if s.room_record(n) is .Some(record) { s.choose([record]) }
+}
+
+/// The Door tool was clicked at this place of the picture. Says why nothing happened; "" when a wall was opened.
+pub fn Studio.open_wall_at(mut s: Studio, x: f64, y: f64, kind: str) -> str {
+    let .Some(surface) = s.surface(x, y) else { return "Click a wall." }
+    s.open_wall(surface.path, surface.at, kind)
+}
+
+/// Opens the wall that stands at a point of a record.
+pub fn Studio.open_wall(mut s: Studio, path: str, at: bleed_engine.space.Vec3, kind: str) -> str {
+    if s.room_of(path) is .Some(n) {
+        let .Some(r) = s.room_rect(n) else { return "" }
+        let (wall, along, far) = wall_near(r, at)
+        if far > 0.5 { return "Click one of the walls of the room." }
+        return s.add_opening(n, wall, along, kind)
+    }
+    s.cut_wall(path, at, kind)
+}
+
+/// The vertices of the walls that stand between the eye and the inside of the chosen built room, in order.
+fn Studio.seen_through_ranges(s: Studio) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if s.through || s.chosen.len() != 1 { return out }
+    let .Some(n) = s.room_of(s.chosen[0]) else { return out }
+    let .Some(r) = s.room_rect(n) else { return out }
+    let .Some(record) = s.room_record(n) else { return out }
+    let eye = s.viewer.lens().at
+    let near: [bool; 4] = [eye.z < r.z0, eye.x > r.x1, eye.z > r.z1, eye.x < r.x0]
+    let sides: [str; 4] = ["North", "East", "South", "West"]
+    let parts = s.value_at(s.scene, "$record/parts")
+    for i in 0..s.built.pieces.len() {
+        if !s.built.pieces[i].path.starts_with("$record/parts/") || s.built.pieces[i].from == s.built.pieces[i].to { continue }
+        let .Some(k) = bleed_engine.data.index_of(bleed_engine.data.last_step(s.built.pieces[i].path)) else { continue }
+        if k >= parts.items.len() { continue }
+        let said = parts.items[k].text_or("of", "")
+        for side in 0..4 { if near[side] && said.starts_with(sides[side]) { out.push((s.built.pieces[i].from.to_u32(), s.built.pieces[i].to.to_u32())) } }
+    }
+    out.sort_by_key { r => r.0 }
+    out
+}
+
+/// How far the chosen room has gone in a move that is not finished.
+pub fn Studio.room_moving(s: Studio) -> bleed_engine.space.Vec3 {
+    if s.drag is .Some(d) && d.last is .By { way } { return way }
+    bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+}

@@ -81,7 +81,8 @@ The **Scene** list shows things, not records. They stand in rooms, which are fou
 outside every room, the **Building** and the settings of the **Scene** have their own headings. A thing carries what
 belongs to it (**+4** beside its name): its lamps, glows and look-at texts, and its parts under **Parts**. Things of one
 name stand in one row (**Chair, 3 of them**). The filters above the list show one kind with its count, and the search
-looks at names, labels and texts and says in which room each find is.
+looks at names, labels and texts and says in which room each find is. A long room ends with **Show more**. A room built
+with the Room tool lists what it was made of: walls, doors and windows, floor, ceiling and lamp, then what was put in it.
 
 Each row has an eye (hide in the viewport); the chosen one also a pointer (ignore clicks in the viewport). Drag down a
 column to set many at once, and double-click a name to rename it. **Scene ▾ → Records of the file** shows the scene as
@@ -94,9 +95,15 @@ The **Properties** show one page about what is chosen:
 - its picture, name and room;
 - **What happens here**: the texts read when the player looks at it (**Edit texts**), and the places in scripts that
   answer to it, each with **Open steps** or **Open talk**. **+ Talk**, **+ Script**, **+ Sound** add one, and **▶ Try it
-  here** starts the game beside the thing;
+  here** starts the game beside the thing. **Open steps** (or **Enter**) goes to the line: the step is chosen and in
+  view, in whichever look one is in; a line in no function (an entry of a table) opens as text;
 - **Settings**: every setting of its kind; one that is not written shows in grey what holds then;
-- **Goes together**: what moves with it. What only lies on it or inside it can be joined with **Move them with it**;
+- **Goes together**: what moves with it while **Move them with it** is ticked, as it is from the start. At first it is
+  a guess from what lies on the thing or right beside it (lamps, texts, spots; not light shafts, and nothing that is
+  as near a door or a window). The first move that takes them along writes the list into the records (a shared
+  `together` key), in the same step, and from then on only that list counts: **×** takes one out, **+ Add** and a click
+  on a thing puts one in. Deleting and duplicating take the listed ones too. Unticked, the thing keeps
+  `together: "alone"`;
 - **Place**, **Look** (its textures) and, folded, **Technical** with everything else the record holds.
 
 A link to a script is found only where the script names the thing (its key, or its label in a table by scene). A script
@@ -154,6 +161,10 @@ the choice of shading at the mouse.
 
 ### Choosing
 
+Over the picture stand the names of the rooms with how much is in each, and the names of the people. While nothing is
+chosen, **Show in the view** at the bottom switches room names, people, spots, lamps, look-at texts and sounds; at first
+only rooms and people are shown.
+
 A click chooses a whole thing (a table, not its leg); the outline and name under the mouse say which. A double click
 goes into it, **Esc** goes back up, and the path at the top left (house ▸ room ▸ thing ▸ parts) goes anywhere on the
 way. Drag the chosen thing to move it over what is under the mouse; **Shift** keeps it from snapping. The yellow numbers
@@ -169,13 +180,54 @@ be typed, **Enter** accepts.
 The place below is always **More**: every other command for that kind of thing, with a search field and the keys. Pinned
 commands come first and can be dragged into another order; the editor keeps the pins for each kind.
 
+### Adding: the drawer
+
+**Add** in a header, **+ Add something**, **From drawer** in the wheel and **Shift+A** away from the view open a
+drawer under the view. It offers **Things** (the models of the project), **People**, **Lamps**, **Spots and zones**,
+**Sounds**, **Effects** and **Rooms and shapes**, with a search field and four chips: **All**, **In this scene**,
+**Recent** (added since the editor was opened) and **Mine** (models that are new or changed here). Models whose names
+differ only by a number at the end (`chair`, `chair-2`, `chair-3`) are versions of one thing and share a tile.
+
+Drag a tile into the view, or click it and then click the place. What will be put down follows the mouse, and the
+list shows it under its room as **being added**. A thing stands on what is under it, with a yellow base, its box and
+the free way to its neighbours. A person is shown as a figure, a lamp as its bulb hanging at the height of the
+project's lamps, a spot, a sound or a zone as its mark, an effect as a puff. **R** and the turn appear only for what
+has a turn, and the switches of the magnet only where they do something.
+
+**People** lists the people the project's data describes, each with a picture, and **New person**. The first tile of
+**Rooms and shapes**, **Room**, starts the room tool. The search puts exact names first, then names that begin with
+the word.
+
+| Key | While adding |
+| --- | --- |
+| **R** | turn by 90° |
+| **Shift** | place without snapping |
+| **Alt** (**⌥**) | put it down and go on adding |
+| **Esc** | cancel |
+
+The right panel shows the versions, the switches of the magnet, and where it goes, as numbers that can be typed.
+**+ Look-at text**, **+ Talk** and **+ Script** put it down where it is and go on to that.
+**+ Talk** (and **Talk** in the settings of one that comes by itself) opens the talks of the project: each by its name,
+with its first line in grey, narrowed by what is typed, and **New talk…** at the top, which makes one in the talk file
+of the scene and opens it in Talks. One **Undo** takes one
+adding back. The scene file gets only the new record (and a look-at text, if one was asked for).
+
+A new lamp, look-at text, sound or effect is in the game at once. A new person or action spot is written with
+`"appears": "by itself"`, which **Settings → In the scene** shows (**by itself** / **when a script asks**). For such a
+record to be there after Play the game has to bring it in when it builds a scene: `library/scripts/placed.bleed` walks
+the records and leaves to the game what a person looks like (a `character` the game may not know yet) and what using a
+person or a spot does. A record may name a `talk` (as the talk files name it) or a `script`, and say when it is there.
+Records without `appears` are brought in by scripts, as before.
+
+In the list, shapes nobody named are in a fold **Shapes** at the end of their room.
+
 ### Editing objects
 
 | Key | What it does |
 | --- | --- |
 | **G**, **R**, **S** | move, rotate, scale |
 | **Shift+D** | duplicate and move |
-| **Shift+A** | add at the mouse |
+| **Shift+A** | the wheel for adding; away from the view, the drawer |
 | **X**, **Delete** | delete |
 | **H**, **Shift+H**, **Alt+H** | hide the selection, hide the rest, show all |
 | **F2** | rename |
@@ -190,6 +242,10 @@ commands come first and can be dragged into another order; the editor keeps the 
 | **Ctrl+D** | duplicate |
 | **Ctrl+Z**, **Ctrl+Y** | undo, redo |
 | **T** | tool shelf |
+| **/** | only the selection, and all again |
+| **Enter** | open the talk or script that answers at the selected thing |
+| **Shift+T** | try it: play from beside it |
+| **?** | all keys |
 | **Q** | the wheel |
 | **F9** | fold the panel of the last operation |
 
@@ -208,12 +264,33 @@ Click again to select the thing behind, or take **Under here** from the wheel.
 - **Add** makes boxes, planes, lathes, tubes, crosses, groups, lamps and light effects, light blockers, colliders,
   floors, people, action spots, entrances, triggers, sounds and models.
 - The tool shelf has **Select**, **Move**, **Turn**, **Size**, **Room**, **Door or window**, **Face** and **Measure**.
-  With **Room**, click a face of a wall and drag it; the properties set its texture, tile and offset. **Door or window**
-  opens **Add**.
+- **Face**: click a side of a box or a plane, drag it to move it; the properties set its texture, tile and offset.
 - With several things selected the properties offer **Line up** and **Equal gaps**. **Scatter on selection…** places
   copies of models at random over the selected area.
 - **Make model…** turns the selection into a model used in many places. Changing the model changes every instance. An
   instance's own changes are listed; **Revert to model** drops them and **Apply to model** moves them into the model.
+
+### Rooms, doors and windows
+
+With **Room**, drag on the floor: the floor, four walls, the ceiling and a lamp in the middle appear at once, with the
+textures the scene mostly uses. Click a room with the same tool to choose it: its near walls are seen through, and doors
+and windows are tinted and named. Drag a wall or a handle to resize it, or just type digits: they go on the width label,
+**Tab** goes on to the depth and the height, **Enter** sets and **Esc** leaves. A yellow label can also be clicked. The
+panel has the sizes, the textures, the doors and windows and the lamp. A double click on a wall chooses that wall alone.
+
+**Door or window**: choose door, window or plain opening, then click a wall (or take **Door, window** from the wheel of a
+wall). The wall is split around the opening, with a frame. Everything that lies together in the wall at that place is cut
+at once: the faces on both sides, the boxes between them and what stops the player or the light; textures stay where they
+were. Things that hang there stay (move them yourself). A model or a sloping wall is not cut, and the editor says so. **Leads to…**
+of a door asks for a scene and one of its entrances and writes the passage that the game uses.
+
+The file holds plain boxes and planes, which the game draws and collides without knowing of rooms. What a room was built
+from is kept in `editor/rooms`, a field that the game passes by; so a room can be changed later. Textures put on one of
+its walls by hand stay through such a change; moving a single wall with **Face** does not. **Break into boxes** forgets
+the room and leaves the boxes. A room can be moved but not turned.
+
+When the middle of the picture gets no light at all, or shows a built room without a lamp, the view says so and offers
+a lamp or the textured shading.
 
 ### Triggers and sound sources
 
@@ -356,7 +433,9 @@ The header has the sequence, the menus **Playback**, **Keying**, **View** and **
 fields **Time** and **End**. **+** makes a new sequence or sound cue, converts a cut scene or adds a track. Tracks can
 move the camera, people, objects and lamps, fade the picture and hold sounds, talks, music, subtitles and events.
 
-Click in the timeline to give it the keys:
+While a sequence is open, the letters belong to what the pointer was over last: over the timeline they work on keys,
+over the view on the things of the scene. **I** or **K** insert a key from either. **Space** and the arrows go to the
+timeline after a click in it.
 
 | Key | What it does |
 | --- | --- |
@@ -373,9 +452,15 @@ Click in the timeline to give it the keys:
 | **Tab** | curves |
 | **Home** | show the whole sequence |
 
-**Keying** also has **Auto key**, **Snapping** and the channels **Rotation X** and **Rotation Z**. **Playback → Play in
-game** shows the sequence in the running game. To animate a solid, first turn on **Animatable in sequences** for it in
-the properties.
+**Keying** also has **Auto key**, **Snapping** and the channels **Rotation X** and **Rotation Z**. A solid, group or
+model that gets its first key is switched to **Animatable in sequences** by itself.
+
+**Playback → Play in game** shows the file as it is now in the running game, started in the scene the file names (else
+the one on view). A sequence with a camera plays as a cut scene; a movement of things plays where they stand; a
+movement of a body is given to somebody who is there. When the game cannot try it, the bottom line says why.
+
+Pinching (or **Ctrl** with the wheel) zooms the timeline by how far the fingers go. In the list of files the sequences
+come before the sound cues, and a file with a description shows it.
 
 ## Textures
 

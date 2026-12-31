@@ -1,0 +1,197 @@
+namespace bleed_engine.rooms
+
+// A room as the editor builds it: plain boxes and two planes that the game draws and collides without knowing of
+// rooms. What they were built from is kept in the scene under "editor/rooms/<n>/shell": the inner rectangle "x", "z",
+// "wide", "deep", the "floor" it stands on, "height", "thick" of the walls, the textures "walls", "ground",
+// "ceiling" and "frame", the "openings" and the "key", the name of the record that holds the parts.
+// North is towards smaller z, west towards smaller x.
+
+pub const WALLS: [str; 4] = ["north", "east", "south", "west"]
+
+/// The smallest a side may be, and the width of the frame around an opening.
+pub const LEAST: f64 = 0.6
+const FRAME: f64 = 0.06
+
+/// A hole in a wall: `at` is how far its middle is from the low end of the wall.
+@derive(Copy)
+pub struct Hole { pub at: f64, pub wide: f64, pub high: f64, pub sill: f64 }
+
+/// A rectangle of a wall: from `a0` to `a1` along it, from `y0` to `y1` above its foot.
+@derive(Copy)
+pub struct Piece { pub a0: f64, pub a1: f64, pub y0: f64, pub y1: f64 }
+
+/// The sizes a new opening of a kind has.
+pub fn usual_hole(kind: str, at: f64) -> Hole {
+    if kind == "window" { return Hole { at, wide: 1.6, high: 1.25, sill: 0.8 } }
+    if kind == "opening" { return Hole { at, wide: 1.4, high: 2.2, sill: 0.0 } }
+    Hole { at, wide: 0.9, high: 2.05, sill: 0.0 }
+}
+
+/// The hole kept within a wall of this length and height.
+pub fn fitted(h: Hole, length: f64, height: f64) -> Hole {
+    let wide = h.wide.min(length - 2.0 * FRAME).max(0.1)
+    let sill = h.sill.min(height - 0.2).max(0.0)
+    let high = h.high.min(height - sill - 0.05).max(0.1)
+    let at = h.at.max(wide / 2.0 + FRAME).min(length - wide / 2.0 - FRAME)
+    Hole { at, wide, high, sill }
+}
+
+/// Whether two holes of one wall would cut into each other.
+pub fn meet(a: Hole, b: Hole) -> bool { (a.at - b.at).abs() < (a.wide + b.wide) / 2.0 + FRAME }
+
+/// The wall without its holes: full height between them, and what is under and over each.
+pub fn pieces(from: f64, to: f64, height: f64, holes: Vec<Hole>) -> Vec<Piece> {
+    let order: Vec<u64> = [i for i in 0..holes.len()]
+    order.sort_by { a, b => if holes[a].at < holes[b].at { Ordering.Less } else if holes[a].at > holes[b].at { Ordering.Greater } else { Ordering.Equal } }
+    let out: Vec<Piece> = []
+    let done = from
+    for i in order {
+        let h = holes[i]
+        let left = h.at - h.wide / 2.0
+        let right = h.at + h.wide / 2.0
+        if left - done > 0.001 { out.push(Piece { a0: done, a1: left, y0: 0.0, y1: height }) }
+        if h.sill > 0.001 { out.push(Piece { a0: left, a1: right, y0: 0.0, y1: h.sill }) }
+        if height - h.sill - h.high > 0.001 { out.push(Piece { a0: left, a1: right, y0: h.sill + h.high, y1: height }) }
+        done = right
+    }
+    if to - done > 0.001 { out.push(Piece { a0: done, a1: to, y0: 0.0, y1: height }) }
+    out
+}
+
+/// The bars of the frame around a hole; a door has none under it.
+pub fn frame(h: Hole) -> Vec<Piece> {
+    let left = h.at - h.wide / 2.0
+    let right = h.at + h.wide / 2.0
+    let top = h.sill + h.high
+    let out = [Piece { a0: left - FRAME, a1: left, y0: h.sill, y1: top }, Piece { a0: right, a1: right + FRAME, y0: h.sill, y1: top },
+        Piece { a0: left - FRAME, a1: right + FRAME, y0: top, y1: top + FRAME }]
+    let all: Vec<Piece> = [p for p in out]
+    if h.sill > 0.001 { all.push(Piece { a0: left - FRAME, a1: right + FRAME, y0: h.sill - FRAME, y1: h.sill }) }
+    all
+}
+
+
+fn thousandth(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+
+fn triple(x: f64, y: f64, z: f64) -> bleed_engine.data.Value {
+    bleed_engine.data.list([bleed_engine.data.number(thousandth(x)), bleed_engine.data.number(thousandth(y)), bleed_engine.data.number(thousandth(z))])
+}
+
+/// A part of the building: a box; `solid` ones stop the player. "of" says which side of the room it is, a field the
+/// game passes by; a "name" would make a thing of it rather than a wall.
+fn box_part(name: str, low: bleed_engine.space.Vec3, high: bleed_engine.space.Vec3, texture: str, solid: bool) -> bleed_engine.data.Value {
+    let shape = bleed_engine.data.record().with("from", triple(low.x, low.y, low.z)).with("to", triple(high.x, high.y, high.z))
+        .with("texture", bleed_engine.data.text(texture.clone()))
+    if solid {
+        let _ = shape.put("solid", bleed_engine.data.number(1.0))
+        let _ = shape.put("cover", bleed_engine.data.number(1.0))
+    }
+    let _ = shape.put("piece", bleed_engine.data.number(1.0))
+    bleed_engine.data.record().with("of", bleed_engine.data.text(name.clone())).with("box", shape).with("detail", bleed_engine.data.number(0.8))
+}
+
+fn plane_part(name: str, corners: [bleed_engine.space.Vec3; 4], texture: str) -> bleed_engine.data.Value {
+    let all: Vec<bleed_engine.data.Value> = []
+    for c in corners { all.push(triple(c.x, c.y, c.z)) }
+    let shape = bleed_engine.data.record().with("corners", bleed_engine.data.list(move all)).with("texture", bleed_engine.data.text(texture.clone()))
+        .with("piece", bleed_engine.data.number(0.8))
+    bleed_engine.data.record().with("of", bleed_engine.data.text(name.clone())).with("quad", shape).with("detail", bleed_engine.data.number(0.8))
+}
+
+fn spot(x: f64, y: f64, z: f64) -> bleed_engine.space.Vec3 { bleed_engine.space.Vec3.new(x, y, z) }
+
+fn cap(word: str) -> str { if word == "north" { "North" } else if word == "east" { "East" } else if word == "south" { "South" } else { "West" } }
+
+/// The openings of a shell on one wall, as holes.
+pub fn holes_on(shell: bleed_engine.data.Value, wall: str) -> Vec<Hole> {
+    let out: Vec<Hole> = []
+    let all = shell.find("openings") ?? bleed_engine.data.list([])
+    for o in all.items {
+        if o.text_or("wall", "") != wall { continue }
+        let h = Hole { at: o.number_or("at", 0.0), wide: o.number_or("wide", 0.9), high: o.number_or("high", 2.05), sill: o.number_or("sill", 0.0) }
+        out.push(fitted(h, length_of(shell, wall), shell.number_or("height", 2.5)))
+    }
+    out
+}
+
+/// The inner length of a wall.
+pub fn length_of(shell: bleed_engine.data.Value, wall: str) -> f64 {
+    if wall == "north" || wall == "south" { shell.number_or("wide", 4.0) } else { shell.number_or("deep", 4.0) }
+}
+
+/// A box of one wall from a rectangle of it. North and south walls take the corners.
+fn wall_box(shell: bleed_engine.data.Value, wall: str, p: Piece, out_by: f64) -> (bleed_engine.space.Vec3, bleed_engine.space.Vec3) {
+    let x = shell.number_or("x", 0.0)
+    let z = shell.number_or("z", 0.0)
+    let y = shell.number_or("floor", 0.0)
+    let t = shell.number_or("thick", 0.15)
+    let wide = shell.number_or("wide", 4.0)
+    let deep = shell.number_or("deep", 4.0)
+    if wall == "north" || wall == "south" {
+        let near = if wall == "north" { z - t } else { z + deep }
+        return (bleed_engine.space.Vec3.new(x + p.a0, y + p.y0, near - out_by), bleed_engine.space.Vec3.new(x + p.a1, y + p.y1, near + t + out_by))
+    }
+    let near = if wall == "west" { x - t } else { x + wide }
+    (bleed_engine.space.Vec3.new(near - out_by, y + p.y0, z + p.a0), bleed_engine.space.Vec3.new(near + t + out_by, y + p.y1, z + p.a1))
+}
+
+/// The record with all the parts of the room.
+pub fn build(shell: bleed_engine.data.Value) -> bleed_engine.data.Value {
+    let x = shell.number_or("x", 0.0)
+    let z = shell.number_or("z", 0.0)
+    let y = shell.number_or("floor", 0.0)
+    let wide = shell.number_or("wide", 4.0)
+    let deep = shell.number_or("deep", 4.0)
+    let height = shell.number_or("height", 2.5)
+    let t = shell.number_or("thick", 0.15)
+    let parts: Vec<bleed_engine.data.Value> = []
+    // A little above the level so that it does not fight with a ground that lies there.
+    let low = y + 0.004
+    parts.push(plane_part("Floor", [spot(x, low, z + deep), spot(x + wide, low, z + deep), spot(x + wide, low, z), spot(x, low, z)], shell.text_or("ground", "white")))
+    let top = y + height
+    parts.push(plane_part("Ceiling", [spot(x, top, z), spot(x + wide, top, z), spot(x + wide, top, z + deep), spot(x, top, z + deep)], shell.text_or("ceiling", "white")))
+    for wall in WALLS {
+        let corner = if wall == "north" || wall == "south" { t } else { 0.0 }
+        let holes = holes_on(shell, wall)
+        let n: u64 = 0
+        for p in pieces(-corner, length_of(shell, wall) + corner, height, holes) {
+            let (a, b) = wall_box(shell, wall, p, 0.0)
+            n += 1
+            let name = if n == 1 { "${cap(wall)} wall" } else { "${cap(wall)} wall $n" }
+            parts.push(box_part(name, a, b, shell.text_or("walls", "white"), true))
+        }
+        for i in 0..holes.len() {
+            let k: u64 = 0
+            for p in frame(holes[i]) {
+                let (a, b) = wall_box(shell, wall, p, 0.02)
+                k += 1
+                parts.push(box_part("${cap(wall)} frame ${i + 1}.$k", a, b, shell.text_or("frame", "white"), false))
+            }
+        }
+    }
+    bleed_engine.data.record().with("name", bleed_engine.data.text(shell.text_or("key", "room"))).with("parts", bleed_engine.data.list(move parts))
+}
+
+/// Carries what was changed by hand on a part into the part of the same name that is built now: `old` is what stands
+/// in the file, `before` what the room was built as, `now` what it is built as after the change.
+pub fn keep_hand_work(old: bleed_engine.data.Value, before: bleed_engine.data.Value, move now: bleed_engine.data.Value) -> bleed_engine.data.Value {
+    for field in ["box", "quad"] {
+        for i in 0..(now.find("parts") ?? bleed_engine.data.list([])).items.len() {
+            let name = (now.find("parts/$i") ?? bleed_engine.data.record()).text_or("of", "")
+            let .Some(had) = named(old, name) else { continue }
+            let .Some(was) = named(before, name) else { continue }
+            for key in ["texture", "faces", "tint", "tile", "shift"] {
+                let mine = had.find("$field/$key") ?? bleed_engine.data.nothing()
+                let built = was.find("$field/$key") ?? bleed_engine.data.nothing()
+                if mine.kind != bleed_engine.data.Kind.Nothing && mine.write_tight() != built.write_tight() { let _ = now.put("parts/$i/$field/$key", mine) }
+            }
+        }
+    }
+    now
+}
+
+fn named(record: bleed_engine.data.Value, name: str) -> Option<bleed_engine.data.Value> {
+    let parts = record.find("parts") ?? bleed_engine.data.list([])
+    for p in parts.items { if p.text_or("of", "") == name { return .Some(p.clone()) } }
+    .None
+}
