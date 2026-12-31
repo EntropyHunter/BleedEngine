@@ -1,0 +1,336 @@
+namespace desk
+
+// The card "New animation": who or what moves, or what to start from a copy of.
+
+const NEW_WIDE: f32 = 400.0
+const WHAT_THING: u64 = 0
+const WHAT_PERSON: u64 = 1
+const WHAT_CAMERA: u64 = 2
+const WHAT_SEVERAL: u64 = 3
+const LIST_READY: u64 = 0
+const LIST_GAME: u64 = 1
+const LIST_MINE: u64 = 2
+const COPY_ROW: f32 = 24.0
+const COPY_ROWS: u64 = 7
+
+pub struct NewCard {
+    pub what: u64 = 0,
+    /// The thing or person that was chosen when the card was asked for, "" none.
+    pub path: str = "",
+    /// The list of copies that is open, -1 none.
+    pub list: i64 = -1,
+    /// What to copy: "ready:<word>" or "file:<sequence>", "" none.
+    pub copy: str = "",
+    pub copy_name: str = "",
+    pub scroll: f32 = 0.0
+}
+
+fn NewCard.duplicate(c: NewCard) -> NewCard {
+    NewCard { what: c.what, path: c.path.clone(), list: c.list, copy: c.copy.clone(), copy_name: c.copy_name.clone(), scroll: c.scroll }
+}
+
+pub fn App.new_card_open(mut s: App, path: str) {
+    let what = if path.starts_with("persons/") { WHAT_PERSON } else if s.studio.chosen.len() > 1 { WHAT_SEVERAL } else { WHAT_THING }
+    s.pieces.card = .Some(NewCard { what, path: path.clone() })
+    s.mine_read()
+}
+
+pub fn App.new_card_what(mut s: App, what: u64) {
+    let .Some(was) = s.pieces.card else { return }
+    s.pieces.card = .Some(NewCard { what, path: was.path.clone() })
+}
+
+pub fn App.new_card_list(mut s: App, list: u64) {
+    let .Some(was) = s.pieces.card else { return }
+    let c = was.duplicate()
+    c.list = if c.list == list.to_i64() { -1 } else { list.to_i64() }
+    c.scroll = 0.0
+    s.pieces.card = .Some(move c)
+}
+
+pub fn App.new_card_copy(mut s: App, what: str) {
+    let name = s.copy_said(what)
+    let .Some(was) = s.pieces.card else { return }
+    let c = was.duplicate()
+    c.copy = what.clone()
+    c.copy_name = name
+    c.list = -1
+    s.pieces.card = .Some(move c)
+    // A movement of the game is asked for now, so that it is here when Start is pressed.
+    if what.starts_with("file:") {
+        let from = movement_path(what[5..what.len()].clone())
+        if !s.studio.has_file(from) && s.file_number(from) is .Some(_) { s.order(file_deed("read", from)) }
+    }
+}
+
+pub fn App.new_card_scroll(mut s: App, by: f32, most: f32) {
+    let .Some(was) = s.pieces.card else { return }
+    let c = was.duplicate()
+    c.scroll = (c.scroll + by).max(0.0).min(most)
+    s.pieces.card = .Some(move c)
+}
+
+fn App.copy_said(s: App, what: str) -> str {
+    for k in 0..4 { for one in s.copy_choices(k) { if one.0 == what { return one.1.clone() } } }
+    what.clone()
+}
+
+/// What a list offers: the word of the choice and what it is called.
+fn App.copy_choices(s: App, list: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if list == LIST_READY {
+        for kind in PIECE_KINDS { out.push(("ready:${bleed_engine.timeline.made_word(kind)}", bleed_engine.timeline.made_title(kind))) }
+    } else if list == LIST_GAME {
+        for k in 0..s.moving.moves.len() { out.push(("file:${s.moving.moves[k].file}", s.moving.moves[k].name.clone())) }
+    } else if list == LIST_MINE {
+        for row in s.made.mine { out.push(("file:${bleed_engine.project.base_name(row.file)}", row.name.clone())) }
+    }
+    out
+}
+
+pub fn App.new_card_start(mut s: App) needs { bleed_engine.gl.Gl } {
+    let .Some(c) = s.pieces.card else { return }
+    let what = c.what
+    let path = c.path.clone()
+    let copy = c.copy.clone()
+    if copy.starts_with("file:") {
+        let name = copy[5..copy.len()].clone()
+        // The card stays while the movement is still on its way.
+        if s.studio.has_file(movement_path(name)) { s.pieces.card = .None }
+        s.new_from_file(name)
+        return
+    }
+    if what == WHAT_PERSON {
+        if !path.starts_with("persons/") { s.say("Click a person in the view first: then “+ New animation”.", false); return }
+        s.pieces.card = .None
+        s.start_own_person(path)
+        return
+    }
+    if what == WHAT_CAMERA { s.pieces.card = .None; s.new_camera(); return }
+    let kind: Option<bleed_engine.timeline.MadeKind> = if copy.starts_with("ready:") { bleed_engine.timeline.made_kind(copy[6..copy.len()].clone()) } else { Option.None }
+    let paths: Vec<str> = []
+    if what == WHAT_SEVERAL { for p in s.studio.chosen { if s.can_move(p) { paths.push(p.clone()) } } }
+    else if s.can_move(path) { paths.push(path.clone()) }
+    if paths.len() == 0 {
+        s.say("Click a thing in the view first: then press Start.", false)
+        return
+    }
+    s.pieces.card = .None
+    s.new_pieces(paths, kind)
+}
+
+fn App.new_file_name(s: App, stem: str) -> str {
+    let scene = bleed_engine.project.base_name(s.studio.scene)
+    s.fresh_file("$scene-$stem")
+}
+
+/// Makes a file and opens it on the strip, as one that is not yet kept.
+fn App.new_open(mut s: App, file: str, move tree: bleed_engine.data.Value) needs { bleed_engine.gl.Gl } {
+    s.made_close()
+    s.studio.create(file, move tree)
+    s.files.push(File { name: file.clone(), size: 0, loaded: true })
+    s.pieces.draft = file.clone()
+    s.pieces.base = s.studio.steps_of(s.studio.scene)
+    s.moving.all_things = false
+    s.moving.scroll[0] = 0.0
+    s.moving.opened = file.clone()
+    s.open_dock(Dock.Timeline)
+    s.line_open(file)
+    s.line.strip.mode = StripMode.Blocks
+    s.moving.chosen_seen = if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }
+}
+
+/// An animation of pieces for these things; with a kind the first one already has its first piece.
+pub fn App.new_pieces(mut s: App, paths: Vec<str>, kind: Option<bleed_engine.timeline.MadeKind>) needs { bleed_engine.gl.Gl } {
+    let p = bleed_engine.timeline.Pieces {}
+    let before = s.studio.steps_of(s.studio.scene)
+    for path in paths {
+        let .Some(shape) = s.studio.made_shape(path) else { continue }
+        let row = s.loosen(path)
+        p.add_row(row, move shape)
+    }
+    s.studio.end_step(s.studio.scene.clone())
+    if p.stands.len() == 0 { s.say("This thing is not in the picture.", false); return }
+    let first = p.stands[0].row.clone()
+    let title = s.row_title(first)
+    if kind is .Some(k) { let _ = p.add(first, k, .None, 0.0) }
+    let said = if kind is .Some(k) { "$title ${bleed_engine.timeline.made_title(k).lower()}" } else { "$title animation" }
+    let tree = bleed_engine.data.record().with("scene", bleed_engine.data.text(bleed_engine.project.base_name(s.studio.scene))).with("label", bleed_engine.data.text(move said))
+    bleed_engine.timeline.write_pieces(mut tree, p)
+    let file = s.new_file_name("${slug(title)}-animation")
+    s.piece_loosened(file.clone(), before)
+    s.new_open(file, move tree)
+    if kind is .Some(_) { s.pieces_read(); s.piece_select(0) }
+}
+
+/// The camera, shot by shot: it starts where the eye is.
+fn App.new_camera(mut s: App) needs { bleed_engine.gl.Gl } {
+    let eye = s.studio.viewer.camera.at
+    let look = eye.plus(s.studio.viewer.camera.ahead().times(2.0))
+    let channels = bleed_engine.data.record()
+    for (name, at) in [("at", eye), ("lookAt", look)] {
+        let value = bleed_engine.data.list([bleed_engine.data.number((at.x * 1000.0).round() / 1000.0), bleed_engine.data.number((at.y * 1000.0).round() / 1000.0), bleed_engine.data.number((at.z * 1000.0).round() / 1000.0)])
+        let key = bleed_engine.data.record().with("time", bleed_engine.data.number(0.0)).with("value", move value).with("ease", bleed_engine.data.text("inOut"))
+        let _ = channels.put(name, bleed_engine.data.list([move key]))
+    }
+    let track = bleed_engine.data.record().with("kind", bleed_engine.data.text("camera")).with("name", bleed_engine.data.text("Camera")).with("channels", move channels)
+    let tree = bleed_engine.data.record().with("scene", bleed_engine.data.text(bleed_engine.project.base_name(s.studio.scene)))
+        .with("label", bleed_engine.data.text("Camera animation")).with("length", bleed_engine.data.number(2.0)).with("tracks", bleed_engine.data.list([move track]))
+    s.new_open(s.new_file_name("camera-animation"), move tree)
+    s.say("Its first shot is what you see. Move the marker, look elsewhere, then “+ Add” › Camera.", false)
+}
+
+fn App.new_from_file(mut s: App, name: str) needs { bleed_engine.gl.Gl } {
+    let from = movement_path(name)
+    if !s.studio.has_file(from) {
+        if s.file_number(from) is .Some(_) { s.order(file_deed("read", from)) }
+        s.say("That one is still being read: press Start again in a moment.", false)
+        return
+    }
+    let tree = s.studio.value_at(from, "")
+    for field in ["mine", "says", "picture"] { let _ = tree.take(field) }
+    let label = tree.text_or("label", bleed_engine.moves.readable_name(name))
+    let _ = tree.put("label", bleed_engine.data.text("$label, copy"))
+    s.new_open(s.fresh_file("$name-copy"), move tree)
+    s.line_scene()
+}
+
+// ---- the card ----
+
+pub fn new_card_layer(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let .Some(c) = s.pieces.card else { return }
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.35)) })
+    v.col("new-shade", ui.Box { style: shade, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad: ui.Insets { left: ((width - NEW_WIDE) / 2.0).max(0.0), top: (height * 0.22).max(40.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        let ground = v.style(ui.Style { bg: .Some(rgb(0x2E2E2E)), radius: 10.0 })
+        v.col("new-card", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: NEW_WIDE }, h: ui.Sizing.Hug, gap: 8.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+            let inner = NEW_WIDE - 28.0
+            v.stack("head", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 40.0 } }) { mut v =>
+                words(mut v, "New animation", 0.0, 0.0, inner, 14.0, rgb(0xFFFFFF), .Left, true)
+                words(mut v, "Who or what moves?", 0.0, 21.0, inner, 12.5, rgb(DIM), .Left, false)
+            }
+            new_what_row(s, mut v, c, inner)
+            v.stack("or", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 18.0 } }) { mut v => words(mut v, "Or start from a copy of", 0.0, 2.0, inner, 12.5, rgb(DIM), .Left, false) }
+            new_copy_row(s, mut v, c, inner)
+            if c.list >= 0 { new_list(s, mut v, c, inner) }
+            v.row("do", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 34.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+                made_big(mut v, "start", "Start", 72.0, 0x3E7D5A, Msg.Piece(PieceMsg.NewStart))
+                made_big(mut v, "cancel", "Cancel", 76.0, 0x4A4A4A, Msg.Piece(PieceMsg.NewClose))
+            }
+        }
+        // A press on the card itself is not one beside it. A handler belongs to what was closed last.
+        v.on_input({ move ev => match ev.kind { .Down { button, clicks } => .Send(Msg.Noop)
+                .Wheel { dx, dy, precise } => .Send(Msg.Noop)
+                _ => .Pass } })
+    }
+    v.on_input({ move ev => match ev.kind { .Down { button, clicks } => .Send(Msg.Piece(PieceMsg.NewClose))
+            .Wheel { dx, dy, precise } => .Send(Msg.Noop)
+            _ => .Pass } })
+}
+
+fn new_what_row(s: App, mut v: ui.View<Msg>, c: NewCard, width: f32) {
+    let shown: f32 = if s.has_people() { 4.0 } else { 3.0 }
+    let tile = (width - (shown - 1.0) * 6.0) / shown
+    let thing = if s.can_move(c.path) { s.thing_title(c.path) } else { "click one first" }
+    let several = s.studio.chosen.len()
+    let who = if c.path.starts_with("persons/") { s.thing_title(c.path) } else { "click one first" }
+    let tiles: [(str, str); 4] = [
+        ("A thing", thing), ("A person", who), ("The camera", "shot by shot"),
+        ("Several", if several > 1 { "$several chosen" } else { "row by row" })
+    ]
+    v.row("what", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 116.0 }, gap: 6.0 }) { mut v =>
+        for n in 0..4u64 {
+            if n == WHAT_PERSON && !s.has_people() { continue }
+            let (title, under) = tiles[n]
+            let on = c.what == n && !c.copy.starts_with("file:")
+            v.stack_ix(n, ui.Box { w: ui.Sizing.Fixed { pt: tile }, h: ui.Sizing.Fixed { pt: 116.0 } }) { mut v =>
+                if on { line_mark(mut v, 0.0, 0.0, tile, 116.0, rgb(0x34496B), 7.0, rgb(0x6D9BE0), 1.5) }
+                else { box_mark(mut v, 0.0, 0.0, tile, 116.0, rgb(0x3A3F47), 7.0) }
+                box_mark(mut v, 1.5, 1.5, tile - 3.0, 74.0, rgb(0x20242A), 6.0)
+                words(mut v, title, 7.0, 80.0, tile - 8.0, 12.0, rgb(0xFFFFFF), .Left, true)
+                words(mut v, fitted_to(under, tile - 10.0, 11.0), 7.0, 97.0, tile - 8.0, 11.0, rgb(0x9CA3AE), .Left, false)
+                v.canvas("drawing", ui.Size.new(tile, 74.0)) { mut ctx, t => what_picture(mut ctx, n, tile / 2.0, 38.0, 1.0) }
+            }
+            v.on_input({ move ev => match ev.kind { .Down { button, clicks } => .Send(Msg.Piece(PieceMsg.NewWhat(n)))
+                    _ => .Pass } })
+        }
+    }
+}
+
+fn what_picture(mut c: ui.canvas.Ctx, what: u64, x: f32, y: f32, dim: f32) {
+    let sand = ui.Color.from_rgb(0xD9AC7C, dim)
+    let way = ui.Color.from_rgb(0xFFB53C, dim)
+    if what == WHAT_THING {
+        let faint = ui.Color.from_rgb(0x9CA3AE, dim)
+        for k in 0..4 {
+            let top = -20.0 + k.to_f32() * 11.0
+            c.line(at_from(x, y, -24.0, top), at_from(x, y, -24.0, top + 6.0), inked(faint, 1.2))
+            c.line(at_from(x, y, -14.0, top), at_from(x, y, -14.0, top + 6.0), inked(faint, 1.2))
+        }
+        for (a, b) in [((-4.0f32, 12.0f32), (26.0f32, 12.0f32)), ((26.0, 12.0), (26.0, 22.0)), ((26.0, 22.0), (-4.0, 22.0)), ((-4.0, 22.0), (-4.0, 12.0))] {
+            c.line(at_from(x, y, a.0, a.1), at_from(x, y, b.0, b.1), inked(sand, 2.0))
+        }
+        c.arc(at_from(x, y, -6.0, 6.0), 24.0, 4.9, 6.2, inked(way, 1.8))
+        c.line(at_from(x, y, 18.0, 4.0), at_from(x, y, 12.0, -1.0), inked(way, 1.8))
+        c.line(at_from(x, y, 18.0, 4.0), at_from(x, y, 21.0, -3.0), inked(way, 1.8))
+    } else if what == WHAT_PERSON {
+        c.arc(at_from(x, y, -2.0, -10.0), 12.0, 0.0, 6.2831853, inked(sand, 2.0))
+        c.line(at_from(x, y, -2.0, 3.0), at_from(x, y, -2.0, 24.0), inked(sand, 2.0))
+        c.line(at_from(x, y, -22.0, 18.0), at_from(x, y, -2.0, 11.0), inked(sand, 2.0))
+        c.line(at_from(x, y, 18.0, 18.0), at_from(x, y, -2.0, 11.0), inked(sand, 2.0))
+        c.arc(at_from(x, y, 6.0, -8.0), 16.0, 5.4, 6.6, inked(way, 1.8))
+    } else if what == WHAT_CAMERA {
+        let teal = ui.Color.from_rgb(0x7FD0C4, dim)
+        for (a, b) in [((-22.0f32, -13.0f32), (8.0f32, -13.0f32)), ((8.0, -13.0), (8.0, 13.0)), ((8.0, 13.0), (-22.0, 13.0)), ((-22.0, 13.0), (-22.0, -13.0)),
+            ((8.0, -3.0), (22.0, -13.0)), ((22.0, -13.0), (22.0, 13.0)), ((22.0, 13.0), (8.0, 3.0))] {
+            c.line(at_from(x, y, a.0, a.1), at_from(x, y, b.0, b.1), inked(teal, 2.0))
+        }
+    } else {
+        let blue = ui.Color.from_rgb(0x7DB0F0, dim)
+        c.line(at_from(x, y, -26.0, -14.0), at_from(x, y, 2.0, -14.0), inked(sand, 6.0))
+        c.line(at_from(x, y, 8.0, -14.0), at_from(x, y, 26.0, -14.0), inked(blue, 6.0))
+        c.line(at_from(x, y, -26.0, 0.0), at_from(x, y, 18.0, 0.0), inked(sand, 6.0))
+        c.line(at_from(x, y, -26.0, 14.0), at_from(x, y, -10.0, 14.0), inked(sand, 6.0))
+        c.line(at_from(x, y, -4.0, 14.0), at_from(x, y, 26.0, 14.0), inked(blue, 6.0))
+    }
+}
+
+fn at_from(x: f32, y: f32, dx: f32, dy: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x + dx, y + dy) }
+
+fn inked(ink: ui.Color, width: f32) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink } }
+
+fn new_copy_row(s: App, mut v: ui.View<Msg>, c: NewCard, width: f32) {
+    let names = ["a ready one", "one of the ${s.moving.moves.len()}", "one of mine"]
+    v.row("copies", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 28.0 }, gap: 6.0 }) { mut v =>
+        for n in 0..3u64 {
+            let list = if c.copy.starts_with("ready:") { LIST_READY } else if c.copy.starts_with("file:") && s.made.mine.len() > 0 && s.is_mine(movement_path(c.copy[5..c.copy.len()].clone())) { LIST_MINE } else if c.copy.starts_with("file:") { LIST_GAME } else { 9u64 }
+            let chosen = list == n
+            let label = fitted_to(if chosen { c.copy_name.clone() } else { names[n].clone() }, width / 3.0 - 28.0, 12.0)
+            v.row_ix(n, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+                button(mut v, "list", "$label ▾", text_wide("$label ▾", 12.0, false) + 18.0, chosen || c.list == n.to_i64(), Msg.Piece(PieceMsg.NewList(n)))
+            }
+        }
+    }
+}
+
+fn new_list(s: App, mut v: ui.View<Msg>, c: NewCard, width: f32) {
+    let choices = s.copy_choices(c.list.to_u64())
+    let high = COPY_ROWS.to_f32() * COPY_ROW
+    let most = (choices.len().to_f32() * COPY_ROW - high).max(0.0)
+    let first = (c.scroll.min(most) / COPY_ROW).floor().to_u64()
+    let ground = v.style(ui.Style { bg: .Some(rgb(0x252525)), radius: 5.0, clip_children: true })
+    v.col("list", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        if choices.len() == 0 { paragraph(mut v, "none", "Nothing of your own yet.", width - 12.0, DIM) }
+        for k in first..first + COPY_ROWS {
+            if k >= choices.len() { break }
+            let what = choices[k].0.clone()
+            v.stack_ix(k, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: COPY_ROW } }) { mut v =>
+                if c.copy == what { box_mark(mut v, 2.0, 1.0, width - 4.0, COPY_ROW - 2.0, rgb(BLUE), 4.0) }
+                words(mut v, fitted_to(choices[k].1.clone(), width - 20.0, 12.0), 10.0, 4.0, width - 14.0, 12.0, rgb(INK), .Left, false)
+            }
+            v.on_input({ move ev => match ev.kind { .Down { button, clicks } => .Send(Msg.Piece(PieceMsg.NewCopy(what.clone())))
+                    _ => .Pass } })
+        }
+    }
+    v.on_input({ move ev => match ev.kind { .Wheel { dx, dy, precise } => .Send(Msg.Piece(PieceMsg.NewScroll(dy, most)))
+            _ => .Pass } })
+}

@@ -8,16 +8,14 @@ const LONG_SECONDS: f64 = 16.0
 const LAMP_SAMPLES: u64 = 120
 const RHYTHMS: str = "lampRhythms.json"
 const GRAPH_INK: u32 = 0xF2C94C
-/// Names of the groups and the words in a rhythm's name or sentence that put it there.
-const GROUPS: [str; 6] = ["Bulbs", "Tubes", "Fire", "Screens", "Rows", "Signals"]
 
 pub struct LampEntry {
     pub name: str,
     pub title: str,
     pub said: str,
     pub samples: Vec<f32>,
-    /// A bit for each of GROUPS.
-    pub groups: u32,
+    /// The groups it stands in.
+    pub groups: Vec<str>,
     pub used: u64
 }
 
@@ -82,22 +80,26 @@ fn without_fields(label: str) -> str {
     out.trim()
 }
 
-fn any_word(text: str, words: [str]) -> bool {
-    for w in words { if text.contains(w) { return true } }
-    false
+/// Words that tell what a rhythm is for, asked only when no rhythm of the project says its `group`.
+const GUESSES: [(str, str); 6] = [("Bulbs", "bulb contact steady"), ("Tubes", "tube fluorescent neon"), ("Fire", "flame fire candle"),
+    ("Screens", "television screen film"), ("Rows", "chase string circuit"), ("Signals", "blink beacon signal")]
+
+fn guessed_groups(name: str, label: str) -> Vec<str> {
+    let text = "$name $label".lower()
+    let out: Vec<str> = []
+    for (group, words) in GUESSES {
+        let found = false
+        for w in words.split(" ") { if text.contains(w) { found = true } }
+        if found { out.push(group.clone()) }
+    }
+    out
 }
 
-fn groups_of(name: str, label: str) -> u32 {
-    let n = name.lower()
-    let text = "$n ${label.lower()}"
-    let out: u32 = 0
-    if any_word(n, ["tube"]) || any_word(text, ["fluorescent", "neon"]) { out |= 2u32 }
-    else if any_word(text, ["bulb", "switch", "contact", "steady"]) { out |= 1u32 }
-    if any_word(text, ["flame", "fire", "candle", "brazier", "match", "heater", "weld"]) { out |= 4u32 }
-    if any_word(text, ["television", "screen", "projector", "film"]) { out |= 8u32 }
-    if any_word(text, ["chase", "fairy", "tree", "circuit", "row", "string"]) { out |= 16u32 }
-    if any_word(text, ["blink", "beacon", "plane", "signal", "warning", "pilot"]) { out |= 32u32 }
-    out
+/// The groups that a rhythm says it is in: one word or a list.
+fn said_groups(rhythm: bleed_engine.data.Value) -> Vec<str> {
+    let .Some(group) = rhythm.find("group") else { return [] }
+    if group.s.len() > 0 { return [group.s.clone()] }
+    [g.s.clone() for g in group.items if g.s.len() > 0]
 }
 
 /// What a lamp of the scene is like: its number and how strongly it wavers.
@@ -121,26 +123,35 @@ fn App.lamps_read(mut s: App) {
     let scene = s.studio.value_at(s.studio.scene, "")
     if scene.find("lights") is .Some(lights) { for l in lights.items { used.push(l.text_or("rhythm", "steady")) } }
     let entries: Vec<LampEntry> = []
+    let guess = true
+    for r in file.items { if r.has("group") { guess = false } }
     for i in 0..file.names.len() {
         let name = file.names[i].clone()
         let label = file.items[i].text_or("label", "")
         let (title, said) = rhythm_words(name, label, file.items[i].text_or("says", ""))
         let count: u64 = 0
         for u in used { if u == name { count += 1 } }
-        entries.push(LampEntry { name: name.clone(), title, said, samples: lamp_samples(file.items[i], GRAPH_SECONDS, LAMP_SAMPLES, 1.0, -1.0), groups: groups_of(name, label), used: count })
+        entries.push(LampEntry { name: name.clone(), title, said, samples: lamp_samples(file.items[i], GRAPH_SECONDS, LAMP_SAMPLES, 1.0, -1.0), groups: if guess { guessed_groups(name, label) } else { said_groups(file.items[i]) }, used: count })
     }
     s.made.lamps.entries = entries
     s.made.lamps.read = version
 }
 
+/// The groups of the rhythms, in the order in which the file names them.
+fn App.lamp_groups(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.made.lamps.entries { for g in e.groups { if !has_text(out, g) { out.push(g.clone()) } } }
+    out
+}
+
 /// The chips: their words and what each shows (0 the most used, 1 all, 2 + a group).
 fn App.lamp_chips(s: App) -> Vec<(str, u64)> {
     let out: Vec<(str, u64)> = [("Most used", 0), ("All ${s.made.lamps.entries.len()}", 1)]
-    for g in 0..GROUPS.len() {
-        let bit = 1u32 << g.to_u32()
+    let groups = s.lamp_groups()
+    for g in 0..groups.len() {
         let n: u64 = 0
-        for e in s.made.lamps.entries { if (e.groups & bit) != 0u32 { n += 1 } }
-        if n > 0 { out.push(("${GROUPS[g]} $n", 2 + g)) }
+        for e in s.made.lamps.entries { if has_text(e.groups, groups[g]) { n += 1 } }
+        out.push(("${groups[g]} $n", 2 + g))
     }
     out
 }
@@ -157,8 +168,9 @@ fn App.lamp_listed(s: App) -> Vec<u64> {
     let group = s.made.lamps.group
     if group == 1 { return [i for i in 0..n] }
     if group >= 2 {
-        let bit = 1u32 << (group - 2).to_u32()
-        for i in 0..n { if (s.made.lamps.entries[i].groups & bit) != 0u32 { out.push(i) } }
+        let groups = s.lamp_groups()
+        if group - 2 >= groups.len() { return out }
+        for i in 0..n { if has_text(s.made.lamps.entries[i].groups, groups[group - 2]) { out.push(i) } }
         return out
     }
     // The most used: what this scene uses most, then in the order of the file.
@@ -338,7 +350,7 @@ pub fn lamp_drawer(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
             v.spacer("room", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
             let field = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(6.0, 2.0) })
             v.stack("find", ui.Box { w: ui.Sizing.Fixed { pt: 190.0 }, h: ui.Sizing.Fixed { pt: 23.0 } }) { mut v =>
-                v.field("lamp-search", "Find: candle, tube, screen…", s.made.lamps.find, ui.FieldSpec { w: ui.Sizing.Fixed { pt: 190.0 }, h: ui.Sizing.Fixed { pt: 23.0 }, style: field }, { move t => Msg.Made(MadeMsg.LampFind(t.clone())) })
+                v.field("lamp-search", "Find a way to shine…", s.made.lamps.find, ui.FieldSpec { w: ui.Sizing.Fixed { pt: 190.0 }, h: ui.Sizing.Fixed { pt: 23.0 }, style: field }, { move t => Msg.Made(MadeMsg.LampFind(t.clone())) })
             }
         }
         v.row("chips", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 30.0 }, gap: 4.0, align: ui.Align.Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
@@ -417,7 +429,7 @@ pub fn lamp_marks(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
                 box_mark(mut v, 0.0, 0.0, wide, 96.0, ui.Color.from_rgb(0x17191D, 0.92), 8.0)
                 words(mut v, fitted_to("${bleed_engine.things.readable(name)} now: $title", wide - 70.0, 12.0), 10.0, 6.0, wide - 60.0, 12.0, rgb(INK), .Left, true)
                 words(mut v, "16 s", wide - 50.0, 6.0, 40.0, 11.0, rgb(DIM), .Right, false)
-                words(mut v, "the light in the room follows the line", 10.0, 77.0, wide - 20.0, 11.0, rgb(DIM), .Left, false)
+                words(mut v, "the light in the view follows the line", 10.0, 77.0, wide - 20.0, 11.0, rgb(DIM), .Left, false)
                 lamp_graph(mut v, samples, 10.0, 28.0, wide - 20.0, 44.0)
                 box_mark(mut v, 10.0 + (wide - 20.0) * at - 0.75, 24.0, 1.5, 50.0, rgb(0xFFFFFF), 0.0)
             }

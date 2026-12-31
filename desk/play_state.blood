@@ -4,7 +4,7 @@ namespace desk
 
 /// Tabs of the panel of the running game.
 @derive(Copy, Eq)
-pub enum Side { State, People, Sounds, Light, Director, Changes, Profile }
+pub enum Side { State, People, Sounds, Light, Changes, Profile, Own }
 
 pub struct Stop { pub file: str, pub at: u64 }
 
@@ -16,7 +16,14 @@ pub struct Play {
     pub note: str,
     pub held: bool,
     pub ejected: bool,
-    pub glass: bool,
+    /// What the game's play scripts can do, and the buttons and tabs it has of its own (see docs/PLAY.md).
+    pub can: Vec<str>,
+    pub buttons: Vec<bleed_engine.data.Value>,
+    pub tabs: Vec<bleed_engine.data.Value>,
+    /// Its own buttons that are on, and its own tab that is open with what the tab says.
+    pub pressed: Vec<str>,
+    pub own: str,
+    pub own_lines: Vec<bleed_engine.data.Value>,
     /// Rings of lamps over the picture.
     pub lamps: bool,
     /// What the picture shows (see docs/PLAY.md), edges of triangles over it, and outlines of what is not drawn.
@@ -35,7 +42,6 @@ pub struct Play {
     pub people: bleed_engine.data.Value,
     pub sounds: bleed_engine.data.Value,
     pub light: bleed_engine.data.Value,
-    pub director: bleed_engine.data.Value,
     pub changes: bleed_engine.data.Value,
     pub profile: bleed_engine.data.Value,
     pub errors: Vec<bleed_engine.data.Value>,
@@ -72,8 +78,8 @@ pub struct Play {
 pub fn Play.new() -> Play {
     let none = bleed_engine.data.record()
     Play {
-        situations: [], on: false, note: "", held: false, ejected: false, glass: false, lamps: false, look: "", wires: false, marks: [], speed: 1.0, side: Side.State, state: none.clone(), first: none.clone(),
-        people: none.clone(), sounds: none.clone(), light: none.clone(), director: none.clone(), changes: none.clone(), profile: none.clone(),
+        situations: [], on: false, note: "", held: false, ejected: false, can: [], buttons: [], tabs: [], pressed: [], own: "", own_lines: [], lamps: false, look: "", wires: false, marks: [], speed: 1.0, side: Side.State, state: none.clone(), first: none.clone(),
+        people: none.clone(), sounds: none.clone(), light: none.clone(), changes: none.clone(), profile: none.clone(),
         errors: [], stops: [], show: "", scene: "", watched: "", lit: [], lit_wires: [], steps: [], around: [], step: 0, passed: [], rows: [], rows_of: "", passing: [], pulling: false, watch: [], opened: [], tab: "", caught: false, words: "", row: 0, ticks: 0
     }
 }
@@ -118,8 +124,10 @@ pub fn App.start_play_in(mut s: App, move scene: str, here: bool, situation: u64
     let stops: Vec<Stop> = []
     for p in s.play.stops { stops.push(Stop { file: p.file.clone(), at: p.at }) }
     let side = s.play.side
+    let own = s.play.own.clone()
     let watch = s.play.watch.clone()
     s.play = Play.new()
+    s.play.own = move own
     s.play.situations = situations
     s.play.stops = stops
     s.play.watch = move watch
@@ -176,6 +184,9 @@ pub fn App.game_says(mut s: App, m: bleed_engine.data.Value) needs { bleed_engin
         "started" => {
             s.play.on = true
             s.play.note = ""
+            s.play.can = [x.s.clone() for x in (m.find("can") ?? bleed_engine.data.nothing()).items]
+            s.play.buttons = (m.find("buttons") ?? bleed_engine.data.nothing()).items.clone()
+            s.play.tabs = (m.find("tabs") ?? bleed_engine.data.nothing()).items.clone()
             s.say("The game started after ${(m.number_or("ms", 0.0) / 1000.0).to_u64()} s. Click the view to control it; Esc releases the mouse.", false)
             if s.list.walk { s.list.walk = false; s.play_order("eject") }
             s.send_stops()
@@ -203,12 +214,10 @@ pub fn App.game_says(mut s: App, m: bleed_engine.data.Value) needs { bleed_engin
         "people" => s.play.people = m.clone()
         "sounds" => s.play.sounds = m.clone()
         "light" => s.play.light = m.clone()
-        "director" => s.play.director = m.clone()
+        "tab" => if m.text_or("tab", "") == s.play.own { s.play.own_lines = (m.find("lines") ?? bleed_engine.data.nothing()).items.clone() }
         "changes" => s.play.changes = m.clone()
         "profile" => s.play.profile = m.clone()
-        "scared" => if m.find("shown") is .Some(v) {
-            if v.kind == bleed_engine.data.Kind.Nothing { s.say("That cannot be shown here.", true) } else { s.say("Showing: ${m.text_or("shown", "")}", false) }
-        }
+        "pressed" => s.was_pressed(m)
         "hits" => s.light_up(m)
         "caught" => s.caught(m)
         _ => ()
@@ -224,8 +233,8 @@ pub fn App.play_tick(mut s: App) {
         .People => s.tell(order_of("people"))
         .Sounds => s.tell(order_of("sounds"))
         .Light => s.ask_light()
-        .Director => s.tell(order_of("director"))
         .Changes => s.tell(order_of("changes"))
+        .Own => s.tell(order_of("tab").with("tab", bleed_engine.data.text(s.play.own.clone())))
         .Profile => ()
     }
 }
@@ -252,6 +261,26 @@ pub fn App.pick_side(mut s: App, side: Side) {
     s.play_tick()
 }
 
+/// Opens a tab the game has of its own.
+pub fn App.pick_own(mut s: App, own: str) {
+    s.play.own = own.clone()
+    s.play.own_lines = []
+    s.pick_side(Side.Own)
+}
+
+/// Presses a button the game has of its own.
+pub fn App.press_own(mut s: App, button: str) { s.tell(order_of("press").with("button", bleed_engine.data.text(button.clone()))) }
+
+/// What the game says of a button of its own: whether it is on now, and words for the player.
+fn App.was_pressed(mut s: App, m: bleed_engine.data.Value) {
+    let button = m.text_or("button", "")
+    s.play.pressed = [x.clone() for x in s.play.pressed if x != button]
+    if m.truth_or("on", false) { s.play.pressed.push(button) }
+    let words = m.text_or("text", "")
+    if words.len() > 0 { s.say(words, m.truth_or("failed", false)) }
+    s.play_tick()
+}
+
 /// The buttons of the play bar.
 pub fn App.play_order(mut s: App, kind: str) {
     match kind {
@@ -261,11 +290,9 @@ pub fn App.play_order(mut s: App, kind: str) {
         "faster" => s.tell(order_of("speed").with("value", bleed_engine.data.number((s.play.speed * 2.0).min(4.0))))
         "eject" => s.tell(order_of("eject").with("on", bleed_engine.data.truth(!s.play.ejected)))
         "focus" => s.tell(order_of("focus"))
-        "glass" => { s.play.glass = !s.play.glass; s.tell(order_of("glass").with("on", bleed_engine.data.truth(s.play.glass))) }
         "lamps" => { s.play.lamps = !s.play.lamps; s.tell(order_of("lamps").with("on", bleed_engine.data.truth(s.play.lamps))) }
         "clear" => s.play.errors = []
-        "wires" => { s.play.wires = !s.play.wires; s.send_look() }
-        _ => s.tell(order_of("scare").with("thread", bleed_engine.data.text("")))
+        _ => { s.play.wires = !s.play.wires; s.send_look() }
     }
 }
 
@@ -290,10 +317,7 @@ fn App.send_look(mut s: App) {
 fn App.send_view(mut s: App) {
     if s.play.look.len() > 0 || s.play.wires || s.play.marks.len() > 0 { s.send_look() }
     if s.play.lamps { s.tell(order_of("lamps").with("on", bleed_engine.data.truth(true))) }
-    if s.play.glass { s.tell(order_of("glass").with("on", bleed_engine.data.truth(true))) }
 }
-
-pub fn App.scare(mut s: App, what: str) { s.tell(order_of("scare").with(what, bleed_engine.data.truth(true))) }
 
 /// Sends one field of the state.
 pub fn App.set_state(mut s: App, name: str, move value: bleed_engine.data.Value) {

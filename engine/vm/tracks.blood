@@ -1,10 +1,10 @@
 namespace bleed_engine.vm
 
-// Tracks in the snow: everyone who walks leaves prints, sleds and cars furrows. The maths are in `bleed_engine.weather`; here the
-// walkers of a scene are read and the parcels are drawn.
+// Tracks on soft ground: everyone who walks leaves prints, what rolls or slides leaves furrows. The maths are in
+// `bleed_engine.weather`; here the walkers of a scene are read and the parcels are drawn.
 //
-// The settings (`data/tracks.json`) say what each kind of print looks like (`prints`), how many parcels each flock keeps and
-// how it fades (`flocks`, painted in that order) and how often walkers step (`walkers`). `scene.tracks` is
+// The settings (`data/tracks.json`, see docs/PROJECT.md) say what each kind of print looks like (`prints`), how many parcels
+// each flock keeps and how it fades (`flocks`, painted in that order) and who leaves what (`walkers`). `scene.tracks` is
 // `{ number, walkers }`: the place of the scene's prints in the engine, and where each walker stepped last.
 
 struct KindEntry { name: u32, texture: u32, kind: bleed_engine.weather.PrintKind }
@@ -13,27 +13,43 @@ struct KindEntry { name: u32, texture: u32, kind: bleed_engine.weather.PrintKind
 @derive(Copy)
 struct Gait { every: f64 = 0.0, jump: f64 = 0.0 }
 
+@derive(Copy, Eq)
+enum Walker { Player, People, Animals, Things }
+
+/// Who leaves which print. The first rule that fits a walker counts.
+struct WalkerRule {
+    who: Walker
+    /// Only those that have this field; 0 is everyone.
+    has: u32 = 0
+    /// Only people smaller than this; 0 is everyone.
+    under: f64 = 0.0
+    /// While a field holds this word (0: anything) no prints are left: somebody sits, a bird flies.
+    unless: Vec<(u32, u32)>
+    gait: Gait
+    /// The longer step of running.
+    running: f64 = 0.0
+    print: u32
+    flock: u32
+    /// Size of the print; 0 goes by the stature.
+    size: f64 = 0.0
+    /// A furrow in place of steps: how far to the side of the middle each line of it runs.
+    rows: Vec<f64>
+}
+
 struct TrackRules {
     kinds: Vec<KindEntry>
     flocks: Vec<(u32, bleed_engine.weather.FlockRules)>
+    walkers: Vec<WalkerRule>
+    /// Kinds of ground (`surface`) that take prints, and those trodden hard, with the second row of the texture.
+    soft: Vec<u32>
+    hard: Vec<u32>
     per_parcel: u64 = 48
-    /// The player's prints and the heavier step of running.
-    player: Gait
-    running: f64 = 0.58
-    person: Gait
-    animal: Gait
-    sled: Gait
-    car: Gait
-    /// Half the distance between the wheels of a car.
-    axle: f64 = 0.58
-    /// People smaller than this leave a child's prints.
-    child: f64 = 0.82
     /// How far from the player walkers are watched, and how far prints are drawn.
     watched: f64 = 46.0
     drawn: f64 = 34.0
 }
 
-fn TrackRules.new() -> TrackRules { TrackRules { kinds: [], flocks: [], player: Gait {}, person: Gait {}, animal: Gait {}, sled: Gait {}, car: Gait {} } }
+fn TrackRules.new() -> TrackRules { TrackRules { kinds: [], flocks: [], walkers: [], soft: [], hard: [] } }
 
 /// The tracks of one scene and the object that stands for them in scripts.
 struct SceneStore { owner: u32, tracks: bleed_engine.weather.SceneTracks }
@@ -61,18 +77,12 @@ struct TrackNames {
     pz: u32 = 0
     angle: u32 = 0
     which_side: u32 = 0
-    spectre: u32 = 0
     visible: u32 = 0
-    drives: u32 = 0
-    pose: u32 = 0
     furrowing: u32 = 0
-    runners: u32 = 0
-    wheels: u32 = 0
     rx: u32 = 0
     player: u32 = 0
-    descent: u32 = 0
-    camera: u32 = 0
     time: u32 = 0
+    still: u32 = 0
     running: u32 = 0
     on_step: u32 = 0
     people: u32 = 0
@@ -84,10 +94,8 @@ fn Vm.make_tracks(mut vm: Vm) {
         tracks: vm.st.word("tracks"), number: vm.st.word("number"), walkers: vm.st.word("walkers"), floor_y: vm.st.word("floorY"),
         surface: vm.st.word("surface"), scaling: vm.st.word("scaling"), length: vm.st.word("length"), always: vm.st.word("always"),
         px: vm.st.word("px"), pz: vm.st.word("pz"), angle: vm.st.word("angle"), which_side: vm.st.word("whichSide"),
-        spectre: vm.st.word("spectreWithShadow"), visible: vm.st.word("visible"), drives: vm.st.word("drives"),
-        pose: vm.st.word("pose"), furrowing: vm.st.word("furrowingThings"), runners: vm.st.word("runners"),
-        wheels: vm.st.word("wheels"), rx: vm.st.word("rx"), player: vm.st.word("player"), descent: vm.st.word("descent"),
-        camera: vm.st.word("camera"), time: vm.st.word("time"), running: vm.st.word("running"), on_step: vm.st.word("onStep"),
+        visible: vm.st.word("visible"), furrowing: vm.st.word("furrowingThings"), rx: vm.st.word("rx"),
+        player: vm.st.word("player"), still: vm.st.word("still"), time: vm.st.word("time"), running: vm.st.word("running"), on_step: vm.st.word("onStep"),
         people: vm.st.word("people"), human: vm.st.word("human"),
     }
 }
@@ -108,7 +116,7 @@ fn Vm.read_track_rules(mut vm: Vm, settings: u64, textures: u64, game: u64) need
             packed_row: vm.switch_of(entry, "packedRow", true)?, widens: vm.switch_of(entry, "widens", true)?,
             aside: vm.setting(entry, "aside", 0.095)?, lies_on_middle: vm.switch_of(entry, "liesOnMiddle", false)?,
             lift: vm.setting(entry, "lift", 0.042)?, around: vm.setting(entry, "around", 0.5)?,
-            low: vm.setting(entry, "low", 0.0)?, high: vm.setting(entry, "high", 9.0)?,
+            turned: vm.setting(entry, "turned", 0.12)?, low: vm.setting(entry, "low", 0.0)?, high: vm.setting(entry, "high", 9.0)?,
         }
         let texture = vm.field(entry, "texture")?
         rules.kinds.push(KindEntry { name, texture: vm.batom(texture), kind })
@@ -124,20 +132,10 @@ fn Vm.read_track_rules(mut vm: Vm, settings: u64, textures: u64, game: u64) need
         }))
     }
     let walkers = vm.field(settings, "walkers")?
-    let player = vm.field(walkers, "player")?
-    rules.player = vm.gait(player)?
-    rules.running = vm.setting(player, "running", 0.58)?
-    let person = vm.field(walkers, "person")?
-    rules.person = vm.gait(person)?
-    let animal = vm.field(walkers, "animal")?
-    rules.animal = vm.gait(animal)?
-    let sled = vm.field(walkers, "sled")?
-    rules.sled = vm.gait(sled)?
-    let car = vm.field(walkers, "car")?
-    rules.car = vm.gait(car)?
-    rules.axle = vm.setting(car, "axle", 0.58)?
+    for i in 0..vm.list_length(walkers)? { rules.walkers.push(vm.walker_rule(vm.bat(walkers, i)?)?) }
+    rules.soft = vm.grounds(settings, "soft", "snow")?
+    rules.hard = vm.grounds(settings, "hard", "packed")?
     rules.per_parcel = vm.setting(settings, "parcel", 48.0)?.to_u64()
-    rules.child = vm.setting(settings, "childStature", 0.82)?
     rules.watched = vm.setting(settings, "watched", 46.0)?
     rules.drawn = vm.setting(settings, "drawn", 34.0)?
     vm.track_state.rules = move rules
@@ -145,8 +143,52 @@ fn Vm.read_track_rules(mut vm: Vm, settings: u64, textures: u64, game: u64) need
     vm.keep("track game", game)
 }
 
-fn Vm.gait(mut vm: Vm, entry: u64) -> Gait needs { Page } fails { Thrown } {
-    Gait { every: vm.setting(entry, "every", 0.5)?, jump: vm.setting(entry, "jump", 2.0)? }
+fn Vm.walker_rule(mut vm: Vm, entry: u64) -> WalkerRule needs { Page } fails { Thrown } {
+    let who = vm.field(entry, "who")?
+    let walker = if vm.same(who, vm.word_value("player")) { Walker.Player } else if vm.same(who, vm.word_value("people")) { Walker.People }
+        else if vm.same(who, vm.word_value("animals")) { Walker.Animals } else if vm.same(who, vm.word_value("things")) { Walker.Things }
+        else { fail vm.error("A walker in data/tracks.json is one of: player, people, animals, things") }
+    let every = vm.setting(entry, "every", 0.5)?
+    let rule = WalkerRule {
+        who: walker, unless: [], gait: Gait { every, jump: vm.setting(entry, "jump", 2.0)? }, running: vm.setting(entry, "running", every)?,
+        under: vm.setting(entry, "under", 0.0)?, size: vm.setting(entry, "size", 0.0)?, print: vm.name_in(entry, "print")?,
+        flock: vm.name_in(entry, "flock")?, has: vm.name_in(entry, "has")?, rows: [],
+    }
+    let unless = vm.field(entry, "unless")?
+    if vm.truthy(unless) {
+        for field in vm.bkeys(unless) {
+            let value = vm.bf(unless, field)?
+            rule.unless.push((field, if value == TRUE { 0 } else { vm.batom(value) }))
+        }
+    }
+    let rows = vm.field(entry, "rows")?
+    if vm.truthy(rows) { for i in 0..vm.list_length(rows)? { rule.rows.push(vm.batn(rows, i)?) } }
+    rule
+}
+
+/// The word in a field, 0 when it isn't given.
+fn Vm.name_in(mut vm: Vm, entry: u64, name: str) -> u32 needs { Page } fails { Thrown } {
+    let v = vm.field(entry, name)?
+    if vm.truthy(v) { vm.batom(v) } else { 0 }
+}
+
+/// Names of kinds of ground, `usual` alone when they aren't given.
+fn Vm.grounds(mut vm: Vm, settings: u64, name: str, usual: str) -> Vec<u32> needs { Page } fails { Thrown } {
+    let list = vm.field(settings, name)?
+    if list == UNDEF { return [vm.st.word(usual)] }
+    let out: Vec<u32> = []
+    for i in 0..vm.list_length(list)? { out.push(vm.batom(vm.bat(list, i)?)) }
+    out
+}
+
+/// Whether the ground is one of these kinds.
+fn Vm.is_ground(mut vm: Vm, surface: u64, hard: bool) -> bool needs { Page } {
+    let count: u64 = if hard { vm.track_state.rules.hard.len() } else { vm.track_state.rules.soft.len() }
+    for i in 0..count {
+        let name = if hard { vm.track_state.rules.hard[i] } else { vm.track_state.rules.soft[i] }
+        if vm.same(surface, vm.atom_value(name)) { return true }
+    }
+    false
 }
 
 /// A number of a settings object, or `otherwise` when it isn't given.
@@ -260,8 +302,8 @@ fn Vm.lay_print(mut vm: Vm, scene: u64, flock: u32, kind_name: u32, x: f64, z: f
     let floor = vm.floor_of(scene, x, z, how.y + 0.25)?
     if !vm.truthy(floor) { return 0 }
     let surface = vm.bf(floor, n.surface)?
-    let packed = vm.same(surface, vm.word_value("packed"))
-    if !kind.any_ground && !packed && !vm.same(surface, vm.word_value("snow")) { return 0 }
+    let packed = vm.is_ground(surface, true)
+    if !kind.any_ground && !packed && !vm.is_ground(surface, false) { return 0 }
     let (number, _) = vm.scene_store(scene)?
     let rules = vm.flock_rules(flock)?
     let place: u64 = if kind.per_place == 0 { 0 } else { bleed_engine.weather.place_of(kind_name, x, z) }
@@ -312,13 +354,13 @@ fn Vm.lay_print(mut vm: Vm, scene: u64, flock: u32, kind_name: u32, x: f64, z: f
     made
 }
 
-/// A step of a person: left and right in turn, the foot slightly outward. `feet` remembers the side.
-fn Vm.lay_foot(mut vm: Vm, scene: u64, flock: u32, feet: u64, x: f64, z: f64, angle: f64, y: f64, kind_name: u32, scaling: f64, turned: f64) -> u64 needs { Page } fails { Thrown } {
+/// A step: left and right in turn, the foot slightly outward. `feet` remembers the side.
+fn Vm.lay_foot(mut vm: Vm, scene: u64, flock: u32, feet: u64, x: f64, z: f64, angle: f64, y: f64, kind_name: u32, scaling: f64) -> u64 needs { Page } fails { Thrown } {
     let n = vm.track_state.names
     let (kind, _) = vm.kind_entry(kind_name)?
     let side = -vm.bor(feet, n.which_side, 1.0)?
     vm.bset(feet, n.which_side, side)?
-    let at = bleed_engine.weather.footfall(x, z, angle, side, kind.aside * (if scaling != 0.0 { scaling } else { 1.0 }), turned)
+    let at = bleed_engine.weather.footfall(x, z, angle, side, kind.aside * (if scaling != 0.0 { scaling } else { 1.0 }), kind.turned)
     vm.lay_print(scene, flock, kind_name, at.x, at.z, at.angle, Laying { y, scaling })?
 }
 
@@ -362,87 +404,101 @@ fn Vm.is_watched(mut vm: Vm, walk: Walk, who: u64) -> bool needs { Page } fails 
     (vm.bn(who, vm.bind.x)? - walk.near[0]).abs() < range && (vm.bn(who, vm.bind.z)? - walk.near[1]).abs() < range
 }
 
-/// A boot step of the player or of another person. A script that listens (`onStep`) may take it over (returns true) or turn it
-/// (returns the new direction).
-fn Vm.boot_step(mut vm: Vm, walk: Walk, flock: str, feet: u64, x: f64, z: f64, move angle: f64, y: f64, kind: str, scaling: u64) needs { Page } fails { Thrown } {
-    let flock_name = vm.st.word(flock)
-    let kind_name = vm.st.word(kind)
+/// A step of anybody. A script that listens (`onStep`) may take it over (returns true) or turn it (returns the new direction).
+fn Vm.step_down(mut vm: Vm, walk: Walk, rule: u64, feet: u64, spot: [f64; 3], move angle: f64, scaling: u64) needs { Page } fails { Thrown } {
+    let flock = vm.track_state.rules.walkers[rule].flock
+    let print = vm.track_state.rules.walkers[rule].print
     let listener = vm.bf(walk.around, vm.track_state.names.on_step)?
     if vm.truthy(listener) {
-        let answer = vm.call(listener, UNDEF, [walk.scene, vm.word_value(flock), feet, num(x), num(z), num(angle), num(y), vm.word_value(kind), scaling])?
+        let answer = vm.call(listener, UNDEF, [walk.scene, vm.atom_value(flock), feet, num(spot[0]), num(spot[2]), num(angle), num(spot[1]), vm.atom_value(print), scaling])?
         if answer == TRUE { return }
         if is_num(answer) { angle = as_num(answer) }
     }
     let size: f64 = if scaling == UNDEF { 0.0 } else { vm.number_of(scaling)? }
-    let _ = vm.lay_foot(walk.scene, flock_name, feet, x, z, angle, y, kind_name, size, 0.12)?
+    let _ = vm.lay_foot(walk.scene, flock, feet, spot[0], spot[2], angle, spot[1], print, size)?
 }
 
-/// One frame of walking: the player, people and animals near him, sleds and cars. `around` says `game` things the step needs:
-/// `player`, `running`, `onStep`, `people` (their looks by name) and `human` (the class of people).
+/// One frame of walking: the player, then people, animals and things near him. `around` is `{ player, still, running,
+/// onStep, people, human }`: whether the player isn't walking on their own, the looks of people by name and their class.
 fn Vm.walk_tracks(mut vm: Vm, scene: u64, around: u64) needs { Page } fails { Thrown } {
     let n = vm.track_state.names
     let (_, holder) = vm.scene_store(scene)?
-    let game = vm.kept("track game")?
     let player = vm.bf(around, n.player)?
     let walkers = vm.bf(holder, n.walkers)?
     let walk = Walk { scene, walkers: id_of(walkers), around, near: [vm.bn(player, vm.bind.x)?, vm.bn(player, vm.bind.z)?] }
-    if !vm.bt(game, n.descent)? && !vm.bt(game, n.camera)? {
-        let gait = vm.track_state.rules.player
-        if vm.bt(around, n.running)? { gait.every = vm.track_state.rules.running }
-        if vm.strode(walk, player, walk.near[0], walk.near[1], gait)? is .Some(step) {
-            let y = vm.bn(player, vm.bind.y)?
-            vm.boot_step(walk, "me", step.0, vm.bn(player, vm.bind.x)?, vm.bn(player, vm.bind.z)?, step.1, y, "small", UNDEF)?
-        }
-    }
-    vm.walk_characters(walk)?
-    vm.walk_furrows(walk)?
-}
-
-fn Vm.walk_characters(mut vm: Vm, walk: Walk) needs { Page } fails { Thrown } {
-    let n = vm.track_state.names
-    let characters = vm.bf(walk.scene, vm.st.word("characters"))?
-    let people = vm.bf(walk.around, n.people)?
-    let human = vm.bf(walk.around, n.human)?
-    let sits = vm.word_value("sits")
-    let flies = vm.word_value("isFlying")
+    if !vm.bt(around, n.still)? { vm.leave_track(walk, player, Walker.Player)? }
+    let characters = vm.bf(scene, vm.st.word("characters"))?
+    let human = vm.bf(around, n.human)?
     for i in 0..vm.list_length(characters)? {
-        let person = vm.bat(characters, i)?
-        let visible = vm.bf(person, n.visible)?
-        if vm.bt(person, n.spectre)? || !vm.allows(person)? || (is_num(visible) && as_num(visible) == 0.0) || !vm.is_watched(walk, person)? {
-            let _ = vm.map_delete(walk.walkers, person)
+        let one = vm.bat(characters, i)?
+        let visible = vm.bf(one, n.visible)?
+        if !vm.allows(one)? || (is_num(visible) && as_num(visible) == 0.0) || !vm.is_watched(walk, one)? {
+            let _ = vm.map_delete(walk.walkers, one)
             continue
         }
-        let is_human = vm.is_kind(person, human)?
-        let pose = vm.bf(person, n.pose)?
-        if is_human { if vm.same(pose, sits) || vm.bt(person, n.drives)? { continue } }
-        else if vm.same(pose, flies) { continue }
-        let x = vm.bn(person, vm.bind.x)?
-        let z = vm.bn(person, vm.bind.z)?
-        if is_human {
-            let who = vm.bf(person, vm.bind.id)?
-            let looks = vm.get_index(people, who)?
-            let stature = vm.bor(looks, vm.bind.stature, 1.0)?
-            let gait = vm.track_state.rules.person
-            gait.every *= stature
-            if vm.strode(walk, person, x, z, gait)? is .Some(step) {
-                let child = stature < vm.track_state.rules.child
-                let y = vm.bn(person, vm.bind.y)?
-                let size = num(if child { 1.0 } else { stature })
-                vm.boot_step(walk, "others", step.0, x, z, step.1, y, if child { "small" } else { "bootShape" }, size)?
-            }
-        } else {
-            let gait = vm.track_state.rules.animal
-            if vm.strode(walk, person, x, z, gait)? is .Some(step) {
-                let paw = vm.st.word("paw")
-                let flock = vm.st.word("others")
-                let y = vm.bn(person, vm.bind.y)?
-                let _ = vm.lay_foot(walk.scene, flock, step.0, x, z, step.1, y, paw, 0.0, 0.0)?
-            }
+        vm.leave_track(walk, one, if vm.is_kind(one, human)? { Walker.People } else { Walker.Animals })?
+    }
+    let things = vm.furrowing(scene)?
+    for i in 0..vm.list_length(things)? {
+        let thing = vm.bat(things, i)?
+        // What lies far below the ground is put away, and what is overturned doesn't roll.
+        if !vm.allows(thing)? || !vm.is_watched(walk, thing)? || vm.bn(thing, vm.bind.y)? < -5.0 || vm.bor(thing, n.rx, 0.0)?.abs() > 0.9 {
+            let _ = vm.map_delete(walk.walkers, thing)
+            continue
         }
+        vm.leave_track(walk, thing, Walker.Things)?
     }
 }
 
-/// Things of the scene that leave furrows: those with `runners` or `wheels`. The list is made once.
+/// How tall somebody is beside a grown-up, by their looks.
+fn Vm.stature_of(mut vm: Vm, walk: Walk, person: u64) -> f64 needs { Page } fails { Thrown } {
+    let people = vm.bf(walk.around, vm.track_state.names.people)?
+    let looks = vm.get_index(people, vm.bf(person, vm.bind.id)?)?
+    vm.bor(looks, vm.bind.stature, 1.0)?
+}
+
+/// The rule for a walker: the first that fits.
+fn Vm.walker_rule_of(mut vm: Vm, who: u64, walker: Walker, stature: f64) -> Option<u64> needs { Page } fails { Thrown } {
+    for i in 0..vm.track_state.rules.walkers.len() {
+        if vm.track_state.rules.walkers[i].who != walker { continue }
+        let under = vm.track_state.rules.walkers[i].under
+        if under != 0.0 && !(stature < under) { continue }
+        let has = vm.track_state.rules.walkers[i].has
+        if has == 0 || vm.bt(who, has)? { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether somebody leaves nothing now: the walker sits, flies or is no body at all.
+fn Vm.leaves_nothing(mut vm: Vm, rule: u64, who: u64) -> bool needs { Page } fails { Thrown } {
+    for i in 0..vm.track_state.rules.walkers[rule].unless.len() {
+        let (field, word) = vm.track_state.rules.walkers[rule].unless[i]
+        let value = vm.bf(who, field)?
+        let holds = if word == 0 { vm.truthy(value) } else { vm.same(value, vm.atom_value(word)) }
+        if holds { return true }
+    }
+    false
+}
+
+/// The next print or piece of a furrow of one walker, if they have come far enough.
+fn Vm.leave_track(mut vm: Vm, walk: Walk, who: u64, walker: Walker) needs { Page } fails { Thrown } {
+    let stature = if walker == Walker.People { vm.stature_of(walk, who)? } else { 1.0 }
+    let rule: u64 = 0
+    if vm.walker_rule_of(who, walker, stature)? is .Some(found) { rule = found } else { return }
+    if vm.leaves_nothing(rule, who)? { return }
+    let gait = vm.track_state.rules.walkers[rule].gait
+    if walker == Walker.Player && vm.bt(walk.around, vm.track_state.names.running)? { gait.every = vm.track_state.rules.walkers[rule].running }
+    gait.every *= stature
+    let spot: [f64; 3] = [vm.bn(who, vm.bind.x)?, vm.bn(who, vm.bind.y)?, vm.bn(who, vm.bind.z)?]
+    if vm.strode(walk, who, spot[0], spot[2], gait)? is .Some(step) {
+        if vm.track_state.rules.walkers[rule].rows.len() > 0 { vm.furrow(walk, rule, step.0, spot, step.1)?; return }
+        let size = vm.track_state.rules.walkers[rule].size
+        let scaling = if size != 0.0 { num(size) } else if walker == Walker.People { num(stature) } else { UNDEF }
+        vm.step_down(walk, rule, step.0, spot, step.1, scaling)?
+    }
+}
+
+/// Things of the scene that leave tracks. The list is made once.
 fn Vm.furrowing(mut vm: Vm, scene: u64) -> u64 needs { Page } fails { Thrown } {
     let n = vm.track_state.names
     let list = vm.bf(scene, n.furrowing)?
@@ -451,47 +507,26 @@ fn Vm.furrowing(mut vm: Vm, scene: u64) -> u64 needs { Page } fails { Thrown } {
     let found: Vec<u64> = []
     for i in 0..vm.list_length(props)? {
         let thing = vm.bat(props, i)?
-        if vm.bt(thing, n.runners)? || vm.bt(thing, n.wheels)? { found.push(thing) }
+        if vm.walker_rule_of(thing, Walker.Things, 1.0)? is .Some(_) { found.push(thing) }
     }
     list = vm.array(move found)
     vm.set(scene, n.furrowing, list)?
     list
 }
 
-/// Furrows from sleds and cars: a piece from the previous place to the present one.
-fn Vm.walk_furrows(mut vm: Vm, walk: Walk) needs { Page } fails { Thrown } {
+/// A piece of a furrow from the previous place of a walker to the present one.
+fn Vm.furrow(mut vm: Vm, walk: Walk, rule: u64, record: u64, spot: [f64; 3], angle: f64) needs { Page } fails { Thrown } {
     let n = vm.track_state.names
-    let things = vm.furrowing(walk.scene)?
-    for i in 0..vm.list_length(things)? {
-        let thing = vm.bat(things, i)?
-        if !vm.allows(thing)? || !vm.is_watched(walk, thing)? || vm.bn(thing, vm.bind.y)? < -5.0 || vm.bor(thing, n.rx, 0.0)?.abs() > 0.9 {
-            let _ = vm.map_delete(walk.walkers, thing)
-            continue
-        }
-        let wheels = vm.bt(thing, n.wheels)?
-        let gait = if wheels { vm.track_state.rules.car } else { vm.track_state.rules.sled }
-        if vm.strode(walk, thing, vm.bn(thing, vm.bind.x)?, vm.bn(thing, vm.bind.z)?, gait)? is .Some(step) {
-            let record = step.0
-            let x = vm.bn(record, vm.bind.x)?
-            let z = vm.bn(record, vm.bind.z)?
-            let px = vm.bn(record, n.px)?
-            let pz = vm.bn(record, n.pz)?
-            let middle_x = (x + px) / 2.0
-            let middle_z = (z + pz) / 2.0
-            let how = Laying { y: vm.bn(thing, vm.bind.y)?, length: std.f64.hypot(x - px, z - pz) / 2.0 + 0.02 }
-            let flock = vm.st.word("runners")
-            if vm.bt(thing, n.runners)? {
-                let kind = vm.st.word("sled")
-                let _ = vm.lay_print(walk.scene, flock, kind, middle_x, middle_z, step.1, how)?
-            } else {
-                let kind = vm.st.word("circleBuffer")
-                let axle = vm.track_state.rules.axle
-                for w in 0..2u64 {
-                    let sideways = if w == 0 { -axle } else { axle }
-                    let _ = vm.lay_print(walk.scene, flock, kind, middle_x + std.f64.cos(step.1) * sideways, middle_z + std.f64.sin(step.1) * sideways, step.1, how)?
-                }
-            }
-        }
+    let px = vm.bn(record, n.px)?
+    let pz = vm.bn(record, n.pz)?
+    let middle_x = (spot[0] + px) / 2.0
+    let middle_z = (spot[2] + pz) / 2.0
+    let how = Laying { y: spot[1], length: std.f64.hypot(spot[0] - px, spot[2] - pz) / 2.0 + 0.02 }
+    let flock = vm.track_state.rules.walkers[rule].flock
+    let print = vm.track_state.rules.walkers[rule].print
+    for i in 0..vm.track_state.rules.walkers[rule].rows.len() {
+        let sideways = vm.track_state.rules.walkers[rule].rows[i]
+        let _ = vm.lay_print(walk.scene, flock, print, middle_x + std.f64.cos(angle) * sideways, middle_z + std.f64.sin(angle) * sideways, angle, how)?
     }
 }
 

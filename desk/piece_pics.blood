@@ -1,0 +1,139 @@
+namespace desk
+
+// The small pictures of the things of an animation of pieces: in the strip, the head of the card and the list of what
+// moves. A picture can be shown in one place only, so each place has its own.
+
+/// Above the pictures of other lists, below those of camera shots.
+const PICTURE_SLOT: u64 = PORTRAIT_SLOT + 5500000
+const PICTURE_STRIP: u64 = 0
+const PICTURE_CARD: u64 = 1
+const PICTURE_LIST: u64 = 2
+const PICTURE_PLACES: u64 = 3
+
+/// A thing that pictures are wanted of.
+pub struct Pictured {
+    pub scene: str,
+    pub row: str,
+    pub path: str,
+    /// Which of its places have been drawn.
+    pub drawn: [bool; 3] = [false, false, false]
+}
+
+/// Notes the things of the open animation, when it is read.
+fn App.pictures_note(mut s: App, p: bleed_engine.timeline.Pieces) {
+    let scene = s.studio.scene.clone()
+    for stand in p.stands {
+        let had = false
+        for one in s.pieces.pictures { if one.scene == scene && one.row == stand.row { had = true } }
+        if had { continue }
+        let .Some(path) = s.studio.scene_path_of(stand.row) else { continue }
+        if path.starts_with("actors/") { s.pieces.pictures.push(Pictured { scene: scene.clone(), row: stand.row.clone(), path }) }
+    }
+}
+
+/// The next picture to draw, 0 when all are drawn.
+pub fn App.piece_portrait(mut s: App) -> u64 needs { bleed_engine.gl.Gl } {
+    if s.playing || !s.ready || !s.moving_tab() { return 0 }
+    for k in 0..s.pieces.pictures.len() {
+        if s.pieces.pictures[k].scene != s.studio.scene { continue }
+        for place in 0..PICTURE_PLACES {
+            if s.pieces.pictures[k].drawn[place] { continue }
+            s.pieces.pictures[k].drawn[place] = true
+            s.studio.portrait_close(s.studio.value_at(s.studio.scene, s.pieces.pictures[k].path))
+            s.view_changed = true
+            return PICTURE_SLOT + k * PICTURE_PLACES + place
+        }
+    }
+    0
+}
+
+/// The picture of a row's thing for one place, 0 while there is none or something lies over the window.
+pub fn App.picture_of(s: App, row: str, place: u64) -> u64 {
+    // A list of the strip lies over the strip only.
+    if s.covered() || s.pieces.card is .Some(_) || place == PICTURE_STRIP && s.line.menu.len() > 0 { return 0 }
+    for k in 0..s.pieces.pictures.len() {
+        if s.pieces.pictures[k].row == row && s.pieces.pictures[k].scene == s.studio.scene && s.pieces.pictures[k].drawn[place] { return PICTURE_SLOT + k * PICTURE_PLACES + place }
+    }
+    0
+}
+
+/// The picture, or the sign of a moving thing until there is one.
+pub fn piece_picture(s: App, mut v: ui.View<Msg>, row: str, place: u64, size: f32) {
+    let slot = s.picture_of(row, place)
+    if slot == 0 { moving_tile(mut v, "picture", MOVES_THING, 0.0, 0.0, size) }
+    else { v.surface("portrait", slot.to_u32(), ui.Sizing.Fixed { pt: size }, ui.Sizing.Fixed { pt: size }) }
+}
+
+/// The group "New" of the list of what moves: the animation that is not kept yet.
+pub fn App.draft_items(s: App, mut out: Vec<MovingItem>) {
+    let file = s.draft_file()
+    if file.len() == 0 || s.moving.search.len() > 0 || !s.studio.has_file(file) { return }
+    let tree = s.studio.value_at(file, "")
+    let rows = bleed_engine.timeline.thing_rows(tree)
+    let head = item(Look.Group, 26.0).named("New")
+    head.right = "1"
+    out.push(move head)
+    let count = if rows.len() == 0 { "" } else { "${rows.len()} ${if rows.len() == 1 { "thing" } else { "things" }} · " }
+    let things = "${count}not kept yet"
+    let row = item(Look.Row, 42.0).named(tree.text_or("label", "New animation")).said(things).does("newpiece:")
+    row.icon = MOVES_THING
+    row.on = s.line.file == file
+    let long = tree.number_or("length", 0.0)
+    if long > 0.0 { row.right = "${bleed_engine.moves.short_number((long * 10.0).round() / 10.0)} s" }
+    // A picture does not scroll under the field above, so it shows only while the list is at its top.
+    if rows.len() > 0 && s.moving.scroll[0] < 1.0 { row.face = s.picture_of(rows[0], PICTURE_LIST) }
+    out.push(move row)
+}
+
+/// Back to the animation that is not kept yet.
+pub fn App.draft_reopen(mut s: App) needs { bleed_engine.gl.Gl } {
+    let file = s.draft_file()
+    if file.len() == 0 || !s.studio.has_file(file) { return }
+    s.made_close()
+    s.moving.opened = file.clone()
+    s.open_dock(Dock.Timeline)
+    s.line_open(file)
+    s.line.strip.mode = StripMode.Blocks
+    s.moving.chosen_seen = if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }
+}
+
+/// The recordings that go with a file named by a number, itself first: the other numbers of its folder.
+pub fn App.sound_takes(s: App, file: str) -> Vec<str> {
+    let out: Vec<str> = [file.clone()]
+    let cut: u64 = 0
+    for i in 0..file.len() { if file.byte(i) == '/' { cut = i + 1 } }
+    let folder = file[0..cut].clone()
+    if !numbered(file[cut..file.len()].clone()) { return move out }
+    for f in s.files {
+        if f.name != file && f.name.starts_with(folder) && numbered(f.name[cut..f.name.len()].clone()) { out.push(f.name.clone()) }
+    }
+    move out
+}
+
+fn numbered(name: str) -> bool {
+    let n: u64 = 0
+    while n < name.len() && name.byte(n) >= '0' && name.byte(n) <= '9' { n += 1 }
+    n > 0 && n < name.len() && name.byte(n) == '.'
+}
+
+/// What a recording is of: its folder as words, "Dull thud" for ".../dull-thud/0.mp3".
+fn sound_title(file: str) -> str {
+    let folder = ""
+    let from: u64 = 0
+    for i in 0..file.len() {
+        if file.byte(i) != '/' { continue }
+        folder = file[from..i].clone()
+        from = i + 1
+    }
+    if folder.len() == 0 { return "Sound" }
+    bleed_engine.moves.readable_name(folder)
+}
+
+/// Whether all that a row of the list shows is the animation that is not kept yet: it stands under "New" alone.
+pub fn App.only_draft(s: App, i: u64) -> bool {
+    let file = s.draft_file()
+    if file.len() == 0 || s.moving.rows[i].moves.len() == 0 || s.moving.rows[i].own.len() > 0 { return false }
+    let draft = bleed_engine.project.base_name(file)
+    for k in s.moving.rows[i].moves { if movement_path(s.moving.moves[k].file) != file && s.moving.moves[k].file != draft { return false } }
+    true
+}

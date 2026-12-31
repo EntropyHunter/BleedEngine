@@ -119,7 +119,7 @@ fn App.made_way(mut s: App, track: bleed_engine.timeline.Track, made: bleed_engi
             let dir = world_way(g, way_word(made.get("way")))
             s.made_dot(track, g, length, held, "far", amount, said_length(amount), false, pivot, dir, 1.0)
         }
-        .Falls => { let amount = made_value(made); s.made_dot(track, g, length, held, "", amount, "${amount.round().to_i64()}°", false, pivot, axis, 1.0) }
+        .Falls => { let amount = made_value(made); s.fall_dot(track, g, length, held, amount) }
         .Bounces => {
             // The top of the first bounce is where the thing is highest.
             let best = 0.0
@@ -136,7 +136,7 @@ fn App.made_way(mut s: App, track: bleed_engine.timeline.Track, made: bleed_engi
         .Swings => { let amount = made.get("angle"); s.made_dot(track, g, made.get("seconds") / 4.0, held, "", amount, "${amount.round().to_i64()}°", false, pivot, axis, 1.0) }
         .Floats => s.made_dot(track, g, length / 2.0, held, "height", made.get("height"), said_length(made.get("height")), false, pivot, axis, 1.0)
         .Follows => for i in 0..made.path.len() {
-            let at = g.box.middle().plus(g.frame.way(made_vec(made.path[i])))
+            let at = s.studio.moved_point(thing_pose(track, g.path, g.record, 0.0), g.box.middle()).plus(g.frame.way(made_vec(made.path[i])))
             s.line.motion.spots.push(WaySpot { at, big: true })
             s.line.motion.grips.push(WayDot { track: 0, channel: "point", key: i, value: [0.0], angle: false, at, pivot, axis, sign: 1.0, frame: g.frame })
         }
@@ -159,6 +159,33 @@ fn App.made_dot(mut s: App, track: bleed_engine.timeline.Track, g: Ground, time:
     if dial.len() > 0 {
         s.line.motion.grips.push(WayDot { track: 0, channel: dial.clone(), key: 0, value: [value], angle, at, pivot, axis, sign, frame: g.frame })
     }
+}
+
+/// The dot at the far end of the arc of a fall: the arc is a circle, so its middle and axis follow from three of
+/// its points, and pulling the dot turns the angle.
+fn App.fall_dot(mut s: App, track: bleed_engine.timeline.Track, g: Ground, length: f64, held: bleed_engine.space.Vec3, amount: f64) {
+    let text = "${amount.round().to_i64()}°"
+    let start = s.studio.moved_point(thing_pose(track, g.path, g.record, 0.0), held)
+    // The far end is not the end of the piece when the thing comes back afterwards.
+    let far = 0.0
+    let most = 0.0
+    for i in 0..97u64 {
+        let t = length * i.to_f64() / 96.0
+        let off = s.studio.moved_point(thing_pose(track, g.path, g.record, t), held).minus(start).length()
+        if off > most + 0.0005 { most = off; far = t }
+    }
+    let end = s.studio.moved_point(thing_pose(track, g.path, g.record, far), held)
+    let half = s.studio.moved_point(thing_pose(track, g.path, g.record, far / 2.0), held)
+    let a = start.minus(end)
+    let b = half.minus(end)
+    let n = a.cross(b)
+    let area = n.dot(n)
+    if area < 0.0000001 { s.made_dot(track, g, far, held, "", amount, text, false, g.pivot, held, 1.0); return }
+    let pivot = end.plus(b.times(a.dot(a)).minus(a.times(b.dot(b))).cross(n).times(1.0 / (2.0 * area)))
+    // Round this axis a turn from the start to the end counts as more.
+    let turn = start.minus(pivot).cross(half.minus(pivot))
+    let axis = turn.times(1.0 / turn.length())
+    s.made_dot(track, g, far, held, "angle", amount, text, true, pivot, axis, 1.0)
 }
 
 // ---- the mouse ----
@@ -186,18 +213,18 @@ fn App.made_pull(mut s: App, to: bleed_engine.space.Vec3, fine: bool) {
         made.set(name, if fine { in_steps(degrees, 15.0) } else { degrees.round() })
     } else {
         let by = to.minus(grip.at)
-        if name == "height" { made.set(name, in_steps(grip.value[0] + by.y, if fine { 0.05 } else { 0.01 })) }
-        else if name == "far" { made.set(name, in_steps(grip.value[0] + by.dot(grip.axis), if fine { 0.05 } else { 0.01 })) }
+        if name == "height" { made.set(name, in_steps(grip.value[0] + by.y, pull_step(made, name, fine))) }
+        else if name == "far" { made.set(name, in_steps(grip.value[0] + by.dot(grip.axis), pull_step(made, name, fine))) }
         else if name == "point" {
             let .Some(g) = s.made_ground() else { return }
-            let start = g.box.middle()
+            let start = g.box.middle().plus(s.piece_shift())
             let d = grip.frame.back().way(bleed_engine.space.Vec3.new(to.x - start.x, 0.0, to.z - start.z))
             let step = if fine { 0.05 } else { 0.001 }
             if grip.key < made.path.len() { made.path[grip.key] = [in_steps(d.x, step), 0.0, in_steps(d.z, step)] }
         }
         else if name == "away" {
             let .Some(g) = s.made_ground() else { return }
-            let start = g.box.middle()
+            let start = g.box.middle().plus(s.piece_shift())
             let d = grip.frame.back().way(bleed_engine.space.Vec3.new(to.x - start.x, 0.0, to.z - start.z))
             made.set("away", in_steps((d.x * d.x + d.z * d.z).sqrt(), if fine { 0.25 } else { 0.05 }))
             made.set("towards", in_steps(std.f64.atan2(d.x, d.z) / 0.017453292519943295, 5.0))
@@ -218,8 +245,14 @@ pub fn App.made_point(mut s: App, x: f64, y: f64) {
     if !pointed.hit { return }
     let .Some(g) = s.made_ground() else { return }
     let .Some(made) = s.made_now() else { return }
-    let start = g.box.middle()
+    let start = g.box.middle().plus(s.piece_shift())
     let d = g.frame.back().way(bleed_engine.space.Vec3.new(pointed.at.x - start.x, 0.0, pointed.at.z - start.z))
     made.path.push([(d.x * 1000.0).round() / 1000.0, 0.0, (d.z * 1000.0).round() / 1000.0])
     s.made_changed(move made)
+}
+
+/// A pulled distance goes in the steps of its dial, five times coarser with the key for that held.
+fn pull_step(made: bleed_engine.timeline.Made, name: str, fine: bool) -> f64 {
+    for d in bleed_engine.timeline.dials_of(made.kind, made.shape) { if d.name == name { return if fine { d.step * 5.0 } else { d.step } } }
+    0.01
 }

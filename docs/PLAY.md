@@ -51,16 +51,18 @@ While `play.js` waits for `launched()` or `placed()`, it runs the scripts' timer
 | `people()` | `{ scene, list }` |
 | `sounds()` | `{ listener, sources, recent }` |
 | `light(at)` | `{ at, color, darkness, shadows }`; `at` may be `null` |
-| `director()` | the fields of the `director` answer |
-| `scare(order)` | `{ shown }` |
+| `buttons()` | the game's own buttons, shown in this order after the camera's: `[{ id, label, icon }]` |
+| `tabs()` | the game's own tabs, shown in this order: `[{ id, label, buttons: [{ id, label, icon }] }]` |
+| `tab(id)` | what the open tab says now: a list of lines, each a text or `{ text, dim }` |
+| `press(id)` | a button was pressed: `{ on, text, failed }`, all of it optional. A button that is `on` stays lit; `text` is said to the player, as a mistake when `failed` |
 | `sequence(name, data, isCue)` | plays a sequence or a cue alone; `data` is the file as the editor has it. Gives back `null`, or a sentence that says why it cannot be tried here |
-| `glass(on)` | the game's magnifying lens |
 | `look(look, wires, marks)` | changes what the picture shows |
 | `lamps(on)` | draws the lamps over the picture |
 | `measure(on)` | the profiler is switched on or off |
 
-A game need not offer the functions of features it does not have. The example leaves out `director`, `scare`,
-`sequence`, `glass` and `lamps`; those orders are refused.
+Only `place`, `stand`, `scene`, `readState`, `setState` and `look` are needed. The editor shows no tab and no button for
+what a game doesn't offer: the example has no `people`, `sounds`, `changes`, `measure` or `lamps`. `icon` is the name of
+a picture of the editor's wheel, such as `search`, `eye`, `spark` or `power` (see `engine/pie/icons.blood`).
 
 ## Editor → game
 
@@ -81,9 +83,8 @@ A game need not offer the functions of features it does not have. The example le
 | `people` | | Answer `people` |
 | `sounds` | | Answer `sounds` |
 | `light` | `at: [x, y, z]` | Answer `light` |
-| `director` | | Answer `director` |
-| `scare` | `thread`, `apparition` or `vision`: `true` | Shows it now; answer `scared` with `shown` (`null`: not possible here) |
-| `glass` | `on` | Looks through the game's magnifying lens |
+| `tab` | `tab` | Answer `tab` |
+| `press` | `button` | Presses a button of the game's own; answer `pressed` |
 | `look` | `look`, `wires`, `marks` | What the picture shows: `""` the game, `unlit`, `light`, `shadows`, `facing`, `distance`, `wire`; `wires` adds edges of triangles; `marks` lists outlines: `obstacles`, `walls`, `floors`, `places`, `people`, `triggers` |
 | `lamps` | `on` | Draws the lamps over the picture |
 | `profile` | `on` | While on, a `profile` message every second |
@@ -96,17 +97,16 @@ states to start from: `[{name, title, state}]`.
 
 ## State
 
-`{ stage, chapter, money, scene, flags, things, answers, hour, weather, weatherNow, weathers, fear,
+`{ stage, chapter, money, scene, flags, things, answers, hour, weather, weatherNow, weathers,
 light: { night, power, torch } }`
 
 The game's `readState` and `setState` decide what the fields mean; a game gives those it has, and the editor shows rows
-for those only (the **Fear** tab when there is `fear`).
+for those only.
 
 - `flags`, `things` (name → 1) and `answers` are whole records: what is sent replaces what there was.
 - `hour` sets the time of day; `null` gives it back to the story.
 - `weather` is a name, or `null` for the story's own. `weatherNow` is read only.
 - `weathers` is a list of names that the editor's weather button goes through; without it the button does nothing.
-- `fear` is from 0 to 1.
 - `light`: `night` and `power` (0 to 1) stay as set until `null`; `torch` is true or false.
 
 The editor sends only the field that changed. Its stage buttons step through the stages named by the ready situations.
@@ -117,7 +117,7 @@ The editor sends only the field that changed. Its stage buttons step through the
 |---|---|
 | `ready` | the page waits for `start` |
 | `progress` | `part`: `scripts`, `scene`; `left`: bytes of the files it waits for that have not come yet |
-| `started` | `restart`, `ms`, `stages: {loaded, placed}` |
+| `started` | `restart`, `ms`, `stages: {loaded, placed}`, `can` (the names of the functions offered), `buttons`, `tabs` |
 | `startFailed`, `refused` | `text` |
 | `status` | `held`, `speed`, `ejected`, `scene`; after changes of them |
 | `error` | `text`, `file`, `line`, `column` (`null` when unknown), `stack`, `count` (how often since the last one; at most one a second for the same) |
@@ -128,8 +128,8 @@ The editor sends only the field that changed. Its stage buttons step through the
 | `people` | `scene`, `list: [{name, character, place, turn, pose, present, sees: {reach, angle, headTurn}}]`. `name` is the key in the scene file. `sees`: they turn their head to the player within `reach` metres and `angle` degrees |
 | `sounds` | `listener`, `sources: [{name, place, range, loudness}]` (standing sources heard now; `place` is `null` when the source has no fixed one), `recent: [{name, loudness, age}]` (started in the last 2 s) |
 | `light` | `at`, `color: [r, g, b]`, `darkness` 0–1, `shadows: [{lamp, strength, does}]` |
-| `director` | `phase`, `phaseTime`, `phaseLength`, `tension`, `ceiling`, `thread`, `secondThread`, `allowedHere`, `threads: [{name, here, weight, times}]`, `apparitions`, `visions` |
-| `scared` | `shown` |
+| `tab` | `tab`, `lines` |
+| `pressed` | `button`, `on`, `text`, `failed` |
 | `profile` | `frames` in the last second, `frame: {ms, scripts, drawing, people, shadows, sound}` (ms a frame), `drawCalls`, `triangles` (a frame), `objects`, `all`, `functions: [{function, file, line, own, whole, calls, made}]` |
 
 In a shadow, `lamp` is `torch`, `moon`, `sky` or the number of a lamp (`0` for a lamp of another scene). `does` says what

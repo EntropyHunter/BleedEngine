@@ -10,6 +10,8 @@ namespace bleed_engine.timeline
 //             `dial: "lean"` is how much the body and the head lean instead
 //   "side"    1: the same thing done with the other side, as in a mirror
 //   "part"    a dial `dial` of the piece number `part` of `parts`
+//   "way"     which way the piece number `part` goes, one of the words of its own choice
+//   "loud"    how loud the recordings are, in times of what the file has
 
 pub struct SetDial {
     pub name: str,
@@ -43,7 +45,7 @@ pub fn SetDial.value(d: SetDial, set: bleed_engine.data.Value) -> f64 {
     let low = d.from.min(d.to)
     let high = d.from.max(d.to)
     let held = asked.max(low).min(high)
-    if d.kind == "times" || d.kind == "side" { held.round() } else { held }
+    if d.kind == "times" || d.kind == "side" || d.kind == "way" { held.round() } else { held }
 }
 
 /// The sequence as it plays at a place of use that set `set` ({ name of a dial: value }). With nothing set, or every
@@ -52,12 +54,14 @@ pub fn with_dials(sequence: bleed_engine.data.Value, set: bleed_engine.data.Valu
     let out = sequence.clone()
     let dials = read_dials(sequence)
     // The order matters: moments are stretched last, so that the pieces are still where the file says.
-    for kind in ["side", "size", "part", "length", "times"] {
+    for kind in ["way", "side", "size", "part", "length", "times", "loud"] {
         for d in dials {
             if d.kind != kind { continue }
             let value = d.value(set)
             if value == d.is { continue }
-            if kind == "side" { mirror(mut out) }
+            if kind == "way" { turn_way(mut out, d.part, value) }
+            else if kind == "loud" { louder(mut out, value) }
+            else if kind == "side" { mirror(mut out) }
             else if kind == "times" { set_times(mut out, value) }
             else if d.is.abs() > 0.000001 {
                 let factor = value / d.is
@@ -93,6 +97,37 @@ fn set_times(mut sequence: bleed_engine.data.Value, times: f64) {
     }
     let _ = again.put("times", bleed_engine.data.number(times.max(1.0)))
     let _ = sequence.put("repeat", move again)
+}
+
+// ---- another way, louder ----
+
+/// The piece goes another way: the keys of the pieces are written again. Keys changed by hand stay as they are.
+fn turn_way(mut sequence: bleed_engine.data.Value, part: u64, way: f64) {
+    if !still_pieced(sequence) { return }
+    let .Some(p) = read_pieces(sequence) else { return }
+    if part >= p.pieces.len() { return }
+    let found = false
+    for i in 0..p.pieces[part].values.len() {
+        if p.pieces[part].values[i].0 == "way" { p.pieces[part].values[i] = ("way", way); found = true }
+    }
+    if !found { p.pieces[part].values.push(("way", way)) }
+    // How far it got before a wall was measured the old way.
+    p.pieces[part].reached = -1.0
+    write_pieces(mut sequence, p)
+}
+
+fn louder(mut sequence: bleed_engine.data.Value, times: f64) {
+    let .Some(at) = sequence.where_is("tracks") else { return }
+    for t in 0..sequence.items[at].items.len() {
+        if sequence.items[at].items[t].text_or("kind", "") != "sound" { continue }
+        let .Some(c) = sequence.items[at].items[t].where_is("clips") else { continue }
+        for i in 0..sequence.items[at].items[t].items[c].items.len() {
+            let was = sequence.items[at].items[t].items[c].items[i].find("volume") ?? bleed_engine.data.number(1.0)
+            let now = if was.kind == bleed_engine.data.Kind.List { bleed_engine.data.list([bleed_engine.data.number(thousandths(x.x * times)) for x in was.items]) }
+                else { bleed_engine.data.number(thousandths(was.x * times)) }
+            let _ = sequence.items[at].items[t].items[c].items[i].put("volume", move now)
+        }
+    }
 }
 
 // ---- the other side ----

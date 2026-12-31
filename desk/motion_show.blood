@@ -526,6 +526,9 @@ pub fn App.motion_refresh(mut s: App, q: bleed_engine.timeline.Sequence) {
     let unseen: Vec<str> = []
     // At rest everything is where the scene has it.
     let rest = !s.line.playing && s.line.position < 0.000001
+    // An animation of pieces draws its own marks: the ways and copies of its pieces.
+    let pieced = s.piece_card_shown()
+    let starts: Vec<bleed_engine.editor.ThingPose> = []
     for t in 0..q.tracks.len() {
         let kind = q.tracks[t].kind.clone()
         if !bleed_engine.timeline.track_plays(q, t) || (kind != "actor" && kind != "person") { continue }
@@ -538,8 +541,10 @@ pub fn App.motion_refresh(mut s: App, q: bleed_engine.timeline.Sequence) {
         if path.starts_with("persons/") { s.walking_person(q.tracks[t], record, mut figures); continue }
         if s.studio.thing_box(path) is .None { unseen.push("“${bleed_engine.timeline.plain_words(target)}”"); continue }
         if !rest { things.push(thing_pose(q.tracks[t], path, record, s.line.position)) }
-        s.thing_way(t, q.tracks[t], path, record, mut ghosts)
+        if !pieced { s.thing_way(t, q.tracks[t], path, record, mut ghosts) }
     }
+    s.studio.outline_copies("")
+    if pieced && !s.line.through_camera { s.piece_marks(q, mut ghosts, mut starts) }
     s.person_show(q, mut figures)
     s.frustum(q)
     s.camera_labels(q)
@@ -547,6 +552,7 @@ pub fn App.motion_refresh(mut s: App, q: bleed_engine.timeline.Sequence) {
     let grips: Vec<bleed_engine.editor.DotHold> = [bleed_engine.editor.DotHold { at: g.at, axis: if g.angle { Option.Some(g.axis) } else { Option.None } } for g in s.line.motion.grips]
     if s.line.through_camera { s.studio.show_motion(move things, [], move figures, []) }
     else { s.studio.show_motion(move things, move ghosts, move figures, move grips) }
+    s.studio.show_starts(move starts)
 }
 
 /// A person of the scene that a track moves about, turns or puts in a posture.
@@ -649,6 +655,7 @@ fn App.well_seen(s: App, points: Vec<bleed_engine.space.Vec3>, box: bleed_engine
 pub fn App.motion_take(mut s: App) needs { bleed_engine.gl.Gl } {
     if s.made_open() { s.made_dots(); return }
     if s.own_shown() { s.own_dots(); return }
+    if s.piece_card_shown() { s.piece_dots(); return }
     while s.studio.take_motion_news() is .Some(news) {
         match news {
             .Grabbed { dot } => s.grab_dot(dot)
@@ -783,6 +790,13 @@ pub fn motion_overlay(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
                 dot_mark(mut v, d.0, d.1, if d.2 { 6.5 } else { 3.8 }, rgb(if d.2 { 0xFFA726u32 } else { 0xFFFFFFu32 }))
             }
         }
+        // With pieces, the box that tells the copies apart, and no label over it, over a dot or over another label.
+        let pieces = s.piece_card_shown()
+        let taken: Vec<[f32; 4]> = []
+        if pieces && !s.line.through_camera {
+            taken.push(s.piece_legend(mut v, width))
+            for d in dots { if d.2 { taken.push([d.0 - 10.0, d.1 - 10.0, 20.0, 20.0]) } }
+        }
         for i in 0..s.line.motion.labels.len() {
             let .Some(on) = s.way_on_view(s.line.motion.labels[i].at, width, height) else { continue }
             let text = s.line.motion.labels[i].text.clone()
@@ -791,15 +805,21 @@ pub fn motion_overlay(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
             let (beside, up) = label_side(dots, on.0, wide)
             let x: f32 = if s.line.motion.labels[i].back == 0xFFD35C { beside } else { on.0 - wide / 2.0 }
             // The start of the camera is named over its place, so the end under it does not cover it.
-            let y = if s.line.motion.labels[i].back == 0xFFD35C { on.1 - up } else if s.line.motion.labels[i].back == CAMERA_START { on.1 - 34.0 } else { on.1 + 8.0 }
+            let y: f32 = if s.line.motion.labels[i].back == 0xFFD35C { on.1 - up } else if s.line.motion.labels[i].back == CAMERA_START { on.1 - 34.0 } else { on.1 + 8.0 }
             // Never over the picture through the camera: beside it instead.
             if s.studio.shows_inset() { x = beside_box(seen_box(width, height), x, y, wide) }
+            if pieces {
+                let at = aside(taken, [x, y, wide, 22.0])
+                x = at[0]
+                y = at[1]
+                taken.push(at)
+            }
             v.stack_at("word", i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
                 box_mark(mut v, x, y, wide, 22.0, rgb(s.line.motion.labels[i].back), 4.0)
                 words(mut v, text, x, y + 3.0, wide, 12.0, rgb(0x141414), .Center, true)
             }
         }
-        if s.line.motion.grips.len() > 0 {
+        if s.line.motion.grips.len() > 0 && !pieces {
             let first = "Pull a dot"
             let second = if s.line.motion.grips[0].angle { "to turn more or less · Ctrl: every 15°" } else { "to move that moment · Ctrl: every 5 cm" }
             v.stack("hint", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => way_hint(mut v, first, second, width, height) }

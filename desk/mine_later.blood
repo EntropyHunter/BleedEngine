@@ -9,40 +9,61 @@ const LATER_PAD: f32 = 10.0
 pub fn mine_later_block(s: App, mut v: ui.View<Msg>, file: str, width: f32) {
     if !s.studio.has_file(file) { return }
     let tree = s.studio.value_at(file, "")
-    let offered = bleed_engine.timeline.offered_dials(tree)
-    let had = bleed_engine.timeline.read_dials(tree)
+    let (offered, main) = bleed_engine.timeline.offered_split(tree)
+    let had = bleed_engine.timeline.ticked_dials(tree)
     let inner = width - 2.0 * LATER_PAD
     // Where it is used the card asks the questions themselves; while it is made they are written.
-    let using = s.mine_card_shown()
+    // The card of pieces is the maker's, also once it is kept.
+    let using = s.mine_card_shown() && !s.piece_card_shown()
     if !using { mine_asks_block(s, mut v, tree, width) }
-    made_block(mut v, "later", if using { "▾ What can be set" } else { "▾ What can be set later" }, "${had.len()} of ${offered.len()}", width) { mut v =>
-        paragraph(mut v, "why", "Ticked: a slider above, for everyone who uses it", inner, DIM)
+    made_block(mut v, "later", if using { "▾ What can be set" } else { "▾ What can be set later" }, "${had.len()}", width) { mut v =>
         for n in 0..offered.len() {
             let on = false
             for d in had { if d.name == offered[n].name { on = true } }
+            if n >= main && !on && !s.pieces.more_later { continue }
             v.row_ix(n, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => made_check(mut v, offered[n].label.clone(), on, inner, Msg.Made(MadeMsg.Mine(MineMsg.Tick(n)))) }
         }
+        if offered.len() > main { v.row("more", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => small(mut v, "more", if s.pieces.more_later { "Less ▴" } else { "More ▸" }, false, Msg.Piece(PieceMsg.MoreLater)) } }
     }
 }
 
-/// "Used elsewhere, it asks": a question for each thing that moves.
+/// "Used elsewhere, it asks": a line for each thing that moves; pressed, its question can be written.
 fn mine_asks_block(s: App, mut v: ui.View<Msg>, tree: bleed_engine.data.Value, width: f32) {
     let asked = bleed_engine.timeline.asked_rows(tree)
     if asked.len() < 2 { return }
     let inner = width - 2.0 * LATER_PAD
     made_block(mut v, "asked", "▾ Used elsewhere, it asks", "${asked.len()} things", width) { mut v =>
         for n in 0..asked.len() {
-            v.col_ix(n, ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Hug, gap: 2.0 }) { mut v =>
-                let style = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(6.0, 2.0) })
+            v.col_ix(n, ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
                 let row = asked[n].row.clone()
                 let what = if row == "self" { "the one it is put on" } else if s.scene_record(row) is .Some(path) { s.thing_title(path) } else { bleed_engine.moves.readable_name(row) }
-                paragraph(mut v, "what", what, inner, DIM)
-                v.field("says", "What is asked", asked[n].says.clone(), ui.FieldSpec { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 22.0 }, style }, { move t => Msg.Made(MadeMsg.Mine(MineMsg.AskSays(n, t.clone()))) })
-                // The one it is put on is always there.
-                if n > 0 { made_check(mut v, "may be left out", asked[n].may, inner, Msg.Made(MadeMsg.Mine(MineMsg.AskMay(n)))) }
+                let open = s.pieces.asking is .Some(k) && k == n
+                mine_ask_line(mut v, n, asked[n].says.clone(), what, n > 0 && asked[n].may, open, inner)
+                if open {
+                    let style = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(6.0, 2.0) })
+                    v.field("says", "What is asked", asked[n].says.clone(), ui.FieldSpec { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 22.0 }, style }, { move t => Msg.Made(MadeMsg.Mine(MineMsg.AskSays(n, t.clone()))) })
+                    // The one it is put on is always there.
+                    if n > 0 { made_check(mut v, "may be left out", asked[n].may, inner, Msg.Made(MadeMsg.Mine(MineMsg.AskMay(n)))) }
+                }
             }
         }
     }
+}
+
+/// "What falls?  Bear", and at the end in grey whether it may be left out.
+fn mine_ask_line(mut v: ui.View<Msg>, n: u64, says: str, what: str, may: bool, open: bool, width: f32) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(if open { 0x34496B } else { 0x383838 })), hover_bg: .Some(rgb(0x444444)), radius: 5.0 })
+    v.stack("line", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 26.0 } }) { mut v =>
+        let end: f32 = if may { 90.0 } else { 0.0 }
+        let asked = fitted_to(says, width * 0.6, 12.0)
+        let from = text_wide(asked, 12.0, false) + 13.0
+        let room = width - from - end - 4.0
+        words(mut v, asked, 8.0, 6.0, from, 12.0, rgb(DIM), .Left, false)
+        if room > 10.0 { words(mut v, fitted_to(what, room, 12.0), from, 6.0, room, 12.0, rgb(INK), .Left, false) }
+        if may { words(mut v, "may be left out", width - end - 6.0, 6.5, end, 11.0, rgb(DIM), .Right, false) }
+    }
+    v.on_input({ move ev => match ev.kind { .Down { button, clicks } => .Send(Msg.Piece(PieceMsg.Asking(n)))
+            _ => .Pass } })
 }
 
 /// "Keep it in Mine" for the open file, with `cancel` beside it when there is something to give up.
@@ -79,6 +100,11 @@ pub fn App.mine_keep(mut s: App, file: str) {
     let _ = d.put("label", bleed_engine.data.text(label.clone()))
     let _ = d.put("says", bleed_engine.data.text(says))
     let _ = d.put("picture", bleed_engine.data.number(picture))
+    // What was ticked by itself is written down with it.
+    if !tree.has("dials") {
+        let ticked = [bleed_engine.timeline.dial_value(one) for one in bleed_engine.timeline.ticked_dials(tree)]
+        if ticked.len() > 0 { let _ = d.put("dials", bleed_engine.data.list(move ticked)) }
+    }
     d.finish()
     s.studio.give_back(file, move d)
     s.mine_read()

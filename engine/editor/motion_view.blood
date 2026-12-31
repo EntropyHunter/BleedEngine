@@ -6,6 +6,8 @@ namespace bleed_engine.editor
 /// Where a thing of the scene is shown: its place and angles in the words of its record, in degrees.
 pub struct ThingPose { pub path: str, pub at: [f64; 3], pub turn: f64, pub pitch: f64, pub roll: f64 }
 
+fn ThingPose.again(p: ThingPose) -> ThingPose { ThingPose { path: p.path.clone(), at: p.at, turn: p.turn, pitch: p.pitch, roll: p.roll } }
+
 /// A posed person in the picture; a faint one is see-through.
 pub struct Figure {
     pub body: bleed_engine.people.Posed,
@@ -30,6 +32,8 @@ pub enum MotionNews {
 struct Motion {
     things: Vec<ThingPose>,
     ghosts: Vec<ThingPose>,
+    /// Faint copies of where things start, in another colour.
+    starts: Vec<ThingPose>,
     figures: Vec<Figure>,
     grips: Vec<DotHold>,
     held: Option<u64>,
@@ -41,12 +45,14 @@ struct Motion {
     /// Alt is down while a dot is dragged.
     loose: bool = false,
     /// A person is being posed: the arrows that move a chosen thing are put away.
-    posing: bool = false
+    posing: bool = false,
+    /// The copies are told apart by outlines; the thing outlined in orange, "" when copies are only faint.
+    outlined: str = ""
 }
 
 fn Motion.none() -> Motion {
     let zero = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
-    Motion { things: [], ghosts: [], figures: [], grips: [], held: .None, plane_at: zero, plane_across: zero, offset: zero, news: [] }
+    Motion { things: [], ghosts: [], starts: [], figures: [], grips: [], held: .None, plane_at: zero, plane_across: zero, offset: zero, news: [] }
 }
 
 /// How near the mouse ray must pass to take a dot, as a share of the distance to it.
@@ -54,6 +60,15 @@ const GRIP_REACH: f64 = 0.025
 /// How much of a faint copy is seen.
 const FAINT: f64 = 0.45
 const GHOST_TINT: [f64; 3] = [1.5, 1.05, 0.6]
+const START_TINT: [f64; 3] = [0.5, 1.6, 5.0]
+/// The outlines of the copies, and how much of their colour lies over the whole copy.
+const GHOST_INK: [f64; 3] = [1.0, 0.66, 0.2]
+const START_INK: [f64; 3] = [0.45, 0.7, 1.0]
+const FILL: f64 = 0.12
+/// How much of an outlined copy covers what is behind it, before the wash of its colour: together under a third.
+const CLEAR: f64 = 0.2
+/// How far behind its thing an outline is drawn, in metres, so that only what sticks out is seen.
+const BEHIND: f64 = 0.012
 
 pub fn Studio.show_motion(mut s: Studio, move things: Vec<ThingPose>, move ghosts: Vec<ThingPose>, move figures: Vec<Figure>, move grips: Vec<DotHold>) {
     s.motion.things = move things
@@ -62,11 +77,23 @@ pub fn Studio.show_motion(mut s: Studio, move things: Vec<ThingPose>, move ghost
     if s.motion.held is .None { s.motion.grips = move grips }
 }
 
+/// The copies are drawn with outlines, `solid` (the thing shown at this moment) with an orange one; the arrows and
+/// the box of the chosen thing are put away. "" goes back.
+pub fn Studio.outline_copies(mut s: Studio, solid: str) { s.motion.outlined = solid.clone() }
+
+/// Whether the outlined copies are shown, so that nothing else marks the chosen thing.
+pub fn Studio.copies_outlined(s: Studio) -> bool { s.motion.outlined.len() > 0 }
+
+/// The blue copies; they stay until this is called again or `hide_motion`.
+pub fn Studio.show_starts(mut s: Studio, move starts: Vec<ThingPose>) { s.motion.starts = move starts }
+
 /// Everything is where the scene has it again.
 pub fn Studio.hide_motion(mut s: Studio) {
     s.motion.posing = false
+    s.motion.outlined = ""
     s.motion.things = []
     s.motion.ghosts = []
+    s.motion.starts = []
     s.motion.figures = []
     s.motion.grips = []
     s.motion.held = .None
@@ -161,20 +188,63 @@ fn Studio.draw_moved(mut s: Studio, mesh: bleed_engine.draw.Drawable, white: [f6
     s.renderer.draw_part(mesh, from, mesh.count, still, white, s.lamps())
 }
 
+/// An outline around these things: the same drawn eight times a little aside, in one colour, behind them.
+fn Studio.draw_outline(mut s: Studio, poses: Vec<ThingPose>, ink: [f64; 3]) needs { bleed_engine.gl.Gl } {
+    let view = s.renderer.view
+    let wide = (s.renderer.height.to_f64() / 330.0).max(2.0)
+    for pose in poses {
+        let .Some(i) = s.piece_of(pose.path) else { continue }
+        let .Some(m) = s.moved_matrix(pose) else { continue }
+        let from = s.built.pieces[i].from.to_u32()
+        let to = s.built.pieces[i].to.to_u32()
+        if to <= from || s.built.pieces[i].bounds.is_nothing() { continue }
+        let middle = s.moved_point(pose, s.built.pieces[i].bounds.middle())
+        let far = middle.minus(view.eye).dot(view.ahead).max(0.2)
+        // One point of the picture, in metres at the thing.
+        let point = 2.0 * view.half_height * far / s.renderer.height.to_f64()
+        for n in 0..8 {
+            let angle = n.to_f64() * 0.7853981633974483
+            let aside = view.right.times(std.f64.cos(angle) * wide * point).plus(view.up.times(std.f64.sin(angle) * wide * point))
+            s.renderer.ink([ink[0], ink[1], ink[2], 1.0])
+            s.renderer.draw_part(s.solid, from, to, bleed_engine.space.Matrix.shift(aside.plus(view.ahead.times(BEHIND))).times(m), [1.0, 1.0, 1.0], s.lamps())
+        }
+    }
+    s.renderer.ink([0.0; 4])
+}
+
 /// The figures and the faint copies, the latter drawn twice so that each is see-through as a whole.
 fn Studio.draw_motion(mut s: Studio) needs { bleed_engine.gl.Gl } {
     s.draw_figures(false)
-    let faint = s.motion.ghosts.len() > 0
+    let outlined = s.motion.outlined.clone()
+    if outlined.len() > 0 {
+        s.draw_outline([p.again() for p in s.motion.things if p.path == outlined], GHOST_INK)
+    }
+    let faint = s.motion.ghosts.len() > 0 || s.motion.starts.len() > 0
     for i in 0..s.motion.figures.len() { if s.motion.figures[i].faint { faint = true } }
     if !faint { return }
     let ghosts = s.moved_ranges(s.motion.ghosts)
-    s.renderer.mix(bleed_engine.draw.Mix.SeeThrough, FAINT)
+    let starts = s.moved_ranges(s.motion.starts)
+    let cover = if outlined.len() > 0 { CLEAR } else { FAINT }
+    s.renderer.mix(bleed_engine.draw.Mix.SeeThrough, cover)
     for pass in [bleed_engine.draw.GhostPass.Depth, bleed_engine.draw.GhostPass.Colour] {
-        s.renderer.ghost(pass, FAINT)
+        s.renderer.ghost(pass, cover)
         for r in ghosts { s.renderer.draw_part(s.solid, r.0, r.1, r.2, GHOST_TINT, s.lamps()) }
+        for r in starts { s.renderer.draw_part(s.solid, r.0, r.1, r.2, START_TINT, s.lamps()) }
         s.draw_figures(true)
     }
+    if outlined.len() > 0 {
+        // A wash of the outline's colour over each copy, so that it reads in a dark room too.
+        for r in ghosts { s.renderer.ink([GHOST_INK[0], GHOST_INK[1], GHOST_INK[2], FILL]); s.renderer.draw_part(s.solid, r.0, r.1, r.2, GHOST_TINT, s.lamps()) }
+        for r in starts { s.renderer.ink([START_INK[0], START_INK[1], START_INK[2], FILL]); s.renderer.draw_part(s.solid, r.0, r.1, r.2, START_TINT, s.lamps()) }
+        s.renderer.ink([0.0; 4])
+    }
     s.renderer.ghost(bleed_engine.draw.GhostPass.Done, 1.0)
+    if outlined.len() > 0 {
+        let ghosts = [p.again() for p in s.motion.ghosts]
+        let starts = [p.again() for p in s.motion.starts]
+        s.draw_outline(ghosts, GHOST_INK)
+        s.draw_outline(starts, START_INK)
+    }
     s.renderer.mix(bleed_engine.draw.Mix.Solid, 1.0)
 }
 

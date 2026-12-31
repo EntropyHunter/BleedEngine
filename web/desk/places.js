@@ -4,6 +4,8 @@
 const VIEWS = 9000000;
 /** Slots of textures numbered from here are shown large (desk/textures.blood). */
 const LARGE = 800000;
+/** Slots between these hold whole people in a pose: their pictures are higher than wide (desk/own_view.blood). */
+const TALL = [7000000, 7004001];
 /** Slots from here hold the camera's pictures of the strip (desk/strip_shots.blood). */
 const SHOTS = 8000000;
 const SQUARES = 'repeating-conic-gradient(#2a2d31 0 25%,#1d2023 0 50%) 0 0/16px 16px';
@@ -189,12 +191,16 @@ export class Places {
       shown?.getContext('2d').drawImage(picture, 0, 0);
       return true;
     }
-    const side = Math.min(from.width, from.height);
+    const tall = slot >= TALL[0] && slot < TALL[1];
+    const high = Math.min(from.width, from.height);
+    const wide = tall ? (high * 3) / 4 : high;
     const picture = document.createElement('canvas');
-    picture.width = picture.height = 96;
-    picture.getContext('2d').drawImage(from, (from.width - side) / 2, (from.height - side) / 2, side, side, 0, 0, 96, 96);
+    [picture.width, picture.height] = tall ? [144, 192] : [96, 96];
+    picture.getContext('2d').drawImage(from, (from.width - wide) / 2, (from.height - high) / 2, wide, high, 0, 0, picture.width, picture.height);
     this.portraits.set(slot, picture);
-    this.pictures.get(slot)?.getContext('2d').drawImage(picture, 0, 0, 96, 96);
+    const shown = this.pictures.get(slot);
+    if (shown) [shown.width, shown.height] = [picture.width, picture.height];
+    shown?.getContext('2d').drawImage(picture, 0, 0);
   }
 
   thumbnail(s) {
@@ -207,8 +213,10 @@ export class Places {
       // The large ones keep the texture's own pixels, enlarged without smoothing; the small ones are drawn smoothly.
       const large = !portrait && s.slotId >= LARGE;
       const shot = s.slotId >= SHOTS;
-      canvas.width = large && picture ? picture.width : shot ? 192 : portrait ? 96 : 64;
-      canvas.height = large && picture ? picture.height : shot ? 108 : portrait ? 96 : 64;
+      // A copy of the 3D picture keeps the size it was taken in.
+      const own = large || (portrait && !shot);
+      canvas.width = own && picture ? picture.width : shot ? 192 : portrait ? 96 : 64;
+      canvas.height = own && picture ? picture.height : shot ? 108 : portrait ? 96 : 64;
       if (large) canvas.style.imageRendering = 'pixelated';
       // A squared ground shows where a texture is see-through.
       if (!portrait) canvas.style.background = SQUARES;

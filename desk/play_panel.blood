@@ -41,10 +41,10 @@ pub fn play_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     }
 }
 
-/// A button of the play panel: its words, whether it is on, and what it does.
-struct PlayTool { pub play_label: str, pub play_on: bool, pub play_msg: Msg }
+/// A button of the play panel: its words with the picture before them ("" without one), whether it is on, and what it does.
+struct PlayTool { pub play_label: str, pub play_icon: str, pub play_on: bool, pub play_msg: Msg }
 
-fn play_tool(label: str, on: bool, move msg: Msg) -> PlayTool { PlayTool { play_label: label.clone(), play_on: on, play_msg: msg } }
+fn play_tool(label: str, on: bool, move msg: Msg) -> PlayTool { PlayTool { play_label: label.clone(), play_icon: "", play_on: on, play_msg: msg } }
 
 /// The rows of buttons: 0 the clock, 1 the camera, 2 errors, 3 the tabs.
 fn App.play_row(s: App, row: u32) -> Vec<PlayTool> {
@@ -54,27 +54,54 @@ fn App.play_row(s: App, row: u32) -> Vec<PlayTool> {
             play_tool(if s.play.held { "▶ Resume" } else { "❚❚ Pause" }, s.play.held, Msg.PlayOrder("pause")), play_tool("Step", false, Msg.PlayOrder("step")),
             play_tool("−", false, Msg.PlayOrder("slower")), play_tool("×${s.play.speed}", false, Msg.PlayOrder("pause")), play_tool("+", false, Msg.PlayOrder("faster"))
         ],
-        1u32 => [
-            play_tool(if s.play.ejected { "Back to player" } else { "Free camera" }, s.play.ejected, Msg.PlayOrder("eject")),
-            play_tool("Magnifier", s.play.glass, Msg.PlayOrder("glass")), play_tool("Keys to the game", false, Msg.PlayOrder("focus"))
-        ],
+        1u32 => {
+            let tools: Vec<PlayTool> = []
+            if s.play.can.contains("eject") { tools.push(play_tool(if s.play.ejected { "Back to player" } else { "Free camera" }, s.play.ejected, Msg.PlayOrder("eject"))) }
+            tools.push(play_tool("Keys to the game", false, Msg.PlayOrder("focus")))
+            for one in s.play.buttons { tools.push(s.own_tool(one)) }
+            tools
+        }
         2u32 => if s.play.errors.len() == 0 { [] } else { [
             play_tool("Errors: ${s.play.errors.len()} – show", false, Msg.ErrorOpen(s.play.errors.len() - 1)), play_tool("Clear", false, Msg.PlayOrder("clear"))
         ] },
         _ => {
-            let tabs = [
-                play_tool("State", side == Side.State, Msg.PickSide(Side.State)), play_tool("People", side == Side.People, Msg.PickSide(Side.People)),
-                play_tool("Sounds", side == Side.Sounds, Msg.PickSide(Side.Sounds)), play_tool("Lamps", side == Side.Light, Msg.PickSide(Side.Light))
-            ]
-            if s.play.state.has("fear") { tabs.push(play_tool("Fear", side == Side.Director, Msg.PickSide(Side.Director))) }
-            tabs.push(play_tool("Changes", side == Side.Changes, Msg.PickSide(Side.Changes)))
-            tabs.push(play_tool("Profiler", side == Side.Profile, Msg.PickSide(Side.Profile)))
+            let tabs = [play_tool("State", side == Side.State, Msg.PickSide(Side.State))]
+            for (can, name, of) in [("people", "People", Side.People), ("sounds", "Sounds", Side.Sounds), ("light", "Lamps", Side.Light)] {
+                if s.play.can.contains(can) { tabs.push(play_tool(name, side == of, Msg.PickSide(of))) }
+            }
+            for one in s.play.tabs {
+                let id = one.text_or("id", "")
+                tabs.push(play_tool(one.text_or("label", id), side == Side.Own && s.play.own == id, Msg.PickOwn(id)))
+            }
+            if s.play.can.contains("changes") { tabs.push(play_tool("Changes", side == Side.Changes, Msg.PickSide(Side.Changes))) }
+            if s.play.can.contains("measure") { tabs.push(play_tool("Profiler", side == Side.Profile, Msg.PickSide(Side.Profile))) }
             tabs
         }
     }
 }
 
-fn play_widths(tools: [PlayTool]) -> Vec<f32> { [wide(tools[i].play_label) + 16.0 for i in 0..tools.len()] }
+/// A button the game describes itself.
+fn App.own_tool(s: App, one: bleed_engine.data.Value) -> PlayTool {
+    let id = one.text_or("id", "")
+    PlayTool { play_label: one.text_or("label", id), play_icon: one.text_or("icon", ""), play_on: s.play.pressed.contains(id), play_msg: Msg.PlayPress(id) }
+}
+
+/// The buttons of the open tab of the game's own.
+fn App.own_tab_tools(s: App) -> Vec<PlayTool> {
+    for one in s.play.tabs { if one.text_or("id", "") == s.play.own { return [s.own_tool(b) for b in (one.find("buttons") ?? bleed_engine.data.nothing()).items] } }
+    []
+}
+
+fn PlayTool.width(t: PlayTool) -> f32 { wide(t.play_label) + 16.0 + if t.play_icon.len() > 0 { 18.0 } else { 0.0 } }
+
+fn play_widths(tools: [PlayTool]) -> Vec<f32> { [tools[i].width() for i in 0..tools.len()] }
+
+/// A button with its picture before the words.
+fn tool_button(mut v: ui.View<Msg>, key: str, t: PlayTool) {
+    let icon = t.play_icon.clone()
+    if icon.len() > 0 { v.canvas("icon", ui.Size.new(18.0, 23.0)) { mut c, t => pie_icon(mut c, icon, 8.0, 11.5, 14.0, rgb(INK)) } }
+    small(mut v, key, t.play_label, t.play_on, t.play_msg.clone())
+}
 
 /// The height of a row of buttons of the play panel, 0 when it has none.
 fn App.play_row_high(s: App, row: u32, width: f32) -> f32 {
@@ -88,10 +115,9 @@ fn play_buttons(s: App, mut v: ui.View<Msg>, key: str, row: u32, width: f32) {
     if widths.len() == 0 { return }
     flow(mut v, key, widths, width - 12.0, 3.0, 27.0) { i, mut v =>
         let tools = s.play_row(row)
-        let msg = tools[i].play_msg.clone()
         v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
             if tools[i].play_label.starts_with("×") { text(mut v, "speed", tools[i].play_label, INK) }
-            else { small(mut v, "tool", tools[i].play_label, tools[i].play_on, move msg) }
+            else { tool_button(mut v, "tool", tools[i]) }
         }
     }
 }
@@ -185,7 +211,7 @@ fn state_rows(s: App) -> Vec<(str, str, bool, bool)> {
 
 // ---- the other tabs ----
 
-/// The lines of the people, sounds, light, director and changes tabs.
+/// The lines of the people, sounds, light and changes tabs, and of those the game has of its own.
 fn side_lines(s: App) -> Vec<(str, u32)> {
     let out: Vec<(str, u32)> = []
     match s.play.side {
@@ -211,14 +237,8 @@ fn side_lines(s: App) -> Vec<(str, u32)> {
             out.push(("Player's shadow:", DIM))
             for x in (s.play.light.find("shadows") ?? bleed_engine.data.nothing()).items { out.push(("${lamp_words(x.text_or("lamp", ""))}: ${percent(x.number_or("strength", 0.0))}, ${shadow_words(x.text_or("does", ""))}", if x.number_or("strength", 0.0) > 0.012 { INK } else { DIM })) }
         }
-        .Director => {
-            let d = s.play.director.clone()
-            out.push(("phase: ${d.text_or("phase", "")} (${d.number_or("phaseTime", 0.0).to_u64()} / ${d.number_or("phaseLength", 0.0).to_u64()} s)", INK))
-            out.push(("tension: ${bleed_engine.data.number_text(round2(d.number_or("tension", 0.0)))} of ${bleed_engine.data.number_text(round2(d.number_or("ceiling", 0.0)))}", INK))
-            out.push(("allowed here: ${if d.truth_or("allowedHere", false) { "yes" } else { "no" }}", DIM))
-            for t in (d.find("threads") ?? bleed_engine.data.nothing()).items {
-                out.push(("${t.text_or("name", "")} – weight ${bleed_engine.data.number_text(round2(t.number_or("weight", 0.0)))}, times ${t.number_or("times", 0.0).to_u64()}", if t.truth_or("here", false) { INK } else { DIM }))
-            }
+        .Own => for line in s.play.own_lines {
+            if line.kind == bleed_engine.data.Kind.Text { out.push((line.s.clone(), INK)) } else { out.push((line.text_or("text", ""), if line.truth_or("dim", false) { DIM } else { INK })) }
         }
         _ => {
             let list = s.play.changes.find("list") ?? bleed_engine.data.nothing()
@@ -234,11 +254,10 @@ fn percent(x: f64) -> str { "${(x * 100.0).round().to_i64()}%" }
 fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
 
 fn rows_of(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
-    if s.play.side == Side.Director {
-        v.row("show", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 3.0 }) { mut v =>
-            small(mut v, "thread", "Show thread", false, Msg.Scare("thread"))
-            small(mut v, "apparition", "Apparition", false, Msg.Scare("apparition"))
-            small(mut v, "vision", "Vision", false, Msg.Scare("vision"))
+    let own = if s.play.side == Side.Own { s.own_tab_tools() } else { [] }
+    if own.len() > 0 {
+        flow(mut v, "own", play_widths(own), width, 3.0, 27.0) { i, mut v =>
+            v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => tool_button(mut v, "tool", own[i]) }
         }
     }
     if s.play.side == Side.Changes {

@@ -60,8 +60,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .MoveStep(x) => s.studio.handles.step = x
         .TurnStep(x) => s.studio.handles.turn_step = x
         .Show(n) => s.toggle_shown(n)
-        .Undo => if s.record_on() { s.record_undo() } else { if s.graph_shown() && s.look_now() != ScriptLook.Graph { let file = s.boards[0].file.clone(); if !s.step_in_past(file, false) { s.nothing_to_undo() } } else if s.graph_shown() { s.graph_undo(false) } else { let file = s.edited_file(); if !s.studio.undo(file) { s.nothing_to_undo() }; s.pose_seen() } }
-        .Redo => { if s.graph_shown() && s.look_now() != ScriptLook.Graph { let file = s.boards[0].file.clone(); let _ = s.step_in_past(file, true) } else if s.graph_shown() { s.graph_undo(true) } else { let file = s.edited_file(); let _ = s.studio.redo(file); s.pose_seen() } }
+        .Undo => if s.record_on() { s.record_undo() } else if !s.graph_shown() && s.pieces_take_undo(false) { s.pose_seen() } else { if s.graph_shown() && s.look_now() != ScriptLook.Graph { let file = s.boards[0].file.clone(); if !s.step_in_past(file, false) { s.nothing_to_undo() } } else if s.graph_shown() { s.graph_undo(false) } else { let file = s.edited_file(); if !s.studio.undo(file) { s.nothing_to_undo() }; s.pose_seen() } }
+        .Redo => { if s.graph_shown() && s.look_now() != ScriptLook.Graph { let file = s.boards[0].file.clone(); let _ = s.step_in_past(file, true) } else if s.graph_shown() { s.graph_undo(true) } else { if !s.pieces_take_undo(true) { let file = s.edited_file(); let _ = s.studio.redo(file) }; s.pose_seen() } }
         .Save => s.save("")
         .Export(n) => s.export(n)
         .Play => s.play()
@@ -215,7 +215,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .PlayMark(mark) => s.play_mark(mark)
         .PlayScroll(down) => s.play.row = if down { s.play.row + 3 } else if s.play.row > 3 { s.play.row - 3 } else { 0 }
         .PickSide(side) => s.pick_side(side)
-        .Scare(what) => s.scare(what)
+        .PickOwn(own) => s.pick_own(own)
+        .PlayPress(button) => s.press_own(button)
         .SetNumber(name, x) => s.set_state(name, bleed_engine.data.number(x))
         .Weather => s.next_weather()
         .PlayWords(words) => { s.play.words = words.clone(); s.play.row = 0 }
@@ -308,7 +309,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
             if s.studio.modal is .Some(_) { s.looking = false; s.modal_press(button) }
             else if s.own_shown() && s.line.own.picking && button == 0u32 && !alt { s.own_walk_to(x.to_f64(), y.to_f64()) }
             else if s.mine_picks_row() && button == 0u32 && !alt { s.mine_row_point(x.to_f64(), y.to_f64()) }
-            else if s.made_draws_path() && button == 0u32 && !alt && !s.studio.on_motion_dot(x.to_f64(), y.to_f64()) { s.made_point(x.to_f64(), y.to_f64()) }
+            else if (s.made_draws_path() || s.piece_draws_path()) && button == 0u32 && !alt && !s.studio.on_motion_dot(x.to_f64(), y.to_f64()) { s.made_point(x.to_f64(), y.to_f64()) }
             else if s.adding_picked() && button == 0u32 { s.put_down(x.to_f64(), y.to_f64(), shift, alt) }
             else if s.poses.seating && button == 0u32 && !alt { s.poses.seating = false; if !s.studio.seat_pose(x.to_f64(), y.to_f64()) { s.say("There is nothing to sit on under the mouse.", true) }; s.pose_seen() }
             else if s.build.measuring && button == 0u32 && !alt { s.measure_click(x.to_f64(), y.to_f64()) }
@@ -397,6 +398,7 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .PropSearch(words) => { s.prop_search = words; s.scroll[1] = 0.0 }
         .Moves(what) => s.moves_act(what)
         .Made(what) => s.made_update(what)
+        .Piece(what) => s.piece_update(what)
         .MovesHover(key, over) => { s.moving.hover = key; s.moving.hover_over = over }
         .MovesScroll(side, by, most) => s.moving_scrolled(side, by, most)
         .MovesSearch(all, words) => if all { s.moving.gallery_search = words; s.moving.scroll[2] = 0.0 } else { s.moving.search = words; s.moving.scroll[0] = 0.0 }
@@ -419,10 +421,13 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
     s.finish_adding_to()
     // A list of talks just opened takes the keyboard.
     if s.talk_pick.wants_keys { s.talk_pick.wants_keys = false; cmds.focus(talk_search()) }
+    if std.mem.replace(mut s.made.ours.focus_wanted, .None) is .Some(field) { cmds.focus(field) }
     // The board of a function follows what changed; its only chosen box shows more.
     s.graph_refresh()
     s.live_refresh()
     s.path_take()
+    s.pieces_read()
+    s.pieces_keep_open()
     if !s.made.open && !s.record_on() { s.moving_after() }
     s.made_after()
     s.line_after()
@@ -539,6 +544,7 @@ pub fn App.take_news(mut s: App) {
 
 fn App.escape(mut s: App) needs { bleed_engine.gl.Gl } {
     if s.cancel_area_drag() { return }
+    if s.piece_escape() { return }
     if s.made_escape() { return }
     if s.dragging == Dragging.Texture { s.drop_cancel(); return }
     if s.preview { s.preview = false; return }

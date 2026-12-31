@@ -9,7 +9,7 @@ my-game/
   scripts.json     which scripts run and in what order
   scripts/         .bleed files; start.bleed runs first
   data/            JSON: scenes/, models/, sequences/ and whatever your scripts read
-  textures/        square PNG files, all of one size
+  textures/        square PNG files; those of another size than most are fitted to it
   sounds/          mp3, ogg or wav files
   graphs/          where nodes lie on their boards (made by the editor, optional)
   packs/           textures and sounds that are already in containers (optional)
@@ -42,6 +42,42 @@ Your scripts may keep more lists there. The cellar keeps the names of its scenes
 
 When the game asks for `scripts.json`, the page adds every file in `data/models/` to its `models` list. A model made or
 imported in the editor therefore needs no entry by hand.
+
+## What the editor should know: data/editor.json
+
+All of it is optional. A project without the file sees the engine's own words and settings, and every open scene with its
+own `atmosphere`.
+
+```json
+{
+  "press": "E",
+  "quick": ["crate", "barrel"],
+  "words": {"door": ["tür", "tor"], "wall": ["mauer"], "rooms": {"küche": "Küche"}, "making": {"place": ""}},
+  "fields": {"lamp": [{"field": "alarm", "label": "Goes red in an alarm", "kind": "switch", "note": "Read by alarm.bleed."}]},
+  "outdoors": {"day": {"sky": [0.4, 0.6, 0.9], "fogColor": [0.75, 0.6, 0.45], "fog": {"from": 150, "to": 900}}}
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `press` | the key with which the player acts, for sentences like "The player presses E" |
+| `quick` | models at hand in the wheel of the floor; without it the first four of the project |
+| `words` | words in names that tell what a thing is, beside the English ones: `door`, `window`, `wall` and `building` are lists; `rooms` maps a word in a name to what the room is called; `making` maps the first word of a model's name, when it is what a script did, to what is said after the rest (`{"furnish": "furnishings"}`: `furnishKitchen` is "Kitchen furnishings") |
+| `fields` | settings that only the project's scripts read, by the kind of record: `thing`, `person`, `lamp`, `glow`, `spot`, `text`, `sound`, `trigger`, `entrance`, `effect` |
+| `outdoors` | how scenes with `"outdoors": true` look in the editor |
+
+Names only make the editor guess. A node that says what it is with `"kind"` is never guessed: `door`, `window`,
+`building` (a wall, a floor), `thing` (one thing, however wide) or `group` (only holds other things). A node with an `id`,
+`moving` or `motion` is always one thing.
+
+A setting has `field`, `label`, `kind` (`text`, `number`, `switch`, `condition`, `pose`, `rhythm`, `colour`, `effect`,
+`talk`), `unset`: what is said while it is not written, and `note`: a sentence shown with it. A setting the engine has
+already is shown the project's way.
+
+`outdoors` has up to three looks, `day`, `night` (else as the day) and `blackSky`, a night with nothing but stars (else as
+the night): `tint` multiplies the light from everywhere, `fogColor`, `sky` and `glow` are colours, `fog` is `{from, to}` in
+metres, `stars` is from 0 to 1. Beside them stand `moon` (the direction towards it), `clouds` and `snow` from 0 to 1. The
+bars of **Section and time** go between the looks.
 
 ## The page
 

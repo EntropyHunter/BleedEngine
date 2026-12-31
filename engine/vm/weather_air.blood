@@ -1,31 +1,16 @@
 namespace bleed_engine.vm
 
-// The weather itself: every frame its traits come closer to what the chapter asks for, gusts blow, the wind turns, and
-// where the player stands is looked at. The numbers it aims for are in `data/weather.json`; the state stays on the `Weather`
-// object of scripts, where the rest of the game reads it.
+// The weather itself: every frame its traits come closer to what the game aims for, gusts blow, the wind turns, and where
+// the player stands is looked at. Which traits there are, when they change and what they are called is up to the game and
+// its data; only `wind`, `gusts` and `large` (how big the flakes are) mean something here. The state stays on the object the
+// game gives, where the rest of its scripts read it.
 
 @derive(Copy)
 struct AirNames {
-    stage: u32 = 0
-    night: u32 = 0
-    menu: u32 = 0
-    player: u32 = 0
-    goals: u32 = 0
-    stages: u32 = 0
-    waves: u32 = 0
-    mixes: u32 = 0
-    pace: u32 = 0
-    buildup: u32 = 0
     wandering: u32 = 0
+    pace: u32 = 0
     phases: u32 = 0
     requests: u32 = 0
-    forced: u32 = 0
-    first_frame: u32 = 0
-    previous_stage: u32 = 0
-    was_menu: u32 = 0
-    current_stage: u32 = 0
-    time_in_stage: u32 = 0
-    blizzard_wave: u32 = 0
     time: u32 = 0
     ongoing: u32 = 0
     strength: u32 = 0
@@ -43,76 +28,29 @@ struct AirNames {
     gap: u32 = 0
     interior: u32 = 0
     time_now: u32 = 0
-    fog: u32 = 0
 }
 
 fn Vm.make_air_names(mut vm: Vm) {
     vm.air_names = AirNames {
-        stage: vm.st.word("stage"), night: vm.st.word("night"), menu: vm.st.word("menu"), player: vm.st.word("player"),
-        goals: vm.st.word("GOALS"), stages: vm.st.word("STAGE_GOALS"), waves: vm.st.word("WAVES"), mixes: vm.st.word("MIXED_GOALS"),
-        pace: vm.st.word("PACE"), buildup: vm.st.word("BUILDUP"), wandering: vm.st.word("WANDERING"), phases: vm.st.word("phases"),
-        requests: vm.st.word("requests"), forced: vm.st.word("isForced"), first_frame: vm.st.word("firstFrame"),
-        previous_stage: vm.st.word("previousStage"), was_menu: vm.st.word("wasMenu"), current_stage: vm.st.word("currentStage"),
-        time_in_stage: vm.st.word("timeInStage"), blizzard_wave: vm.st.word("blizzardWave"), time: vm.st.word("time"),
-        ongoing: vm.st.word("isOngoing"), strength: vm.st.word("strength"), gust: vm.st.word("gust"),
+        wandering: vm.st.word("WANDERING"), pace: vm.st.word("PACE"), phases: vm.st.word("phases"), requests: vm.st.word("requests"),
+        time: vm.st.word("time"), ongoing: vm.st.word("isOngoing"), strength: vm.st.word("strength"), gust: vm.st.word("gust"),
         gust_clock: vm.st.word("gustClock"), goal: vm.st.word("goal"), blowing: vm.st.word("isBlowing"), gusts: vm.st.word("gusts"),
         wind: vm.st.word("wind"), large: vm.st.word("large"), main_direction: vm.st.word("mainDirection"),
-        snow_speed: vm.st.word("snowSpeed"), offset: vm.st.word("offset"), street: vm.st.word("blockOfFlats"),
-        gap: vm.st.word("gap"), interior: vm.st.word("interior"), time_now: vm.st.word("timeNow"), fog: vm.st.word("fog"),
+        snow_speed: vm.st.word("snowSpeed"), offset: vm.st.word("offset"), street: vm.st.word("street"),
+        gap: vm.st.word("gap"), interior: vm.st.word("interior"), time_now: vm.st.word("timeNow"),
     }
 }
 
-/// What a frame of weather is told besides the `Weather` object.
-@derive(Copy)
-struct Breeze {
-    dt: f64
-    stage: f64
-    stage_value: u64
-    menu: u64
-    night: f64
-    /// Slows or stops the flakes (`Graphics.snowTempo`).
-    tempo: f64
-}
-
-/// One frame of the weather: the blizzard's waves, the goal of the chapter, the traits, gusts and wind.
-fn Vm.blow(mut vm: Vm, weather: u64, game: u64, now: Breeze) needs { Page } fails { Thrown } {
+/// Weather that comes and goes: `state` is `{ time, isOngoing, strength }`, `rules` say how long a wave and a break last and
+/// how strong it can be, each `[least, most]`.
+fn Vm.weather_wave(mut vm: Vm, state: u64, rules: u64, dt: f64) needs { Page } fails { Thrown } {
     let n = vm.air_names
-    vm.blizzard_wave(weather, now)?
-    if vm.bn(weather, n.current_stage)? != now.stage {
-        vm.set(weather, n.current_stage, now.stage_value)?
-        vm.bset(weather, n.time_in_stage, 0.0)?
-    }
-    vm.bset(weather, n.time_in_stage, vm.bn(weather, n.time_in_stage)? + now.dt)?
-    vm.approach_goal(weather, game, now)?
-    vm.bset(weather, n.first_frame, 0.0)?
-    vm.gust_and_wind(weather, now)?
-}
-
-/// The rules of the waves of this chapter; UNDEF when the weather holds steady.
-fn Vm.waves_of(mut vm: Vm, weather: u64, now: Breeze) -> u64 needs { Page } fails { Thrown } {
-    let all = vm.bf(weather, vm.air_names.waves)?
-    vm.get_index(all, now.stage_value)?
-}
-
-fn Vm.blizzard_wave(mut vm: Vm, weather: u64, now: Breeze) needs { Page } fails { Thrown } {
-    let n = vm.air_names
-    let state = vm.bf(weather, n.blizzard_wave)?
-    let rules = vm.waves_of(weather, now)?
-    if !vm.truthy(rules) {
-        vm.bset(state, n.time, 0.0)?
-        vm.bset(state, n.ongoing, 0.0)?
-        return
-    }
-    let first = vm.bn(weather, n.current_stage)? != now.stage
-    let wave = bleed_engine.weather.Wave {
-        time: if first { vm.number_of(vm.field(rules, "first")?)? } else { vm.bn(state, n.time)? }, ongoing: vm.bt(state, n.ongoing)?,
-        strength: vm.bor(state, n.strength, 0.0)?
-    }
+    let wave = bleed_engine.weather.Wave { time: vm.bn(state, n.time)?, ongoing: vm.bt(state, n.ongoing)?, strength: vm.bor(state, n.strength, 0.0)? }
     let how = bleed_engine.weather.WaveRules {
         lasts: vm.span(rules, "lasts")?, breaks: vm.span(rules, "breaks")?, strength: vm.span(rules, "strength")?
     }
     let dice = bleed_engine.people.Rng { seed: vm.seed }
-    wave.step(now.dt, how, mut dice)
+    wave.step(dt, how, mut dice)
     vm.seed = dice.seed
     vm.bset(state, n.time, wave.time)?
     vm.bset(state, n.ongoing, if wave.ongoing { 1.0 } else { 0.0 })?
@@ -125,79 +63,40 @@ fn Vm.span(mut vm: Vm, o: u64, name: str) -> [f64; 2] needs { Page } fails { Thr
     [vm.batn(both, 0)?, vm.batn(both, 1)?]
 }
 
-/// What the weather aims for: a goal of `GOALS`, and in the afternoon a second one with how far it has moved there.
-fn Vm.weather_goal(mut vm: Vm, weather: u64, now: Breeze) -> (u64, u64, f64) needs { Page } fails { Thrown } {
+/// Moves each trait of the weather towards `aim`: `goal` holds the traits aimed for, `second` another such record with
+/// `progress`, how far the weather is on its way there. `buildup` changes single traits over the `seconds` this has lasted:
+/// `[times at first, times at last, seconds]`. Each trait wanders a little, unless a wave of some `strength` drives those in
+/// `swells`. With `jump` everything is there at once.
+fn Vm.approach_goal(mut vm: Vm, weather: u64, aim: u64, dt: f64) needs { Page } fails { Thrown } {
     let n = vm.air_names
-    let goals = vm.bf(weather, n.goals)?
-    if vm.truthy(now.menu) { return (vm.field(goals, "menu")?, UNDEF, 0.0) }
-    let forced = vm.bf(weather, n.forced)?
-    if vm.truthy(forced) { return (vm.get_index(goals, forced)?, UNDEF, 0.0) }
-    let wave = vm.waves_of(weather, now)?
-    if vm.truthy(wave) {
-        let state = vm.bf(weather, n.blizzard_wave)?
-        let name = vm.bat(vm.field(wave, "goals")?, if vm.bt(state, n.ongoing)? { 0 } else { 1 })?
-        return (vm.get_index(goals, name)?, UNDEF, 0.0)
-    }
-    // [stage from, stage below, goal, second goal, night at the start, how much night it takes]
-    let mixes = vm.bf(weather, n.mixes)?
-    for i in 0..vm.list_length(mixes)? {
-        let mix = vm.bat(mixes, i)?
-        if now.stage < vm.batn(mix, 0)? || !(now.stage < vm.batn(mix, 1)?) { continue }
-        let progress = bleed_engine.people.clamp((now.night - vm.batn(mix, 4)?) / vm.batn(mix, 5)?, 0.0, 1.0)
-        let from = vm.bat(mix, 2)?
-        let to = vm.bat(mix, 3)?
-        return (vm.get_index(goals, from)?, vm.get_index(goals, to)?, progress)
-    }
-    let stages = vm.bf(weather, n.stages)?
-    let name = vm.get_index(stages, now.stage_value)?
-    let goal = if vm.truthy(name) { vm.get_index(goals, name)? } else { vm.field(goals, "day")? }
-    (goal, UNDEF, 0.0)
-}
-
-/// Moves each trait of the weather towards its goal; after the start and after leaving the menu sets it at once.
-fn Vm.approach_goal(mut vm: Vm, weather: u64, game: u64, now: Breeze) needs { Page } fails { Thrown } {
-    let n = vm.air_names
-    let (goal, second, progress) = vm.weather_goal(weather, now)?
+    let goal = vm.field(aim, "goal")?
+    let second = vm.field(aim, "second")?
+    let progress = vm.setting(aim, "progress", 0.0)?
+    let jump = vm.switch_of(aim, "jump", false)?
+    let build = vm.field(aim, "buildup")?
+    let lasted = vm.setting(aim, "seconds", 0.0)?
+    let swells = vm.field(aim, "swells")?
+    let strength = vm.setting(aim, "strength", 1.0)?
     let situation = vm.bf(weather, vm.winter.names.situation)?
-    let previous = vm.bf(weather, n.previous_stage)?
-    let jump = vm.bt(weather, n.first_frame)? || (previous != UNDEF && !vm.same(vm.bf(weather, n.was_menu)?, now.menu))
-    vm.set(weather, n.previous_stage, now.stage_value)?
-    vm.set(weather, n.was_menu, now.menu)?
     let moment = vm.bn(weather, vm.winter.names.moment)?
     let requests = vm.bf(weather, n.requests)?
     let paces = vm.bf(weather, n.pace)?
     let wander = vm.bf(weather, n.wandering)?
     let phases = vm.bf(weather, n.phases)?
-    let forced = vm.bt(weather, n.forced)?
-    let build: u64 = UNDEF
-    if !vm.truthy(now.menu) && !forced {
-        let all = vm.bf(weather, n.buildup)?
-        build = vm.get_index(all, now.stage_value)?
-    }
-    let in_stage = vm.bn(weather, n.time_in_stage)?
-    // In waves the strength of this one decides about some traits; otherwise all of them wander a little.
-    let waves = vm.waves_of(weather, now)?
-    let strength: f64 = 1.0
-    let swelling: u64 = UNDEF
-    if vm.truthy(waves) {
-        let state = vm.bf(weather, n.blizzard_wave)?
-        if vm.bt(state, n.ongoing)? { strength = vm.bor(state, n.strength, 1.0)? }
-        swelling = vm.field(waves, "traits")?
-    }
     let number: u64 = 0
     for title in vm.bkeys(situation) {
         let value = vm.bn(goal, title)?
-        if second != UNDEF { value = bleed_engine.people.mix(value, vm.bn(second, title)?, progress) }
+        if vm.truthy(second) { value = bleed_engine.people.mix(value, vm.bn(second, title)?, progress) }
         let tempo = vm.bn(paces, title)?
         if vm.truthy(build) {
             let change = vm.bf(build, title)?
             if vm.truthy(change) {
-                value *= bleed_engine.people.mix(vm.batn(change, 0)?, vm.batn(change, 1)?, bleed_engine.people.smaller(1.0, in_stage / vm.batn(change, 2)?))
+                value *= bleed_engine.people.mix(vm.batn(change, 0)?, vm.batn(change, 1)?, bleed_engine.people.smaller(1.0, lasted / vm.batn(change, 2)?))
             }
         }
-        if swelling == UNDEF {
+        if !vm.truthy(swells) {
             value *= 1.0 + vm.bn(wander, title)? * bleed_engine.weather.wandering(moment, number.to_f64(), vm.batn(phases, number)?)
-        } else if strength != 1.0 && vm.is_listed(swelling, vm.atom_value(title))? {
+        } else if strength != 1.0 && vm.is_listed(swells, vm.atom_value(title))? {
             value *= strength
         }
         number += 1
@@ -211,11 +110,12 @@ fn Vm.approach_goal(mut vm: Vm, weather: u64, game: u64, now: Breeze) needs { Pa
                 tempo *= 0.4
             }
         }
-        vm.bset(situation, title, if jump { value } else { bleed_engine.weather.approached(vm.bn(situation, title)?, value, now.dt, tempo) })?
+        vm.bset(situation, title, if jump { value } else { bleed_engine.weather.approached(vm.bn(situation, title)?, value, dt, tempo) })?
     }
 }
 
-fn Vm.gust_and_wind(mut vm: Vm, weather: u64, now: Breeze) needs { Page } fails { Thrown } {
+/// Gusts come and go, the wind turns a little, and the flakes fly on with it. `tempo` slows or stops the flakes.
+fn Vm.blow(mut vm: Vm, weather: u64, dt: f64, tempo: f64) needs { Page } fails { Thrown } {
     let n = vm.air_names
     let w = vm.winter.names
     let situation = vm.bf(weather, w.situation)?
@@ -224,7 +124,7 @@ fn Vm.gust_and_wind(mut vm: Vm, weather: u64, now: Breeze) needs { Page } fails 
         gust: vm.bn(weather, n.gust)?, time: vm.bn(clock, n.time)?, goal: vm.bn(clock, n.goal)?, blowing: vm.bt(clock, n.blowing)?
     }
     let dice = bleed_engine.people.Rng { seed: vm.seed }
-    gusts.step(now.dt, vm.bn(situation, n.gusts)?, mut dice)
+    gusts.step(dt, vm.bn(situation, n.gusts)?, mut dice)
     vm.seed = dice.seed
     vm.bset(weather, n.gust, gusts.gust)?
     vm.bset(clock, n.time, gusts.time)?
@@ -245,11 +145,12 @@ fn Vm.gust_and_wind(mut vm: Vm, weather: u64, now: Breeze) needs { Page } fails 
     vm.bset_at(speed, 0, way[0] * flow)?
     vm.bset_at(speed, 2, way[1] * flow)?
     vm.bset_at(speed, 1, bleed_engine.weather.fall_speed(vm.bn(situation, n.large)?, gusts.gust))?
-    for i in 0..3u64 { vm.bset_at(offset, i, vm.batn(offset, i)? + vm.batn(speed, i)? * now.dt * now.tempo)? }
-    for i in 0..3u64 { vm.bset_at(speed, i, vm.batn(speed, i)? * now.tempo)? }
+    for i in 0..3u64 { vm.bset_at(offset, i, vm.batn(offset, i)? + vm.batn(speed, i)? * dt * tempo)? }
+    for i in 0..3u64 { vm.bset_at(speed, i, vm.batn(speed, i)? * tempo)? }
 }
 
-/// Looks where the player stands: in the wind, around a corner, between blocks, in a passage.
+/// Looks where the player stands: in the wind or behind a corner (`opening`), under a roof, in a `street` between tall
+/// things, in a `gap` through one. Tall is what reaches above `TALL` metres.
 fn Vm.probe_spot(mut vm: Vm, weather: u64, scene: u64, player: u64, quiet: bool, dt: f64) needs { Page } fails { Thrown } {
     let n = vm.air_names
     let w = vm.winter.names
@@ -261,6 +162,7 @@ fn Vm.probe_spot(mut vm: Vm, weather: u64, scene: u64, player: u64, quiet: bool,
     let under_roof: f64 = 0.0
     let street: f64 = 0.0
     let in_gap: f64 = 0.0
+    let tall = vm.setting(weather, "TALL", 9.0)?
     if map is .Some(_) {
         let x = vm.bn(player, vm.bind.x)?
         let z = vm.bn(player, vm.bind.z)?
@@ -272,15 +174,15 @@ fn Vm.probe_spot(mut vm: Vm, weather: u64, scene: u64, player: u64, quiet: bool,
         let from_right: f64 = 0.0
         for i in 2..9u64 {
             let away = i.to_f64() * 2.0
-            if vm.roof_height(map, x + vm.bn(main, vm.bind.z)? * away, z - vm.bn(main, vm.bind.x)? * away)? > 9.0 {
+            if vm.roof_height(map, x + vm.bn(main, vm.bind.z)? * away, z - vm.bn(main, vm.bind.x)? * away)? > tall {
                 from_left = bleed_engine.people.larger(from_left, 1.0 - (away - 4.0) / 14.0)
             }
-            if vm.roof_height(map, x - vm.bn(main, vm.bind.z)? * away, z + vm.bn(main, vm.bind.x)? * away)? > 9.0 {
+            if vm.roof_height(map, x - vm.bn(main, vm.bind.z)? * away, z + vm.bn(main, vm.bind.x)? * away)? > tall {
                 from_right = bleed_engine.people.larger(from_right, 1.0 - (away - 4.0) / 14.0)
             }
         }
         street = bleed_engine.people.larger(bleed_engine.people.smaller(from_left, from_right), bleed_engine.people.larger(from_left, from_right) * 0.55)
-        if under_roof != 0.0 && roof > 9.0 {
+        if under_roof != 0.0 && roof > tall {
             in_gap = 1.0
             opening = bleed_engine.people.larger(opening, 0.5)
         }

@@ -63,21 +63,75 @@ pub fn Studio.ghost_in(s: Studio, character: str, at: [f64; 3], turn: f64, shape
 
 fn moved_apart(a: f64, b: f64) -> bool { (a - b).abs() > 0.02 }
 
-/// Draws the pose alone, a little from the side, for the page to copy as a picture. What the hands touch is counted
-/// from the person themselves.
-pub fn Studio.portrait_pose(mut s: Studio, character: str, shape: bleed_engine.people.Shape, own: [bleed_engine.people.Touch; 2]) needs { bleed_engine.gl.Gl } {
-    let viewer = Viewer.new()
-    viewer.camera.turn = 3.6
-    viewer.camera.tilt = -0.1
-    viewer.camera.at = bleed_engine.space.Vec3.new(0.0, 1.0, 0.0).minus(viewer.camera.ahead().times(1.75))
-    s.renderer.begin(viewer.camera, bleed_engine.draw.Surroundings { fog_tint: POSE_PAPER, sky_tint: POSE_PAPER, fog: [900.0, 1000.0] }, 0.0)
-    let clothes: Option<[f64; 3]> = if character.len() > 0 { Option.Some(s.clothes_of(character)) } else { Option.None }
+/// What a small picture of a pose shows: the whole person, higher than wide or square, or head and shoulders.
+pub enum PictureFrame { Tall, Square, Head }
+
+/// Where the first person of the scene who looks so stands, and which way they face; nothing when there is none.
+fn Studio.home_of(s: Studio, character: str) -> Option<([f64; 3], f64)> {
+    let persons = s.value_at(s.scene, "persons")
+    for one in persons.items {
+        if one.text_or("character", "") != character || !one.has("x") || !one.has("z") { continue }
+        return .Some(([one.number_or("x", 0.0), one.number_or("y", 0.0), one.number_or("z", 0.0)], one.number_or("rotation", 0.0)))
+    }
+    .None
+}
+
+/// What stands around the one in a picture is drawn brighter than in the scene, so that they are not lost in it.
+const PICTURE_ROOM: [f64; 3] = [1.9, 1.85, 1.7]
+
+/// Draws the pose a little from the side, in what stands around that person, for the page to copy as a picture. What
+/// the hands touch is counted from the person themselves.
+pub fn Studio.portrait_pose(mut s: Studio, character: str, shape: bleed_engine.people.Shape, own: [bleed_engine.people.Touch; 2], take: PictureFrame) needs { bleed_engine.gl.Gl } {
     let frame = s.frame_of(character)
-    let stance = s.stance_of(character, [0.0; 3], 0.0)
+    let home = s.home_of(character)
+    let (at, turn) = home ?? ([0.0; 3], 0.0)
+    let stance = s.stance_of(character, at, turn)
     let touches = own
     for i in 0..2 { touches[i].at = stance.point(own[i].at[0], own[i].at[1], own[i].at[2]) }
-    s.draw_body(shape.reaching(stance, frame, touches), frame, shape.inside(frame), shape.thighs[0] > -0.8, clothes, .None, EVERY_PART)
+    let body = shape.reaching(stance, frame, touches)
+    let viewer = Viewer.new()
+    viewer.camera.turn = 0.35 - turn * 0.017453292519943295
+    viewer.camera.tilt = -0.06
+    viewer.camera.angle = 0.7
+    let right = bleed_engine.space.Vec3.new(std.f64.cos(viewer.camera.turn), 0.0, std.f64.sin(viewer.camera.turn))
+    let (middle, half) = framed(body.joints(), right, take)
+    let away = half / std.f64.tan(viewer.camera.angle / 2.0)
+    viewer.camera.at = middle.minus(viewer.camera.ahead().times(away))
+    // Seen from outside the wall of a narrow room the picture would show only that wall.
+    viewer.camera.near = (away - NEAR_PERSON).max(0.06)
+    s.renderer.begin(viewer.camera, bleed_engine.draw.Surroundings { fog_tint: POSE_PAPER, sky_tint: POSE_PAPER, fog: [900.0, 1000.0] }, 0.0)
+    // Drawn first and then taken as lying behind: a door jamb or a counter must not hide the one the picture is of.
+    if home is .Some(_) {
+        s.choose_look()
+        s.draw_scene(PICTURE_ROOM, true)
+        bleed_engine.gl.Gl.clear_depth()
+    }
+    if !s.draw_dressed(character, body, shape.thighs[0] > -0.8) {
+        let clothes: Option<[f64; 3]> = if character.len() > 0 { Option.Some(s.clothes_of(character)) } else { Option.None }
+        s.draw_body(body, frame, shape.inside(frame), shape.thighs[0] > -0.8, clothes, .None, EVERY_PART)
+    }
     s.renderer.end(bleed_engine.draw.Finish {})
 }
 
-const POSE_PAPER: [f64; 3] = [0.18, 0.2, 0.23]
+/// The middle of what the picture shows and half of its height, in metres, from where the joints are.
+fn framed(j: bleed_engine.people.Joints, right: bleed_engine.space.Vec3, take: PictureFrame) -> (bleed_engine.space.Vec3, f64) {
+    if take is .Head { return (bleed_engine.space.Vec3.new(j.head[0], j.head[1] - 0.04, j.head[2]), 0.27) }
+    let low: f64 = j.head[1]
+    let high = j.head[1] + 0.2
+    let aside: f64 = 0.0
+    for p in [j.head, j.chest, j.hands[0], j.hands[1], j.elbows[0], j.elbows[1], j.knees[0], j.knees[1], j.feet[0], j.feet[1]] {
+        low = low.min(p[1] - 0.07)
+        high = high.max(p[1] + 0.09)
+        aside = aside.max(((p[0] - j.hips[0]) * right.x + (p[2] - j.hips[2]) * right.z).abs() + 0.1)
+    }
+    // A picture higher than wide is three wide for four high.
+    let wide: f64 = if take is .Tall { 0.75 } else { 1.0 }
+    let half = ((high - low) / 2.0).max(aside / wide) * 1.02
+    (bleed_engine.space.Vec3.new(j.hips[0], (low + high) / 2.0, j.hips[2]), half)
+}
+
+/// How far in front of the middle of a person things are still drawn, in metres.
+const NEAR_PERSON: f64 = 0.9
+
+/// What shows where nothing of a scene stands.
+const POSE_PAPER: [f64; 3] = [0.8, 0.74, 0.64]

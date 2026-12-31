@@ -14,7 +14,8 @@ pub enum MineMsg {
     /// What the chosen one can have done with it.
     Open,
     Duplicate,
-    Rename,
+    /// Starts or ends typing the name; the field takes the keyboard when it is told which it is.
+    Rename(Option<ui.Id>),
     RenameTo(str),
     PickPicture,
     Picture(u64),
@@ -93,6 +94,8 @@ pub struct MineUi {
     pub from: [f32; 2] = [0.0; 2],
     pub moved: bool = false,
     pub renaming: bool = false,
+    /// The name field that is to take the keyboard.
+    pub focus_wanted: Option<ui.Id> = .None,
     pub picking_picture: bool = false,
     pub more: bool = false,
     /// The movement that is open to be changed itself, not where it is used.
@@ -123,7 +126,7 @@ pub fn App.mine_update(mut s: App, msg: MineMsg) needs { bleed_engine.gl.Gl } {
         .Over(i) => s.mine_over(i)
         .Open => if s.mine_at(s.made.ours.chosen) is .Some(i) { s.mine_open(s.made.mine[i].file.clone(), s.made.thing.clone()) }
         .Duplicate => s.mine_duplicate_chosen()
-        .Rename => s.mine_rename()
+        .Rename(field) => { s.mine_rename(); if s.made.ours.renaming { s.made.ours.focus_wanted = field } }
         .RenameTo(name) => s.mine_rename_to(name)
         .PickPicture => s.made.ours.picking_picture = !s.made.ours.picking_picture
         .Picture(k) => s.mine_picture_set(k)
@@ -256,8 +259,9 @@ fn App.mine_under(s: App, row: u64, at: [f64; 2]) -> str {
     for i in 0..persons.items.len() {
         let one = persons.items[i].clone()
         // The body from the feet to the head, as it is seen.
-        for level in 0..5u64 {
-            let y = one.number_or("y", 0.0) + 0.2 + level.to_f64() * 0.38
+        // Close steps: a person near the camera covers much of the view.
+        for level in 0..18u64 {
+            let y = one.number_or("y", 0.0) + level.to_f64() * 0.1
             let .Some(on) = s.studio.seen_at(bleed_engine.space.Vec3.new(one.number_or("x", 0.0), y, one.number_or("z", 0.0))) else { continue }
             let away = std.f64.hypot(on[0] - at[0], on[1] - at[1])
             if away < nearest { nearest = away; best = "persons/${persons.names[i]}" }
@@ -313,6 +317,7 @@ fn App.mine_put_on_thing(mut s: App, path: str) needs { bleed_engine.gl.Gl } {
     s.made.ours.chosen = chosen.clone()
     s.mine_read()
     if s.mine_at(chosen) is .Some(i) { s.mine_try(i, s.made.thing.clone(), true) }
+    s.studio.bring_into_view(path)
 }
 
 fn listed_has(listed: Vec<bleed_engine.moves.Listed>, stem: str, name: str) -> bool {
@@ -332,6 +337,7 @@ fn App.mine_targets(mut s: App) {
     if s.made.mine[i].person {
         let persons = s.studio.value_at(s.studio.scene, "persons")
         for name in persons.names { out.push(("persons/$name", s.person_title("persons/$name"), listed_has(listed, stem, name))) }
+        tell_apart(s, mut out)
     } else {
         // The chosen thing, those that have it, then the other things that move.
         let chosen = s.made.thing.clone()
@@ -344,6 +350,35 @@ fn App.mine_targets(mut s: App) {
         }
     }
     s.made.ours.targets = move out
+}
+
+/// Two of one name get the room they stand in, and a number where that does not tell them apart either.
+fn tell_apart(s: App, mut out: Vec<(str, str, bool)>) {
+    let names = [one.1.clone() for one in out]
+    for i in 0..out.len() {
+        if !named_twice(names, names[i]) { continue }
+        let room = s.room_in(out[i].0)
+        if room.len() > 0 { out[i].1 = "${names[i]}, ${room.lower()}" }
+    }
+    let longer = [one.1.clone() for one in out]
+    for i in 0..out.len() {
+        let n: u64 = 1
+        for k in 0..i { if longer[k] == longer[i] { n += 1 } }
+        if n > 1 { out[i].1 = "${longer[i]} ($n)" }
+    }
+}
+
+fn named_twice(names: Vec<str>, name: str) -> bool {
+    let n: u64 = 0
+    for one in names { if one == name { n += 1 } }
+    n > 1
+}
+
+/// The name of the room a record stands in; "" for none.
+fn App.room_in(s: App, path: str) -> str {
+    let .Some(t) = s.studio.things.of(path) else { return "" }
+    let .Some(r) = s.studio.things.all[t].room else { return "" }
+    if r < s.studio.things.rooms.len() { s.studio.things.rooms[r].name.clone() } else { "" }
 }
 
 // ---- where it is used ----
@@ -360,7 +395,10 @@ fn App.mine_places(mut s: App, file: str) {
                 tree.find("persons/${l.thing}").map({ move v => v.text_or("firstName", "") }) ?? ""
             } else { "" }
             let name = if title.len() > 0 { title } else { bleed_engine.moves.readable_name(l.thing) }
-            out.push(UsedPlace { scene: f.name.clone(), name: l.thing.clone(), person: l.who, title: "$name in the ${bleed_engine.things.readable(bleed_engine.project.base_name(f.name)).lower()}" })
+            // In the open scene the room says more than the scene.
+            let room = if f.name == s.studio.scene && l.who { s.room_in("persons/${l.thing}") } else { "" }
+            let place = if room.len() > 0 { room } else { bleed_engine.things.readable(bleed_engine.project.base_name(f.name)) }
+            out.push(UsedPlace { scene: f.name.clone(), name: l.thing.clone(), person: l.who, title: "$name in the ${place.lower()}" })
         }
     }
     s.made.ours.places = move out
@@ -401,7 +439,7 @@ pub fn App.mine_change(mut s: App, move change: MineChange) {
     let title = "When does it start"
     match change {
         .Starts(word) => entry.starts = word
-        .Within(by) => entry.within = (entry.within + by).max(0.5).min(8.0)
+        .Within(by) => entry.within = nearer(entry.within, by)
         .Back(on) => entry.back = on
         .Label(word) => entry.label = word
         .Held(keep) => { entry.held = if keep { "keep" } else { "" }; title = "Held things" }
@@ -443,7 +481,7 @@ fn App.mine_dial(mut s: App, name: str, share: f64) {
     let .Some(u) = s.made.ours.in_use else { return }
     for d in s.mine_dials(u.file) {
         if d.name != name { continue }
-        let step: f64 = if d.kind == "times" || d.kind == "side" { 1.0 } else { 0.05 }
+        let step: f64 = if d.kind == "times" || d.kind == "side" || d.kind == "way" { 1.0 } else { 0.05 }
         let value = (((d.from + (d.to - d.from) * share.max(0.0).min(1.0)) / step).round() * step * 1000.0).round() / 1000.0
         let entry = u.entry.duplicate()
         if entry.dials.kind != bleed_engine.data.Kind.Record { entry.dials = bleed_engine.data.record() }
@@ -462,7 +500,8 @@ fn App.mine_tick(mut s: App, n: u64) {
     let offered = bleed_engine.timeline.offered_dials(tree)
     if n >= offered.len() { return }
     let list = bleed_engine.timeline.ticked(tree, offered[n])
-    if list.len() == 0 { let _ = s.studio.take(file.clone(), ["dials"]) }
+    // Pieces keep the empty list: without one the main ones would be ticked by themselves again.
+    if list.len() == 0 && !tree.has("parts") { let _ = s.studio.take(file.clone(), ["dials"]) }
     else { let _ = s.studio.put(file.clone(), "dials", bleed_engine.data.list(move list), "What can be set later", false) }
     s.mine_replay(file)
 }
@@ -524,6 +563,8 @@ fn App.mine_remove(mut s: App) {
     }
     let _ = s.studio.put(scene.clone(), "movements", bleed_engine.data.list(move kept), "Take the movement off", false)
     s.mine_cancel()
+    // The strip lets go of the animation too, or its builder would take the card's place.
+    s.made_let_go()
 }
 
 // ---- changing the animation itself ----

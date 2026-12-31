@@ -36,6 +36,60 @@ const MOVEMENTS = fs.readFileSync(path.join(__dirname, '../library/scripts/movem
 const RHYTHMS = JSON.stringify(JSON.parse(fs.readFileSync(path.join(__dirname, '../library/data/lampRhythms.json'), 'utf8')));
 
 const TESTS = {
+    'whoever the data names leaves tracks: a truck its wheels on sand, a bird that flies nothing': {
+        code: `
+            let laid = []
+            let truck = { x: 0, y: 0, z: 0, wheels: true }
+            let bird = { x: 0, y: 0, z: 0, pose: "flies" }
+            let player = { x: 0, y: 0, z: 0 }
+            let scene = {
+                props: [truck, { x: 0, y: 0, z: 0 }], characters: [bird], lights: [],
+                floorY: (x, z, y) => { laid.push(Math.round(x)); return { y: 0, surface: "rock" } },
+            }
+            Winter.trackRules({
+                soft: ["sand"], flocks: [{ name: "wheels", parcels: 2 }],
+                prints: { tread: { atlas: [0, 1, 0, 1], halfWidth: 0.2 } },
+                walkers: [
+                    { who: "things", has: "wheels", every: 1, jump: 9, print: "tread", flock: "wheels", rows: [-1, 1] },
+                    { who: "animals", every: 0.1, print: "tread", flock: "wheels", unless: { pose: "flies" } },
+                ],
+            }, {}, { time: 0 })
+            for i in 0..3 {
+                Winter.walkTracks(scene, { player, human: Map })
+                truck.z -= 0.6
+                bird.x += 5
+            }
+            log(laid.join(" "))`,
+        expect: ['-1 1'],
+    },
+    'weather goes towards what the game aims for, with traits of the game’s own': {
+        code: `
+            let weather = { situation: { dust: 0, wind: 1 }, PACE: { dust: 1, wind: 1 }, WANDERING: { dust: 0, wind: 0 }, phases: [0, 0], requests: {}, moment: 0 }
+            Winter.approach(weather, { goal: { dust: 1, wind: 0 }, second: { dust: 0, wind: 0 }, progress: 0.5, jump: true }, 0.1)
+            log(weather.situation.dust)
+            Winter.approach(weather, { goal: { dust: 0.5, wind: 1 }, swells: ["wind"], strength: 0.5, jump: true }, 0.1)
+            log(weather.situation.wind)
+            let storm = { time: 1, isOngoing: 0 }
+            Winter.wave(storm, { lasts: [5, 5], breaks: [3, 3], strength: [0.7, 0.7] }, 2)
+            log(storm.isOngoing + " " + storm.time)`,
+        expect: [0.5, 0.5, '1 5'],
+    },
+    'sources of sound take turns within their group, and a group may wait for another': {
+        code: `
+            let said = []
+            let source = (name, group) => ({ name, group, what: 1, currentVolume: 0.5, nextTime: 0, noiseEnd: 0, hushedUntil: 0 })
+            let first = { name: "crew", to: 0, nxt: 0, source: null, pause: [1, 1] }
+            let mixer = {
+                ear: 0, someoneSpeaksUntil: 0, sources: [source("driver", "crew"), source("cook", "crew"), source("radio", "far")],
+                turns: [first, { name: "far", to: 0, nxt: 0, source: null, pause: [1, 1], after: first }],
+                play: (one, now) => { said.push(one.name); one.nextTime = now + 100; return 2 },
+            }
+            Hearing.conduct(mixer, 1)
+            log(said.length + " " + said.includes("radio"))
+            for now in [3.5, 6.5, 9.5] { Hearing.conduct(mixer, now) }
+            log(said.length + " " + said.includes("radio"))`,
+        expect: ['1 false', '3 true'],
+    },
     'people and spots marked as coming by themselves are brought in, the others are left to scripts': {
         code: PLACED + `
             let got = []

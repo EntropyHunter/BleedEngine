@@ -63,10 +63,7 @@ fn Studio.look_from_above(mut s: Studio, whole: bleed_engine.space.Bounds) {
 /// Whether the scene in the view is under a roof.
 pub fn Studio.is_indoors(s: Studio) -> bool {
     let .Some(i) = s.number_of(s.scene) else { return false }
-    let scene = s.documents[i].value
-    // A scene may not say that it is outside; snow to walk on tells it too.
-    let snow = if scene.find("atmosphere") is .Some(mood) { mood.text_or("floorPanel", "") == "snow" } else { false }
-    !is_outside(scene) && !snow
+    !bleed_engine.data.is_outdoors(s.documents[i].value)
 }
 
 /// The first entrance of the scene in the view.
@@ -75,6 +72,12 @@ fn Studio.entrance(s: Studio) -> Option<bleed_engine.data.Value> {
     let .Some(entrances) = s.documents[i].value.find("entrances") else { return .None }
     if entrances.items.len() == 0 { return .None }
     .Some(entrances.items[0].clone())
+}
+
+/// How many entrances the scene in the view has.
+pub fn Studio.entrances(s: Studio) -> u64 {
+    let .Some(i) = s.number_of(s.scene) else { return 0 }
+    (s.documents[i].value.find("entrances") ?? bleed_engine.data.nothing()).items.len()
 }
 
 fn Studio.entrance_floor(s: Studio) -> f64 { if s.entrance() is .Some(e) { e.number_or("y", 0.0) } else { 0.0 } }
@@ -95,14 +98,16 @@ pub fn model_name(file: str) -> str {
 /// Which state of the files the view shows: changes when the scene or any model does.
 fn Studio.current_version(s: Studio) -> u64 {
     let n: u64 = 1
-    for i in 0..s.names.len() { if s.names[i] == s.scene || s.names[i].starts_with("models/") { n += s.documents[i].version * 2 + 1 } }
+    for i in 0..s.names.len() { if s.names[i] == s.scene || s.names[i] == bleed_engine.things.HABITS_FILE || s.names[i].starts_with("models/") { n += s.documents[i].version * 2 + 1 } }
     n
 }
 
 /// The things of the scene, with the boxes of what was built.
 fn Studio.read_things(mut s: Studio, i: u64) {
     let seen: Vec<bleed_engine.things.Seen> = [bleed_engine.things.Seen { path: p.path.clone(), bounds: p.bounds } for p in s.built.pieces]
-    s.things = bleed_engine.things.read_things(s.documents[i].value, seen)
+    let project = s.value_at(bleed_engine.things.HABITS_FILE, "")
+    s.things = bleed_engine.things.read_things(s.documents[i].value, seen, bleed_engine.things.read_habits(project))
+    s.open_air = read_open_air(project)
 }
 
 /// Builds the scene from its file. The light of what did not change stays; the rest gets simple shading for a moment.
@@ -114,7 +119,7 @@ pub fn Studio.rebuild(mut s: Studio) needs { bleed_engine.gl.Gl } {
     s.built = move built
     s.built.density = s.density.clone()
     s.show_light(move lit)
-    let glass = bleed_engine.geo.bake_glass(s.built, s.lit_scene(i))
+    let glass = bleed_engine.geo.bake_glass(s.built, s.documents[i].value)
     bleed_engine.gl.Gl.drop_mesh(s.glass.gl)
     bleed_engine.gl.Gl.drop_mesh(s.whole_glass.gl)
     s.glass_boxes = bleed_engine.draw.stretches(glass.data, bleed_engine.geo.LIT)
@@ -286,8 +291,8 @@ fn Studio.start_light(mut s: Studio) {
     if !s.stale_all && s.stale.len() == 0 { s.tell("light", bleed_engine.data.number(1.0)); return }
     let order = light_order(s.built.mesh.vertices, s.stale, s.stale_all, s.viewer.camera.at)
     if order.len() == 0 { s.stale = []; s.tell("light", bleed_engine.data.number(1.0)); return }
-    if s.apart.is_on { s.tell("light", bleed_engine.data.number(0.0)); s.ask_for_light(s.lit_scene(i), move order); return }
-    let r = bleed_engine.geo.start_bake(s.built, s.lit_scene(i), bleed_engine.geo.Quality.Full)
+    if s.apart.is_on { s.tell("light", bleed_engine.data.number(0.0)); s.ask_for_light(s.documents[i].value, move order); return }
+    let r = bleed_engine.geo.start_bake(s.built, s.documents[i].value, bleed_engine.geo.Quality.Full)
     r.only(s.lit, move order)
     s.relight = .Some(move r)
     s.tell("light", bleed_engine.data.number(0.0))
@@ -406,9 +411,9 @@ pub fn Studio.draw(mut s: Studio, passed: f64) needs { bleed_engine.gl.Gl } {
     // An effect is shown alone on an empty floor.
     let effect = s.effects.name.len() > 0
     let around = if effect { empty_room() } else { s.around.clone() }
-    let outdoors = !effect && !s.is_indoors()
+    let sky: Option<OpenAir> = if effect || s.shown.even { .None } else { s.sky_here() }
     let moment = if s.follow_moment { s.moment } else { Moment {} }
-    if outdoors && !s.shown.even { night_sky(moment, mut around) }
+    if sky is .Some(o) { o.surround(moment, mut around) }
     if s.shine is .Some(lamp) { for k in 0..3 { around.blinking[lamp.0 * 3 + k] = lamp.1[k] } }
     if !effect { s.renew_cover() }
     if !s.shown.fog || s.shown.even { around.fog = [900.0, 1000.0] }
@@ -419,14 +424,14 @@ pub fn Studio.draw(mut s: Studio, passed: f64) needs { bleed_engine.gl.Gl } {
     // A mannequin without a person to stand in for has an empty floor around it.
     let alone = effect || s.posing.open && s.posing.person.len() == 0
     if s.shown.shade == 3u32 && !alone { s.wires.draw_kept(s.renderer.view, 0.55) }
-    if !alone && s.shown.shade != 3u32 { s.draw_scene(if !s.shown.even { moment.surround_tint(outdoors) } else { [1.0, 1.0, 1.0] }, s.through) }
+    if !alone && s.shown.shade != 3u32 { s.draw_scene(if !s.shown.even { s.surround_tint(moment) } else { [1.0, 1.0, 1.0] }, s.through) }
     if !alone { s.fill_adding(); s.draw_adding() }
     s.watch_pose()
     if !effect { s.draw_mannequin() }
     if !alone { s.draw_motion() }
     s.draw_effects(around)
     if !effect && s.cover == Cover.Dark { s.renderer.draw(s.cover_mesh, bleed_engine.space.Matrix.identity(), [1.0, 1.0, 1.0], [0.0, 0.0, 0.0]) }
-    let snowfall = if effect { 0.0 } else if s.follow_moment { s.moment.snow } else if outdoors && !s.shown.even { SNOWFALL } else { 0.0 }
+    let snowfall = if effect { 0.0 } else if s.follow_moment { s.moment.snow } else if sky is .Some(o) { o.snow } else { 0.0 }
     if snowfall > 0.0 && !s.viewer.flat { s.draw_snow(snowfall, around) }
     s.lines.empty()
     if alone { s.add_grid() } else if s.shown.overlays { s.add_helpers() } else { s.add_measure(); s.add_wall(); s.add_draft() }
@@ -437,7 +442,7 @@ pub fn Studio.draw(mut s: Studio, passed: f64) needs { bleed_engine.gl.Gl } {
     s.lines.draw(s.renderer.view, 0.25)
     s.lines.empty()
     s.add_modal_axis()
-    if effect { } else if s.posing.open { s.add_knobs() } else if s.shown.gizmos && s.modal is .None && !s.motion.posing {
+    if effect { } else if s.posing.open { s.add_knobs() } else if s.shown.gizmos && s.modal is .None && !s.motion.posing && !s.copies_outlined() {
         s.handles.draw(s.renderer.view, mut s.lines)
         s.path.eye.draw(s.renderer.view, mut s.lines)
         s.path.look.draw(s.renderer.view, mut s.lines)
@@ -581,7 +586,7 @@ fn Studio.add_helpers(mut s: Studio) {
     s.add_sight()
     s.add_marks()
     s.add_areas()
-    s.add_chosen()
+    if !s.copies_outlined() { s.add_chosen() }
 }
 
 fn Studio.add_grid(mut s: Studio) {

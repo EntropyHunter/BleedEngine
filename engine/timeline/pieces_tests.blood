@@ -1,0 +1,166 @@
+namespace bleed_engine.timeline
+
+fn toy() -> Shape { Shape { at: [1.0, 0.5, 2.0], low: [-0.15, 0.0, -0.1], high: [0.15, 0.4, 0.1] } }
+
+/// A bear that slides and then falls, cars that shake as it lands, a globe beside them.
+fn bear_room() -> Pieces {
+    let p = Pieces {}
+    p.add_row("bear", move toy())
+    p.add_row("cars", move toy())
+    p.add_row("globe", move toy())
+    let slide = p.add("bear", MadeKind.Slides, .None, 0.0)
+    let fall = p.add("bear", MadeKind.Falls, .Some(slide), 0.0)
+    let _ = p.add("cars", MadeKind.Shakes, .Some(fall), 0.0)
+    let _ = p.add("globe", MadeKind.Spins, .Some(fall), 0.0)
+    p
+}
+
+fn written(p: Pieces) -> bleed_engine.data.Value {
+    let tree = bleed_engine.data.record()
+    write_pieces(mut tree, p)
+    tree
+}
+
+fn value(tree: bleed_engine.data.Value, row: u64, channel: str, time: f64) -> Vec<f64> {
+    let s = read_sequence(tree)
+    let .Some(v) = s.tracks[row].at(channel, time) else { return [0.0, 0.0, 0.0] }
+    v.numbers.clone()
+}
+
+fn about(a: f64, b: f64) -> bool { (a - b).abs() < 0.01 }
+
+test "a linked piece starts when the one before it is over" {
+    let p = bear_room()
+    let t = p.times()
+    assert about(t[0].1, 0.6)
+    assert about(t[1].0, 0.6)
+    assert about(t[2].0, t[1].1) && about(t[3].0, t[1].1)
+}
+
+test "a piece that gets longer moves those linked after it" {
+    let p = bear_room()
+    let before = p.times()
+    p.stretch(0, 1.0)
+    let after = p.times()
+    assert about(after[1].0, 1.0)
+    assert about(after[2].0 - before[2].0, 0.4)
+    assert about(p.end(), after[3].1)
+}
+
+test "the second piece of a row goes on from where the first ends" {
+    let tree = written(bear_room())
+    let slid = value(tree, 0, "at", 0.6)
+    assert about(slid[2], 2.0 + 0.15)
+    // Falling over its front edge, the thing tips further forward than where it slid to.
+    let fallen = value(tree, 0, "at", 2.0)
+    assert fallen[2] > slid[2] + 0.05
+    assert about(value(tree, 0, "pitch", 2.0)[0], 90.0)
+    assert about(value(tree, 0, "pitch", 0.5)[0], 0.0)
+}
+
+test "a row waits where it stands until its piece starts" {
+    let tree = written(bear_room())
+    assert about(value(tree, 1, "at", 0.0)[0], 1.0)
+    assert about(value(tree, 1, "at", 1.0)[0], 1.0)
+    assert tree.number_or("length", 0.0) > 3.0
+}
+
+test "two pieces of one row at once add up" {
+    let p = Pieces {}
+    p.add_row("bear", move toy())
+    let _ = p.add("bear", MadeKind.Slides, .None, 0.0)
+    let up = p.add("bear", MadeKind.Slides, .None, 0.0)
+    p.pieces[up].values.push(("way", 4.0))
+    p.pieces[up].values.push(("far", 0.2))
+    let tree = written(p)
+    let end = value(tree, 0, "at", 0.6)
+    assert about(end[1], 0.7) && about(end[2], 2.15)
+}
+
+test "pieces written and read again give the same file" {
+    let tree = written(bear_room())
+    let .Some(p) = read_pieces(tree) else { assert false; return }
+    assert p.pieces.len() == 4 && p.stands.len() == 3
+    assert written(p).write_short() == tree.write_short()
+    assert still_pieced(tree)
+    let _ = tree.put("tracks/0/channels/pitch/1/value", bleed_engine.data.number(45.0))
+    assert !still_pieced(tree)
+}
+
+test "other channels of a row stay" {
+    let tree = written(bear_room())
+    let key = bleed_engine.data.record().with("time", bleed_engine.data.number(0.0)).with("value", bleed_engine.data.number(2.0))
+    let _ = tree.put("tracks/0/channels/sway", bleed_engine.data.list([key]))
+    let .Some(p) = read_pieces(tree) else { assert false; return }
+    write_pieces(mut tree, p)
+    assert tree.find("tracks/0/channels/sway") is .Some(_)
+}
+
+test "letting a piece go at the end of another links it, elsewhere unlinks it" {
+    let p = bear_room()
+    p.put_at(3, 0.62, 0.05)
+    assert p.pieces[3].after is .Some(j) && j == 0
+    assert about(p.times()[3].0, 0.6)
+    p.put_at(3, 0.3, 0.05)
+    assert p.pieces[3].after is .None && about(p.times()[3].0, 0.3)
+    // At the start of another one they start together.
+    p.put_at(3, 0.01, 0.05)
+    assert p.pieces[3].after is .None && about(p.times()[3].0, 0.0)
+}
+
+test "a piece cannot follow what follows it" {
+    let p = bear_room()
+    p.put_at(0, p.times()[2].1, 0.05)
+    assert p.pieces[0].after is .None
+}
+
+test "a piece taken out hands its link to what followed it" {
+    let p = bear_room()
+    p.remove(1)
+    assert p.pieces.len() == 3
+    assert p.pieces[1].after is .Some(j) && j == 0
+    assert about(p.times()[1].0, 0.6)
+}
+
+test "one ready movement becomes an animation of one piece with the same keys" {
+    let m = Made { kind: MadeKind.Slides, shape: toy() }
+    let tree = bleed_engine.data.record()
+    write_made(mut tree, m, "bear")
+    let keys = tree.find("tracks/0/channels") ?? bleed_engine.data.record()
+    let .Some(p) = pieces_of_made(tree) else { assert false; return }
+    made_to_pieces(mut tree, p)
+    assert !tree.has("made") && tree.has("parts")
+    assert (tree.find("tracks/0/channels") ?? bleed_engine.data.record()).write_short() == keys.write_short()
+}
+
+test "a row broken into moments keeps its keys and the others their times" {
+    let tree = written(bear_room())
+    let .Some(p) = read_pieces(tree) else { assert false; return }
+    let keys = (tree.find("tracks/0/channels") ?? bleed_engine.data.record()).write_short()
+    break_row(mut tree, mut p, "bear")
+    assert (tree.find("tracks/0/channels") ?? bleed_engine.data.record()).write_short() == keys
+    let .Some(left) = read_pieces(tree) else { assert false; return }
+    assert left.pieces.len() == 2 && left.pieces[0].after is .None && left.pieces[0].at > 1.0
+    assert still_pieced(tree)
+}
+
+test "what it asks follows the things that are in it" {
+    let tree = written(bear_room())
+    let .Some(p) = read_pieces(tree) else { assert false; return }
+    let before = (tree.find("asks") ?? bleed_engine.data.list([])).items.len()
+    drop_row(mut tree, mut p, "cars")
+    assert before == 3 && (tree.find("asks") ?? bleed_engine.data.list([])).items.len() == 2
+}
+
+test "what was typed and unticked for a thing stays when the pieces change" {
+    let tree = written(bear_room())
+    let .Some(p) = read_pieces(tree) else { assert false; return }
+    let mine = bleed_engine.data.record().with("row", bleed_engine.data.text("cars")).with("says", bleed_engine.data.text("Which toys jump?"))
+    let _ = tree.put("asks", bleed_engine.data.list([mine]))
+    drop_row(mut tree, mut p, "globe")
+    let asks = tree.find("asks") ?? bleed_engine.data.list([])
+    for one in asks.items {
+        if one.text_or("row", "") != "cars" { continue }
+        assert one.text_or("says", "") == "Which toys jump?" && !one.truth_or("may", false)
+    }
+}

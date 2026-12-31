@@ -1,6 +1,13 @@
 /* What only a browser can do with files: the packs, a folder on the disk, downloads, pictures and sounds. */
 const encoder = new TextEncoder();
 
+/** The width that most of the pictures have; the others are fitted to it. */
+function usualSide(images) {
+  const times = new Map();
+  for (const { width } of images) times.set(width, (times.get(width) ?? 0) + 1);
+  return [...times].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0]?.[0] ?? 128;
+}
+
 export class Files {
   constructor() {
     this.textures = [];
@@ -34,7 +41,7 @@ export class Files {
       return { name, layer, coverage: coverage ?? 1, file, width: images[i].width, height: images[i].height };
     });
     for (let i = 0; i < this.pictures.length; i++) this.pictures[i] ??= images[0];
-    this.side = images[0]?.width ?? 128;
+    this.side = usualSide(images);
     return textures;
   }
 

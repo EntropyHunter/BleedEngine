@@ -157,25 +157,91 @@ fn has_channel(sequence: bleed_engine.data.Value, names: [str; 4]) -> bool {
 
 /// What the maker of an animation may leave to be set: those that would change something in this one, then those it
 /// has already.
-pub fn offered_dials(sequence: bleed_engine.data.Value) -> Vec<SetDial> {
+pub fn offered_dials(sequence: bleed_engine.data.Value) -> Vec<SetDial> { offered_split(sequence).0 }
+
+/// The offered ones and how many of the first are the main ones, which a card shows before "More".
+pub fn offered_split(sequence: bleed_engine.data.Value) -> (Vec<SetDial>, u64) {
     let out: Vec<SetDial> = []
     let times = sequence.find("repeat/times") ?? bleed_engine.data.nothing()
     let rounds = if times.kind == bleed_engine.data.Kind.Number && times.x >= 1.0 { times.x } else { 1.0 }
-    out.push(offered("times", "How many times", "times", "", 1.0, 10.0, rounds))
-    out.push(offered("length", "How long", "length", "", 0.5, 2.0, 1.0))
-    let person = of_person(sequence)
-    if person && has_channel(sequence, ["leftArm", "rightArm", "leftHand", "rightHand"]) {
-        out.push(offered("size", "How high the hand goes", "size", "", 0.5, 1.5, 1.0))
-        out.push(offered("side", "Which hand", "side", "", 0.0, 1.0, 0.0))
+    let parts = sequence.find("parts") ?? bleed_engine.data.nothing()
+    let main: u64 = 0
+    if parts.items.len() > 0 {
+        main = piece_offers(sequence, rounds, mut out)
     } else {
-        out.push(offered("size", "How far it goes", "size", "", 0.5, 1.5, 1.0))
-        out.push(offered("side", "Which way", "side", "", 0.0, 1.0, 0.0))
+        out.push(offered("times", "How many times", "times", "", 1.0, 10.0, rounds))
+        out.push(offered("length", "How long", "length", "", 0.5, 2.0, 1.0))
+        let person = of_person(sequence)
+        if person && has_channel(sequence, ["leftArm", "rightArm", "leftHand", "rightHand"]) {
+            out.push(offered("size", "How high the hand goes", "size", "", 0.5, 1.5, 1.0))
+            out.push(offered("side", "Which hand", "side", "", 0.0, 1.0, 0.0))
+        } else {
+            out.push(offered("size", "How far it goes", "size", "", 0.5, 1.5, 1.0))
+            out.push(offered("side", "Which way", "side", "", 0.0, 1.0, 0.0))
+        }
+        if person && has_channel(sequence, ["lean", "head", "", ""]) { out.push(offered("lean", "How much the body leans", "size", "lean", 0.0, 2.0, 1.0)) }
+        main = if out.len() < 5 { out.len() } else { 5 }
     }
-    if person && has_channel(sequence, ["lean", "head", "", ""]) { out.push(offered("lean", "How much the body leans", "size", "lean", 0.0, 2.0, 1.0)) }
-    piece_dials(sequence, mut out)
     for had in read_dials(sequence) {
         if !has_dial(out, had.name) { out.push(had.clone()) }
     }
+    (move out, main)
+}
+
+/// The dials of an animation of pieces, none of them twice: how far the first piece goes, which way the thing falls,
+/// how long the whole takes and how loud its sound is; then the rest. Returns how many are the first kind.
+fn piece_offers(sequence: bleed_engine.data.Value, rounds: f64, mut out: Vec<SetDial>) -> u64 {
+    let parts = sequence.find("parts") ?? bleed_engine.data.nothing()
+    let each: Vec<SetDial> = []
+    piece_dials(sequence, mut each)
+    let far = ""
+    for p in 0..parts.items.len() {
+        let .Some(kind) = made_kind(parts.items[p].text_or("kind", "")) else { continue }
+        let name = "p$p-${made_amount(kind)}"
+        for d in each { if far.len() == 0 && d.name == name { out.push(d.clone()); far = name.clone() } }
+    }
+    let way: Option<u64> = .None
+    for p in 0..parts.items.len() {
+        let .Some(kind) = made_kind(parts.items[p].text_or("kind", "")) else { continue }
+        let turns = false
+        for d in dials_of(kind, Shape {}) { if d.name == "way" && d.choices.len() > 1 { turns = true } }
+        if turns && (way is .None || kind == MadeKind.Falls) { way = .Some(p) }
+    }
+    if way is .Some(p) {
+        let .Some(kind) = made_kind(parts.items[p].text_or("kind", "")) else { return out.len() }
+        for d in dials_of(kind, Shape {}) {
+            if d.name != "way" { continue }
+            let is = (parts.items[p].find("dials") ?? bleed_engine.data.nothing()).number_or("way", d.usual)
+            let does = if kind == MadeKind.Falls { "falls" } else { made_title(kind).lower() }
+            out.push(SetDial { name: "p$p-way", label: "Which way it $does", kind: "way", part: p, dial: "way", from: 0.0, to: d.high, is })
+        }
+    }
+    out.push(offered("length", "How long", "length", "", 0.5, 2.0, 1.0))
+    let tracks = sequence.find("tracks") ?? bleed_engine.data.nothing()
+    for t in tracks.items {
+        let clips = t.find("clips") ?? bleed_engine.data.nothing()
+        if t.text_or("kind", "") != "sound" || clips.items.len() == 0 { continue }
+        let name = t.text_or("name", "sound").lower()
+        out.push(offered("loud", "How loud the $name is", "loud", "", 0.25, 2.0, 1.0))
+        break
+    }
+    let main = out.len()
+    out.push(offered("times", "How many times", "times", "", 1.0, 10.0, rounds))
+    for d in each {
+        // With one piece its own time is the time of the whole.
+        if has_dial(out, d.name) || (parts.items.len() == 1 && d.dial == "seconds") { continue }
+        out.push(d.clone())
+    }
+    main
+}
+
+/// The dials that are ticked. An animation of pieces that says nothing yet has the main ones ticked, but not the
+/// loudness.
+pub fn ticked_dials(sequence: bleed_engine.data.Value) -> Vec<SetDial> {
+    if sequence.has("dials") || sequence.truth_or("mine", false) || !sequence.has("parts") { return read_dials(sequence) }
+    let (offered, main) = offered_split(sequence)
+    let out: Vec<SetDial> = []
+    for n in 0..main { if offered[n].kind != "loud" { out.push(offered[n].clone()) } }
     out
 }
 
@@ -184,19 +250,31 @@ fn has_dial(dials: Vec<SetDial>, name: str) -> bool {
     false
 }
 
-/// Every dial of every piece.
+/// Every number of every piece, in plain words: "How far it slides".
 fn piece_dials(sequence: bleed_engine.data.Value, mut out: Vec<SetDial>) {
     let parts = sequence.find("parts") ?? bleed_engine.data.nothing()
     for p in 0..parts.items.len() {
         let kind = made_kind(parts.items[p].text_or("kind", ""))
         let dials = parts.items[p].find("dials") ?? bleed_engine.data.nothing()
+        // A second piece of the same kind says whose it is by its number.
+        let again: u64 = 1
+        for q in 0..p { if parts.items[q].text_or("kind", "") == parts.items[p].text_or("kind", "") { again += 1 } }
         for n in 0..dials.names.len() {
             if dials.items[n].kind != bleed_engine.data.Kind.Number || dials.items[n].x == 0.0 { continue }
             let name = dials.names[n].clone()
             let is = dials.items[n].x
             let title = if kind is .Some(k) { made_title(k) } else { parts.items[p].text_or("kind", "piece") }
+            let label = "$title: $name"
+            if kind is .Some(k) {
+                let words = ""
+                let choice = false
+                for d in dials_of(k, Shape {}) { if d.name == name { words = d.label.clone(); choice = d.toggle || d.choices.len() > 0 } }
+                // A way, a softness or a tick is not something to stretch.
+                if choice { continue }
+                if words.len() > 0 { label = "$words it ${title.lower()}${if again > 1 { " $again" } else { "" }}" }
+            }
             out.push(SetDial {
-                name: "p$p-$name", label: "$title: $name", kind: "part", part: p, dial: name.clone(),
+                name: "p$p-$name", label: move label, kind: "part", part: p, dial: name.clone(),
                 from: thousandths(is * 0.25), to: thousandths(is * 2.0), is
             })
         }
@@ -207,7 +285,7 @@ fn piece_dials(sequence: bleed_engine.data.Value, mut out: Vec<SetDial>) {
 pub fn dial_value(d: SetDial) -> bleed_engine.data.Value {
     let out = bleed_engine.data.record().with("name", bleed_engine.data.text(d.name.clone())).with("label", bleed_engine.data.text(d.label.clone()))
         .with("kind", bleed_engine.data.text(d.kind.clone()))
-    if d.kind == "part" { let _ = out.put("part", bleed_engine.data.number(d.part.to_f64())) }
+    if d.kind == "part" || d.kind == "way" { let _ = out.put("part", bleed_engine.data.number(d.part.to_f64())) }
     if d.dial.len() > 0 { let _ = out.put("dial", bleed_engine.data.text(d.dial.clone())) }
     let _ = out.put("from", bleed_engine.data.number(d.from))
     let _ = out.put("to", bleed_engine.data.number(d.to))
@@ -217,7 +295,7 @@ pub fn dial_value(d: SetDial) -> bleed_engine.data.Value {
 
 /// The list `dials` with this one ticked or not ticked any more.
 pub fn ticked(sequence: bleed_engine.data.Value, d: SetDial) -> Vec<bleed_engine.data.Value> {
-    let list = sequence.find("dials") ?? bleed_engine.data.nothing()
+    let list = sequence.find("dials") ?? bleed_engine.data.list([dial_value(one) for one in ticked_dials(sequence)])
     let out: Vec<bleed_engine.data.Value> = []
     let had = false
     for one in list.items {

@@ -115,7 +115,7 @@ fn pen_layer(mut v: ui.View<Msg>, pens: Vec<Pen>, width: f32, height: f32) {
 /// The strip itself and the bar under it.
 pub fn strip_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     let style = v.style(ui.Style { bg: .Some(rgb(STRIP_BACK)), clip_children: true })
-    let high = (height - STRIP_BAR.to_f32()).max(30.0)
+    let high = (height - s.strip_under().to_f32()).max(30.0)
     v.stack("strip", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
         let pens: Vec<Pen> = []
         let over: Vec<Pen> = []
@@ -123,10 +123,12 @@ pub fn strip_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
         let tiles: Vec<(u32, f32)> = []
         // Where the camera's pictures lie: left, top, width, height.
         let shots: Vec<[f32; 4]> = []
+        let faces: Vec<(u64, f32)> = []
         v.stack("rows", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
             paint_strip_grid(s, mut v, width.to_f64(), high.to_f64())
-            for i in 0..s.line.strip.rows.len() { paint_strip_row(s, mut v, mut pens, mut over, mut tiles, mut shots, i, width.to_f64(), high.to_f64()) }
+            for i in 0..s.line.strip.rows.len() { paint_strip_row(s, mut v, mut pens, mut over, mut tiles, mut shots, mut faces, i, width.to_f64(), high.to_f64()) }
             for i in 0..s.line.strip.curves.len() { paint_lane(s, mut v, mut pens, i, width.to_f64(), high.to_f64()) }
+            s.paint_drop(mut v)
         }
         pen_layer(mut v, pens, width, high)
         if tiles.len() > 0 {
@@ -135,13 +137,14 @@ pub fn strip_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
             }
         }
         if shots.len() > 0 { shot_layer(mut v, shots, width, high) }
+        if faces.len() > 0 { face_layer(mut v, faces, width, high) }
         // The dots and the playhead stand over the lines; the ruler covers what is rolled under it.
         v.stack("top", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v => paint_strip_ruler(s, mut v, mut over, width.to_f64(), high.to_f64()) }
         v.stack("marks", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v => pen_layer(mut v, over, width, high) }
         v.stack("popup", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v => paint_menu(s, mut v) }
         strip_input(s, mut v)
     }
-    strip_bar(s, mut v, width)
+    if s.pieces_on() { piece_tiles(s, mut v, width) } else { strip_bar(s, mut v, width) }
 }
 
 fn paint_strip_grid(s: App, mut v: ui.View<Msg>, w: f64, h: f64) {
@@ -182,7 +185,7 @@ fn marker_time(time: f64) -> str {
     "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}"
 }
 
-fn paint_strip_row(s: App, mut v: ui.View<Msg>, mut pens: Vec<Pen>, mut over: Vec<Pen>, mut tiles: Vec<(u32, f32)>, mut shots: Vec<[f32; 4]>, i: u64, w: f64, h: f64) {
+fn paint_strip_row(s: App, mut v: ui.View<Msg>, mut pens: Vec<Pen>, mut over: Vec<Pen>, mut tiles: Vec<(u32, f32)>, mut shots: Vec<[f32; 4]>, mut faces: Vec<(u64, f32)>, i: u64, w: f64, h: f64) {
     let top = s.line.strip.rows[i].top - s.line.scroll
     let high = s.line.strip.rows[i].high
     if top > h || top + high < STRIP_RULER { return }
@@ -195,6 +198,7 @@ fn paint_strip_row(s: App, mut v: ui.View<Msg>, mut pens: Vec<Pen>, mut over: Ve
     }
     for b in 0..s.line.strip.rows[i].row.blocks.len() { paint_block(s, mut v, mut over, i, b, top, high, body, shape, w) }
     paint_figures(s, mut v, mut pens, i, top, high, w)
+    if s.line.strip.rows[i].of_row.len() > 0 { s.paint_pieces(mut v, mut over, i, top, high, w) }
     if look == bleed_engine.timeline.StripLook.Camera { paint_stays(s, mut v, mut shots, i, top, high, w) }
     // A lone moment has no block: its dot stands alone.
     let lone = s.line.strip.rows[i].row.moments.len() == 1
@@ -212,11 +216,12 @@ fn paint_strip_row(s: App, mut v: ui.View<Msg>, mut pens: Vec<Pen>, mut over: Ve
     }
     // The name, over whatever is rolled under it.
     let gone = s.line.strip.rows[i].gone
-    let lit = chosen || s.movement_card_shown() && s.lit_row() == .Some(i)
+    let lit = chosen || !s.pieces_on() && s.movement_card_shown() && s.lit_row() == .Some(i)
     strip_paint(mut v, 0.0, top, STRIP_NAMES - 8.0, high - 1.0, if gone { STRIP_GONE } else if lit { NAME_CHOSEN } else { NAME_BACK }, 0.0)
     strip_paint(mut v, 0.0, top + high - 1.0, w, 1.0, STRIP_EDGE, 0.0)
     strip_paint(mut v, 8.0, top + 7.0, 30.0, 30.0, 0x4A525F, 5.0)
-    if top + 7.0 >= STRIP_RULER { tiles.push((s.line.strip.rows[i].icon, (top + 22.0).to_f32())) }
+    let face = if s.line.strip.rows[i].of_row.len() > 0 && top + 37.0 <= h { s.picture_of(s.line.strip.rows[i].of_row, PICTURE_STRIP) } else { 0 }
+    if top + 7.0 >= STRIP_RULER { if face != 0 { faces.push((face, (top + 7.0).to_f32())) } else { tiles.push((s.line.strip.rows[i].icon, (top + 22.0).to_f32())) } }
     say(mut v, s.line.strip.rows[i].title, 48.0, top + 6.0, STRIP_NAMES - 60.0, 12.5, 0xFFFFFF, false)
     say(mut v, s.line.strip.rows[i].sentence, 48.0, top + 23.0, STRIP_NAMES - 60.0, 11.0, if gone { 0xFFC9C9 } else { DIM }, false)
 }
@@ -258,6 +263,13 @@ fn paint_block(s: App, mut v: ui.View<Msg>, mut over: Vec<Pen>, i: u64, b: u64, 
             }
         }
         say(mut v, s.line.strip.rows[i].row.blocks[b].said, seen + 8.0, top + 7.0, wide - 12.0, 11.0, 0xFFFFFF, false)
+        let takes = s.line.strip.rows[i].row.blocks[b].takes
+        if takes > 1 {
+            // Beside the block, as far as the next one leaves room.
+            let next = if b + 1 < s.line.strip.rows[i].row.blocks.len() { s.strip_x(s.line.strip.rows[i].row.blocks[b + 1].from) } else { w }
+            let from = right.max(STRIP_NAMES) + 10.0
+            if next.min(w) - from >= 60.0 { say(mut v, "other each time: $takes", from, top + high / 2.0 - 8.0, next.min(w) - from - 4.0, 11.0, DIM, false) }
+        }
         return
     }
     // A block too narrow for its words stays bare: the row's sentence says it.
@@ -299,6 +311,16 @@ fn shot_layer(mut v: ui.View<Msg>, shots: Vec<[f32; 4]>, width: f32, height: f32
             let at = shots[k]
             v.col_at("shot", k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: at[0], top: at[1], right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.surface("portrait", (SHOT_SLOT + k).to_u32(), ui.Sizing.Fixed { pt: at[2] }, ui.Sizing.Fixed { pt: at[3] })
+            }
+        }
+    }
+}
+
+fn face_layer(mut v: ui.View<Msg>, faces: Vec<(u64, f32)>, width: f32, height: f32) {
+    v.stack("faces", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        for k in 0..faces.len() {
+            v.col_at("face", k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: 8.0, top: faces[k].1, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.surface("portrait", faces[k].0.to_u32(), ui.Sizing.Fixed { pt: 30.0 }, ui.Sizing.Fixed { pt: 30.0 })
             }
         }
     }
@@ -435,7 +457,7 @@ fn crowd_hint(s: App, mut v: ui.View<Msg>, room: f32) {
 pub fn strip_under_sheet(s: App, mut v: ui.View<Msg>, width: f32) { strip_bar(s, mut v, width) }
 
 fn strip_input(s: App, mut v: ui.View<Msg>) {
-    let held = s.line.held.what != LineGrab.Nothing || s.line.strip.curve_held is .Some(_)
+    let held = s.line.held.what != LineGrab.Nothing || s.line.strip.curve_held is .Some(_) || s.piece_held()
     let over = s.line.over
     v.on_input({ move ev =>
         let ctrl = ev.mods.cmd || ev.mods.ctrl

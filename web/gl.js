@@ -1,6 +1,16 @@
 /* The page's side of engine/gl/gl.blood: WebGL2 for the engine. */
 'use strict';
 
+/** The picture on a new square canvas. */
+function drawn(picture, side) {
+  const canvas = new OffscreenCanvas(side, side);
+  canvas.getContext('2d', { willReadFrequently: true }).drawImage(picture, 0, 0, side, side);
+  return canvas;
+}
+
+/** All pictures of a stack have one size: one that is larger or smaller is drawn anew. */
+const squared = (picture, side) => (picture.width === side && picture.height === side ? picture : drawn(picture, side));
+
 /**
  * Functions for the engine; `machine` gives its memory, `pictures` are images waiting for textures. When the page has
  * no canvas yet, `gl` is null and `open(gl)` gives it later. `wantsDeep`: keep depths from 1 near to 0 far if the card
@@ -288,7 +298,7 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
     gl_put_picture(stack, layer, picture) {
       const { texture, side } = things[stack];
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
-      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, side, side, 1, gl.RGBA, gl.UNSIGNED_BYTE, pictures[picture]);
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, side, side, 1, gl.RGBA, gl.UNSIGNED_BYTE, squared(pictures[picture], side));
     },
     gl_make_smaller(stack) {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, things[stack].texture);
@@ -296,11 +306,8 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
     },
     /** The points of a picture of the page. */
     gl_read_picture(picture, side, at, n) {
-      let canvas = pictures[picture];
-      if (!canvas.getContext) {
-        canvas = new OffscreenCanvas(side, side);
-        canvas.getContext('2d', { willReadFrequently: true }).drawImage(pictures[picture], 0, 0, side, side);
-      }
+      const from = pictures[picture];
+      const canvas = from.getContext ? squared(from, side) : drawn(from, side);
       const points = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, side, side);
       bytes(at, n * 4).set(points.data);
     },

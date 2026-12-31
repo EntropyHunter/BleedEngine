@@ -1,0 +1,132 @@
+namespace desk
+
+// Pieces in the view: a blue copy where a thing starts, an orange one where the piece before ends, the way of every
+// piece with its number, and dots to pull on the chosen one.
+
+const BEFORE_WAY: u32 = 0x6FA8F5
+
+/// The marks of the chosen piece and of those of its thing before it.
+pub fn App.piece_marks(mut s: App, q: bleed_engine.timeline.Sequence, mut ghosts: Vec<bleed_engine.editor.ThingPose>, mut starts: Vec<bleed_engine.editor.ThingPose>) {
+    let .Some(i) = s.piece_chosen() else { return }
+    let .Some(o) = s.pieces.open else { return }
+    let row = o.pieces.pieces[i].row.clone()
+    let .Some(path) = s.studio.scene_path_of(row) else { return }
+    let .Some(box) = s.studio.thing_box(path) else { return }
+    // The copies are outlined, and the thing itself at this moment too.
+    s.studio.outline_copies(path)
+    let t = q.tracks.len()
+    for k in 0..q.tracks.len() { if q.tracks[k].kind == "actor" && q.tracks[k].target == row { t = k } }
+    if t == q.tracks.len() { return }
+    let record = stand_of(s.studio.value_at(s.studio.scene, path))
+    let from = o.laid[i].from
+    let to = o.laid[i].to
+    let begins = thing_pose(q.tracks[t], path, record, 0.0)
+    let now = thing_pose(q.tracks[t], path, record, s.line.position)
+    let before = thing_pose(q.tracks[t], path, record, from)
+    // Blue where it starts, orange where the piece before has left it; neither where the thing itself is.
+    if !same_pose(begins, now) { starts.push(thing_pose(q.tracks[t], path, record, 0.0)) }
+    if !same_pose(before, begins) && !same_pose(before, now) { ghosts.push(thing_pose(q.tracks[t], path, record, from)) }
+    let mine = o.pieces.of_row(row)
+    let n: u64 = 0
+    for k in mine {
+        n += 1
+        if k == i { break }
+        let held = box.middle()
+        let line: Vec<bleed_engine.space.Vec3> = []
+        for step in 0..25u64 { line.push(s.studio.moved_point(thing_pose(q.tracks[t], path, record, o.laid[k].from + (o.laid[k].to - o.laid[k].from) * step.to_f64() / 24.0), held)) }
+        let middle = line[12]
+        s.line.motion.strokes.push(Stroke { points: move line, colour: BEFORE_WAY, wide: 2.5, dashed: true })
+        s.line.motion.labels.push(Label { at: middle, text: way_label(n, o.laid[k].made), back: MADE_LABEL })
+    }
+    // The chosen one is drawn as a tried movement is, from where it starts.
+    let shifted = shifted_track(q.tracks[t], from)
+    let k = 0.017453292519943295
+    let start = thing_pose(q.tracks[t], path, record, from)
+    let ground = Ground {
+        path: path.clone(), record: record.clone(), pivot: s.studio.thing_pivot(path, start.at), frame: s.studio.thing_frame(path),
+        own: bleed_engine.space.Rotation.of(start.turn * k, start.pitch * k, start.roll * k), box
+    }
+    s.made.thing = path.clone()
+    let labels = s.line.motion.labels.len()
+    s.made_way(shifted, o.laid[i].made.duplicate(), ground, to - from)
+    let said = false
+    for l in labels..s.line.motion.labels.len() {
+        if s.line.motion.labels[l].back != MADE_LABEL || said { continue }
+        said = true
+        s.line.motion.labels[l].text = "$n ${made_done(o.laid[i].made.kind)}, ${s.line.motion.labels[l].text}"
+    }
+    if !said {
+        let at = s.studio.moved_point(thing_pose(q.tracks[t], path, record, to), box.middle())
+        s.line.motion.labels.push(Label { at, text: way_label(n, o.laid[i].made), back: MADE_LABEL })
+    }
+}
+
+/// The box that tells the copies apart, at the right of the view; where it lies.
+pub fn App.piece_legend(s: App, mut v: ui.View<Msg>, width: f32) -> [f32; 4] {
+    let .Some(i) = s.piece_chosen() else { return [0.0, 0.0, 0.0, 0.0] }
+    let .Some(o) = s.pieces.open else { return [0.0, 0.0, 0.0, 0.0] }
+    // How many pieces its thing has before the chosen one.
+    let before: u64 = 0
+    for k in o.pieces.of_row(o.pieces.pieces[i].row.clone()) { if k == i { break }; before += 1 }
+    let lines: Vec<str> = ["Blue: where it starts"]
+    if before > 0 { lines.push("orange: where piece $before ends") }
+    lines.push("solid: the moment in the strip")
+    let wide: f32 = 0.0
+    for l in 0..lines.len() { wide = wide.max(text_wide(lines[l].clone(), 12.0, l == 0)) }
+    wide += 24.0
+    let high = lines.len().to_f32() * 18.0 + 14.0
+    let x = width - wide - 92.0
+    let y: f32 = 150.0
+    v.stack("legend", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: y + high } }) { mut v =>
+        box_mark(mut v, x, y, wide, high, ui.Color.from_rgb(0x1C1C1C, 0.92), 6.0)
+        for l in 0..lines.len() {
+            let colour: u32 = if l == 0 { 0xF0F0F0 } else if l + 1 == lines.len() { 0xB4B4B4 } else { 0xD8D8D8 }
+            words(mut v, lines[l].clone(), x + 12.0, y + 7.0 + l.to_f32() * 18.0, wide - 24.0, 12.0, rgb(colour), .Left, l == 0)
+        }
+    }
+    [x, y, wide, high]
+}
+
+fn way_label(n: u64, made: bleed_engine.timeline.Made) -> str {
+    let words = bleed_engine.timeline.piece_words(made)
+    "$n ${words.lower()}"
+}
+
+fn same_pose(a: bleed_engine.editor.ThingPose, b: bleed_engine.editor.ThingPose) -> bool {
+    let off = (a.at[0] - b.at[0]).abs() + (a.at[1] - b.at[1]).abs() + (a.at[2] - b.at[2]).abs()
+    off < 0.01 && (a.turn - b.turn).abs() + (a.pitch - b.pitch).abs() + (a.roll - b.roll).abs() < 0.5
+}
+
+/// The track with its moments counted from `from`.
+fn shifted_track(track: bleed_engine.timeline.Track, from: f64) -> bleed_engine.timeline.Track {
+    let channels: Vec<bleed_engine.timeline.Channel> = []
+    for c in track.channels {
+        let keys: Vec<bleed_engine.timeline.Key> = []
+        for key in c.keys {
+            let k = key.clone()
+            k.time -= from
+            keys.push(move k)
+        }
+        channels.push(bleed_engine.timeline.Channel { name: c.name.clone(), keys: move keys })
+    }
+    let out = track.clone()
+    out.channels = move channels
+    out
+}
+
+/// What the mouse did to the dots of the chosen piece.
+pub fn App.piece_dots(mut s: App) needs { bleed_engine.gl.Gl } {
+    while s.studio.take_motion_news() is .Some(news) {
+        match news {
+            .Grabbed { dot } => if dot < s.line.motion.grips.len() && s.piece_chosen() is .Some(_) {
+                s.pieces_done()
+                s.line_stop()
+                // Ctrl+Z after this undoes it, though the mouse was in the 3D view.
+                s.line.focused = true
+                s.made.pulling = .Some(Pulling { grip: s.line.motion.grips[dot].clone(), turned: 0.0 })
+            }
+            .Moved { dot, to, fine } => s.made_pull(to, fine)
+            .Released => { s.made.pulling = .None; s.pieces_done(); s.line.shown = "" }
+        }
+    }
+}

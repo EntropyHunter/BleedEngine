@@ -292,7 +292,7 @@ const Play = (() => {
   }
 
   function sendStatus(re) {
-    send({ type: 'status', re, held: clock.held, speed: clock.speed, ejected: !!script?.api?.isEjected(), scene: shownScene });
+    send({ type: 'status', re, held: clock.held, speed: clock.speed, ejected: !!script?.api?.isEjected?.(), scene: shownScene });
   }
 
   function watchScene() {
@@ -470,7 +470,11 @@ const Play = (() => {
       }, 'placing the scene');
       mark('placed');
       script.started = true;
-      send({ type: 'started', re: message.id, restart, ms: Math.round(performance.now() - began), stages });
+      const { api } = script;
+      send({
+        type: 'started', re: message.id, restart, ms: Math.round(performance.now() - began), stages,
+        can: Object.keys(api), buttons: api.buttons?.() ?? [], tabs: api.tabs?.() ?? [],
+      });
     } catch (error) {
       // a mistake in the files is reported already, with its place
       if (!script?.failed) report(error);
@@ -484,7 +488,7 @@ const Play = (() => {
     hold: () => hold(true),
     resume: () => {
       hold(false);
-      guarded(() => script.api.closePause());
+      guarded(() => script.api.closePause?.());
     },
     step: (message) => {
       hold(true);
@@ -526,9 +530,8 @@ const Play = (() => {
     people: (message) => send({ type: 'people', re: message.id, ...script.api.people() }),
     sounds: (message) => send({ type: 'sounds', re: message.id, ...script.api.sounds() }),
     light: (message) => send({ type: 'light', re: message.id, ...script.api.light(message.at ?? null) }),
-    director: (message) => send({ type: 'director', re: message.id, ...script.api.director() }),
-    scare: (message) => send({ type: 'scared', re: message.id, ...script.api.scare(message) }),
-    glass: (message) => script.api.glass(message.on !== false),
+    tab: (message) => send({ type: 'tab', re: message.id, tab: message.tab, lines: script.api.tab(String(message.tab)) }),
+    press: (message) => send({ type: 'pressed', re: message.id, button: message.button, ...script.api.press(String(message.button)) }),
     lamps: (message) => script.api.lamps(message.on !== false),
     look: (message) => script.api.look(message.look ?? '', !!message.wires, message.marks ?? []),
     profile: (message) => {

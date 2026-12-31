@@ -1,0 +1,422 @@
+namespace desk
+
+// Pieces on the strip: a row for each thing with a block for each piece, links between them, "+ then…", dragging, and
+// the tiles under the strip.
+
+pub const PIECE_TILES_HIGH: f32 = 116.0
+const PIECE_NEAR: f64 = 7.0
+/// How near (in points) a dropped piece has to be to the end or the start of another one to hold on to it.
+const PIECE_SNAP: f64 = 10.0
+const THEN_WIDE: f64 = 74.0
+/// The codes of the lists of the strip that speak of pieces.
+pub const PIECE_CODES: u32 = 6000
+const REMOVE_PIECE: u32 = 6100
+const DUPLICATE_PIECE: u32 = 6101
+const BREAK_PIECE: u32 = 6102
+const REMOVE_ROW: u32 = 6103
+/// One of one's own animations, put on as pieces: this and the number on the shelf.
+const MINE_PIECES: u32 = 6120
+const AFTER_PIECE: u32 = 6200
+
+/// The kinds a thing can do, as the tiles offer them.
+pub const PIECE_KINDS: [bleed_engine.timeline.MadeKind; 9] = [
+    bleed_engine.timeline.MadeKind.Opens, bleed_engine.timeline.MadeKind.Slides, bleed_engine.timeline.MadeKind.Swings,
+    bleed_engine.timeline.MadeKind.Spins, bleed_engine.timeline.MadeKind.Bounces, bleed_engine.timeline.MadeKind.Shakes,
+    bleed_engine.timeline.MadeKind.Falls, bleed_engine.timeline.MadeKind.Floats, bleed_engine.timeline.MadeKind.Follows
+]
+
+/// The drawing of a ready movement: the tiles of the drawer count them from 1.
+pub fn piece_tile_of(kind: bleed_engine.timeline.MadeKind) -> u64 {
+    for i in 0..bleed_engine.timeline.MADE_KINDS.len() { if bleed_engine.timeline.MADE_KINDS[i] == kind { return i + 1 } }
+    0
+}
+
+/// One piece as its block is drawn.
+pub struct PieceBlock {
+    pub piece: u64,
+    pub from: f64,
+    pub to: f64,
+    pub said: str,
+    pub colour: u32,
+    pub ease: bleed_engine.timeline.Ease,
+    pub linked: bool
+}
+
+fn piece_colour(kind: bleed_engine.timeline.MadeKind) -> u32 {
+    match kind {
+        .Opens | .Slides | .Follows => 0x3F6EA8u32
+        .Falls | .Swings => 0x8A5A2Eu32
+        _ => 0x3F7A52u32
+    }
+}
+
+fn verb_of(kind: bleed_engine.timeline.MadeKind) -> str {
+    match kind {
+        .Follows => "follows a path"
+        _ => bleed_engine.timeline.made_title(kind).lower()
+    }
+}
+
+/// What happens to a thing, as one line: "slides, then falls over".
+fn App.piece_sentence(s: App, o: PiecesOpen, row: str) -> str {
+    let mine = o.pieces.of_row(row)
+    if mine.len() == 0 { return "nothing yet" }
+    let out = ""
+    for n in 0..mine.len() {
+        let kind = o.pieces.pieces[mine[n]].kind
+        out = if n == 0 { verb_of(kind) } else { "$out, then ${verb_of(kind)}" }
+    }
+    if o.pieces.pieces[mine[0]].after is .Some(j) && j < o.pieces.pieces.len() && o.pieces.pieces[j].row != row {
+        out = "$out after ${s.row_title(o.pieces.pieces[j].row).lower()} ${verb_of(o.pieces.pieces[j].kind)}"
+    }
+    out
+}
+
+fn StripShown.duplicate(r: StripShown) -> StripShown {
+    StripShown {
+        row: r.row.clone(), title: r.title.clone(), sentence: r.sentence.clone(), icon: r.icon, gone: r.gone, high: r.high,
+        waves: [[p for p in w] for w in r.waves], figures: [StripFigure { time: f.time, lines: [l for l in f.lines], head: f.head, tool: [l for l in f.tool] } for f in r.figures], kind: r.kind.clone()
+    }
+}
+
+/// The rows of the things of the animation, then what else the sequence has.
+pub fn App.piece_rows(s: App, q: bleed_engine.timeline.Sequence, move other: Vec<StripShown>) -> Vec<StripShown> {
+    let out: Vec<StripShown> = []
+    let .Some(o) = s.pieces.open else { return out }
+    let taken: Vec<u64> = []
+    for n in 0..o.pieces.stands.len() {
+        let row = o.pieces.stands[n].row.clone()
+        let track: u64 = 0
+        for t in 0..q.tracks.len() { if q.tracks[t].kind == "actor" && q.tracks[t].target == row { track = t; taken.push(t) } }
+        let blocks: Vec<PieceBlock> = []
+        for i in o.pieces.of_row(row) {
+            let made = o.laid[i].made.duplicate()
+            let ease = if bleed_engine.timeline.made_amount(made.kind).len() > 0 || made.kind == bleed_engine.timeline.MadeKind.Spins { piece_ease(made.get("ease").to_u64()) } else { bleed_engine.timeline.Ease.Line }
+            blocks.push(PieceBlock { piece: i, from: o.laid[i].from, to: o.laid[i].to, said: bleed_engine.timeline.piece_words(made), colour: piece_colour(made.kind), ease, linked: o.pieces.pieces[i].after is .Some(_) })
+        }
+        let title = s.row_title(row)
+        let sentence = s.piece_sentence(o, row)
+        let gone = s.studio.scene_path_of(row) is .None
+        let empty = bleed_engine.timeline.StripRow { track, channel: "", look: bleed_engine.timeline.StripLook.Thing, name: title.clone(), sentence: sentence.clone(), blocks: [], moments: [] }
+        out.push(StripShown { row: move empty, title, sentence: if gone { "This thing is gone" } else { sentence }, icon: MOVES_THING, gone, of_row: row.clone(), pieces: move blocks })
+    }
+    for r in other { if !taken.contains(r.row.track) { out.push(r.duplicate()) } }
+    out
+}
+
+fn piece_ease(n: u64) -> bleed_engine.timeline.Ease {
+    if n == 1 { bleed_engine.timeline.Ease.In } else if n == 2 { bleed_engine.timeline.Ease.Out }
+    else if n == 3 { bleed_engine.timeline.Ease.InOut } else if n == 4 { bleed_engine.timeline.Ease.Hold } else { bleed_engine.timeline.Ease.Line }
+}
+
+// ---- painting ----
+
+/// Where "+ then…" of a row stands: after its last block.
+fn App.then_x(s: App, i: u64) -> f64 {
+    let end: f64 = 0.0
+    for b in s.line.strip.rows[i].pieces { end = end.max(b.to) }
+    s.strip_x(end) + if end > 0.0 { 10.0 } else { 0.0 }
+}
+
+pub fn App.paint_pieces(s: App, mut v: ui.View<Msg>, mut over: Vec<Pen>, i: u64, top: f64, high: f64, w: f64) {
+    let chosen = s.pieces.chosen
+    for n in 0..s.line.strip.rows[i].pieces.len() {
+        let piece = s.line.strip.rows[i].pieces[n].piece
+        let left = s.strip_x(s.line.strip.rows[i].pieces[n].from)
+        let right = s.strip_x(s.line.strip.rows[i].pieces[n].to)
+        if right < STRIP_NAMES || left > w { continue }
+        let seen = left.max(STRIP_NAMES)
+        let wide = right.min(w) - seen
+        let colour = s.line.strip.rows[i].pieces[n].colour
+        if chosen == piece.to_i64() { strip_paint(mut v, seen - 1.5, top + 4.5, wide + 3.0, high - 9.0, HEAD_LINE, 8.0) }
+        strip_paint(mut v, seen + 0.5, top + 6.5, wide - 1.0, high - 13.0, colour, 6.0)
+        let shape = bleed_engine.timeline.StripBlock { from: 0.0, to: 1.0, said: "", ease: s.line.strip.rows[i].pieces[n].ease, moving: true }
+        paint_shape(mut v, shape, seen, right.min(w), left, right, top + 0.5, high - 1.0, colour + 0x1C1C1Cu32)
+        let inset = if s.line.strip.rows[i].pieces[n].linked { 17.0 } else { 9.0 }
+        // Where two of a row are there at once, the words of one end where the next begins.
+        let until = right.min(w)
+        for other in s.line.strip.rows[i].pieces {
+            let x = s.strip_x(other.from)
+            if x > left + 0.5 || (x > left - 0.5 && other.piece > piece) { until = until.min(x.max(seen)) }
+        }
+        let room = until - seen - inset - 4.0
+        if room >= 14.0 { say(mut v, s.line.strip.rows[i].pieces[n].said, seen + inset, top + high / 2.0 - 8.0, room, 11.5, 0xFFFFFF, false) }
+    }
+    // The links stand over both blocks they join.
+    for b in s.line.strip.rows[i].pieces {
+        if !b.linked || s.strip_x(b.from) < STRIP_NAMES || top < STRIP_RULER { continue }
+        let x = s.strip_x(b.from)
+        let y = top + high / 2.0
+        pen_dot(mut over, x, y, 8.0, 0xFFFFFF)
+        pen(mut over, x - 3.5, y + 3.5, x - 0.5, y + 0.5, 0x22262C, 2.0)
+        pen(mut over, x + 0.5, y - 0.5, x + 3.5, y - 3.5, 0x22262C, 2.0)
+        pen(mut over, x - 2.5, y - 0.5, x + 0.5, y - 3.5, 0x22262C, 1.2)
+        pen(mut over, x - 0.5, y + 3.5, x + 2.5, y + 0.5, 0x22262C, 1.2)
+    }
+    let x = s.then_x(i)
+    if x >= STRIP_NAMES && x + THEN_WIDE <= w {
+        dashed_box(mut v, x, top + 8.0, THEN_WIDE, high - 16.0, 0x6B7482)
+        say(mut v, "+ then…", x + 14.0, top + high / 2.0 - 8.0, THEN_WIDE - 16.0, 11.5, DIM, false)
+    }
+}
+
+fn dashed_box(mut v: ui.View<Msg>, x: f64, y: f64, w: f64, h: f64, colour: u32) {
+    let at: f64 = 3.0
+    while at < w - 6.0 {
+        strip_paint(mut v, x + at, y, 4.0, 1.0, colour, 0.0)
+        strip_paint(mut v, x + at, y + h - 1.0, 4.0, 1.0, colour, 0.0)
+        at += 7.0
+    }
+    let down: f64 = 3.0
+    while down < h - 5.0 {
+        strip_paint(mut v, x, y + down, 1.0, 4.0, colour, 0.0)
+        strip_paint(mut v, x + w - 1.0, y + down, 1.0, 4.0, colour, 0.0)
+        down += 7.0
+    }
+}
+
+/// Where a tile held over the strip would put its piece.
+pub fn App.paint_drop(s: App, mut v: ui.View<Msg>) {
+    if s.pieces.drag.what != PieceGrab.Tile || !s.pieces.drag.moved { return }
+    let .Some((i, time, after)) = s.drop_place() else { return }
+    let row = s.line.strip.rows[i]
+    let top = row.top - s.line.scroll
+    let x = s.strip_x(time)
+    let wide = (s.line.span.zoom * 0.6).max(40.0)
+    strip_paint(mut v, x, top + 6.0, wide, row.high - 12.0, 0x4772B3, 6.0)
+    let kind = PIECE_KINDS[s.pieces.drag.tile]
+    say(mut v, bleed_engine.timeline.made_title(kind), x + 8.0, top + row.high / 2.0 - 8.0, wide - 10.0, 11.5, 0xFFFFFF, false)
+    if after is .Some(_) { strip_paint(mut v, x - 1.5, top + 2.0, 3.0, row.high - 4.0, 0xFFFFFF, 1.0) }
+}
+
+// ---- the mouse ----
+
+/// A press on the row of a thing, right of the names.
+pub fn App.piece_down(mut s: App, i: u64, x: f64, y: f64, button: u32) {
+    let row = s.line.strip.rows[i].of_row.clone()
+    let time = s.strip_time(x)
+    let held: Option<(u64, f64, f64)> = .None
+    for b in s.line.strip.rows[i].pieces {
+        if x >= s.strip_x(b.from) - 2.0 && x <= s.strip_x(b.to) + PIECE_NEAR { held = .Some((b.piece, b.from, b.to)) }
+    }
+    if held is .Some((piece, from, to)) {
+        s.choose_row(row)
+        s.piece_select(piece)
+        if button == 2u32 { s.piece_menu(x, y); return }
+        let what = if x > s.strip_x(to) - PIECE_NEAR { PieceGrab.End } else { PieceGrab.Body }
+        let .Some(before) = s.pieces_now() else { return }
+        s.pieces_done()
+        s.pieces.drag = PieceDrag { what, piece, grab: time - from, x0: x, y0: y, x, y, before: move before }
+        return
+    }
+    let then = s.then_x(i)
+    if x >= then && x <= then + THEN_WIDE { s.kind_menu(row, x, y); return }
+    if button == 2u32 { s.kind_menu(row, x, y); return }
+    s.strip_hold(LineGrab.Playhead, x - STRIP_SHIFT, y)
+    s.line_move(x - STRIP_SHIFT, y)
+}
+
+/// Whether the mouse holds a piece.
+pub fn App.piece_held(s: App) -> bool { s.pieces.drag.what == PieceGrab.Body || s.pieces.drag.what == PieceGrab.End }
+
+pub fn App.piece_move(mut s: App, x: f64, y: f64) {
+    if !s.pieces.drag.moved && (x - s.pieces.drag.x0).abs() < 4.0 && (y - s.pieces.drag.y0).abs() < 8.0 { return }
+    s.pieces.drag.moved = true
+    s.pieces.drag.x = x
+    s.pieces.drag.y = y
+    let p = s.pieces.drag.before.duplicate()
+    let i = s.pieces.drag.piece
+    if i >= p.pieces.len() { return }
+    if s.pieces.drag.what == PieceGrab.End {
+        let from = p.times()[i].0
+        let seconds = ((s.strip_time(x) - from) * 20.0).round() / 20.0
+        p.stretch(i, seconds.max(0.1))
+        s.pieces_write(mut p, "How long", true, false)
+    } else {
+        if s.strip_row_at(y) is .Some(row) && s.line.strip.rows[row].of_row.len() > 0 { p.pieces[i].row = s.line.strip.rows[row].of_row.clone() }
+        let time = ((s.strip_time(x) - s.pieces.drag.grab) * 20.0).round() / 20.0
+        p.put_at(i, time, PIECE_SNAP / s.line.span.zoom)
+        s.pieces_write(mut p, "Move a piece", true, false)
+    }
+    if s.pieces.open is .Some(o) && i < o.laid.len() { s.line.position = o.laid[i].to }
+}
+
+pub fn App.piece_up(mut s: App) {
+    let drag = std.mem.replace(mut s.pieces.drag, PieceDrag {})
+    if !drag.moved { return }
+    // What is in the way is looked for once the piece is where it stays, as part of the same step.
+    if s.pieces_now() is .Some(found) {
+        let p = found.duplicate()
+        s.pieces_write(mut p, if drag.what == PieceGrab.End { "How long" } else { "Move a piece" }, true, true)
+    }
+    s.pieces_done()
+    s.piece_select(drag.piece)
+}
+
+// ---- tiles ----
+
+pub fn App.tile_down(mut s: App, tile: u64, x: f64, y: f64) {
+    s.pieces.drag = PieceDrag { what: PieceGrab.Tile, tile, x0: x, y0: y, x, y }
+}
+
+pub fn App.tile_move(mut s: App, x: f64, y: f64) {
+    if s.pieces.drag.what != PieceGrab.Tile { return }
+    if (x - s.pieces.drag.x0).abs() + (y - s.pieces.drag.y0).abs() > 6.0 { s.pieces.drag.moved = true }
+    s.pieces.drag.x = x
+    s.pieces.drag.y = y
+}
+
+/// The row, the time and the piece to follow of the tile the mouse holds; nothing when it is not over a row.
+fn App.drop_place(s: App) -> Option<(u64, f64, Option<u64>)> {
+    let x = s.pieces.drag.x - s.line_place.x.to_f64()
+    let y = s.pieces.drag.y - s.line_place.y.to_f64()
+    if x < 0.0 || x > s.line.width || y < STRIP_RULER || y > s.line.height - PIECE_TILES_HIGH.to_f64() { return .None }
+    let i = s.strip_row_at(y)?
+    if s.line.strip.rows[i].of_row.len() == 0 { return .None }
+    let time = (s.strip_time(x).max(0.0) * 20.0).round() / 20.0
+    let p = s.pieces_now()?
+    // At the end of the row: after what is there.
+    if p.last_of(s.line.strip.rows[i].of_row) is .Some(last) {
+        let end = p.times()[last].1
+        if s.strip_x(time) > s.strip_x(end) - PIECE_SNAP { return .Some((i, end, Option.Some(last))) }
+    }
+    // Else under another one: together with it, where it is let go near its start.
+    let n = p.add(s.line.strip.rows[i].of_row, PIECE_KINDS[s.pieces.drag.tile], .None, 0.0)
+    p.put_at(n, time, PIECE_SNAP / s.line.span.zoom)
+    .Some((i, p.times()[n].0, p.pieces[n].after))
+}
+
+pub fn App.tile_up(mut s: App) needs { bleed_engine.gl.Gl } {
+    if s.pieces.drag.what != PieceGrab.Tile { return }
+    let kind = PIECE_KINDS[s.pieces.drag.tile]
+    let found = s.drop_place()
+    let moved = s.pieces.drag.moved
+    s.pieces.drag = PieceDrag {}
+    if moved {
+        if found is .Some((i, time, after)) { s.piece_add(s.line.strip.rows[i].of_row.clone(), kind, after, time) }
+        return
+    }
+    // A click: after the last piece of the chosen row, or of the chosen thing.
+    let row = if s.studio.chosen.len() > 0 { s.row_of_path(s.studio.chosen[0]) } else { "" }
+    if row.len() == 0 && s.piece_chosen() is .Some(c) && s.pieces.open is .Some(o) { row = o.pieces.pieces[c].row.clone() }
+    if row.len() == 0 && s.pieces.open is .Some(o) && o.pieces.stands.len() > 0 { row = o.pieces.stands[0].row.clone() }
+    if row.len() == 0 { s.say("Add a thing first: click it in the view, then “+ Another thing”.", false); return }
+    s.piece_then(row, kind)
+}
+
+// ---- lists ----
+
+fn App.open_piece_list(mut s: App, move menu: Vec<Choice>, x: f64, y: f64) {
+    s.line.menu = move menu
+    s.line.menu_x = x
+    s.line.menu_y = y
+}
+
+/// The list of what can come next on a row.
+pub fn App.kind_menu(mut s: App, row: str, x: f64, y: f64) {
+    s.pieces.menu_row = row.clone()
+    let menu: Vec<Choice> = []
+    for i in 0..PIECE_KINDS.len() { menu.push(Choice { label: bleed_engine.timeline.made_title(PIECE_KINDS[i]), code: PIECE_CODES + i.to_u32() }) }
+    s.open_piece_list(move menu, x, y)
+}
+
+fn App.piece_menu(mut s: App, x: f64, y: f64) {
+    let menu: Vec<Choice> = [
+        Choice { label: "Duplicate", code: DUPLICATE_PIECE }, Choice { label: "Remove", code: REMOVE_PIECE },
+        Choice { label: "Break into moments", code: BREAK_PIECE }
+    ]
+    s.open_piece_list(move menu, x, y)
+}
+
+/// "Mine ▾": the animations of one's own, over the tiles.
+pub fn App.mine_menu(mut s: App) {
+    s.mine_read()
+    if s.made.mine.len() == 0 { s.say("Nothing is in Mine yet: “Keep it in Mine” puts an animation there.", false); return }
+    let menu: Vec<Choice> = []
+    for i in 0..(if s.made.mine.len() < 60 { s.made.mine.len() } else { 60 }) { menu.push(Choice { label: s.made.mine[i].name.clone(), code: MINE_PIECES + i.to_u32() }) }
+    s.open_piece_list(move menu, s.line.width, s.line.height)
+}
+
+/// The list of a thing's name.
+pub fn App.row_menu(mut s: App, row: str, x: f64, y: f64) {
+    s.pieces.menu_row = row.clone()
+    s.open_piece_list([Choice { label: "Take it out of this", code: REMOVE_ROW }], x, y)
+}
+
+pub fn App.piece_code(mut s: App, code: u32) {
+    if code >= AFTER_PIECE { return }
+    if code >= MINE_PIECES { s.piece_from_mine((code - MINE_PIECES).to_u64()) }
+    else if code == REMOVE_PIECE { s.piece_remove() }
+    else if code == DUPLICATE_PIECE { s.piece_duplicate() }
+    else if code == BREAK_PIECE { s.piece_break() }
+    else if code == REMOVE_ROW {
+        let .Some(p) = s.pieces_now() else { return }
+        let file = s.line.file.clone()
+        let tree = s.studio.value_at(file, "")
+        if tree.has("made") { bleed_engine.timeline.made_to_pieces(mut tree, p) }
+        bleed_engine.timeline.drop_row(mut tree, mut p, s.pieces.menu_row)
+        s.pieces.chosen = -1
+        s.pieces_put(tree, "Take a thing out", false)
+    }
+    else if (code - PIECE_CODES).to_u64() < PIECE_KINDS.len() { s.piece_then(s.pieces.menu_row.clone(), PIECE_KINDS[(code - PIECE_CODES).to_u64()]) }
+}
+
+// ---- under the strip ----
+
+pub fn piece_tiles(s: App, mut v: ui.View<Msg>, width: f32) {
+    let ground = v.style(ui.Style { bg: .Some(rgb(0x262A31)), clip_children: true })
+    v.col("pieces-under", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: PIECE_TILES_HIGH } }) { mut v =>
+        v.row("head", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 30.0 }, gap: 4.0, align: ui.Align.Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            let title = "Drag a piece onto a row"
+            let room = (width - 260.0).max(60.0)
+            v.stack("what", ui.Box { w: ui.Sizing.Fixed { pt: room }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v =>
+                words(mut v, title, 0.0, 2.0, room, 12.5, rgb(INK), .Left, true)
+                let used = text_wide(title, 12.5, true) + 10.0
+                words(mut v, fitted_to("at the end of a row: comes after it · under another one: starts together with it", room - used, 12.0), used, 3.0, room - used, 12.0, rgb(DIM), .Left, false)
+            }
+            v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+            for (n, mode, name) in [(0u64, StripMode.Blocks, "Blocks"), (1u64, StripMode.Moments, "Moments"), (2u64, StripMode.Curves, "Curves")] {
+                v.row_ix(n, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => made_pill(mut v, "mode", name, s.line.strip.mode == mode, 5.0, Msg.Line(LineMsg.Strip(StripMsg.Mode(mode)))) }
+            }
+        }
+        let count = PIECE_KINDS.len()
+        let right: f32 = 150.0
+        let tile = ((width - right - 30.0) / count.to_f32() - 6.0).min(88.0).max(40.0)
+        v.row("tiles", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 80.0 }, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            for i in 0..count { piece_tile(s, mut v, i, tile) }
+            v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+            v.col("right", ui.Box { w: ui.Sizing.Fixed { pt: right - 12.0 }, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+                v.row("shelves", ui.Box { w: ui.Sizing.Fixed { pt: right - 12.0 }, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+                    button(mut v, "mine", "Mine ${s.made.mine.len()} ▾", 62.0, false, Msg.Piece(PieceMsg.Shelf(false)))
+                    button(mut v, "all", "All ${s.moving.moves.len() - (if s.pieces.draft.len() > 0 && s.moving_knows(s.pieces.draft) { 1u64 } else { 0u64 })} ▾", 70.0, false, Msg.Piece(PieceMsg.Shelf(true)))
+                }
+                button(mut v, "another", if s.pieces.picking { "Click a thing…" } else { "+ Another thing" }, right - 14.0, s.pieces.picking, Msg.Piece(PieceMsg.Another))
+                button(mut v, "add", "+ Sound, line…", right - 14.0, false, Msg.Line(LineMsg.Strip(StripMsg.Add)))
+            }
+        }
+    }
+}
+
+fn piece_tile(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let kind = PIECE_KINDS[i]
+    let name = if kind == bleed_engine.timeline.MadeKind.Follows { "Path" } else { bleed_engine.timeline.made_title(kind) }
+    let held = s.pieces.drag.what == PieceGrab.Tile && s.pieces.drag.tile == i
+    let high: f32 = 76.0
+    v.stack_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        box_mark(mut v, 0.0, 0.0, width, high, rgb(if held { 0x34496B } else { 0x3A3F47 }), 6.0)
+        box_mark(mut v, 1.5, 1.5, width - 3.0, high - 25.0, rgb(0x20242A), 5.0)
+        words(mut v, fitted_to(name, width - 4.0, 12.0), 0.0, high - 19.0, width, 12.0, rgb(0xFFFFFF), .Center, false)
+        v.canvas("drawing", ui.Size.new(width, high - 24.0)) { mut c, t => made_picture(mut c, piece_tile_of(kind), width / 2.0, (high - 24.0) / 2.0, 0.66, 1.0) }
+    }
+    v.on_input({ move ev =>
+        let x = ev.rect.x + ev.x
+        let y = ev.rect.y + ev.y
+        match ev.kind {
+            .Down { button, clicks } => if button == .Left { .Send(Msg.Piece(PieceMsg.TileDown(i, x, y))) } else { .Pass }
+            .Move => if held { .Send(Msg.Piece(PieceMsg.TileMove(x, y))) } else { .Pass }
+            .Up { button } => .Send(Msg.Piece(PieceMsg.TileUp))
+            .Cancel => .Send(Msg.Piece(PieceMsg.TileUp))
+            _ => .Pass
+        }
+    })
+}

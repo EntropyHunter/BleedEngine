@@ -458,7 +458,8 @@ you keep calling it.
   speed.
 - `person.work = "person-knits"` is an occupation: the person breaks it off when you come within `workReach` metres, and
   looks at you.
-- `person.gazeAt` is the thing or person they look at.
+- `person.gazeAt` is the thing or person they look at. Those with `look` turn to a player nearby and look them in the
+  eyes, which are `player.eyes` metres above the feet (usually 1.6).
 - A track of the kind `held` moves a thing held in the hand. Its `target` is the name of a field of the person, and its
   channels are `at`, `turn`, `leftHand` and `rightHand`. The thing and the hands are one movement, so they don't drift
   apart.
@@ -477,7 +478,7 @@ you keep calling it.
 | `Lamps` | setting up blinking lamps |
 | `Bodies`, `Rope`, `Hinge` | physics |
 | `Particles` | smoke, sparks and other small pieces |
-| `Winter`, `Air` | weather: snow, prints, wind, haze |
+| `Winter`, `Air` | weather that changes, gusts and wind, tracks on soft ground, flakes, haze (see [SCENES.md](SCENES.md#weather-that-changes)) |
 | `Zones` | triggers: places that react to the player |
 | `Hearing` | sounds nearby |
 | `Samples` | work on sound samples |

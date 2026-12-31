@@ -1,43 +1,85 @@
 namespace bleed_engine.editor
 
-// The night outside as the game shows it: the sky of the moment, the moon, lying flakes and the light of a winter
-// night. A scene that says nothing about its light gets this light.
+// How the project's scenes under the open sky look in the view, from `outdoors` in `data/editor.json`: the sky and the
+// light of the day, of the night and of a night with nothing but stars, with the moon, clouds and snow. A project that
+// says nothing sees each scene with its own `atmosphere`.
 
-/// Where the moon stands, towards it.
-const MOON: [f64; 3] = [-0.33, 0.63, 0.7]
-/// How much of the sky is covered, as at the start of the evening.
-const CLOUDS: f64 = 0.7
-/// How thick the snow falls; still here, because a still view is not drawn again.
-const SNOWFALL: f64 = 0.55
+/// One look of the sky: the numbers of `draw.Surroundings`, and what the light from everywhere is multiplied by.
+@derive(Copy)
+struct SkyLook {
+    tint: [f64; 3] = [1.0, 1.0, 1.0],
+    fog_tint: [f64; 3] = [0.03, 0.03, 0.04],
+    sky_tint: [f64; 3] = [0.03, 0.03, 0.04],
+    glow: [f64; 3] = [0.0, 0.0, 0.0],
+    fog: [f64; 2] = [10.0, 60.0],
+    stars: f64 = 0.0
+}
 
-/// The scene with what the light count needs: for a scene outside without its own light, the light of a winter night.
-fn with_outside_light(scene: bleed_engine.data.Value, outside: bool) -> bleed_engine.data.Value {
-    let out = scene.clone()
-    if !outside { return out }
-    if !out.has("outdoors") { let _ = out.put("outdoors", bleed_engine.data.truth(true)) }
-    if out.has("light") { return out }
-    let sun = bleed_engine.data.record()
-        .with("direction", numbers(MOON))
-        .with("color", numbers([0.22, 0.2, 0.24]))
-    let light = bleed_engine.data.record()
-        .with("above", numbers([0.46, 0.5, 0.62]))
-        .with("below", numbers([0.2, 0.23, 0.33]))
-        .with("sun", move sun)
-        .with("ambient", bleed_engine.data.number(0.74))
-    let _ = out.put("light", move light)
+@derive(Copy)
+struct OpenAir {
+    day: SkyLook,
+    night: SkyLook,
+    black_sky: SkyLook,
+    /// Towards the moon, not longer than 1; zeros without one.
+    moon: [f64; 3],
+    /// How much of the sky is covered.
+    clouds: f64,
+    /// How thick the snow falls while the moment does not say it; still, because a still view is not drawn again.
+    snow: f64
+}
+
+fn mix3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
+
+fn SkyLook.toward(a: SkyLook, b: SkyLook, t: f64) -> SkyLook {
+    SkyLook {
+        tint: mix3(a.tint, b.tint, t), fog_tint: mix3(a.fog_tint, b.fog_tint, t), sky_tint: mix3(a.sky_tint, b.sky_tint, t), glow: mix3(a.glow, b.glow, t),
+        fog: [a.fog[0] + (b.fog[0] - a.fog[0]) * t, a.fog[1] + (b.fog[1] - a.fog[1]) * t], stars: a.stars + (b.stars - a.stars) * t
+    }
+}
+
+/// A look as the file has it; what it leaves out is as in `usual`.
+fn read_look(file: bleed_engine.data.Value, name: str, usual: SkyLook) -> SkyLook {
+    let .Some(one) = file.find(name) else { return usual }
+    let out = usual
+    out.tint = tint(one, "tint", usual.tint)
+    out.fog_tint = tint(one, "fogColor", usual.fog_tint)
+    out.sky_tint = tint(one, "sky", usual.sky_tint)
+    out.glow = tint(one, "glow", usual.glow)
+    if one.find("fog") is .Some(fog) { out.fog = [fog.number_or("from", usual.fog[0]), fog.number_or("to", usual.fog[1])] }
+    out.stars = one.number_or("stars", usual.stars)
     out
 }
 
-fn numbers(v: [f64; 3]) -> bleed_engine.data.Value { bleed_engine.data.list([bleed_engine.data.number(v[0]), bleed_engine.data.number(v[1]), bleed_engine.data.number(v[2])]) }
-
-/// The sky of the moment with the moon and clouds.
-fn night_sky(m: Moment, mut around: bleed_engine.draw.Surroundings) {
-    m.change_sky(mut around)
-    let across = (MOON[0] * MOON[0] + MOON[1] * MOON[1] + MOON[2] * MOON[2]).sqrt()
-    let bright = (0.12 + 0.88 * m.night) * (1.0 - CLOUDS * 0.35)
-    around.moon = [MOON[0] / across, MOON[1] / across, MOON[2] / across, bright]
-    around.clouds = [CLOUDS * (1.0 - m.black_sky), 0.0, 0.0, 0.0]
+/// What the project says about its open scenes, if it does.
+fn read_open_air(file: bleed_engine.data.Value) -> Option<OpenAir> {
+    let .Some(said) = file.find("outdoors") else { return .None }
+    let day = read_look(said, "day", SkyLook {})
+    let night = read_look(said, "night", day)
+    let moon = tint(said, "moon", [0.0, 0.0, 0.0])
+    let far = (moon[0] * moon[0] + moon[1] * moon[1] + moon[2] * moon[2]).sqrt().max(1.0e-6)
+    .Some(OpenAir { day, night, black_sky: read_look(said, "blackSky", night), moon: [moon[0] / far, moon[1] / far, moon[2] / far], clouds: said.number_or("clouds", -1.0), snow: said.number_or("snow", 0.0) })
 }
 
-/// The scene of the view as the light count takes it.
-fn Studio.lit_scene(s: Studio, i: u64) -> bleed_engine.data.Value { with_outside_light(s.documents[i].value, !s.is_indoors()) }
+/// The sky at a moment.
+fn OpenAir.at(o: OpenAir, m: Moment) -> SkyLook { o.day.toward(o.night.toward(o.black_sky, m.black_sky), m.night) }
+
+/// Puts the sky of the moment around the scene.
+fn OpenAir.surround(o: OpenAir, m: Moment, mut around: bleed_engine.draw.Surroundings) {
+    let look = o.at(m)
+    around.fog_tint = look.fog_tint
+    around.sky_tint = look.sky_tint
+    around.glow = [look.glow[0] * m.power, look.glow[1] * m.power, look.glow[2] * m.power]
+    around.fog = look.fog
+    around.stars = look.stars
+    if o.moon != [0.0, 0.0, 0.0] { around.moon = [o.moon[0], o.moon[1], o.moon[2], (0.12 + 0.88 * m.night) * (1.0 - o.clouds.max(0.0) * 0.35)] }
+    around.clouds = [if o.clouds < 0.0 { o.clouds } else { o.clouds * (1.0 - m.black_sky) }, 0.0, 0.0, 0.0]
+}
+
+/// Whether the project describes the sky of its open scenes.
+pub fn Studio.has_sky(s: Studio) -> bool { s.open_air is .Some(_) }
+
+/// The project's sky for the scene in the view: only under the open sky, and only when the project has one.
+fn Studio.sky_here(s: Studio) -> Option<OpenAir> { if s.is_indoors() { .None } else { s.open_air } }
+
+/// What the light from everywhere is multiplied by in the view.
+fn Studio.surround_tint(s: Studio, m: Moment) -> [f64; 3] { if s.sky_here() is .Some(o) { o.at(m).tint } else { [1.0, 1.0, 1.0] } }

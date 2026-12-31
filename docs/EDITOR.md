@@ -464,7 +464,7 @@ the way are drawn in the view and their dots can be dragged, and *Follows a path
 **Keep it** writes the sequence, lists it in the scene and gives the thing an `id` if it had none; one **Ctrl+Z**
 takes it back, the new file too (a file already saved to disk stays), and redo brings both back. **Cancel** or
 **Esc** leaves everything as it was. **Goes with it** adds a recording to the movement, on a Bounces at every
-landing. *Stops at walls and furniture* ends a movement where the thing would run into a collider.
+landing. *Stops at what stands in its way* ends a movement where the thing would run into a collider.
 The first tile, **New animation**, starts an empty sequence; **Record it** is below. *From the game* lists the
 project's own movements. **Keep it in Mine**, on the card of a kept movement, names it and puts it on the shelf
 **Mine**.
@@ -479,7 +479,10 @@ Putting one on shows it there at once; nothing is written until **Keep it**, and
 was. The card has the sliders the animation offers for this place alone, what to do with what a person holds, which
 thing plays which row (*may be left out* where so), **When does it start?** with *Only the first time*, **What can
 be set** (a tick makes a slider for everyone who uses it) and **Used in N places** with the way to each. **Change
-all** opens the animation itself, which changes it everywhere; **Make a copy for …** gives this place its own.
+all** opens the animation itself, which changes it everywhere; **Make a copy for …** gives this place its own, and
+**Take it off** removes it from this one (it stays in Mine). On a person other than the one it was made on, a note in
+the view says so and how they differ in height. Where a talk of the person would win over a press, the card says it
+under **When does it start?**.
 
 A kept movement still has its dials (*Movement: …*). Turning one writes the keys again. If the keys were edited by
 hand, the card says so and offers to make them from the dials again; **Turn into moments** forgets the dials.
@@ -488,6 +491,43 @@ hand, the card says so and offers to make them from the dials again; **Turn into
 back), *A script says so*, *The player comes near* (how near, and whether it goes back after) or *It moves all the
 time*. It is written in the scene's list `movements` (docs/SCENES.md), which the game runs with
 `library/scripts/movements.bleed`.
+
+### Animations put together from pieces
+
+**New animation** (under the gallery, "+ Add" of the list, "New…" of the wheel and of the drawer) asks who or what
+moves: the chosen thing, the camera, or several chosen things. "Or start from a copy of" takes a ready movement, one of
+the game's movements or one of your own; the original is not changed. **A person** starts an animation made pose by pose (below).
+
+An animation of things has a row for every thing on the strip and a block for every piece: a ready movement with its own
+dials. Under the strip are the pieces to add. Drag one to the end of a row and it comes after the last piece there; drop
+it at the start of a piece on another row and the two start together; drop it at the end of one and it follows it. A
+click on a tile adds after the last piece of the chosen thing. "+ then…" after a row does the same from a list, and
+**+ Another thing** takes the chosen thing, or the next one clicked, in. A thing that was part of the room is made
+movable by itself. A movement made from one ready movement becomes an animation of pieces when a second one is added.
+
+Drag a block to change when it starts (a linked piece follows the one it is linked to when that gets longer), drag its
+right end to change how long it takes, or drag it onto another row. A right press on a block duplicates, removes or
+breaks it; one on a thing's name takes the thing out. The card shows the chosen piece: its dials, "Starts" (after
+another piece, or at a time of its own), its softness, **Break into moments**, which turns all pieces of that thing
+into ordinary keys to move one by one, and under **More ▸** the rest, **Remove** among it. In the view a blue copy shows where the thing starts, an orange one where the
+piece before leaves it, and the orange dot can be pulled; on something that falls over it sits at the end of the arc and
+sets the angle. Every change is one step of Undo.
+
+Until it is kept, the animation is listed first under "What moves here", in the group **New**. A sound added with
+"+ Sound, line…" gets a row of its own, named after the recording's folder. Beside the pieces, **Mine** adds the pieces
+of one of your own animations to the chosen thing, and **All** opens the gallery of every ready movement.
+
+The card also has one line for each thing with the question it is asked by where the animation is used elsewhere (click a
+line to write it), and **What can be set later**: ticked at first are how far the first piece goes, which way the thing
+falls and how long the whole takes; how loud the sound is and everything else wait to be ticked, the latter under
+**More ▸**. **Keep it in Mine** and **Cancel** stay at the foot of the card. Cancel takes the animation away and, when
+nothing else was changed in the scene meanwhile, leaves the scene as it was. Undo after keeping it brings it back under
+**New**. A sound with several numbered recordings in one folder takes the next of them each time it plays. While pieces are edited the view shows no name
+chips and no outline of the chosen thing, so that they do not cover the copies and dots.
+
+The file keeps the pieces in `parts` and where each thing stood in `stands`, and always the worked-out keys beside them,
+so the game plays it like any other movement (docs/SCENES.md, "movements"). If the keys are changed by hand, the card
+offers to make them from the pieces again or to keep the moments.
 
 ### A person's own animation
 
@@ -706,12 +746,12 @@ The **Play** workspace puts the game in the middle and its panel on the right. W
 the game's play scripts answer; see [PLAY.md](PLAY.md).
 
 - **Pause** / **Resume**, **Step** (one frame), **−** and **+** (speed).
-- **Free camera** / **Back to player**, **Magnifier** (the game's own lens, if it has one), **Keys to the game**.
+- **Free camera** / **Back to player**, **Keys to the game** and the buttons the game has of its own.
 - Script errors, with a button to go to the line.
 - **State**: stage, chapter, money, weather (**next** goes through the names the game lists), flags and items. Changes
   apply to the running game. **Search flags or items** finds others.
-- **People**, **Sounds**, **Lamps** (light and shadows at the selection or the player), **Fear** (the game's director of
-  frightening events), **Changes** and **Profiler**.
+- **People**, **Sounds**, **Lamps** (light and shadows at the selection or the player), **Changes** and **Profiler**, and
+  the tabs the game has of its own.
 - **Changes** lists what has moved since the start; **Keep changes in the scene** writes the positions into the scene.
 
 Over the picture you can draw outlines (**Colliders**, **Light blockers**, **Floors**, **Action spots**, **People**,

@@ -1,0 +1,544 @@
+namespace desk
+
+// An animation put together from ready movements (engine/timeline/pieces.blood): what is read of the open file, what is
+// chosen in it and every change of it. Each change is one step of the file's undo.
+
+/// Messages of the pieces, their card and the card "New animation".
+pub enum PieceMsg {
+    /// The card "New animation", for the chosen thing or person ("" none).
+    New(str),
+    NewWhat(u64),
+    /// One of the three lists of what to start from a copy of; the same again shuts it.
+    NewList(u64),
+    NewCopy(str),
+    NewScroll(f32, f32),
+    NewStart,
+    NewClose,
+    /// A tile under the strip pressed, pulled and let go, with the place of the mouse in the window.
+    TileDown(u64, f32, f32),
+    TileMove(f32, f32),
+    TileUp,
+    /// "+ Another thing".
+    Another,
+    /// "Mine n ▾", or with `true` "All n ▾".
+    Shelf(bool),
+    /// "Starts": after which piece; `-1` shows the choice, `-2` gives the piece a time of its own.
+    Starts(i64),
+    Break,
+    Remove,
+    Name(str),
+    /// Keys changed by hand give way to the pieces again, or the pieces go.
+    Remake,
+    Forget,
+    Cancel,
+    /// "More ▸" of a piece, of "What can be set later" and of "When does it start?".
+    More,
+    MoreLater,
+    StartAll,
+    /// A question pressed to be changed; the same again shuts it.
+    Asking(u64)
+}
+
+/// What is read of the open file.
+pub struct PiecesOpen {
+    pub file: str,
+    pub version: u64,
+    pub scene_version: u64,
+    pub pieces: bleed_engine.timeline.Pieces,
+    pub laid: Vec<bleed_engine.timeline.Laid>,
+    /// The file is one ready movement, seen as one piece; it is written as pieces on the first change.
+    pub made: bool,
+    /// Its keys were changed by hand.
+    pub hand: bool
+}
+
+@derive(Copy, Eq)
+pub enum PieceGrab { Nothing, Body, End, Tile }
+
+/// A piece or a tile the mouse holds.
+pub struct PieceDrag {
+    pub what: PieceGrab = PieceGrab.Nothing,
+    pub piece: u64 = 0,
+    /// The kind of a tile.
+    pub tile: u64 = 0,
+    /// From the start of the piece to where it was taken, in seconds.
+    pub grab: f64 = 0.0,
+    pub x0: f64 = 0.0,
+    pub y0: f64 = 0.0,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub moved: bool = false,
+    /// The pieces as they were when it was taken.
+    pub before: bleed_engine.timeline.Pieces = bleed_engine.timeline.Pieces {}
+}
+
+/// A step of the scene that made a thing of an animation ready to move.
+pub struct Loosened {
+    pub file: str,
+    pub scene: str,
+    /// How many steps the scene had before it.
+    pub before: u64,
+    /// How many steps the scene had after it.
+    pub step: u64
+}
+
+pub struct PieceState {
+    pub loosened: Vec<Loosened> = [],
+    pub open: Option<PiecesOpen> = .None,
+    /// The chosen piece, -1 none.
+    pub chosen: i64 = -1,
+    pub drag: PieceDrag = PieceDrag {},
+    /// The row a list of kinds was opened for.
+    pub menu_row: str = "",
+    /// "+ Another thing" waits for a click on a thing.
+    pub picking: bool = false,
+    /// The card shows the pieces one can start after.
+    pub choosing_after: bool = false,
+    /// The file of an animation made here and not yet kept.
+    pub draft: str = "",
+    /// The steps the scene had when the draft was opened.
+    pub base: u64 = 0,
+    /// What the card shows beyond the most important: the rest of a piece, of the settings, of the ways to start.
+    pub more_piece: bool = false,
+    pub more_later: bool = false,
+    pub start_all: bool = false,
+    /// The question of "Used elsewhere, it asks" that is open to be changed.
+    pub asking: Option<u64> = .None,
+    pub pictures: Vec<Pictured> = [],
+    pub card: Option<NewCard> = .None
+}
+
+/// Whether the strip shows pieces: the open file is made of them and its blocks are on view.
+pub fn App.pieces_on(s: App) -> bool {
+    let .Some(o) = s.pieces.open else { return false }
+    !o.hand && s.strip_shown() && o.file == s.line.file && s.line.strip.mode == StripMode.Blocks
+}
+
+/// Whether the right side shows the card of the pieces (also when their keys were changed by hand).
+pub fn App.piece_card_shown(s: App) -> bool {
+    let .Some(o) = s.pieces.open else { return false }
+    !o.made && o.file == s.line.file && s.strip_shown() && s.moving_card_shown() && !s.made_open() && !s.record_on() && !s.lamps_shown()
+}
+
+/// The chosen piece of the open file.
+pub fn App.piece_chosen(s: App) -> Option<u64> {
+    let .Some(o) = s.pieces.open else { return .None }
+    if o.hand || o.file != s.line.file || s.pieces.chosen < 0 || s.pieces.chosen.to_u64() >= o.pieces.pieces.len() { return .None }
+    .Some(s.pieces.chosen.to_u64())
+}
+
+/// Reads the open file as pieces again, after anything it is made of has changed.
+pub fn App.pieces_read(mut s: App) {
+    let file = s.line.file.clone()
+    if !s.moving_tab() || file.len() == 0 || !s.studio.has_file(file) { s.pieces.open = .None; s.pieces.drag = PieceDrag {}; return }
+    let version = s.studio.version_of(file)
+    let scene_version = s.studio.version_of(s.studio.scene)
+    if s.pieces.open is .Some(o) && o.file == file && o.version == version && o.scene_version == scene_version { return }
+    let other = !(s.pieces.open is .Some(o) && o.file == file)
+    let value = s.studio.value_at(file, "")
+    let made = !value.has("stands")
+    let found = if made { bleed_engine.timeline.pieces_of_made(value) } else { bleed_engine.timeline.read_pieces(value) }
+    let .Some(pieces) = found else { s.pieces.open = .None; return }
+    let hand = !made && !bleed_engine.timeline.still_pieced(value)
+    if other {
+        s.pieces.chosen = if pieces.pieces.len() > 0 { 0 } else { -1 }
+        s.pieces.picking = false
+        s.pieces.choosing_after = false
+        s.pieces.more_piece = false
+        s.pieces.more_later = false
+        s.pieces.start_all = false
+        s.pieces.asking = .None
+        s.line.fit = true
+        // The button "Mine n" under the strip says how many there are.
+        s.mine_read()
+    }
+    s.pictures_note(pieces)
+    // Kept: there is nothing left to cancel.
+    let laid = pieces.laid()
+    if s.pieces.chosen >= pieces.pieces.len().to_i64() { s.pieces.chosen = pieces.pieces.len().to_i64() - 1 }
+    // Undo may have taken the end the marker stood at.
+    if !made && !hand && !other { s.line.position = s.line.position.min(pieces.end()) }
+    s.pieces.open = .Some(PiecesOpen { file, version, scene_version, pieces: move pieces, laid: move laid, made, hand })
+}
+
+/// Before the list of what moves looks at what is chosen: a thing of the animation keeps it open, and "+ Another
+/// thing" takes the thing that was clicked.
+pub fn App.pieces_keep_open(mut s: App) needs { bleed_engine.gl.Gl } {
+    let .Some(o) = s.pieces.open else { return }
+    if o.file != s.line.file || !s.moving_tab() || s.studio.chosen.len() == 0 { return }
+    let chosen = s.studio.chosen[0].clone()
+    if chosen == s.moving.chosen_seen { return }
+    let row = s.row_of_path(chosen)
+    if row.len() > 0 { s.moving.chosen_seen = chosen; return }
+    if s.pieces.picking && s.can_move(chosen) {
+        s.pieces.picking = false
+        s.moving.chosen_seen = chosen.clone()
+        s.piece_add_thing(chosen)
+    }
+}
+
+/// The row of a thing of the scene, "" when the animation has none.
+pub fn App.row_of_path(s: App, path: str) -> str {
+    let .Some(o) = s.pieces.open else { return "" }
+    for stand in o.pieces.stands { if s.studio.scene_path_of(stand.row) is .Some(p) && p == path { return stand.row.clone() } }
+    ""
+}
+
+/// The thing of a row is chosen in the view; the animation stays open.
+pub fn App.choose_row(mut s: App, row: str) {
+    if s.studio.scene_path_of(row) is .Some(path) {
+        s.moving.chosen_seen = path.clone()
+        s.studio.choose([path])
+        s.view_changed = true
+    }
+}
+
+/// What a row is called: the name of its thing.
+pub fn App.row_title(s: App, row: str) -> str {
+    if s.studio.scene_path_of(row) is .Some(path) { return s.thing_title(path) }
+    bleed_engine.moves.readable_name(row)
+}
+
+/// The name an animation gets by itself: its first thing and the last thing that happens to it.
+fn App.auto_name(s: App, p: bleed_engine.timeline.Pieces) -> str {
+    if p.stands.len() == 0 { return "New animation" }
+    let row = p.stands[0].row.clone()
+    let what = if p.last_of(row) is .Some(i) { bleed_engine.timeline.made_title(p.pieces[i].kind).lower() } else { "animation" }
+    "${s.row_title(row)} $what"
+}
+
+/// How far a piece gets before something is in its way.
+fn App.piece_stops(s: App, mut p: bleed_engine.timeline.Pieces) {
+    for i in 0..p.pieces.len() {
+        p.pieces[i].reached = -1.0
+        let laid = p.laid()
+        if bleed_engine.timeline.made_amount(laid[i].made.kind).len() == 0 { continue }
+        let .Some(path) = s.studio.scene_path_of(p.pieces[i].row) else { continue }
+        let made = laid[i].made.duplicate()
+        bleed_engine.timeline.stop_at(mut made, s.studio.made_walls(path))
+        p.pieces[i].reached = made.reached
+    }
+}
+
+/// The open file's pieces, to be changed.
+pub fn App.pieces_now(s: App) -> Option<bleed_engine.timeline.Pieces> {
+    let .Some(o) = s.pieces.open else { return .None }
+    if o.hand || o.file != s.line.file { return .None }
+    .Some(o.pieces.duplicate())
+}
+
+/// Writes the open file again from its pieces. With `more` a row of such writes is one step, ended with `end_step`.
+pub fn App.pieces_write(mut s: App, mut p: bleed_engine.timeline.Pieces, title: str, more: bool, stops: bool) {
+    let file = s.line.file.clone()
+    if !s.studio.has_file(file) { return }
+    if stops { s.piece_stops(mut p) }
+    let old = s.studio.value_at(file, "")
+    let tree = old.clone()
+    let named = old.text_or("label", "")
+    let was = if bleed_engine.timeline.read_made(old) is .Some(found) { bleed_engine.timeline.made_sentence(found.1) }
+        else if bleed_engine.timeline.read_pieces(old) is .Some(before) { s.auto_name(before) } else { "" }
+    if old.has("made") { bleed_engine.timeline.made_to_pieces(mut tree, p) } else { bleed_engine.timeline.write_pieces(mut tree, p) }
+    if named.len() == 0 || named == was { let _ = tree.put("label", bleed_engine.data.text(s.auto_name(p))) }
+    s.pieces_put(tree, title, more)
+}
+
+/// Puts the changed fields of a sequence into the open file as one step.
+pub fn App.pieces_put(mut s: App, tree: bleed_engine.data.Value, title: str, more: bool) {
+    let file = s.line.file.clone()
+    let old = s.studio.value_at(file, "")
+    let .Some(d) = s.studio.lend(file) else { return }
+    d.start(title, more)
+    for name in ["tracks", "parts", "stands", "length", "label", "loop", "made", "mine", "says", "picture", "asks"] {
+        let now = tree.find(name)
+        let before = old.find(name)
+        if now is .Some(v) {
+            if before is .Some(b) && b.write_short() == v.write_short() { continue }
+            let _ = d.put(name, v.clone())
+        } else if before is .Some(_) { let _ = d.take(name) }
+    }
+    if !more { d.finish() }
+    s.studio.give_back(file, move d)
+    s.line.shown = ""
+    s.line.strip.stamp = ""
+    s.line.picks = []
+    s.line.focused = true
+    s.pieces_read()
+}
+
+/// Ends the step a drag or a dial has been writing.
+pub fn App.pieces_done(mut s: App) {
+    if s.line.file.len() > 0 { s.studio.end_step(s.line.file) }
+}
+
+/// Chooses a piece and shows where it ends.
+pub fn App.piece_select(mut s: App, i: u64) {
+    let .Some(o) = s.pieces.open else { return }
+    if i >= o.laid.len() { return }
+    if s.pieces.chosen != i.to_i64() { s.pieces.choosing_after = false }
+    s.pieces.chosen = i.to_i64()
+    s.line_stop()
+    s.line.position = o.laid[i].to
+    s.line.picks = []
+    s.line.shown = ""
+}
+
+/// Gives a thing a row: it is loosened from the scene first. The name of the row, "" when it cannot move.
+fn App.piece_row_for(mut s: App, mut p: bleed_engine.timeline.Pieces, path: str) -> str needs { bleed_engine.gl.Gl } {
+    if !s.can_move(path) { s.say("Only a thing of the scene can get pieces: click one.", false); return "" }
+    let .Some(shape) = s.studio.made_shape(path) else { s.say("This thing is not in the picture.", false); return "" }
+    let before = s.studio.steps_of(s.studio.scene)
+    let row = s.loosen(path)
+    s.pieces_done_scene()
+    s.piece_loosened(s.line.file.clone(), before)
+    p.add_row(row, move shape)
+    row
+}
+
+fn App.pieces_done_scene(mut s: App) { s.studio.end_step(s.studio.scene.clone()) }
+
+pub fn App.piece_loosened(mut s: App, move file: str, before: u64) {
+    let step = s.studio.steps_of(s.studio.scene)
+    if step > before { s.pieces.loosened.push(Loosened { file, scene: s.studio.scene.clone(), before, step }) }
+}
+
+/// Undo and redo while an animation of pieces is open and the last step of the scene only made one of its things
+/// ready to move: they are about the animation, or the thing's row would be left without its thing. True when
+/// they were taken here.
+pub fn App.pieces_take_undo(mut s: App, redo: bool) -> bool {
+    let .Some(o) = s.pieces.open else { return false }
+    if !s.moving_tab() || o.file != s.line.file { return false }
+    let file = o.file.clone()
+    let steps = s.studio.steps_of(s.studio.scene)
+    let ours = false
+    for l in s.pieces.loosened { if l.file == file && l.scene == s.studio.scene && l.step == steps { ours = true } }
+    if !ours { return false }
+    if redo { return s.studio.redo(file) }
+    if s.studio.undo(file) { return true }
+    if file != s.draft_file() { return false }
+    s.say("That is where this animation began: “Cancel” takes it away.", false)
+    true
+}
+
+pub fn App.piece_add_thing(mut s: App, path: str) needs { bleed_engine.gl.Gl } {
+    let .Some(p) = s.pieces_now() else { return }
+    let row = s.piece_row_for(mut p, path)
+    if row.len() == 0 { return }
+    s.pieces_write(mut p, "Add a thing", false, false)
+    s.say("${s.row_title(row)} is in. Drag a piece onto its row, or press “+ then…”.", false)
+}
+
+/// A new piece of a row, after `after` or at `at`.
+pub fn App.piece_add(mut s: App, row: str, kind: bleed_engine.timeline.MadeKind, after: Option<u64>, at: f64) {
+    let .Some(p) = s.pieces_now() else { return }
+    let i = p.add(row, kind, after, at)
+    s.pieces_write(mut p, "Add a piece", false, true)
+    s.piece_select(i)
+    s.strip_fit()
+}
+
+/// The pieces of one of one's own animations, those of its first thing, after what the chosen thing does.
+pub fn App.piece_from_mine(mut s: App, n: u64) {
+    if n >= s.made.mine.len() { return }
+    let file = s.made.mine[n].file.clone()
+    let name = s.made.mine[n].name.clone()
+    let value = s.studio.value_at(file, "")
+    let found = if value.has("stands") { bleed_engine.timeline.read_pieces(value) } else { bleed_engine.timeline.pieces_of_made(value) }
+    let .Some(from) = found else { s.say("“$name” was made moment by moment, so it cannot be a piece here.", false); return }
+    let .Some(p) = s.pieces_now() else { return }
+    let row = if s.piece_chosen() is .Some(c) { p.pieces[c].row.clone() } else if p.stands.len() > 0 { p.stands[0].row.clone() } else { "" }
+    if row.len() == 0 || from.stands.len() == 0 { s.say("Add a thing first: click it in the view, then “+ Another thing”.", false); return }
+    let main = from.stands[0].row.clone()
+    let last: u64 = 0
+    let added = false
+    for piece in from.pieces {
+        if piece.row != main { continue }
+        last = p.add(row, piece.kind, p.last_of(row), 0.0)
+        p.pieces[last].values = [(v.0.clone(), v.1) for v in piece.values]
+        p.pieces[last].path = [at for at in piece.path]
+        added = true
+    }
+    if !added { return }
+    s.pieces_write(mut p, "Put “$name” on", false, true)
+    s.piece_select(last)
+    s.strip_fit()
+}
+
+/// "All n ▾": every movement of the game under the view; the animation stays under "New" or in its row.
+pub fn App.piece_show_all(mut s: App) {
+    s.moving.gallery_filter = 0
+    s.moving.scroll[2] = 0.0
+    s.close_movement()
+}
+
+/// After the last piece of a row.
+pub fn App.piece_then(mut s: App, row: str, kind: bleed_engine.timeline.MadeKind) {
+    let .Some(p) = s.pieces_now() else { return }
+    s.piece_add(row, kind, p.last_of(row), 0.0)
+}
+
+pub fn App.piece_remove(mut s: App) {
+    let .Some(i) = s.piece_chosen() else { return }
+    let .Some(p) = s.pieces_now() else { return }
+    p.remove(i)
+    s.pieces.chosen = -1
+    s.pieces_write(mut p, "Remove a piece", false, true)
+    s.strip_fit()
+}
+
+pub fn App.piece_duplicate(mut s: App) {
+    let .Some(i) = s.piece_chosen() else { return }
+    let .Some(p) = s.pieces_now() else { return }
+    let copy = p.pieces[i].duplicate()
+    copy.after = .Some(i)
+    p.pieces.push(move copy)
+    let n = p.pieces.len() - 1
+    s.pieces_write(mut p, "Duplicate a piece", false, true)
+    s.piece_select(n)
+    s.strip_fit()
+}
+
+/// The row of the chosen piece becomes plain moments, to be moved one by one.
+pub fn App.piece_break(mut s: App) {
+    let .Some(i) = s.piece_chosen() else { return }
+    let .Some(p) = s.pieces_now() else { return }
+    let file = s.line.file.clone()
+    let tree = s.studio.value_at(file, "")
+    if tree.has("made") { bleed_engine.timeline.made_to_pieces(mut tree, p) }
+    let row = p.pieces[i].row.clone()
+    let title = s.row_title(row)
+    bleed_engine.timeline.break_row(mut tree, mut p, row)
+    s.pieces.chosen = -1
+    s.pieces_put(tree, "Break into moments", false)
+    s.say("$title is plain moments now: press “Moments” to move each one.", false)
+}
+
+fn App.piece_starts(mut s: App, after: i64) {
+    if after == -1 { s.pieces.choosing_after = !s.pieces.choosing_after; return }
+    let .Some(i) = s.piece_chosen() else { return }
+    let .Some(p) = s.pieces_now() else { return }
+    s.pieces.choosing_after = false
+    if after < 0 {
+        p.pieces[i].at = p.times()[i].0
+        p.pieces[i].after = .None
+    } else {
+        let j = after.to_u64()
+        if j == i || j >= p.pieces.len() || p.follows(j, i) { return }
+        p.pieces[i].after = .Some(j)
+    }
+    s.pieces_write(mut p, "When a piece starts", false, true)
+    s.piece_select(i)
+}
+
+/// A dial or a dot changed the chosen piece.
+pub fn App.piece_changed(mut s: App, made: bleed_engine.timeline.Made) {
+    let .Some(i) = s.piece_chosen() else { return }
+    let .Some(p) = s.pieces_now() else { return }
+    p.pieces[i].values = [(v.0.clone(), v.1) for v in made.values]
+    p.pieces[i].path = [x for x in made.path]
+    s.pieces_write(mut p, "Turn a dial", true, true)
+    if s.pieces.open is .Some(o) && i < o.laid.len() { s.line.position = o.laid[i].to }
+}
+
+// ---- keeping ----
+
+/// The animation that has not been kept goes away, with the line of the scene that would start it.
+/// The file of the animation that is made and not kept, "" none. Keeping it and taking that back brings it here
+/// again.
+pub fn App.draft_file(s: App) -> str {
+    let file = s.pieces.draft.clone()
+    if file.len() == 0 || !s.studio.never_saved(file) || s.is_mine(file) { "" } else { file }
+}
+
+fn App.piece_cancel(mut s: App) {
+    let file = s.draft_file()
+    if file.len() == 0 || s.line.file != file { return }
+    let scene = s.studio.scene.clone()
+    let from = s.pieces.base
+    let ours: Vec<u64> = []
+    for l in s.pieces.loosened {
+        if l.file != file || l.scene != scene { continue }
+        if l.before < from { from = l.before }
+        ours.push(l.step)
+    }
+    s.studio.forget_trial(scene, from, bleed_engine.project.base_name(file), ours)
+    s.pieces.draft = ""
+    s.pieces.open = .None
+    s.made_let_go()
+    if s.studio.never_saved(file) { s.drop_file(file) }
+    s.moving.chosen_seen = if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }
+}
+
+pub fn App.piece_update(mut s: App, msg: PieceMsg) needs { bleed_engine.gl.Gl } {
+    match msg {
+        .New(path) => s.new_card_open(path)
+        .NewWhat(n) => s.new_card_what(n)
+        .NewList(n) => s.new_card_list(n)
+        .NewCopy(what) => s.new_card_copy(what)
+        .NewScroll(by, most) => s.new_card_scroll(by, most)
+        .NewStart => s.new_card_start()
+        .NewClose => s.pieces.card = .None
+        .TileDown(tile, x, y) => s.tile_down(tile, x.to_f64(), y.to_f64())
+        .TileMove(x, y) => s.tile_move(x.to_f64(), y.to_f64())
+        .TileUp => s.tile_up()
+        .Another => s.piece_another()
+        .Starts(after) => s.piece_starts(after)
+        .Break => s.piece_break()
+        .Remove => s.piece_remove()
+        .Name(words) => { let _ = s.studio.put(s.line.file.clone(), "label", bleed_engine.data.text(words.clone()), "Name the animation", true) }
+        .Remake => if s.pieces.open is .Some(o) {
+            let p = o.pieces.duplicate()
+            s.pieces_write_again(mut p)
+        }
+        .Forget => {
+            let tree = s.studio.value_at(s.line.file, "")
+            let _ = tree.take("parts")
+            let _ = tree.take("stands")
+            s.pieces_put(tree, "Keep the moments", false)
+        }
+        .Shelf(all) => if all { s.piece_show_all() } else { s.mine_menu() }
+        .Cancel => s.piece_cancel()
+        .More => s.pieces.more_piece = !s.pieces.more_piece
+        .MoreLater => s.pieces.more_later = !s.pieces.more_later
+        .StartAll => s.pieces.start_all = true
+        .Asking(n) => s.pieces.asking = if s.pieces.asking is .Some(k) && k == n { Option.None } else { Option.Some(n) }
+    }
+}
+
+fn App.pieces_write_again(mut s: App, mut p: bleed_engine.timeline.Pieces) {
+    s.piece_stops(mut p)
+    let tree = s.studio.value_at(s.line.file, "")
+    bleed_engine.timeline.write_pieces(mut tree, p)
+    s.pieces_put(tree, "Make it from the pieces again", false)
+}
+
+/// The thing that is chosen joins, else the next one clicked does.
+fn App.piece_another(mut s: App) needs { bleed_engine.gl.Gl } {
+    let chosen = if s.studio.chosen.len() > 0 { s.studio.chosen[0].clone() } else { "" }
+    if chosen.len() > 0 && s.can_move(chosen) && s.row_of_path(chosen).len() == 0 { s.piece_add_thing(chosen); return }
+    s.pieces.picking = !s.pieces.picking
+    if s.pieces.picking { s.say("Click the other thing in the view.", false) }
+}
+
+/// Escape lets go of the card "New animation" and of the wait for a thing.
+pub fn App.piece_escape(mut s: App) -> bool {
+    if s.pieces.card is .Some(_) { s.pieces.card = .None; return true }
+    if s.pieces.picking { s.pieces.picking = false; return true }
+    false
+}
+
+/// Whether clicks on the floor draw the way the chosen piece follows.
+pub fn App.piece_draws_path(s: App) -> bool {
+    s.piece_card_shown() && s.piece_chosen() is .Some(i) && s.pieces.open is .Some(o) && o.pieces.pieces[i].kind == bleed_engine.timeline.MadeKind.Follows
+}
+
+/// How far the chosen piece starts from where the thing stands in the scene.
+pub fn App.piece_shift(s: App) -> bleed_engine.space.Vec3 {
+    let none = bleed_engine.space.Vec3.new(0.0, 0.0, 0.0)
+    if !s.piece_card_shown() { return none }
+    let .Some(i) = s.piece_chosen() else { return none }
+    let .Some(o) = s.pieces.open else { return none }
+    let .Some(path) = s.studio.scene_path_of(o.pieces.pieces[i].row) else { return none }
+    let stood = o.pieces.stand_at(o.laid, o.pieces.pieces[i].row, o.laid[i].from)
+    let node = s.studio.value_at(s.studio.scene, path)
+    bleed_engine.space.Vec3.new(stood.at[0], stood.at[1], stood.at[2]).minus(node.point_or("at", none))
+}

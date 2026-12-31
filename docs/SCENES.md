@@ -12,6 +12,7 @@ language is described in [LANGUAGE.md](LANGUAGE.md), the engine in [ARCHITECTURE
 | `data/sequences/<name>.json` | a sequence on the timeline |
 | `data/cues/<name>.json` | a sound cue |
 | `data/effects.json`, `data/weather.json` | particle effects, layers of air and weather |
+| `data/tracks.json` | [prints and furrows](#tracks-datatracksjson) that walkers leave |
 | `data/people.json` | what holds for everybody: `inverseKinematics` (see [Sequences](#sequences-and-cues)) |
 | `data/soundEdits.json` | [changed sounds](ARCHITECTURE.md#changed-sounds) |
 
@@ -56,6 +57,10 @@ into the mesh, with their obstacles, floors and light blockers. A node with a mi
 ```
 
 Lengths are in metres, `y` points up, angles in files are in degrees, colours are `[r, g, b]` with 1 as full.
+
+`"outdoors": true` puts the scene under the open sky: its light is counted in larger cubes and up to where the world of
+the scene ends, the walls of rooms muffle nothing, and the editor shows areas where it shows rooms of a building.
+`heightCounts` (usually 1) is how many metres a metre up or down counts for in hearing; 2 suits a tall stairwell.
 
 `detail` (at the top or on a node) is the longest side of the pieces that faces are cut into, which sets how finely
 light is baked; `detailFactor` multiplies it.
@@ -129,13 +134,15 @@ the box around the whole mesh an obstacle or a light blocker.
 A box also has `skip` (sides left out, such as `"ny"`), `whole` (the whole texture on each side, or on the sides
 named), `solid` (also an obstacle), `cover` (also a light blocker) and `faces`, which gives single sides their own
 settings and a `shift` of the texture: `"faces": {"px": {"shift": [0.25, 0]}}`. A lathe also has `cap` (`true` or a
-texture name), `bulge`, `repeatU`, `repeatV` and `turn`. A lathe whose texture name begins with `snow` is treated as
-snow.
+texture name), `bulge`, `repeatU`, `repeatV` and `turn`. With `smooth` light falls on it as on
+a heap, by the slope of its rings; without the word only a lathe with a texture named `snow…` is lit so.
 
 ### Other settings of a node
 
 | Setting | Meaning |
 |---|---|
+| `kind` | what the editor takes the node for instead of guessing by its name, see [PROJECT.md](PROJECT.md#what-the-editor-should-know-dataeditorjson) |
+| `hangs` | the node hangs on purpose: the editor does not list it as a thing in mid-air |
 | `moving` | the node gets a mesh of its own, see [moving things](#moving-things); it needs an `id` |
 | `after` | the node belongs to a layer built later: `Geo.scene(mesh, name, "scripts")` builds the nodes with `"after": "scripts"`, for example things that lie on what a script has put up |
 | `item` | `{"list", "form", "value"}`: puts the node on a list of the mesh that scripts ask about. `"form": "place"` gives `[x, y, z, turn]`, `"ground"` gives `[x, z]`, otherwise `value` is given |
@@ -184,7 +191,7 @@ the list names.
 | Field | Meaning |
 |---|---|
 | `thing` | the `id` of a node with `"moving": true` |
-| `who` | instead of `thing`: the name of a person of the scene who does the movement (their `body` track). A `person` track with `at` takes them that way from where they stand |
+| `who` | instead of `thing`: the name of a person of the scene who does the movement (their `body` track). A `person` track with `at` takes them that way from where they stand; the sequence's sounds are heard from them and its lines said, when the game gives `Movements.of` the `sound` and `line` callbacks |
 | `sequence` | the file `sequences/<sequence>.json`; every track whose `target` is a moving thing moves it, so a pair of doors is one movement with two tracks |
 | `starts` | `press` (the player, at the thing), `near`, `always`, or `script` (waits for `moving.start(…)`) |
 | `label` | with `press`: what is offered at the thing |
@@ -400,7 +407,14 @@ People and entrances always stand upright: they have only `rotation`.
 `sounds` lists the sources of sound of a scene. A source has a `position` and a `range`; the editor shows both.
 `Hearing.renew` and `Hearing.conduct` work on the list a script gives them: they set volume, muffling behind walls
 and side for every source. A source may instead stand at the nearest of several points (`near`), differ by where
-the listener is (`areas`), move along with the listener (`follow`), or have a condition.
+the listener is (`areas`), move along with the listener (`follow`), or have a condition. `falloff` says how quickly it
+grows quiet with the distance (usually 1.7).
+
+Sources that would drown each other take turns. The script's `turns` is a list of groups, each `{ name, pause: [from, to] }`
+in seconds, and a source names its `group`: in a group one source speaks at a time, the louder and the longer waiting
+first. A group may be `quiet` for a while, have longer pauses (`pauseTimes`) and wait until another one has finished
+(`after`). A source with `constant` goes on by itself. While the script's `ear` lies ahead of now, somebody listens closely
+to the source in `listenedTo`: it speaks out of turn and louder, unless it has `noTurns`.
 
 ## Particle sources
 
@@ -448,8 +462,65 @@ The editor has [an editor of effects](EDITOR.md#particles) with a live preview. 
 Flakes, drifting snow or haze around the eye come in sets of layers, read with `Air.describe(name, layers)`. A layer
 has `kind` (`flakes`, `grains`, `whirl`, `slump`, `carpet`, `plumes`, `curtains`, `haze`), `amount` (the name of
 the number that says how much there is), `count`, `power`, `from`, `box`, `size`, `near` and `streaks`. A script
-calls `Air.paint` once a frame with the amounts and the wind. The same file can hold the goals and waves that
-`Winter.blow` moves the weather by; which names they have is between the file and the game's scripts.
+calls `Air.paint` once a frame with the amounts and the wind.
+
+### Weather that changes
+
+A script keeps an object with the state of the weather and hands it to `Winter` once a frame. Its `situation` holds the
+traits, numbers from 0 to 1 by names of the game's own; only `wind`, `gusts` and `large` (big flakes fall slower) mean
+something to the engine. When the weather changes, and to what, is up to the script:
+
+- `Winter.approach(weather, aim, dt)` moves every trait towards `aim`: `{ goal, second, progress, buildup, seconds, swells,
+  strength, jump }`. `goal` holds the same traits as the `situation`, `second` with `progress` mixes another one in,
+  `buildup` (`{trait: [times at first, times at last, seconds]}`) lets a trait grow over the `seconds` this has lasted, and
+  `jump` puts everything there at once. `weather.PACE` says how many seconds each trait takes, `weather.WANDERING` how
+  much it wanders by itself (`weather.phases` holds a random number for each), and `weather.requests`
+  (`{trait: [value, until]}`) come before the goal.
+- `Winter.wave(state, rules, dt)` is for storms that come and go: `rules` hold `lasts`, `breaks` and `strength`, each
+  `[least, most]`; `state` keeps `time`, `isOngoing` and `strength`. `swells` in the aim names the traits a wave drives.
+- `Winter.blow(weather, dt, tempo)` counts the gusts (`gust`), the wind (`windPower`, `windDirection`, around
+  `mainDirection`) and how far the flakes have flown (`offset`, `snowSpeed`).
+- `Winter.probeSpot(weather, scene, player, quiet, dt)` looks on the map of the scene (`weather.maps`, made with `Field`)
+  where the player stands. `weather.cover` gets, from 0 to 1, `opening` (in the wind), `roof`, `street` (between things
+  taller than `weather.TALL`, usually 9 m), `gap` (a passage through one) and `interior`.
+
+### Tracks (`data/tracks.json`)
+
+Whoever walks leaves prints, and what rolls or slides leaves furrows, on ground whose `surface` takes them.
+`Winter.trackRules(data, textures, game)` reads the file, `Winter.walkTracks(scene, { player, still, running, onStep, people,
+human })` lays what is due once a frame and `Winter.paintTracks` draws it.
+
+```json
+{
+  "soft": ["sand"], "hard": ["trodden sand"],
+  "prints": {
+    "boot": {"texture": "tracks", "atlas": [0, 0.25, 0, 0.5], "halfWidth": 0.07, "halfLength": 0.16},
+    "tread": {"texture": "tracks", "atlas": [0.5, 1, 0, 0.5], "halfWidth": 0.2}
+  },
+  "flocks": [{"name": "wheels", "parcels": 20}, {"name": "steps", "parcels": 30, "fadeAfter": 300, "fadeOver": 420}],
+  "walkers": [
+    {"who": "player", "every": 0.45, "running": 0.6, "jump": 1.6, "print": "boot", "flock": "steps"},
+    {"who": "people", "every": 0.5, "jump": 2.2, "print": "boot", "flock": "steps", "unless": {"pose": "sits"}},
+    {"who": "things", "has": "wheels", "every": 0.7, "jump": 3, "print": "tread", "flock": "wheels", "rows": [-1.1, 1.1]}
+  ]
+}
+```
+
+- `soft` (else `snow`) and `hard` (else `packed`) are kinds of ground that take prints; on the hard ones the second row of
+  the picture is used.
+- How deep snow, sand or mud lies is up to the scene: `scene.deepSnow` is `[x0, z0, columns, rows, side]`, a grid with
+  `side` metres between its points (else 1.2), and `scene.snowDepths` holds a depth for each point, row after row. Feet,
+  runners and prints sink into it.
+- `prints` say what each print looks like. `aside` is how far from the middle the feet go and `turned` how far they turn
+  out, `perPlace` how many fit in one place, `anyGround` lays it anywhere, `widens` makes it wider in deep snow.
+- `flocks` are painted in the order given. `parcels` (of `parcel` prints) is the most there are of one flock; the oldest fade
+  after `fadeAfter` seconds. `snowedOver` lets `Winter.ageTracks` hurry them.
+- `walkers` say who leaves what; the first rule that fits counts. `who` is `player`, `people`, `animals` or `things`
+  (the scene's `props`), `has` names a field that only some have, `under` takes people smaller than that. `every` is metres
+  between prints, for people times their stature, and a farther move than `jump` is no walking. `unless` lists fields
+  with the word (or `true` for anything) that stops it, `size` is a fixed size of the print, and `rows` makes furrows in place
+  of steps: how far to each side of the middle they run.
+- `watched` and `drawn` are how many metres from the player walkers leave tracks and tracks are drawn.
 
 ## Lamp rhythms
 
@@ -461,7 +532,8 @@ calls `Air.paint` once a frame with the amounts and the wind. The same file can 
 ```
 
 - `label` is the name and sentence shown in the editor (`"Loose bulb: shines, stutters…"`); `says`, when given,
-  is the short line under the name on the editor's tile.
+  is the short line under the name on the editor's tile. `group` is a word or a list of words: the editor shows
+  the rhythms of a group under a button with that word.
 - `cycle`: `turns` a second (places run from 0 to 1) or `seconds` a round; `turnsByNumber`, `secondsByNumber`,
   `every` and `shiftByNumber` make lamps with different numbers differ.
 - `parts`: the first whose end `to` has not been reached, and whose `when` holds, gives the brightness: `level`,
@@ -508,7 +580,7 @@ Kinds of track: `camera`, `actor`, `person`, `body`, `held`, `touch`, `lamp`, `f
 calls and sounds inside it come every round, and the whole plays `(times - 1) * (to - from)` seconds longer than its
 `length`. A key at `to` with the value of the one at `from` leads softly into the next round. `times: 0` goes round
 until something stops it, like `loop`. The `picture`, `label`, `says` and `mine` of an animation made in the editor
-are for the editor.
+are for the editor, as is `madeOn`: the look of the person a person's animation was made on.
 
 `dials` lists what one place of use may set: `{"name", "label", "kind", "from", "to", "is"}`, where `kind` is `times`
 (rounds of the `repeat`), `length` (all of it is stretched), `size` (how far hands, body or things go, within what a

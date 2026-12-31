@@ -1,0 +1,138 @@
+namespace bleed_engine.things
+
+// What a project tells the editor about itself in `data/editor.json`, all of it optional: words of its own language for
+// doors, walls and rooms, settings that only its scripts read, and the key that acts. See docs/PROJECT.md.
+
+/// The file with all this, as the editor names it.
+pub const HABITS_FILE: str = "editor.json"
+
+pub struct Habits {
+    /// Words in names that tell what a thing is. A record that says it itself (`"kind": "door"`) is never guessed.
+    doors: Vec<str>,
+    windows: Vec<str>,
+    /// Names of long shapes and of groups that make a building.
+    walls: Vec<str>,
+    building: Vec<str>,
+    /// Words that name the use of a room, and what such a room is called.
+    rooms: Vec<(str, str)>,
+    /// Words that begin the name of a model after the deed that made it ("place" in `placeDishes`), and what is said
+    /// after the rest of the name, mostly nothing.
+    making: Vec<(str, str)>,
+    /// The project's own settings: the kind of thing they belong to and how they are shown.
+    fields: Vec<(ThingKind, Setting)>,
+    /// The models at hand in the wheel of the floor.
+    pub quick: Vec<str>,
+    /// The key with which the player acts, "" when the project doesn't say.
+    pub press: str
+}
+
+/// What holds for a project that says nothing.
+pub fn Habits.usual() -> Habits {
+    let rooms: Vec<(str, str)> = [("living", "Living room"), ("kitchen", "Kitchen"), ("bathroom", "Bathroom"), ("toilet", "Toilet"), ("hallway", "Hallway"),
+        ("corridor", "Corridor"), ("bedroom", "Bedroom"), ("cellar", "Cellar"), ("office", "Office"), ("classroom", "Classroom"), ("shop", "Shop"), ("stair", "Stairs")]
+    Habits {
+        doors: ["door"], windows: ["window"], walls: ["wall", "floor", "ceiling", "roof", "partition", "pillar", "beam"],
+        building: ["wall", "floor", "ground", "ceiling", "roof", "window", "stairs", "path", "street", "building"],
+        rooms, making: [], fields: [], quick: [], press: ""
+    }
+}
+
+/// The habits written in the file; what it doesn't say stays as usual.
+pub fn read_habits(file: bleed_engine.data.Value) -> Habits {
+    let out = Habits.usual()
+    out.press = file.text_or("press", "")
+    if file.find("quick") is .Some(list) { out.quick = [m.s.clone() for m in list.items] }
+    let words = file.find("words") ?? bleed_engine.data.nothing()
+    add_words(words, "door", mut out.doors)
+    add_words(words, "window", mut out.windows)
+    add_words(words, "wall", mut out.walls)
+    out.making = pairs_in(words, "making")
+    for list in ["window", "wall", "building"] { add_words(words, list, mut out.building) }
+    let own = pairs_in(words, "rooms")
+    // The project's own come first: of two words found as often the first one wins.
+    for one in out.rooms { own.push(one.clone()) }
+    out.rooms = own
+    let fields = file.find("fields") ?? bleed_engine.data.nothing()
+    for i in 0..fields.names.len() {
+        let .Some(kind) = kind_named(fields.names[i]) else { continue }
+        for one in fields.items[i].items { if read_setting(one) is .Some(setting) { out.fields.push((kind, setting)) } }
+    }
+    out
+}
+
+fn add_words(words: bleed_engine.data.Value, name: str, mut to: Vec<str>) {
+    let .Some(list) = words.find(name) else { return }
+    for w in list.items { if w.s.len() > 0 { to.push(w.s.lower()) } }
+}
+
+/// A record of words, each with what it stands for.
+fn pairs_in(words: bleed_engine.data.Value, name: str) -> Vec<(str, str)> {
+    let list = words.find(name) ?? bleed_engine.data.nothing()
+    [(list.names[i].lower(), list.items[i].s.clone()) for i in 0..list.names.len()]
+}
+
+fn kind_named(name: str) -> Option<ThingKind> {
+    match name {
+        "thing" => .Some(ThingKind.Thing), "person" => .Some(ThingKind.Person), "lamp" => .Some(ThingKind.Lamp), "glow" => .Some(ThingKind.Glow),
+        "spot" => .Some(ThingKind.Spot), "text" => .Some(ThingKind.Text), "sound" => .Some(ThingKind.Sound), "trigger" => .Some(ThingKind.Trigger),
+        "entrance" => .Some(ThingKind.Entrance), "effect" => .Some(ThingKind.Effect), _ => .None
+    }
+}
+
+fn read_setting(one: bleed_engine.data.Value) -> Option<Setting> {
+    let field = one.text_or("field", "")
+    if field.len() == 0 { return .None }
+    let kind = match one.text_or("kind", "text") {
+        "number" => SettingKind.Number, "switch" => SettingKind.Truth, "condition" => SettingKind.Condition, "pose" => SettingKind.Pose,
+        "rhythm" => SettingKind.Rhythm, "colour" => SettingKind.Colour, "effect" => SettingKind.Effect, "talk" => SettingKind.Talk, _ => SettingKind.Text
+    }
+    .Some(Setting { field: field.clone(), label: one.text_or("label", readable(field)), kind, unset: one.text_or("unset", if kind == SettingKind.Truth { "no" } else { "default" }), note: one.text_or("note", "") })
+}
+
+/// The settings of a record: the general ones of its kind, then the project's. A setting that the project describes
+/// itself is shown the project's way.
+pub fn Habits.settings_of(h: Habits, kind: ThingKind, path: str) -> Vec<Setting> {
+    let out = general_settings(kind, path)
+    for i in 0..h.fields.len() {
+        if h.fields[i].0 != kind { continue }
+        let own = h.fields[i].1.clone()
+        let known: Option<u64> = .None
+        for k in 0..out.len() { if out[k].field == own.field { known = .Some(k) } }
+        if known is .Some(k) { out[k] = own } else { out.push(own) }
+    }
+    out
+}
+
+/// What a thing is called. A model made by a script may be named after what the script did; the thing is what it left:
+/// with {"place": "", "furnish": "furnishings"}, `placeDishes` → "Dishes", `furnishLivingRoom` → "Living room furnishings".
+pub fn Habits.thing_name(h: Habits, name: str) -> str {
+    let said = readable(name)
+    let space = blank_in(said)
+    if name.contains(" ") || space == 0 { return said }
+    let first = said[0..space].lower()
+    let rest = said[space + 1..said.len()].clone()
+    for (deed, after) in h.making {
+        if first == deed && rest.len() > 0 { return if after.len() > 0 { "${capital(rest)} $after" } else { capital(rest) } }
+    }
+    said
+}
+
+/// What a record says it is, else what its name tells.
+fn Habits.piece_named(h: Habits, node: bleed_engine.data.Value, name: str) -> Piece {
+    match node.text_or("kind", "") {
+        "door" => return Piece.Door, "window" => return Piece.Window, "thing" => return Piece.None, _ => {}
+    }
+    if any_word_in(name, h.doors) { Piece.Door } else if any_word_in(name, h.windows) { Piece.Window } else { Piece.None }
+}
+
+/// Groups are often named after the part of a building they make.
+fn Habits.of_the_building(h: Habits, name: str) -> bool {
+    let low = name.lower()
+    for word in h.building { if low.contains(word) { return true } }
+    false
+}
+
+fn any_word_in(name: str, words: [str]) -> bool {
+    for word in words { if has_word(name, word) { return true } }
+    false
+}

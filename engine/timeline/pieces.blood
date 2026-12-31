@@ -1,0 +1,556 @@
+namespace bleed_engine.timeline
+
+// An animation put together from ready movements: pieces on rows, each row one thing. A piece starts at its own time
+// or when another one is over, and keeps its dials. All rows are worked out into ordinary keys, so the engine plays
+// the file as any other. The file keeps what it was made of:
+//
+//   "parts":  [{ "row", "kind", "at", "after"?, "dials", "path"?, "reached"? }]
+//   "stands": [{ "row", "start": { "at", "turn", "pitch", "roll" }, "box": [low, high] }]
+//
+// `after` is the number of the piece it follows; `at` is then where that puts it. Pieces of one row add up: what each
+// does from where it starts is laid on what the ones before it have done.
+
+pub struct Piece {
+    pub row: str,
+    pub kind: MadeKind,
+    pub after: Option<u64> = .None,
+    pub at: f64 = 0.0,
+    pub values: Vec<(str, f64)> = [],
+    pub path: Vec<[f64; 3]> = [],
+    pub reached: f64 = -1.0
+}
+
+/// Where the thing of a row stands before anything happens.
+pub struct Stood { pub row: str, pub shape: Shape }
+
+pub struct Pieces {
+    pub pieces: Vec<Piece> = [],
+    pub stands: Vec<Stood> = []
+}
+
+/// A piece with its place in time and its keys from where the thing is when it starts.
+pub struct Laid {
+    pub from: f64,
+    pub to: f64,
+    pub made: Made,
+    pub plan: Plan
+}
+
+/// The channels of a thing that pieces write; others of a row stay as they are.
+pub const PIECE_CHANNELS: [str; 4] = ["at", "turn", "pitch", "roll"]
+
+pub fn Piece.duplicate(p: Piece) -> Piece {
+    Piece { row: p.row.clone(), kind: p.kind, after: p.after, at: p.at, values: [(v.0.clone(), v.1) for v in p.values], path: [x for x in p.path], reached: p.reached }
+}
+
+pub fn Pieces.duplicate(p: Pieces) -> Pieces {
+    Pieces { pieces: [x.duplicate() for x in p.pieces], stands: [Stood { row: s.row.clone(), shape: s.shape.duplicate() } for s in p.stands] }
+}
+
+pub fn Pieces.stood(p: Pieces, row: str) -> Shape {
+    for s in p.stands { if s.row == row { return s.shape.duplicate() } }
+    Shape {}
+}
+
+/// Adds a row for a thing when it has none.
+pub fn Pieces.add_row(mut p: Pieces, row: str, move shape: Shape) {
+    for s in p.stands { if s.row == row { return } }
+    p.stands.push(Stood { row: row.clone(), shape: move shape })
+}
+
+fn Pieces.made_from(p: Pieces, i: u64, move shape: Shape) -> Made {
+    let one = p.pieces[i].duplicate()
+    Made { kind: one.kind, shape: move shape, values: move one.values.clone(), path: move one.path.clone(), reached: one.reached }
+}
+
+/// How long a piece takes: it hangs on its dials alone.
+pub fn Pieces.seconds(p: Pieces, i: u64) -> f64 { plan_of(p.made_from(i, move p.stood(p.pieces[i].row))).length }
+
+/// When each piece starts and ends.
+pub fn Pieces.times(p: Pieces) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 0..p.pieces.len() {
+        // Back along the links to a piece with a time of its own; a ring of links ends where it began.
+        let chain: Vec<u64> = [i]
+        let k = i
+        while p.pieces[k].after is .Some(j) && j < p.pieces.len() && !chain.contains(j) { chain.push(j); k = j }
+        let from = p.pieces[k].at.max(0.0)
+        let n = chain.len() - 1
+        while n > 0 { from += p.seconds(chain[n]); n -= 1 }
+        out.push((thousandths_of(from), thousandths_of(from + p.seconds(i))))
+    }
+    out
+}
+
+fn thousandths_of(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+
+/// The value of a planned channel at a moment of its piece.
+fn planned_at(c: PlannedChannel, time: f64) -> Vec<f64> {
+    let n = c.keys.len()
+    if time <= c.keys[0].time { return [x for x in c.keys[0].value] }
+    for i in 1..n {
+        if time >= c.keys[i].time { continue }
+        let a = c.keys[i - 1].time
+        let share = eased(ease_of(c.keys[i - 1].ease), [], (time - a) / (c.keys[i].time - a).max(0.000001))
+        return [c.keys[i - 1].value[k] + (c.keys[i].value[k] - c.keys[i - 1].value[k]) * share for k in 0..c.keys[i].value.len()]
+    }
+    [x for x in c.keys[n - 1].value]
+}
+
+fn base_of(shape: Shape, channel: str) -> Vec<f64> {
+    if channel == "at" { [shape.at[0], shape.at[1], shape.at[2]] }
+    else if channel == "turn" { [shape.turn] } else if channel == "pitch" { [shape.pitch] } else { [shape.roll] }
+}
+
+fn channel_in(plan: Plan, name: str) -> Option<u64> {
+    for i in 0..plan.channels.len() { if plan.channels[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Adds to `value` what one piece has done in this channel by the time `time`.
+fn add_done(mut value: Vec<f64>, l: Laid, channel: str, time: f64) {
+    if time <= l.from { return }
+    let .Some(c) = channel_in(l.plan, channel) else { return }
+    let now = planned_at(l.plan.channels[c], time - l.from)
+    for k in 0..value.len() { value[k] += now[k] - l.plan.channels[c].keys[0].value[k] }
+}
+
+fn set_base(mut shape: Shape, channel: str, value: Vec<f64>) {
+    if channel == "at" { shape.at = [value[0], value[1], value[2]] }
+    else if channel == "turn" { shape.turn = value[0] } else if channel == "pitch" { shape.pitch = value[0] } else { shape.roll = value[0] }
+}
+
+/// Where the thing of a row is at a moment, given its pieces as they are laid.
+fn shape_after(p: Pieces, laid: Vec<Laid>, row: str, time: f64, done: Vec<bool>) -> Shape {
+    let shape = p.stood(row)
+    for channel in PIECE_CHANNELS {
+        let value = base_of(shape, channel)
+        for i in 0..laid.len() { if done[i] && p.pieces[i].row == row { add_done(mut value, laid[i], channel, time) } }
+        set_base(mut shape, channel, value)
+    }
+    shape
+}
+
+/// Every piece with its time and its keys, in the order of the list.
+pub fn Pieces.laid(p: Pieces) -> Vec<Laid> {
+    let times = p.times()
+    let out: Vec<Laid> = []
+    for i in 0..p.pieces.len() {
+        let made = p.made_from(i, move p.stood(p.pieces[i].row))
+        let plan = plan_of(made)
+        out.push(Laid { from: times[i].0, to: times[i].1, made: move made, plan: move plan })
+    }
+    // Earliest first: each starts from where the earlier ones of its row have left the thing.
+    let done: Vec<bool> = [false for _ in 0..p.pieces.len()]
+    for _ in 0..p.pieces.len() {
+        let next = p.pieces.len()
+        for i in 0..p.pieces.len() { if !done[i] && (next == p.pieces.len() || out[i].from < out[next].from) { next = i } }
+        let shape = shape_after(p, out, p.pieces[next].row, out[next].from, done)
+        out[next].made = p.made_from(next, move shape)
+        out[next].plan = plan_of(out[next].made)
+        done[next] = true
+    }
+    out
+}
+
+/// Where the thing of a row is at a moment.
+pub fn Pieces.stand_at(p: Pieces, laid: Vec<Laid>, row: str, time: f64) -> Shape {
+    shape_after(p, laid, row, time, [true for _ in 0..laid.len()])
+}
+
+/// The pieces of a row in the order they start.
+pub fn Pieces.of_row(p: Pieces, row: str) -> Vec<u64> {
+    let times = p.times()
+    let out: Vec<u64> = [i for i in 0..p.pieces.len() if p.pieces[i].row == row]
+    out.sort_by_key { i => (times[i].0 * 1000.0).round().to_i64() }
+    out
+}
+
+// ---- the keys of a row ----
+
+/// Keys closer than this are one.
+const SAME: f64 = 0.0005
+/// How often a stretch where two pieces move the same channel is sampled.
+const SAMPLE: f64 = 0.05
+
+/// The numbers of the pieces that move a channel of a row, earliest first.
+fn movers_of(p: Pieces, laid: Vec<Laid>, row: str, channel: str) -> Vec<u64> {
+    [i for i in p.of_row(row) if channel_in(laid[i].plan, channel) is .Some(_)]
+}
+
+/// Whether two of them move at the same time.
+fn overlap(laid: Vec<Laid>, movers: Vec<u64>) -> bool {
+    let end: f64 = 0.0
+    for n in 0..movers.len() {
+        if n > 0 && laid[movers[n]].from < end - SAME { return true }
+        end = end.max(laid[movers[n]].to)
+    }
+    false
+}
+
+/// Puts a key at the end of the list; one at the same time as the last takes its place.
+fn push_key(mut keys: Vec<Planned>, time: f64, move value: Vec<f64>, ease: str) {
+    let key = Planned { time: thousandths_of(time), value: [thousandths_of(x) for x in value], ease: ease.clone() }
+    if keys.len() > 0 && keys[keys.len() - 1].time >= key.time - SAME { keys[keys.len() - 1] = move key; return }
+    keys.push(move key)
+}
+
+/// One after another: each piece's own keys, moved to where the thing has got to.
+fn keys_in_turn(shape: Shape, laid: Vec<Laid>, movers: Vec<u64>, channel: str) -> Vec<Planned> {
+    let at = base_of(shape, channel)
+    let keys: Vec<Planned> = []
+    if movers.len() > 0 && laid[movers[0]].from > SAME { push_key(mut keys, 0.0, [x for x in at], "line") }
+    for i in movers {
+        let c = channel_in(laid[i].plan, channel) ?? 0
+        let count = laid[i].plan.channels[c].keys.len()
+        for k in 0..count {
+            let time = laid[i].from + laid[i].plan.channels[c].keys[k].time
+            let value = [at[n] + laid[i].plan.channels[c].keys[k].value[n] - laid[i].plan.channels[c].keys[0].value[n] for n in 0..at.len()]
+            let ease = if k + 1 == count { "line" } else { laid[i].plan.channels[c].keys[k].ease.clone() }
+            push_key(mut keys, time, move value, ease)
+        }
+        for n in 0..at.len() { at[n] += laid[i].plan.channels[c].keys[count - 1].value[n] - laid[i].plan.channels[c].keys[0].value[n] }
+    }
+    keys
+}
+
+/// Two at once: their sum, sampled at every key of either and often enough between.
+fn keys_summed(shape: Shape, laid: Vec<Laid>, movers: Vec<u64>, channel: str) -> Vec<Planned> {
+    let times: Vec<f64> = [0.0]
+    for i in movers {
+        let c = channel_in(laid[i].plan, channel) ?? 0
+        for k in laid[i].plan.channels[c].keys { times.push(laid[i].from + k.time) }
+        let t = laid[i].from
+        while t < laid[i].to { times.push(t); t += SAMPLE }
+    }
+    times.sort_by_key { t => (t * 1000.0).round().to_i64() }
+    let keys: Vec<Planned> = []
+    for t in times {
+        let value = base_of(shape, channel)
+        for i in movers { add_done(mut value, laid[i], channel, t) }
+        push_key(mut keys, t, move value, "line")
+    }
+    keys
+}
+
+/// The keys of a row: nothing for a channel no piece moves.
+pub fn Pieces.row_plan(p: Pieces, laid: Vec<Laid>, row: str) -> Plan {
+    let channels: Vec<PlannedChannel> = []
+    let shape = p.stood(row)
+    for name in PIECE_CHANNELS {
+        let movers = movers_of(p, laid, row, name)
+        if movers.len() == 0 { continue }
+        let keys = if overlap(laid, movers) { keys_summed(shape, laid, movers, name) } else { keys_in_turn(shape, laid, movers, name) }
+        channels.push(PlannedChannel { name: name.clone(), keys: move keys })
+    }
+    let length: f64 = 0.0
+    for i in 0..laid.len() { if p.pieces[i].row == row { length = length.max(laid[i].to) } }
+    Plan { channels: move channels, length, looped: p.loops() }
+}
+
+/// Only a single piece that goes round makes the whole animation go round.
+pub fn Pieces.loops(p: Pieces) -> bool { p.pieces.len() == 1 && made_loops(p.pieces[0].kind) }
+
+/// The moment the last piece is over.
+pub fn Pieces.end(p: Pieces) -> f64 {
+    let out: f64 = 0.0
+    for t in p.times() { out = out.max(t.1) }
+    out
+}
+
+// ---- changing ----
+
+/// A new piece; its number.
+pub fn Pieces.add(mut p: Pieces, row: str, kind: MadeKind, after: Option<u64>, at: f64) -> u64 {
+    p.pieces.push(Piece { row: row.clone(), kind, after, at: thousandths_of(at) })
+    p.pieces.len() - 1
+}
+
+/// The piece of a row that is over last: what "+ then..." follows.
+pub fn Pieces.last_of(p: Pieces, row: str) -> Option<u64> {
+    let times = p.times()
+    let best: Option<u64> = .None
+    let end: f64 = -1.0
+    for i in 0..p.pieces.len() { if p.pieces[i].row == row && times[i].1 > end { end = times[i].1; best = .Some(i) } }
+    best
+}
+
+/// Takes a piece out. What followed it follows what it followed, or keeps its time.
+pub fn Pieces.remove(mut p: Pieces, i: u64) {
+    if i >= p.pieces.len() { return }
+    let times = p.times()
+    let gone = p.pieces[i].duplicate()
+    for k in 0..p.pieces.len() {
+        if p.pieces[k].after is .Some(j) && j == i {
+            p.pieces[k].after = if gone.after is .Some(before) && before != k { Option.Some(before) } else { Option.None }
+            if p.pieces[k].after is .None { p.pieces[k].at = times[i].0 }
+        }
+    }
+    for k in 0..p.pieces.len() {
+        if p.pieces[k].after is .Some(j) && j > i { p.pieces[k].after = .Some(j - 1) }
+    }
+    let _ = (try p.pieces.remove(i)).ok()
+}
+
+/// Whether `i` comes, over any number of links, after `j`.
+pub fn Pieces.follows(p: Pieces, i: u64, j: u64) -> bool {
+    let k = i
+    for _ in 0..p.pieces.len() {
+        let .Some(before) = p.pieces[k].after else { return false }
+        if before == j { return true }
+        k = before
+    }
+    false
+}
+
+/// Puts a piece where it was let go: at the end of another one it follows it, at the start of another one it starts
+/// with it (and follows what that one follows), else it has that time of its own. `reach` is how near counts.
+pub fn Pieces.put_at(mut p: Pieces, i: u64, time: f64, reach: f64) {
+    let times = p.times()
+    let near = reach
+    let after: Option<u64> = .None
+    let at = time.max(0.0)
+    for j in 0..p.pieces.len() {
+        // What follows the piece moves with it: it cannot lead it.
+        if j == i || p.follows(j, i) { continue }
+        if (times[j].1 - time).abs() <= near {
+            near = (times[j].1 - time).abs()
+            after = .Some(j)
+            at = times[j].1
+        }
+        if (times[j].0 - time).abs() < near {
+            near = (times[j].0 - time).abs()
+            after = p.pieces[j].after
+            if after is .Some(k) && (k == i || p.follows(k, i)) { after = .None }
+            at = times[j].0
+        }
+    }
+    p.pieces[i].after = after
+    p.pieces[i].at = thousandths_of(at)
+}
+
+/// Sets how long a piece is, by its dial of time.
+pub fn Pieces.stretch(mut p: Pieces, i: u64, seconds: f64) {
+    let now = p.seconds(i)
+    if now <= 0.0 { return }
+    let made = p.made_from(i, move p.stood(p.pieces[i].row))
+    // A fall and a way back take longer than the dial says: the dial changes by the same share.
+    let wanted = made.get("seconds") * seconds / now
+    for d in dials_of(made.kind, made.shape) {
+        if d.name == "seconds" { made.set("seconds", thousandths_of((wanted / d.step).round() * d.step)) }
+    }
+    p.pieces[i].values = move made.values.clone()
+}
+
+// ---- what a piece is called ----
+
+/// The words in a block: "Slides 18 cm", "Falls over", "Spins once".
+pub fn piece_words(m: Made) -> str {
+    match m.kind {
+        .Opens | .Slides => made_sentence(m)
+        .Shakes => "Shakes ${(m.get("far") * 100.0).round().to_i64()} cm"
+        .Spins => {
+            let n = m.get("turns").to_u64()
+            if n == 1 { "Spins once" } else { "Spins $n times" }
+        }
+        _ => made_title(m.kind)
+    }
+}
+
+// ---- in a file ----
+
+fn stood_value(s: Stood) -> bleed_engine.data.Value {
+    let whole = made_value(Made { kind: MadeKind.Opens, shape: s.shape.duplicate() }, "")
+    let out = bleed_engine.data.record().with("row", bleed_engine.data.text(s.row.clone()))
+    for name in ["start", "box"] { if whole.find(name) is .Some(v) { let _ = out.put(name, move v) } }
+    out
+}
+
+fn part_value(p: Piece, l: Laid) -> bleed_engine.data.Value {
+    let whole = made_value(l.made, "")
+    let out = bleed_engine.data.record().with("row", bleed_engine.data.text(p.row.clone()))
+        .with("kind", bleed_engine.data.text(made_word(p.kind))).with("at", bleed_engine.data.number(l.from))
+    if p.after is .Some(j) { let _ = out.put("after", bleed_engine.data.number(j.to_f64())) }
+    for name in ["dials", "path", "reached"] { if whole.find(name) is .Some(v) { let _ = out.put(name, move v) } }
+    out
+}
+
+/// What a sequence says it was put together from. Nothing for plain keys.
+pub fn read_pieces(sequence: bleed_engine.data.Value) -> Option<Pieces> {
+    let stands = sequence.find("stands")?
+    let out = Pieces {}
+    for s in stands.items {
+        // A stand reads as the start of a ready movement does.
+        let whole = s.clone()
+        let _ = whole.put("kind", bleed_engine.data.text("opens"))
+        let made = bleed_engine.data.record().with("made", move whole)
+        if read_made(made) is .Some(found) { out.add_row(s.text_or("row", ""), move found.1.shape.duplicate()) }
+    }
+    let parts = sequence.find("parts") ?? bleed_engine.data.list([])
+    for part in parts.items {
+        let kind = made_kind(part.text_or("kind", ""))?
+        let one = Piece { row: part.text_or("row", ""), kind, at: part.number_or("at", 0.0), reached: part.number_or("reached", -1.0) }
+        if part.find("after") is .Some(j) { one.after = .Some(j.x.max(0.0).to_u64()) }
+        if part.find("dials") is .Some(d) { for i in 0..d.names.len() { one.values.push((d.names[i].clone(), d.items[i].x)) } }
+        if part.find("path") is .Some(path) {
+            for p in path.items { if p.items.len() == 3 { one.path.push([p.items[0].x, p.items[1].x, p.items[2].x]) } }
+        }
+        out.pieces.push(move one)
+    }
+    .Some(move out)
+}
+
+fn track_for(mut sequence: bleed_engine.data.Value, row: str) -> u64 {
+    if !sequence.has("tracks") { let _ = sequence.put("tracks", bleed_engine.data.list([])) }
+    let tracks = sequence.find("tracks") ?? bleed_engine.data.list([])
+    for i in 0..tracks.items.len() {
+        if tracks.items[i].text_or("target", "") == row && tracks.items[i].text_or("kind", "") == "actor" { return i }
+    }
+    let track = bleed_engine.data.record().with("kind", bleed_engine.data.text("actor")).with("name", bleed_engine.data.text(row.clone()))
+        .with("target", bleed_engine.data.text(row.clone())).with("channels", bleed_engine.data.record())
+    if sequence.where_is("tracks") is .Some(t) { sequence.items[t].items.push(move track) }
+    tracks.items.len()
+}
+
+fn is_piece_channel(name: str) -> bool {
+    for one in PIECE_CHANNELS { if one == name { return true } }
+    false
+}
+
+/// The channels of a row's track with those of pieces written again.
+fn row_channels(was: bleed_engine.data.Value, plan: Plan) -> bleed_engine.data.Value {
+    let out = bleed_engine.data.record()
+    for i in 0..was.names.len() {
+        if !is_piece_channel(was.names[i]) { let _ = out.put(was.names[i], was.items[i].clone()) }
+    }
+    let written = channels_value(plan)
+    for i in 0..written.names.len() { let _ = out.put(written.names[i], written.items[i].clone()) }
+    out
+}
+
+/// Writes the pieces into the sequence: the parts themselves, the keys of every row, the length and the loop.
+pub fn write_pieces(mut sequence: bleed_engine.data.Value, p: Pieces) {
+    let laid = p.laid()
+    for s in p.stands {
+        let t = track_for(mut sequence, s.row)
+        let was = sequence.find("tracks/$t/channels") ?? bleed_engine.data.record()
+        let _ = sequence.put("tracks/$t/channels", row_channels(was, p.row_plan(laid, s.row)))
+    }
+    let _ = sequence.put("parts", bleed_engine.data.list([part_value(p.pieces[i], laid[i]) for i in 0..p.pieces.len()]))
+    let _ = sequence.put("stands", bleed_engine.data.list([stood_value(s) for s in p.stands]))
+    if p.loops() { let _ = sequence.put("loop", bleed_engine.data.list([bleed_engine.data.number(0.0), bleed_engine.data.number(p.end())])) }
+    else { let _ = sequence.take("loop") }
+    write_asks(mut sequence, p)
+    let rest = read_sequence(sequence)
+    let _ = sequence.put("length", bleed_engine.data.number(thousandths_of(p.end().max(content_end(rest)))))
+}
+
+/// Whether words are ones `write_asks` made up, which follow what the row does.
+fn asked_by_itself(words: str, row: str) -> bool {
+    if words == "What moves?" || words == "What else moves?" || words == "What moves as “$row” did?" { return true }
+    for k in MADE_KINDS { if words == "What ${made_word(k)}?" { return true } }
+    false
+}
+
+/// What a place of use asks for each thing, in the words of what it does last; the first may not be left out. One
+/// thing needs no asking.
+fn write_asks(mut sequence: bleed_engine.data.Value, p: Pieces) {
+    let rows = thing_rows(sequence)
+    if rows.len() < 2 { let _ = sequence.take("asks"); return }
+    let was = sequence.find("asks") ?? bleed_engine.data.list([])
+    let asks: Vec<bleed_engine.data.Value> = []
+    for n in 0..rows.len() {
+        let says = if n == 0 { "What moves?" } else { "What else moves?" }
+        let typed = false
+        // The one it is put on is always there; what was ticked or typed for another stays.
+        let may = n > 0
+        for one in was.items {
+            if one.text_or("row", "") != rows[n] { continue }
+            may = n > 0 && one.truth_or("may", false)
+            let words = one.text_or("says", "")
+            if words.len() > 0 && !asked_by_itself(words, rows[n]) { says = words.clone(); typed = true }
+        }
+        if !typed {
+            if p.last_of(rows[n]) is .Some(i) { says = "What ${made_word(p.pieces[i].kind)}?" }
+            // A row broken into moments still does what it was asked for.
+            else { for one in was.items { if one.text_or("row", "") == rows[n] && one.text_or("says", "").len() > 0 { says = one.text_or("says", "").clone() } } }
+        }
+        let one = bleed_engine.data.record().with("row", bleed_engine.data.text(rows[n].clone())).with("says", bleed_engine.data.text(move says))
+        if may { let _ = one.put("may", bleed_engine.data.truth(true)) }
+        asks.push(move one)
+    }
+    let _ = sequence.put("asks", bleed_engine.data.list(move asks))
+}
+
+/// Whether the keys are still the ones the pieces give: false once a key was changed by hand.
+pub fn still_pieced(sequence: bleed_engine.data.Value) -> bool {
+    let .Some(p) = read_pieces(sequence) else { return true }
+    let again = sequence.clone()
+    write_pieces(mut again, p)
+    let was = sequence.find("tracks") ?? bleed_engine.data.list([])
+    let now = again.find("tracks") ?? bleed_engine.data.list([])
+    if was.items.len() != now.items.len() { return false }
+    for i in 0..was.items.len() {
+        if written_channels(was.items[i]) != written_channels(now.items[i]) { return false }
+    }
+    true
+}
+
+fn written_channels(track: bleed_engine.data.Value) -> str {
+    let channels = track.find("channels") ?? bleed_engine.data.record()
+    let out = ""
+    for name in PIECE_CHANNELS { if channels.find(name) is .Some(v) { out = "$out$name${v.write_short()}" } }
+    out
+}
+
+/// A sequence made of one ready movement as an animation of one piece. Nothing for one of a person, or once its keys
+/// were changed by hand.
+pub fn pieces_of_made(sequence: bleed_engine.data.Value) -> Option<Pieces> {
+    let (who, made) = read_made(sequence)?
+    if made_for_people(made.kind) || !still_made(sequence) { return .None }
+    let out = Pieces {}
+    out.add_row(who, move made.shape.duplicate())
+    out.pieces.push(Piece { row: who.clone(), kind: made.kind, values: move made.values.clone(), path: move made.path.clone(), reached: made.reached })
+    .Some(move out)
+}
+
+/// Writes an animation that was one ready movement as one of pieces: "made" goes, its sound stays as any other.
+pub fn made_to_pieces(mut sequence: bleed_engine.data.Value, p: Pieces) {
+    let _ = sequence.take("made")
+    if sequence.where_is("tracks") is .Some(t) {
+        for i in 0..sequence.items[t].items.len() { let _ = sequence.items[t].items[i].take("withMovement") }
+    }
+    write_pieces(mut sequence, p)
+}
+
+/// The pieces of a row become plain moments: the keys stay, the pieces go. What followed one of them keeps its time.
+pub fn break_row(mut sequence: bleed_engine.data.Value, mut p: Pieces, row: str) {
+    let n = p.pieces.len()
+    while n > 0 {
+        n -= 1
+        if p.pieces[n].row != row { continue }
+        let times = p.times()
+        for k in 0..p.pieces.len() {
+            if p.pieces[k].after is .Some(j) && j == n { p.pieces[k].after = .None; p.pieces[k].at = times[k].0 }
+        }
+        p.remove(n)
+    }
+    let stands: Vec<Stood> = [Stood { row: s.row.clone(), shape: s.shape.duplicate() } for s in p.stands if s.row != row]
+    p.stands = move stands
+    if p.stands.len() == 0 {
+        let _ = sequence.take("parts")
+        let _ = sequence.take("stands")
+        return
+    }
+    write_pieces(mut sequence, p)
+}
+
+/// Takes a thing out of the animation: its pieces and its track.
+pub fn drop_row(mut sequence: bleed_engine.data.Value, mut p: Pieces, row: str) {
+    break_row(mut sequence, mut p, row)
+    if sequence.where_is("tracks") is .Some(t) {
+        let kept = [track.clone() for track in sequence.items[t].items if !(track.text_or("target", "") == row && track.text_or("kind", "") == "actor")]
+        sequence.items[t].items = move kept
+    }
+    write_asks(mut sequence, p)
+}
