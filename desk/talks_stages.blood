@@ -1,0 +1,112 @@
+namespace desk
+
+// The head of the strip: a column for every stage of the story. A stage in which this person has a talk of its own
+// shows its name; the others are thin, tell their name under the mouse and take a new talk there.
+
+pub const HEAD_HIGH: f32 = 24.0
+const THIN_WIDE: f32 = 16.0
+/// The most of the strip that the thin columns take together.
+const THIN_SHARE: f32 = 0.4
+const COLUMN_EDGE: u32 = 0x3A3D42
+
+/// A column of the strip.
+pub struct Column { pub x: f32, pub w: f32, pub stage: u64, pub thin: bool }
+
+/// The widths of a thin column and of another, when `thin` of the `all` columns are thin and they fill `width`.
+pub fn column_widths(width: f32, all: u64, thin: u64) -> (f32, f32) {
+    if thin == 0 || thin >= all { let each = width / all.to_f32().max(1.0); return (each, each) }
+    let narrow = THIN_WIDE.min(width * THIN_SHARE / thin.to_f32())
+    (narrow, (width - narrow * thin.to_f32()) / (all - thin).to_f32())
+}
+
+pub fn App.strip_columns(s: App, width: f32) -> Vec<Column> {
+    let n = s.talks.stages.len()
+    let .Some(p) = s.talk_who() else { return [] }
+    let busy: Vec<bool> = [false for i in 0..n]
+    for k in 0..s.talks.people[p].versions.len() {
+        let version = s.talks.people[p].versions[k].clone()
+        if !s.dated(version) { continue }
+        let (low, high) = s.stages_of_version(version)
+        for i in low..high + 1 { busy[i] = true }
+    }
+    let empty = 0u64
+    for one in busy { if !one { empty += 1 } }
+    let (thin, full) = column_widths(width - 24.0, n, empty)
+    let out: Vec<Column> = []
+    let x: f32 = 12.0
+    for i in 0..n {
+        let narrow = !busy[i] && empty < n
+        let w = if narrow { thin } else { full }
+        out.push(Column { x, w, stage: i, thin: narrow })
+        x += w
+    }
+    out
+}
+
+pub fn stage_heads(s: App, mut v: ui.View<Msg>, columns: Vec<Column>, high: f32) -> u64 {
+    let ix: u64 = 0
+    // The stage of the version on the screen is lit.
+    let lit: Option<u64> = .None
+    if s.talk_version() is .Some(version) { if s.dated(version) { let (low, _) = s.stages_of_version(version); lit = .Some(low) } }
+    for c in columns {
+        let (x, w, stage, thin) = (c.x, c.w, c.stage, c.thin)
+        let line = v.style(ui.Style { bg: .Some(rgb(COLUMN_EDGE)) })
+        at_place(mut v, ix, x - 2.0, 2.0, 1.0, high - 4.0) { mut v =>
+            v.col("line", ui.Box { style: line, w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: high - 4.0 } }) { mut v => }
+        }
+        ix += 1
+        if thin { continue }
+        let title = s.talks.stages[stage].title.clone()
+        let cut = fitted(mut v, title, w - 6.0)
+        let room = v.measure_text(cut, face(11.5, false)) + 2.0
+        let colour: u32 = if lit == .Some(stage) { 0xE0B04A } else { 0xA9ADB5 }
+        at_place(mut v, ix, x + (w - 4.0 - room) / 2.0, 4.0, room, 17.0) { mut v =>
+            v.col("stage", ui.Box { w: ui.Sizing.Fixed { pt: room }, h: ui.Sizing.Fixed { pt: 17.0 } }) { mut v =>
+                talk_text(mut v, "title", cut, room, 16.0, 11.5, false, colour)
+                if cut != title { full_on_hover(mut v, title) }
+            }
+        }
+        ix += 1
+    }
+    ix
+}
+
+/// "+" under a stage in which the person says nothing of their own: a new version of the talk on the screen. In a
+/// thin column it shows under the mouse, with the name of the stage.
+pub fn stage_pluses(s: App, mut v: ui.View<Msg>, columns: Vec<Column>, taken: Vec<u64>, high: f32, from: u64) -> u64 {
+    let ix = from
+    let adds = if s.talk_version() is .Some(version) { version.way.len() > 0 } else { false }
+    for c in columns {
+        let (x, w, stage, thin) = (c.x, c.w, c.stage, c.thin)
+        if thin {
+            let over = s.talks.over == .Some(stage)
+            let title = s.talks.stages[stage].title.clone()
+            at_place(mut v, ix, x, 2.0, (w - 3.0).max(2.0), high - 4.0) { mut v =>
+                let ground = talk_card(mut v, if over { 0x3A3F48 } else { TALK_BACK }, 4.0, 0u32)
+                v.col("thin", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: (w - 3.0).max(2.0) }, h: ui.Sizing.Fixed { pt: high - 4.0 }, align: ui.Align.Center, pad: ui.Insets { left: 0.0, top: HEAD_HIGH + 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    if over && adds { talk_text(mut v, "plus", "+", 10.0, 17.0, 13.0, false, DIM) }
+                    if adds { v.on_click(Msg.Talks(TalkMsg.AddVersion(stage))) }
+                    v.on_input({ move ev =>
+                        match ev.kind {
+                            .Move => .Send(Msg.Talks(TalkMsg.OverStage(stage, title.clone(), ev.rect.x, ev.rect.y + ev.rect.h + 3.0)))
+                            .Leave => .Send(Msg.Talks(TalkMsg.OffStage))
+                            _ => .Pass
+                        }
+                    })
+                }
+            }
+            ix += 1
+            continue
+        }
+        if !adds || taken.contains(stage) { continue }
+        at_place(mut v, ix, x, HEAD_HIGH, w - 4.0, 26.0) { mut v =>
+            let edge = talk_card(mut v, TALK_BACK, 6.0, 0x55585E)
+            v.row("add", ui.Box { style: edge, w: ui.Sizing.Fixed { pt: w - 4.0 }, h: ui.Sizing.Fixed { pt: 26.0 }, align: ui.Align.Center, pad: ui.Insets { left: (w - 12.0) / 2.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                talk_text(mut v, "plus", "+", 10.0, 17.0, 13.0, false, DIM)
+                v.on_click(Msg.Talks(TalkMsg.AddVersion(stage)))
+            }
+        }
+        ix += 1
+    }
+    ix
+}

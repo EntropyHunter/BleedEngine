@@ -299,6 +299,21 @@ const tests = {
     assert.strictEqual(await read('data/scene.json'), '{"name":"shed"}');
   },
 
+  async 'files of a container marked as first are known, also after a change'() {
+    await fresh(FIRST);
+    const list = JSON.parse(server.get('packs.json'));
+    assert.strictEqual(Packs.isFirst('a/both'), false);
+    for (const line of list.packs) if (line.entries.some((entry) => entry.name === 'a/both')) line.first = true;
+    server.set('packs.json', Buffer.from(JSON.stringify(list)));
+    await open();
+    assert.strictEqual(Packs.isFirst('a/both'), true);
+    write('a/both', 'mine');
+    await Packs.save();
+    await open();
+    assert.strictEqual(Packs.isFirst('a/both'), true);
+    assert.strictEqual(Packs.isFirst('a/none'), false);
+  },
+
   async 'forgetting everything keeps a copy while conflicts wait'() {
     await fresh(FIRST);
     await change();

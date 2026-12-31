@@ -1,0 +1,116 @@
+namespace bleed_engine.timeline
+
+// A moving track that gives way: it slows to a halt while somebody stands in its way, while the one it moves is
+// busy, while a condition of the game holds or while somebody is near, and then goes on from the same place. Its own clock falls behind the sequence's; with `all` the whole
+// sequence's clock is held instead.
+
+/// `yields` of a track.
+pub struct Yields {
+    /// How far ahead, along the way it goes, somebody stands in its way, in metres.
+    pub within: f64 = 1.0,
+    /// How wide the way is.
+    pub width: f64 = 0.8,
+    /// How hard it brakes and starts again, in metres a second each second; 0 stops at once.
+    pub braking: f64 = 0.0,
+    /// It also waits while the one it moves talks or looks, as the stage says.
+    pub talking: bool = false,
+    /// The whole sequence waits with it.
+    pub all: bool = false,
+    /// Whether what stands ahead in its way holds it (`within`, `width`); off for a track that names only other
+    /// reasons.
+    pub way: bool = true,
+    /// The name of a condition the stage answers: it stands while that holds.
+    pub when: str = "",
+    /// It stands while this thing is near: closer than `near_within` metres, with `ahead` only in front of it.
+    pub near: str = "",
+    pub near_within: f64 = 1.0,
+    pub ahead: bool = false,
+    /// It stands this many seconds at most for one holding; 0 for as long as it holds.
+    pub at_most: f64 = 0.0,
+    /// The pose of the one moved while it stands.
+    pub pose: str = ""
+}
+
+/// Whether something at a point of the floor is near enough to hold the track.
+pub fn is_near(h: Option<Heading>, stands: (f64, f64), x: f64, z: f64, y: Yields) -> bool {
+    let dx = x - stands.0
+    let dz = z - stands.1
+    if (dx * dx + dz * dz).sqrt() > y.near_within { return false }
+    if !y.ahead { return true }
+    let .Some(way) = h else { return true }
+    dx * way.dx + dz * way.dz > 0.0
+}
+
+/// Where a track is at a moment, which way it goes and how fast: x, z, the way along x and z, metres a second.
+@derive(Copy)
+pub struct Heading { pub x: f64, pub z: f64, pub dx: f64, pub dz: f64, pub speed: f64 }
+
+pub fn ground_at(t: Track, time: f64) -> Option<(f64, f64)> {
+    for c in 0..t.channels.len() {
+        if t.channels[c].name != "at" { continue }
+        if value_at(t.channels[c].keys, time, false) is .Some(v) && v.numbers.len() == 3 { return .Some((v.numbers[0], v.numbers[2])) }
+    }
+    .None
+}
+
+/// The heading of a track from its `at` keys. Standing still, it faces where it goes next; nothing when it never
+/// goes anywhere from here.
+pub fn heading_at(t: Track, time: f64) -> Option<Heading> {
+    let .Some(here) = ground_at(t, time) else { return .None }
+    let ahead: f64 = 0.1
+    let speed: f64 = -1.0
+    while ahead <= 4.0 {
+        let .Some(there) = ground_at(t, time + ahead) else { return .None }
+        let dx = there.0 - here.0
+        let dz = there.1 - here.1
+        let far = (dx * dx + dz * dz).sqrt()
+        if speed < 0.0 { speed = far / ahead }
+        if far > 0.001 { return .Some(Heading { x: here.0, z: here.1, dx: dx / far, dz: dz / far, speed }) }
+        ahead *= 2.0
+    }
+    .None
+}
+
+/// Whether somebody at a point of the floor stands in the way.
+pub fn in_way(h: Heading, x: f64, z: f64, y: Yields) -> bool {
+    let along = (x - h.x) * h.dx + (z - h.z) * h.dz
+    let side = ((x - h.x) * h.dz - (z - h.z) * h.dx).abs()
+    along > 0.01 && along <= y.within && side <= y.width / 2.0
+}
+
+/// The share of its own speed the track goes at, `passed` seconds after `pace`: down while it is held, up again after.
+pub fn paced(pace: f64, held: bool, speed: f64, braking: f64, passed: f64) -> f64 {
+    let step = if braking > 0.0 && speed > 0.001 { braking / speed * passed } else { 1.0 }
+    if held { (pace - step).max(0.0) } else { (pace + step).min(1.0) }
+}
+
+/// Holds back by what stands in the way (`held`, one for each track): returns how much of `passed` goes by for the
+/// whole sequence, and leaves each track that waits alone that much further behind.
+pub fn Running.hold(mut r: Running, held: Vec<bool>, passed: f64) -> f64 {
+    let count = r.sequence.tracks.len()
+    while r.paces.len() < count { r.paces.push(1.0); r.lags.push(0.0) }
+    while r.stood.len() < count { r.stood.push(0.0) }
+    let whole: f64 = 1.0
+    for t in 0..count {
+        let .Some(y) = r.sequence.tracks[t].yields.clone() else { continue }
+        let speed = if heading_at(r.sequence.tracks[t], r.position - r.lags[t]) is .Some(h) { h.speed } else { 0.0 }
+        let holding = t < held.len() && held[t]
+        // After `at_most` it goes on, until what held it has let go.
+        let stop = holding && (y.at_most <= 0.0 || r.stood[t] < y.at_most)
+        r.stood[t] = if holding { r.stood[t] + passed } else { 0.0 }
+        r.paces[t] = paced(r.paces[t], stop, speed, y.braking, passed)
+        if y.all { whole = whole.min(r.paces[t]) }
+    }
+    for t in 0..count {
+        let .Some(y) = r.sequence.tracks[t].yields.clone() else { continue }
+        if !y.all { r.lags[t] += passed * whole * (1.0 - r.paces[t]) }
+    }
+    passed * whole
+}
+
+/// The furthest any track is behind: the sequence is not over before it has come to its end too.
+pub fn Running.behind(r: Running) -> f64 {
+    let most: f64 = 0.0
+    for t in 0..r.lags.len() { most = most.max(r.lags[t]) }
+    most
+}

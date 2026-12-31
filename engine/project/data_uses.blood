@@ -6,18 +6,17 @@ struct DataReader {
     uses: Vec<(str, Use)>,
     at: u32,
     /// Inside of a condition.
-    asking: bool
+    asking: bool,
+    /// The condition field and the step about the stage of the story.
+    stage: str,
+    moves: str
 }
 
-/// Fields whose value is a name, or a list of names, and what kind of a name it is.
-fn meaning(field: str) -> Option<(Sort, Deed)> {
+/// The names that the data files of every project share; those of facts and steps come from the project's rules.
+fn usual_meaning(field: str) -> Option<(Sort, Deed)> {
     match field {
-        "was" | "wasNot" | "exceptFlag" => .Some((Sort.Flag, Deed.Read)),
         // A movement of a scene holds under this flag whether it is open.
         "remembers" => .Some((Sort.Flag, Deed.Set)),
-        "has" | "lacks" => .Some((Sort.Thing, Deed.Read)),
-        "give" => .Some((Sort.Thing, Deed.Set)),
-        "take" => .Some((Sort.Thing, Deed.Read)),
         "run" | "check" | "checkNot" | "effect" | "gesture" | "pose" => .Some((Sort.Function, Deed.Read)),
         "sound" | "backdrop" => .Some((Sort.Sound, Deed.Read)),
         "scene" => .Some((Sort.Scene, Deed.Read)),
@@ -29,26 +28,58 @@ fn meaning(field: str) -> Option<(Sort, Deed)> {
     }
 }
 
+/// What a name in a record of the state is: flags are what is remembered, the rest are things.
+pub fn record_sort(of: str) -> Sort { if of == "flags" { Sort.Flag } else { Sort.Thing } }
+
+/// A field whose value is a name, or a list of names, and what kind of a name it is.
+fn Project.meaning(p: Project, field: str) -> Option<(Sort, Deed)> {
+    if usual_meaning(field) is .Some(m) { return .Some(m) }
+    if p.rules.facts.place(field) is .Some(k) {
+        if p.rules.facts.all[k].asks == bleed_engine.graph.Question.Every || p.rules.facts.all[k].asks == bleed_engine.graph.Question.None {
+            return .Some((record_sort(p.rules.facts.all[k].of), Deed.Read))
+        }
+    }
+    for kind in p.rules.steps.all {
+        if kind.key != field { continue }
+        for c in kind.changes {
+            if c.how == "put" { return .Some((record_sort(c.of), Deed.Set)) }
+            if c.how == "take" { return .Some((record_sort(c.of), Deed.Read)) }
+        }
+    }
+    .None
+}
+
 /// Fields that are records of names.
-fn meaning_of_keys(field: str) -> Option<(Sort, Deed)> {
+fn Project.meaning_of_keys(p: Project, field: str) -> Option<(Sort, Deed)> {
     match field {
         "remember" => .Some((Sort.Flag, Deed.Set)),
-        "flags" => .Some((Sort.Flag, Deed.Read)),
         "persons" => .Some((Sort.Person, Deed.Made)),
         "places" => .Some((Sort.Place, Deed.Made)),
         "entrances" => .Some((Sort.Entrance, Deed.Made)),
-        _ => .None
+        _ => {
+            let .Some(k) = p.rules.facts.place(field) else { return .None }
+            if p.rules.facts.all[k].asks == bleed_engine.graph.Question.Each { .Some((record_sort(p.rules.facts.all[k].of), Deed.Read)) } else { .None }
+        }
     }
+}
+
+/// The condition field and the step that are about the stage of the story; empty without stages.
+pub fn Project.stage_words(p: Project) -> (str, str) {
+    let .Some(k) = p.rules.facts.stages() else { return ("", "") }
+    let step = ""
+    for kind in p.rules.steps.all { for c in kind.changes { if c.how == "set" && c.of == p.rules.facts.all[k].of { step = kind.key.clone() } } }
+    (p.rules.facts.all[k].name.clone(), step)
 }
 
 /// Reads one file of data.
 fn Project.data_uses(mut p: Project, path: str, v: bleed_engine.data.Value) -> Vec<Use> {
-    let r = DataReader { uses: [], at: 0, asking: false }
+    let (asked, moved) = p.stage_words()
+    let r = DataReader { uses: [], at: 0, asking: false, stage: asked.clone(), moves: moved.clone() }
     if in_folder(path, "scenes") { r.say(base_name(path), Sort.Scene, Deed.Made, false) }
     if in_folder(path, "models") { r.say(base_name(path), Sort.Model, Deed.Made, false) }
     if path == "effects.json" || path.ends_with("/effects.json") { r.effects(v) }
     // Other files hold only texts and tables; their fields are named as their authors liked.
-    if in_folder(path, "talks") { r.talks(v) } else if in_folder(path, "scenes") || in_folder(path, "models") || v.has("stages") { r.walk(v, "") }
+    if in_folder(path, "talks") { p.talk_uses(mut r, v) } else if in_folder(path, "scenes") || in_folder(path, "models") || v.has("stages") { p.walk_uses(mut r, v, "") }
     let out: Vec<Use> = []
     for (name, u) in r.uses {
         let named = u
@@ -73,11 +104,11 @@ fn DataReader.say(mut r: DataReader, name: str, sort: Sort, deed: Deed, field: b
 }
 
 /// The top of a file with talks: every field is one talk.
-fn DataReader.talks(mut r: DataReader, v: bleed_engine.data.Value) {
+fn Project.talk_uses(p: Project, mut r: DataReader, v: bleed_engine.data.Value) {
     for i in 0..v.items.len() {
         r.at += 1
         if i < v.names.len() { r.say(v.names[i], Sort.Talk, Deed.Made, true) }
-        r.inside(v.items[i])
+        p.walk_uses(mut r, v.items[i], "")
     }
 }
 
@@ -103,21 +134,22 @@ fn DataReader.effects(mut r: DataReader, v: bleed_engine.data.Value) {
 }
 
 /// A value standing under the given field.
-fn DataReader.walk(mut r: DataReader, v: bleed_engine.data.Value, field: str) {
-    if v.kind == bleed_engine.data.Kind.Text { if field == "stage" { r.say(number_in(v.s), Sort.Stage, Deed.Read, false) }; if meaning(field) is .Some(m) { r.say(v.s, m.0, m.1, false) }; return }
+fn Project.walk_uses(p: Project, mut r: DataReader, v: bleed_engine.data.Value, field: str) {
+    let staged = field.len() > 0 && (field == r.stage || field == r.moves)
+    if v.kind == bleed_engine.data.Kind.Text { if staged { r.say(number_in(v.s), Sort.Stage, Deed.Read, false) }; if p.meaning(field) is .Some(m) { r.say(v.s, m.0, m.1, false) }; return }
     // `"stage": 2` moves the story on, `"stage": ">=2"` in a condition asks about it; a number in a condition is read too.
-    if field == "stage" && v.kind == bleed_engine.data.Kind.Number { r.say(bleed_engine.data.number_text(v.x), Sort.Stage, if r.asking { Deed.Read } else { Deed.Set }, false); return }
+    if staged && v.kind == bleed_engine.data.Kind.Number { r.say(bleed_engine.data.number_text(v.x), Sort.Stage, if r.asking || field != r.moves { Deed.Read } else { Deed.Set }, false); return }
     if v.kind == bleed_engine.data.Kind.List {
-        for x in v.items { r.at += 1; r.walk(x, field) }
+        for x in v.items { r.at += 1; p.walk_uses(mut r, x, field) }
         return
     }
     if v.kind != bleed_engine.data.Kind.Record { return }
-    let keys = meaning_of_keys(field)
+    let keys = p.meaning_of_keys(field)
     for i in 0..v.items.len() {
         r.at += 1
         if keys is .Some(m) {
             r.say(v.names[i], m.0, m.1, true)
-            r.inside(v.items[i])
+            p.walk_uses(mut r, v.items[i], "")
         } else {
             // A trigger remembers under this flag that it has fired.
             if v.names[i] == "once" && v.items[i].kind == bleed_engine.data.Kind.Text { r.say(v.items[i].s, Sort.Flag, Deed.Set, false) }
@@ -125,13 +157,11 @@ fn DataReader.walk(mut r: DataReader, v: bleed_engine.data.Value, field: str) {
             if field == "sources" && v.names[i] == "effect" { r.say(v.items[i].s, Sort.Effect, Deed.Read, false); continue }
             let outside = r.asking
             if v.names[i] == "when" || v.names[i] == "finished" { r.asking = true }
-            r.walk(v.items[i], v.names[i])
+            p.walk_uses(mut r, v.items[i], v.names[i])
             r.asking = outside
         }
     }
 }
-
-fn DataReader.inside(mut r: DataReader, v: bleed_engine.data.Value) { r.walk(v, "") }
 
 /// Which value has this number, counted as `walk` counts them.
 pub fn path_of(v: bleed_engine.data.Value, at: u32) -> str {

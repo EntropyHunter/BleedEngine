@@ -19,7 +19,11 @@ pub struct StripBlock {
     /// The number of the clip or of the call it stands for.
     pub item: u64 = 0,
     /// How many recordings it takes in turn, one each playing; 0 when it has its one.
-    pub takes: u64 = 0
+    pub takes: u64 = 0,
+    /// The moment the clock waits at until this is over, or -1: it is drawn as wide as that wait.
+    pub gate: f64 = -1.0,
+    /// A still piece between jumps: drawn apart from the pieces beside it.
+    pub apart: bool = false
 }
 
 pub struct StripRow {
@@ -31,7 +35,12 @@ pub struct StripRow {
     pub sentence: str,
     pub blocks: Vec<StripBlock>,
     /// The times of its keys, in order.
-    pub moments: Vec<f64>
+    pub moments: Vec<f64>,
+    /// The list of the track that the moments, or the items of the blocks, are in, when it is none of the usual ones:
+    /// the points of a line of a clip ("clips/0/speedKeys") or the clips of a group ("clips/0/clips").
+    pub list: str = "",
+    /// What the times of that list are counted from.
+    pub shift: f64 = 0.0
 }
 
 /// What a channel's numbers count.
@@ -84,6 +93,7 @@ pub fn ease_words(ease: Ease) -> str {
         .In => "slow at the start"
         .Out => "slow at the end"
         .InOut | .Turn => "slow at both ends"
+        .Write => "written letter by letter"
         .Curve => "its own way"
     }
 }
@@ -162,6 +172,46 @@ fn block_words(t: Track, channel: str, from: f64, to: f64) -> (str, bool) {
         else if d.unit == Unit.Degrees || d.unit == Unit.Radians { "turns" }
         else { "by" }
     ("$how ${measured(d.unit, d.size)}", true)
+}
+
+/// Whether a channel of the row changes bit by bit somewhere between two moments.
+fn glides(t: Track, channel: str, from: f64, to: f64) -> bool {
+    for c in 0..t.channels.len() {
+        if channel.len() > 0 && t.channels[c].name != channel { continue }
+        for i in 1..t.channels[c].keys.len() {
+            if t.channels[c].keys[i - 1].ease == Ease.Hold { continue }
+            if t.channels[c].keys[i - 1].time >= to - 0.001 || t.channels[c].keys[i].time <= from + 0.001 { continue }
+            if changed(t.kind, t.channels[c].name, t.channels[c].keys[i - 1].value, t.channels[c].keys[i].value) { return true }
+        }
+    }
+    false
+}
+
+fn changed(kind: str, channel: str, a: Sample, b: Sample) -> bool {
+    let d = differs(kind, channel, a, b)
+    d.unit == Unit.Word && a.word != b.word || d.weight >= STILL
+}
+
+/// Whether a channel jumps to another value at the moment; with `name`, only that channel.
+fn jumps_at(t: Track, channel: str, time: f64) -> bool {
+    for c in 0..t.channels.len() {
+        if channel.len() > 0 && t.channels[c].name != channel { continue }
+        for i in 1..t.channels[c].keys.len() {
+            if (t.channels[c].keys[i].time - time).abs() >= 0.001 || t.channels[c].keys[i - 1].ease != Ease.Hold { continue }
+            if changed(t.kind, t.channels[c].name, t.channels[c].keys[i - 1].value, t.channels[c].keys[i].value) { return true }
+        }
+    }
+    false
+}
+
+/// The words of a still piece: what it holds, or for the camera that it cuts.
+fn still_words(t: Track, channel: str, from: f64) -> str {
+    let cut = jumps_at(t, channel, from)
+    if t.kind == "camera" {
+        return if !cut { "still" } else if channel.len() == 0 && jumps_at(t, "at", from) { "cuts to another place" } else { "cuts to another view" }
+    }
+    let value = held_value(t, channel, from)
+    if value.len() > 0 { value } else if cut { "elsewhere" } else { "still" }
 }
 
 /// The way of the key at `from` of the channel that changes most.
@@ -291,15 +341,43 @@ fn look_of(kind: str) -> StripLook {
     }
 }
 
-fn keyed_row(t: Track, track: u64, channel: str, name: str) -> StripRow {
+fn keyed_row(t: Track, track: u64, channel: str, name: str, length: f64) -> StripRow {
     let moments = moments_of(t, channel)
     let blocks: Vec<StripBlock> = []
+    let stills: u64 = 0
     for i in 1..moments.len() {
-        let (said, moving) = block_words(t, channel, moments[i - 1], moments[i])
-        let (ease, handles) = ease_from(t, channel, moments[i - 1], moments[i])
-        blocks.push(StripBlock { from: moments[i - 1], to: moments[i], said, ease, handles: move handles, moving })
+        let from = moments[i - 1]
+        let to = moments[i]
+        if !glides(t, channel, from, to) && (jumps_at(t, channel, from) || jumps_at(t, channel, to)) {
+            stills += 1
+            blocks.push(StripBlock { from, to, said: still_words(t, channel, from), ease: Ease.Hold, apart: true })
+            continue
+        }
+        let (said, moving) = block_words(t, channel, from, to)
+        let (ease, handles) = ease_from(t, channel, from, to)
+        blocks.push(StripBlock { from, to, said, ease, handles: move handles, moving })
     }
-    StripRow { track, channel: channel.clone(), look: look_of(t.kind), name: name.clone(), sentence: row_sentence(t, channel, moments), blocks: move blocks, moments }
+    let sentence = row_sentence(t, channel, moments)
+    // A row of jumps alone does not "move": it counts them, and shows what it holds after the last one.
+    if stills > 0 && stills == blocks.len() {
+        let jumps: u64 = 0
+        for time in moments { if jumps_at(t, channel, time) { jumps += 1 } }
+        let one = if t.kind == "camera" { "cut" } else { "jump" }
+        sentence = "$jumps ${if jumps == 1 { one.clone() } else { "${one}s" }}"
+        let last = moments[moments.len() - 1]
+        // The camera's row says by itself where it stays.
+        if t.kind != "camera" && length > last + 0.05 { blocks.push(StripBlock { from: last, to: length, said: still_words(t, channel, last), ease: Ease.Hold, apart: true }) }
+    }
+    StripRow { track, channel: channel.clone(), look: look_of(t.kind), name: name.clone(), sentence, blocks: move blocks, moments }
+}
+
+/// A clip of clips says how many it holds and how often they go.
+fn group_words(c: Clip) -> str {
+    let n = c.clips.len()
+    let held = "$n ${if n == 1 { "clip" } else { "clips" }}"
+    let rounds = c.cueing.repeat
+    if rounds.high <= 1.0 { return held }
+    "$held × ${if rounds.high > rounds.low { "${said_number(rounds.low)}–${said_number(rounds.high)}" } else { said_number(rounds.low) }}"
 }
 
 /// What a recording is called in its block: "sounds/wood/creak.ogg" is "creak". The numbered takes of one go by the
@@ -321,10 +399,7 @@ fn sound_row(t: Track, track: u64) -> StripRow {
     let words = t.kind == "voice" || t.kind == "subtitle"
     for i in 0..t.clips.len() {
         let c = t.clips[i].clone()
-        let said = if words && c.text.len() > 0 { "“${c.text}”" }
-            else if c.talk.len() > 0 { "talk ${c.talk}" }
-            else if c.sounds.len() > 0 { sound_name(c.sounds[0]) }
-            else { c.text.clone() }
+        let said = clip_said(c, words)
         blocks.push(StripBlock { from: c.start, to: c.start + c.length, said, item: i, takes: if c.other_take && c.sounds.len() > 1 { c.sounds.len() } else { 0 } })
     }
     let sentence = sound_sentence(t)
@@ -345,6 +420,54 @@ fn sound_sentence(t: Track) -> str {
     "$kind · $loud loud"
 }
 
+/// The lines of a clip that run over it have a row of points each.
+fn line_rows(track: u64, at: str, c: Clip, start: f64, name: str, mut out: Vec<StripRow>) {
+    if c.speed_keys.len() > 0 { out.push(point_row(track, "$at/speedKeys", c.speed_keys, start, "$name, speed", "times as fast")) }
+    if c.lowpass_keys.len() > 0 { out.push(point_row(track, "$at/lowpassKeys", c.lowpass_keys, start, "$name, low-pass", "Hz")) }
+}
+
+fn point_row(track: u64, list: str, keys: Vec<Key>, start: f64, name: str, unit: str) -> StripRow {
+    let moments = [start + k.time for k in keys]
+    let blocks: Vec<StripBlock> = []
+    for i in 1..keys.len() {
+        let said = "${point_said(keys[i - 1])} → ${point_said(keys[i])}"
+        blocks.push(StripBlock { from: moments[i - 1], to: moments[i], said, ease: keys[i - 1].ease, moving: true })
+    }
+    let sentence = "${keys.len()} ${if keys.len() == 1 { "point" } else { "points" }} · $unit"
+    StripRow { track, channel: "", look: StripLook.Value, name: name.clone(), sentence, blocks: move blocks, moments, list: list.clone(), shift: start }
+}
+
+fn point_said(k: Key) -> str { if k.value.numbers.len() > 0 { said_number(k.value.numbers[0]) } else { "" } }
+
+/// The rows of an opened clip of clips: each of its clips as it stands in the first round, with its lines.
+pub fn group_rows(s: Sequence, track: u64, clip: u64) -> Vec<StripRow> {
+    let out: Vec<StripRow> = []
+    let outer = s.tracks[track].clips[clip].clone()
+    let list = "clips/$clip/clips"
+    let look = look_of(s.tracks[track].kind)
+    for i in 0..outer.clips.len() {
+        let c = outer.clips[i].clone()
+        let from = outer.start + c.start
+        let block = StripBlock { from, to: from + c.length, said: clip_said(c, look == StripLook.Words), item: i }
+        let name = "${i + 1}. ${clip_said(c, false)}"
+        out.push(StripRow { track, channel: "", look, name: name.clone(), sentence: "inside ${plain_words(s.tracks[track].name)} · Esc closes", blocks: [move block], moments: [], list: list.clone(), shift: outer.start })
+        line_rows(track, "$list/$i", c, from, name, mut out)
+    }
+    out
+}
+
+/// What a clip is called in its block.
+fn clip_said(c: Clip, words: bool) -> str {
+    // A talk whose words are not to hand goes by its name; its `text` may only repeat its id.
+    if c.clips.len() > 0 { group_words(c) }
+    else if words && c.text.len() > 0 && c.text != c.talk { "“${c.text}”" }
+    else if c.talk.len() > 0 { plain_words(c.talk) }
+    else if c.sounds.len() > 0 { sound_name(c.sounds[0]) }
+    else if c.tune is .Some(_) { "notes" }
+    else if c.chatter is .Some(_) { "chatter" }
+    else { c.text.clone() }
+}
+
 /// How long a call of a script is drawn when nothing follows it sooner.
 const CALL_SHOWN: f64 = 1.2
 
@@ -355,9 +478,21 @@ fn call_rows(t: Track, track: u64, mut out: Vec<StripRow>) {
         let to = time + CALL_SHOWN
         for e in 0..t.events.len() { if t.events[e].time > time + 0.001 { to = to.min(t.events[e].time) } }
         let sentence = if t.events[i].wait { "the movement waits for it" } else { "the movement goes on meanwhile" }
-        let block = StripBlock { from: time, to, said: called(t.events[i].call), item: i }
+        let block = StripBlock { from: time, to, said: with_argument(called(t.events[i].call), t.events[i].arguments), item: i }
         out.push(StripRow { track, channel: "", look: StripLook.Steps, name: "Script, at ${tenths(time)} s", sentence, blocks: [move block], moments: [] })
     }
+}
+
+/// What a call says with the first thing given to it: "Narrator reads · the letter".
+pub fn with_argument(said: str, arguments: bleed_engine.data.Value) -> str {
+    if arguments.items.len() == 0 { return said.clone() }
+    let first = arguments.items[0].clone()
+    let word = match first.kind {
+        .Text => first.s.clone()
+        .Number => said_number(first.x)
+        _ => ""
+    }
+    if word.len() > 0 { "$said · $word" } else { said.clone() }
 }
 
 /// "17.9", "1.0".
@@ -371,7 +506,11 @@ pub fn strip_rows(s: Sequence) -> Vec<StripRow> {
     let out: Vec<StripRow> = []
     for t in 0..s.tracks.len() {
         let kind = s.tracks[t].kind.clone()
-        if kind == "sound" || kind == "music" || kind == "voice" || kind == "subtitle" { out.push(sound_row(s.tracks[t], t)); continue }
+        if kind == "sound" || kind == "music" || kind == "voice" || kind == "subtitle" {
+            out.push(sound_row(s.tracks[t], t))
+            for i in 0..s.tracks[t].clips.len() { line_rows(t, "clips/$i", s.tracks[t].clips[i], s.tracks[t].clips[i].start, plain_words(s.tracks[t].name), mut out) }
+            continue
+        }
         if kind == "events" { call_rows(s.tracks[t], t, mut out); continue }
         if (kind == "body" || kind == "held" || kind == "touch") && s.tracks[t].channels.len() > 0 {
             for c in 0..s.tracks[t].channels.len() {
@@ -380,11 +519,13 @@ pub fn strip_rows(s: Sequence) -> Vec<StripRow> {
                 if kind == "held" { name = "${plain_words(s.tracks[t].name)}, ${name.lower()}" }
                 // "Right hand on door".
                 if kind == "touch" { name = "$name on ${if s.tracks[t].target.len() > 0 { plain_words(s.tracks[t].target).lower() } else { "a place" }}" }
-                out.push(keyed_row(s.tracks[t], t, channel, name))
+                out.push(keyed_row(s.tracks[t], t, channel, name, s.length))
             }
             continue
         }
-        out.push(keyed_row(s.tracks[t], t, "", plain_words(s.tracks[t].name)))
+        let row = keyed_row(s.tracks[t], t, "", plain_words(s.tracks[t].name), s.length)
+        if s.tracks[t].yields is .Some(y) { row.sentence = "${row.sentence} · ${if y.all { "all wait" } else { "waits" }} for what is in its way" }
+        out.push(move row)
     }
     out
 }

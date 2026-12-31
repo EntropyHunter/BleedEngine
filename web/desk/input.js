@@ -121,11 +121,13 @@ export function listen(surface, send, say) {
     const ends = e.key === 'Escape' || (e.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement));
     // Tab goes from a typed number to the next field.
     const label = e.target.getAttribute?.('aria-label');
-    const next = ['number', 'value', 'step value', 'step'].includes(label) && e.key === 'Tab';
+    const next = ['number', 'value', 'step value', 'step', 'line'].includes(label) && e.key === 'Tab';
+    // Backspace in an empty line of a talk takes the line away.
+    const drop = label === 'line' && e.key === 'Backspace' && !e.target.value;
     // A step being typed has a list of suggestions under it.
     const picking = (label === 'step' || label === 'step value') && (e.key === 'ArrowUp' || e.key === 'ArrowDown');
-    if (isInput(e.target) && !always && !ends && !through && !next && !picking) return;
-    if (ends && isInput(e.target)) surface.focus({ preventScroll: true });
+    if (isInput(e.target) && !always && !ends && !through && !next && !picking && !drop) return;
+    if ((ends || drop) && isInput(e.target)) surface.focus({ preventScroll: true });
     const code = keyCode(e);
     if (!code) return;
     e.preventDefault();

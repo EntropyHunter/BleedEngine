@@ -87,6 +87,79 @@ const Play = (() => {
     send(message);
   }
 
+  // ---- the performance overlay ----
+
+  /** Frames for the editor's overlay (desk/perf_panel.blood), sent four times a second while on. */
+  const meter = {
+    on: false,
+    /** For each frame: when, the time from the one before, the work, and scripts, drawing, people, shadows, the rest. */
+    rows: new Float64Array(64 * 8),
+    count: 0,
+    /** Drawing, people, shadows and sound of the frame that runs. */
+    parts: [0, 0, 0, 0],
+    calls: 0,
+    triangles: 0,
+    at: 0,
+    before: 0,
+    sent: 0,
+    gl: null,
+    timer: null,
+
+    start(on) {
+      this.on = on;
+      this.count = 0;
+      this.before = 0;
+      this.sent = performance.now();
+    },
+
+    begin() {
+      if (!this.on) return;
+      this.parts.fill(0);
+      this.calls = this.triangles = 0;
+      const gl = machine.drawing?.context() ?? null;
+      if (gl !== this.gl) {
+        this.gl = gl;
+        this.timer = gl && gpuTimer(gl);
+      }
+      this.timer?.begin();
+      this.at = performance.now();
+    },
+
+    /** `real`: the time of this frame of the page. */
+    end(real) {
+      if (!this.on) return;
+      const now = performance.now();
+      const work = now - this.at;
+      this.timer?.end();
+      // A page that was out of sight has no frames; that is no long frame.
+      const gap = this.before && real - this.before < 1000 ? real - this.before : 0;
+      this.before = real;
+      if (this.count < 64) {
+        const [drawing, people, shadows, sound] = this.parts;
+        const scripts = Math.max(0, work - drawing - people - shadows - sound);
+        const row = [performance.timeOrigin + now, gap, work, scripts, drawing, people, shadows, sound];
+        this.rows.set(row, this.count++ * 8);
+      }
+      if (now - this.sent >= 250) this.report(now);
+    },
+
+    report(now) {
+      this.sent = now;
+      send({
+        type: 'perf',
+        frames: this.rows.slice(0, this.count * 8),
+        engine: machine.wasm.memory.buffer.byteLength,
+        graphics: machine.drawing?.bytesHeld() ?? 0,
+        page: performance.memory?.usedJSHeapSize ?? -1,
+        calls: this.calls,
+        triangles: this.triangles,
+        gpu: this.timer?.read() ?? -1,
+      });
+      this.count = 0;
+    },
+  };
+  const PART = { drawing: 0, people: 1, shadows: 2, sound: 3 };
+
   // ---- profile ----
 
   /** Time of the parts of a frame, draw calls and triangles; sent once a second while on. */
@@ -117,6 +190,7 @@ const Play = (() => {
       if (!done) return;
       const time = performance.now() - done.at;
       this.parts[done.part] += time - done.inner;
+      if (meter.on) meter.parts[PART[done.part]] += time - done.inner;
       if (this.open.length) this.open.at(-1).inner += time;
     },
 
@@ -153,11 +227,18 @@ const Play = (() => {
         if (!draw) continue;
         const profile = this;
         gl[name] = function (mode, ...args) {
-          if (profile.on) {
+          if (profile.on || meter.on) {
             const count = name.startsWith('drawArrays') ? args[1] : args[0];
             const times = name.endsWith('Instanced') ? args.at(-1) : 1;
-            profile.calls++;
-            profile.triangles += (mode === 4 ? count / 3 : mode >= 5 ? count - 2 : 0) * times;
+            const triangles = (mode === 4 ? count / 3 : mode >= 5 ? count - 2 : 0) * times;
+            if (profile.on) {
+              profile.calls++;
+              profile.triangles += triangles;
+            }
+            if (meter.on) {
+              meter.calls++;
+              meter.triangles += triangles;
+            }
           }
           return draw.call(this, mode, ...args);
         };
@@ -254,11 +335,13 @@ const Play = (() => {
     const passed = previous === null ? 0 : Math.min(100, real - previous);
     previous = real;
     if (!script?.api || !script.started) return;
+    meter.begin();
     if (!clock.held) advance(passed);
     else if (clock.steps > 0) oneFrame();
     else guarded(() => clock.draw());
     watchNodes(real);
     watchScene();
+    meter.end(real);
     guarded(() => profiler.report());
   }
 
@@ -354,6 +437,8 @@ const Play = (() => {
     waitingHits = [];
     watching = false;
     profiler.on = false;
+    meter.start(false);
+    meter.gl = meter.timer = null;
     shownScene = null;
   }
 
@@ -537,8 +622,13 @@ const Play = (() => {
     profile: (message) => {
       profiler.on = message.on !== false;
       profiler.start();
-      script.api.measure(profiler.on);
+      script.api.measure(profiler.on || meter.on);
       machine.trace({ profile: profiler.on });
+    },
+    perf: (message) => {
+      meter.start(message.on !== false);
+      // The scripts count the parts of a frame only while they are asked to; a game need not offer it.
+      script.api.measure?.(profiler.on || meter.on);
     },
     stop: () => dispose(),
   };

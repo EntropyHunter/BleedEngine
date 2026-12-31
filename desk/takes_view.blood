@@ -1,0 +1,237 @@
+namespace desk
+
+// The recordings of a line as the screen shows them: the "Recording" card of the right panel, the fold "Voice of …"
+// under it, and the box for many dropped files under the script.
+
+const TAKE_HIGH: f32 = 42.0
+const TAKE_BACK: u32 = 0x2B2D31
+const TAKE_HEARD: u32 = 0x34557F
+const WAVE_HEARD: u32 = 0xCFE3FB
+const WAVE_OTHER: u32 = 0x7FA9C4
+const RECORD_INK: u32 = 0xFFB3B3
+const PUT_IN: u32 = 0x3D7A55
+
+fn card_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(BODY)), radius: 7.0, pad: ui.Insets.xy(8.0, 6.0), clip_children: true })
+}
+
+fn seconds_words(seconds: f64) -> str {
+    let tenths = (seconds * 10.0 + 0.5).trunc().to_u64()
+    "${tenths / 10}.${tenths % 10} s"
+}
+
+/// The head of a card: what it is on the left, a few words on the right.
+fn card_head(mut v: ui.View<Msg>, title: str, note: str, width: f32) {
+    v.row("head", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 20.0 }, align: ui.Align.Center, gap: 8.0 }) { mut v =>
+        let name = v.style(ui.Style { color: .Some(rgb(INK)), font: face(12.5, true), clip_children: true })
+        v.text_box("title", title, ui.Sizing.Fill, ui.Sizing.Hug, name)
+        text(mut v, "note", note, DIM)
+    }
+}
+
+/// The "Recording" card of the chosen line; nothing for a speaker whose words are only shown.
+pub fn takes_card(s: App, mut v: ui.View<Msg>, who: str, said: str, width: f32) {
+    if who.len() == 0 || said.len() == 0 || s.voice_is_silent(who) { return }
+    let inner = width - 16.0
+    let takes = bleed_engine.project.takes_of(s.takes.all, who, said)
+    v.col("takes", ui.Box { w: ui.Sizing.Fixed { pt: width }, gap: 8.0 }) { mut v =>
+        let style = card_style(mut v)
+        v.col("recording", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, gap: 5.0 }) { mut v =>
+            let count = if takes.len() == 0 { "none yet" } else if takes.len() == 1 { "1 take" } else { "${takes.len()} takes" }
+            card_head(mut v, "Recording", count, inner)
+            for i in 0..takes.len() { take_row(s, mut v, i, takes[i].duplicate(), who, said, inner) }
+            take_buttons(s, mut v, takes, who, said, inner)
+            if s.takes.trouble.len() > 0 { paragraph(mut v, "trouble", s.takes.trouble, inner, RED) }
+            if takes.len() > 1 { paragraph(mut v, "which", "The blue take is the one heard in the game.", inner, DIM) }
+        }
+        voice_fold(s, mut v, who, said, width)
+    }
+}
+
+/// The small picture of a recording's loudness.
+fn take_wave(mut v: ui.View<Msg>, peaks: [f64], x: f32, width: f32, colour: u32) {
+    let n = peaks.len()
+    if n == 0 { return }
+    let each = width / n.to_f32()
+    for i in 0..n {
+        let high = (peaks[i].to_f32() * 26.0).max(2.0)
+        box_mark(mut v, x + i.to_f32() * each, TAKE_HIGH / 2.0 - high / 2.0, (each - 1.2).max(1.0), high, rgb(colour), 1.0)
+    }
+}
+
+fn take_row(s: App, mut v: ui.View<Msg>, i: u64, take: bleed_engine.project.Recording, who: str, said: str, width: f32) {
+    let heard = take.heard()
+    let measured = s.measured_of(take.name)
+    v.col_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: width }, gap: 3.0 }) { mut v =>
+        v.stack("take", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TAKE_HIGH } }) { mut v =>
+            box_mark(mut v, 0.0, 0.0, width, TAKE_HIGH, rgb(if heard { TAKE_HEARD } else { TAKE_BACK }), 7.0)
+            let time = if measured is .Some(k) {
+                take_wave(mut v, s.takes.measured[k].peaks, 30.0, width - 150.0, if heard { WAVE_HEARD } else { WAVE_OTHER })
+                seconds_words(s.takes.measured[k].seconds)
+            } else { "" }
+            words(mut v, "Take ${take.take}", width - 112.0, 14.0, 60.0, 12.5, rgb(INK), .Left, false)
+            words(mut v, time, width - 58.0, 14.0, 48.0, 11.5, rgb(if heard { INK } else { DIM }), .Right, false)
+            // The canvas comes after what is painted: painting after it is not shown.
+            v.canvas("play", ui.Size.new(28.0, TAKE_HIGH)) { mut c, t => draw_icon(mut c, Icon.Play, 14.0, TAKE_HIGH / 2.0, rgb(WAVE_HEARD)) }
+        }
+        // Behind the braces: a handler belongs to what was made last, here the whole row.
+        let hear = Msg.Takes(TakesMsg.Hear(take.name.clone()))
+        // The triangle listens; the rest of another take makes it the heard one.
+        let use_it = if heard || take.before.len() > 0 { hear.clone() } else { Msg.Takes(TakesMsg.Use(who.clone(), said.clone(), take.name.clone())) }
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button, clicks } => .Send(if ev.x < 30.0 { hear.clone() } else { use_it.clone() })
+                _ => .Pass
+            }
+        })
+        if !heard && take.before.len() > 0 { said_before(mut v, take, who, said, width) }
+    }
+}
+
+/// A take of other words: what was said, and the way to take it all the same.
+fn said_before(mut v: ui.View<Msg>, take: bleed_engine.project.Recording, who: str, said: str, width: f32) {
+    let what = if take.by.len() > 0 && take.before == said { "Said by ${take.by}." }
+        else if take.by.len() > 0 { "Said by ${take.by} before the words changed: „${take.before}”" }
+        else { "Said before the words changed: „${take.before}”" }
+    paragraph(mut v, "before", what, width, AMBER)
+    small(mut v, "use", "Use it anyway", false, Msg.Takes(TakesMsg.Use(who.clone(), said.clone(), take.name.clone())))
+}
+
+fn take_buttons(s: App, mut v: ui.View<Msg>, takes: [bleed_engine.project.Recording], who: str, said: str, width: f32) {
+    if s.takes.mic.len() > 0 { recording_now(s, mut v, who, said, width); return }
+    v.row("buttons", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 23.0 }, gap: 5.0 }) { mut v =>
+        v.stack("record", ui.Box { w: ui.Sizing.Fixed { pt: 80.0 }, h: ui.Sizing.Fixed { pt: 23.0 } }) { mut v =>
+            box_mark(mut v, 0.0, 0.0, 80.0, 23.0, rgb(RAISED), 5.0)
+            words(mut v, "Record", 26.0, 5.0, 52.0, 12.5, rgb(RECORD_INK), .Left, false)
+            v.canvas("mic", ui.Size.new(24.0, 23.0)) { mut c, t => draw_icon(mut c, Icon.Microphone, 14.0, 11.0, rgb(RECORD_INK)) }
+        }
+        let start = Msg.Takes(TakesMsg.Record(who.clone(), said.clone()))
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button, clicks } => .Send(start.clone())
+                _ => .Pass
+            }
+        })
+        small(mut v, "add", "Add a file…", false, Msg.Takes(TakesMsg.Add(who.clone(), said.clone())))
+        for i in 0..takes.len() {
+            if takes[i].heard() { small(mut v, "open", "Open in Sound", false, Msg.Tune(TuneMsg.Open(takes[i].name.clone()))) }
+        }
+    }
+}
+
+/// While the microphone is on: the words to read, the time, the level and Stop.
+fn recording_now(s: App, mut v: ui.View<Msg>, who: str, said: str, width: f32) {
+    let here = s.takes.mic[0].who == who && s.takes.mic[0].said == said
+    paragraph(mut v, "read", if here { "Read now: „$said”" } else { "Recording: „${s.takes.mic[0].said}”" }, width, INK)
+    v.row("on", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 23.0 }, gap: 8.0, align: ui.Align.Center }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(rgb(0x8E3B3B)), hover_bg: .Some(rgb(0xA64646)), radius: 5.0, color: .Some(rgb(0xFFFFFF)), font: face(12.5, false), text_align: .Some(.Center), pad: ui.Insets.xy(2.0, 3.0) })
+        v.button_box("stop", "■ Stop", ui.Sizing.Fixed { pt: 72.0 }, ui.Sizing.Fixed { pt: 23.0 }, style, Msg.Takes(TakesMsg.Stop))
+        text(mut v, "time", seconds_words(s.takes.mic[0].seconds), INK)
+        let wide = width - 140.0
+        v.stack("level", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: 8.0 } }) { mut v =>
+            box_mark(mut v, 0.0, 0.0, wide, 8.0, rgb(TAKE_BACK), 4.0)
+            let level = s.takes.mic[0].level.to_f32().max(0.0).min(1.0)
+            if level > 0.01 { box_mark(mut v, 0.0, 0.0, wide * level.sqrt(), 8.0, rgb(if level > 0.98 { RED } else { GREEN }), 4.0) }
+        }
+    }
+}
+
+/// "Voice of …": other lines of the speaker to compare with, and the list to read from.
+fn voice_fold(s: App, mut v: ui.View<Msg>, who: str, said: str, width: f32) {
+    let style = card_style(mut v)
+    v.col("voice", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, gap: 6.0 }) { mut v =>
+        let open = s.takes.voice_open
+        v.row("fold", ui.Box { w: ui.Sizing.Fixed { pt: width - 16.0 }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v =>
+            let note = if open { missing_words(s.lines_of_voice(who).1) } else { "" }
+            card_head(mut v, "${if open { "▾" } else { "▸" }} Voice of $who", note, width - 16.0)
+        }
+        v.on_click(Msg.Takes(TakesMsg.Voice))
+        if open {
+            v.row("buttons", ui.Box { w: ui.Sizing.Fixed { pt: width - 16.0 }, h: ui.Sizing.Fixed { pt: 23.0 }, gap: 5.0 }) { mut v =>
+                small(mut v, "another", "▶ Another line", false, Msg.Takes(TakesMsg.Another(who.clone(), said.clone())))
+                small(mut v, "list", "List for recording…", false, Msg.Takes(TakesMsg.ListFor(who.clone())))
+            }
+        }
+    }
+}
+
+fn missing_words(n: u64) -> str {
+    if n == 0 { "nothing missing" } else if n == 1 { "1 line missing" } else { "$n lines missing" }
+}
+
+/// "Many files at once": shown under the script while dropped files wait to be put in.
+pub fn takes_files(s: App, mut v: ui.View<Msg>, width: f32) {
+    if s.takes.dropped.len() == 0 { return }
+    let inner = width - 32.0
+    let named = 0u64
+    let ready = 0u64
+    for i in 0..s.takes.dropped.len() {
+        if s.takes.dropped[i].line is .Some((who, said)) {
+            ready += 1
+            if bleed_engine.project.file_is_for(s.takes.dropped[i].name, who, said) { named += 1 }
+        }
+    }
+    let style = v.style(ui.Style { bg: .Some(rgb(0x2E3136)), border_w: 1.0, border: .Some(rgb(0x42474F)), radius: 9.0, pad: ui.Insets.xy(16.0, 12.0), clip_children: true })
+    v.col("files", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, gap: 4.0 }) { mut v =>
+        let bold = v.style(ui.Style { color: .Some(rgb(INK)), font: face(13.0, true) })
+        v.text_box("title", "Many files at once", ui.Sizing.Hug, ui.Sizing.Hug, bold)
+        let how = if named == 1 { "1 is named" } else { "$named are named" }
+        paragraph(mut v, "count", "${s.takes.dropped.len()} dropped · $how as in “List for recording…”", inner, DIM)
+        for i in 0..s.takes.dropped.len() { dropped_row(s, mut v, i, inner) }
+        v.row("do", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 30.0 }, gap: 6.0, align: ui.Align.End }) { mut v =>
+            if ready > 0 {
+                let go = v.style(ui.Style { bg: .Some(rgb(PUT_IN)), hover_bg: .Some(rgb(0x4A9167)), radius: 5.0, color: .Some(rgb(0xFFFFFF)), font: face(12.5, false), text_align: .Some(.Center), pad: ui.Insets.xy(2.0, 3.0) })
+                v.button_box("put", "Put them in", ui.Sizing.Fixed { pt: 96.0 }, ui.Sizing.Fixed { pt: 23.0 }, go, Msg.Takes(TakesMsg.PutThem))
+            } else { dead_button(mut v, "put", "Put them in", 96.0) }
+            small(mut v, "cancel", "Cancel", false, Msg.Takes(TakesMsg.Cancel))
+        }
+    }
+}
+
+fn dropped_row(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let number = s.takes.dropped[i].number
+    v.col_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: width }, gap: 2.0 }) { mut v =>
+        let line = v.style(ui.Style { bg: .Some(rgb(0x3D4148)) })
+        v.rect("rule", ui.Box { style: line, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 1.0 } })
+        // The file on one row and its line under it: both are long.
+        v.col("row", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: DROPPED_ROW } }) { mut v =>
+            v.row("name", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 20.0 }, align: ui.Align.Center }) { mut v =>
+                long_text(mut v, "file", s.takes.dropped[i].name, INK)
+            }
+            let (what, colour) = match s.takes.dropped[i].line {
+                .Some((who, said)) => ("$who: $said", INK)
+                .None => ("choose a line ▾", AMBER)
+            }
+            v.row("line", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 20.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+                text(mut v, "arrow", "→", DIM)
+                long_text(mut v, "said", what, colour)
+            }
+            v.on_click(Msg.Takes(TakesMsg.Choose(number)))
+        }
+        if s.takes.choosing == .Some(number) { line_choices(s, mut v, number, width) }
+    }
+}
+
+pub const DROPPED_ROW: f32 = 40.0
+
+/// The lines without a recording that hold the searched words, a few at a time.
+fn line_choices(s: App, mut v: ui.View<Msg>, number: u64, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), border_w: 1.0, border: .Some(rgb(0x42474F)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.5, false), pad: ui.Insets.xy(6.0, 3.0) })
+    v.field("search", "Find a line", s.takes.search, ui.FieldSpec { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 24.0 }, style }, { move t => Msg.Takes(TakesMsg.Search(t.clone())) })
+    let wanted = s.takes.search.lower()
+    let lines = s.lines_to_record()
+    let shown = 0u64
+    for i in 0..lines.len() {
+        if shown == 8 { break }
+        let (who, said) = lines[i].clone()
+        if wanted.len() > 0 && !"$who $said".lower().contains(wanted) { continue }
+        if wanted.len() == 0 && bleed_engine.project.heard_take(s.takes.all, who, said) is .Some(_) { continue }
+        shown += 1
+        let row = v.style(ui.Style { bg: .Some(rgb(0x2E3136)), hover_bg: .Some(rgb(CHOSEN)), radius: 4.0 })
+        v.row_ix(i, ui.Box { style: row, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 22.0 }, pad: ui.Insets.xy(6.0, 0.0), align: ui.Align.Center }) { mut v =>
+            long_text(mut v, "line", "$who: $said", INK)
+        }
+        v.on_click(Msg.Takes(TakesMsg.Chosen(number, who.clone(), said.clone())))
+    }
+    if shown == 0 { text(mut v, "none", "No such line.", DIM) }
+}

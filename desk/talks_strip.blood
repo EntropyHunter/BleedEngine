@@ -1,0 +1,156 @@
+namespace desk
+
+// The strip over a talk: under the columns of the stages (talks_stages.blood) the versions of the person, each under
+// the stages in which it is said.
+
+const BAR_ROW: f32 = 30.0
+const ROWS_SHOWN: u64 = 3
+
+/// A version as a bar: which one, in which row, from where and how wide.
+struct Bar { version: u64, row: u64, x: f32, w: f32 }
+
+pub fn App.stages_of_version(s: App, version: bleed_engine.talks.Version) -> (u64, u64) {
+    bleed_engine.talks.stage_range(version, s.catalog.rules.facts, s.talks.stages)
+}
+
+/// Whether it is said in some of the stages only.
+pub fn App.dated(s: App, version: bleed_engine.talks.Version) -> bool {
+    if s.talks.stages.len() == 0 { return false }
+    let (low, high) = s.stages_of_version(version)
+    low > 0 || high + 1 < s.talks.stages.len()
+}
+
+/// Every version of the person as a bar. Those of some stages come first, under their stages and side by side where
+/// they do not meet; one said in all of them is as wide as the strip.
+fn App.strip_bars(s: App, width: f32) -> Vec<Bar> {
+    let .Some(p) = s.talk_who() else { return [] }
+    let columns = s.strip_columns(width)
+    let out: Vec<Bar> = []
+    let rows = 0u64
+    for dated in [true, false] {
+        for k in s.in_stage_order(p, dated) {
+            let version = s.talks.people[p].versions[k].clone()
+            let x: f32 = 12.0
+            let w = if columns.len() > 0 { width - 24.0 } else { (wide(bar_name(version)) + 28.0).max(150.0).min(230.0) }
+            if dated {
+                let (low, high) = s.stages_of_version(version)
+                let right: f32 = 12.0
+                for c in columns {
+                    if c.stage == low { x = c.x }
+                    if c.stage == high { right = c.x + c.w }
+                }
+                w = right - x - 4.0
+            }
+            // With no stages the bars stand side by side.
+            if columns.len() == 0 && out.len() > 0 {
+                let after = out[out.len() - 1].x + out[out.len() - 1].w + 4.0
+                if after + w <= width - 12.0 { x = after }
+            }
+            let row = 0u64
+            while row < rows && meets(out, row, x, w) { row += 1 }
+            if row == rows { rows += 1 }
+            out.push(Bar { version: k, row, x, w })
+        }
+    }
+    out
+}
+
+/// The numbers of the versions that are dated, or of those that are not, the earliest stage first.
+pub fn App.in_stage_order(s: App, person: u64, dated: bool) -> Vec<u64> {
+    let left: Vec<(u64, u64)> = []
+    for k in 0..s.talks.people[person].versions.len() {
+        let version = s.talks.people[person].versions[k].clone()
+        if s.dated(version) != dated { continue }
+        let low: u64 = if dated { let (from, _) = s.stages_of_version(version); from } else { 0 }
+        left.push((low, k))
+    }
+    let out: Vec<u64> = []
+    while left.len() > 0 {
+        let at = 0u64
+        for i in 1..left.len() { let (low, _) = left[i]; let (best, _) = left[at]; if low < best { at = i } }
+        let (_, k) = left[at]
+        out.push(k)
+        let _ = (try left.remove(at)).ok()
+    }
+    out
+}
+
+fn meets(bars: Vec<Bar>, row: u64, x: f32, w: f32) -> bool {
+    for b in bars { if b.row == row && b.x < x + w && x < b.x + b.w { return true } }
+    false
+}
+
+/// The stages under which a bar of the first row stands.
+fn taken_stages(columns: Vec<Column>, bars: Vec<Bar>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in columns {
+        for b in bars { if b.row == 0 && b.x < c.x + c.w - 4.0 && b.x + b.w > c.x + 2.0 { out.push(c.stage); break } }
+    }
+    out
+}
+
+fn bar_name(v: bleed_engine.talks.Version) -> str { if v.in_turn > 0 { "${v.name} · ${v.in_turn} in turn" } else { v.name.clone() } }
+
+fn App.strip_height(s: App, width: f32) -> (u64, u64) {
+    let rows = 0u64
+    for b in s.strip_bars(width) { if b.row + 1 > rows { rows = b.row + 1 } }
+    (rows, if s.talks.all_bars || rows <= ROWS_SHOWN { rows } else { ROWS_SHOWN })
+}
+
+pub fn App.bars_high(s: App) -> f32 {
+    if s.talk_who() is .None { return 0.0 }
+    let (_, middle, _) = talk_widths(s.width)
+    let (rows, shown) = s.strip_height(middle)
+    let head: f32 = if s.talks.stages.len() > 0 { HEAD_HIGH } else { 4.0 }
+    head + shown.to_f32() * BAR_ROW + (if rows > shown { 18.0 } else { 0.0 }) + 4.0
+}
+
+/// Shows the words in full while the mouse is over the box that was just made.
+pub fn full_on_hover(mut v: ui.View<Msg>, said: str) {
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Move => .Send(Msg.Tip(said.clone(), ev.rect.x, ev.rect.y + ev.rect.h + 3.0))
+            .Leave => .Send(Msg.TipOff)
+            _ => .Pass
+        }
+    })
+}
+
+pub fn talk_strip(s: App, mut v: ui.View<Msg>, width: f32) {
+    let .Some(p) = s.talk_who() else { return }
+    let columns = s.strip_columns(width)
+    let bars = s.strip_bars(width)
+    let (rows, shown) = s.strip_height(width)
+    let high = s.bars_high()
+    let top: f32 = if columns.len() > 0 { HEAD_HIGH } else { 4.0 }
+    let style = v.style(ui.Style { bg: .Some(rgb(TALK_BACK)), clip_children: true })
+    v.stack("strip", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
+        let ix = stage_heads(s, mut v, columns, high)
+        ix = stage_pluses(s, mut v, columns, taken_stages(columns, bars), high, ix)
+        for b in bars {
+            let (k, row, x, w) = (b.version, b.row, b.x, b.w)
+            if row >= shown { continue }
+            let version = s.talks.people[p].versions[k].clone()
+            let colour: u32 = if k == s.talks.version { 0x4772B3 } else { 0x58407C }
+            let title = bar_name(version)
+            let cut = fitted(mut v, title, w - 14.0)
+            at_place(mut v, ix, x, top + row.to_f32() * BAR_ROW, w, 26.0) { mut v =>
+                let bar = talk_card(mut v, colour, 6.0, 0u32)
+                v.row("bar", ui.Box { style: bar, w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: 26.0 }, align: ui.Align.Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                    talk_text(mut v, "name", cut, w - 12.0, 17.0, 13.0, false, 0xFFFFFF)
+                    v.on_click(Msg.Talks(TalkMsg.Version(k)))
+                    if cut != title { full_on_hover(mut v, title) }
+                }
+            }
+            ix += 1
+        }
+        if rows > shown {
+            let said = "${rows - shown} more ▾"
+            at_place(mut v, ix, 14.0, high - 20.0, 90.0, 16.0) { mut v =>
+                talk_text(mut v, "more", said, 90.0, 16.0, 12.0, false, TALK_ME)
+                v.on_click(Msg.Talks(TalkMsg.AllBars))
+            }
+        }
+    }
+    rule(mut v, "under-strip")
+}

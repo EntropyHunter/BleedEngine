@@ -1,0 +1,168 @@
+namespace bleed_engine.data
+
+// Packs arrays that repeat themselves, like the vertices of a scene: a wall gives the same texture, colour and normal to
+// every corner. What was already met is not written again, only how far back it lies and how long it is. Quick to pack and
+// to unpack, and nothing is lost. It works on words of 4 bytes, because that is what repeats in arrays of numbers.
+//
+// The array is packed in pieces that do not know of each other, so that a part of a big one can be unpacked alone.
+//
+// The packed form: kind of the numbers, count of bytes in the last unfinished word, two empty bytes, the count of words;
+// for every piece where it ends; the pieces; the bytes of the unfinished word. A piece is made of steps: how many new
+// words come (and in the lowest bit whether the distance is that of the last step), how many words are repeated, how far
+// back they lie, the new words themselves.
+
+const FOLD_BITS: u32 = 14
+const NOT_MET: u32 = 0xFFFF_FFFF
+/// Words of one piece: 2000 triangles of a scene.
+const PIECE: u64 = 78_000
+const FOLD_HEAD: u64 = 8
+
+fn put_count(mut out: Vec<u8>, count: u64) {
+    let x = count
+    while x > 127 {
+        out.push(((x & 127) | 128).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+/// Reads a count at `at` and moves past it; past the end of the bytes it gives zeros.
+fn take_count(from: [u8], mut at: u64) -> u64 {
+    let x: u64 = 0
+    let shift: u64 = 0
+    while at < from.len() && shift < 56 {
+        let b = from[at].to_u64()
+        at += 1
+        x = x | ((b & 127) << shift)
+        if b < 128 { return x }
+        shift += 7
+    }
+    x
+}
+
+@inline
+fn word_at(bytes: [u8], i: u64) -> u32 { std.bytes.load_u32_le(bytes, i * 4) }
+
+@inline
+@overflow(wrap)
+fn place_of(a: u32, b: u32) -> u64 { (((a * 2_654_435_761) ^ (b * 1_597_334_677)) >> (32 - FOLD_BITS)).to_u64() }
+
+fn pieces_of(count: u64) -> u64 { (count + PIECE - 1) / PIECE }
+
+/// The bytes packed; `kind` is a number of the caller, which `unfold` gives back.
+pub fn fold(bytes: [u8], kind: u8) -> Vec<u8> {
+    let count = bytes.len() / 4
+    let out: Vec<u8> = [kind, (bytes.len() % 4).to_u8(), 0, 0]
+    out.push_u32_le(count.to_u32())
+    let pieces = pieces_of(count)
+    for _ in 0..pieces { out.push_u32_le(0) }
+    let met: Vec<u32> = Vec.filled(1 << FOLD_BITS.to_u64(), NOT_MET)
+    for n in 0..pieces {
+        fold_piece(mut out, mut met, bytes, n * PIECE, std.num.min(count, (n + 1) * PIECE))
+        let end = out.len().to_u32()
+        std.bytes.store_u32_le_slice(mut out, FOLD_HEAD + n * 4, end)
+    }
+    for k in count * 4..bytes.len() { out.push(bytes[k]) }
+    // The array grew by doubling; what is kept for long should not hold twice its size.
+    out[0..out.len()].to_vec()
+}
+
+/// Packs words `start..count`; `met` tells where a pair of words was seen last, before `start` it does not count.
+fn fold_piece(mut out: Vec<u8>, mut met: Vec<u32>, bytes: [u8], start: u64, count: u64) {
+    let i = start
+    // Where the words begin that no step has written yet, and how far back the last step reached.
+    let fresh = start
+    let last: u64 = 1
+    while i + 1 < count {
+        let a = word_at(bytes, i)
+        let b = word_at(bytes, i + 1)
+        let back: u64 = 0
+        if i >= start + last && word_at(bytes, i - last) == a && word_at(bytes, i - last + 1) == b {
+            back = last
+        } else {
+            let place = place_of(a, b)
+            let k = met[place]
+            met[place] = i.to_u32()
+            if k != NOT_MET && k.to_u64() >= start && word_at(bytes, k.to_u64()) == a && word_at(bytes, k.to_u64() + 1) == b { back = i - k.to_u64() }
+        }
+        if back == 0 { i += 1; continue }
+        let end = i + 2
+        while end < count && word_at(bytes, end) == word_at(bytes, end - back) { end += 1 }
+        put_step(mut out, bytes, (fresh, i, end), back, last)
+        last = back
+        i = end
+        fresh = end
+    }
+    if fresh < count { put_step(mut out, bytes, (fresh, count, count), last, last) }
+}
+
+/// Writes new words `span.0..span.1`, then the repetition of those up to `span.2`.
+fn put_step(mut out: Vec<u8>, bytes: [u8], span: (u64, u64, u64), back: u64, last: u64) {
+    put_count(mut out, (span.1 - span.0) * 2 + (if back == last { 1 } else { 0 }))
+    put_count(mut out, span.2 - span.1)
+    if back != last { put_count(mut out, back) }
+    for k in span.0 * 4..span.1 * 4 { out.push(bytes[k]) }
+}
+
+/// How many words an array has that `fold` packed, and how many bytes after them. Nothing when it was not made by `fold`.
+fn folded_size(folded: [u8]) -> Option<(u64, u64)> {
+    if folded.len() < FOLD_HEAD || folded[1] > 3 { return .None }
+    let count = std.bytes.load_u32_le(folded, 4).to_u64()
+    if FOLD_HEAD + pieces_of(count) * 4 > folded.len() { return .None }
+    .Some((count, folded[1].to_u64()))
+}
+
+/// What `fold` packed: the number of the caller and the bytes. Nothing when it was not made by `fold`.
+pub fn unfold(folded: [u8]) -> Option<(u8, Vec<u8>)> {
+    let (count, rest) = folded_size(folded)?
+    let out: Vec<u8> = Vec.filled(count * 4 + rest, 0u8)
+    let end = FOLD_HEAD + pieces_of(count) * 4
+    for n in 0..pieces_of(count) { end = unfold_piece(folded, n, mut out, n * PIECE, std.num.min(count, (n + 1) * PIECE))? }
+    if end + rest != folded.len() { return .None }
+    out.copy_from_slice(count * 4, folded, end, rest)
+    .Some((folded[0], move out))
+}
+
+/// The words `from..to` alone.
+pub fn unfold_words(folded: [u8], from: u64, to: u64) -> Option<Vec<u8>> {
+    let (count, _) = folded_size(folded)?
+    if from > to || to > count { return .None }
+    if from == to { return .Some([]) }
+    let first = from / PIECE
+    let after = pieces_of(to)
+    let whole = std.num.min(count, after * PIECE) - first * PIECE
+    let out: Vec<u8> = Vec.filled(whole * 4, 0u8)
+    for n in first..after {
+        let _ = unfold_piece(folded, n, mut out, (n - first) * PIECE, std.num.min(whole, (n - first + 1) * PIECE))?
+    }
+    if whole == to - from { return .Some(move out) }
+    .Some(out[(from - first * PIECE) * 4..(to - first * PIECE) * 4].to_vec())
+}
+
+/// Unpacks piece `n` into words `start..count` of `out`; tells where it ended.
+fn unfold_piece(folded: [u8], n: u64, mut out: Vec<u8>, start: u64, count: u64) -> Option<u64> {
+    let pieces = pieces_of(std.bytes.load_u32_le(folded, 4).to_u64())
+    let at = if n == 0 { FOLD_HEAD + pieces * 4 } else { std.bytes.load_u32_le(folded, FOLD_HEAD + (n - 1) * 4).to_u64() }
+    let end = std.bytes.load_u32_le(folded, FOLD_HEAD + n * 4).to_u64()
+    if end > folded.len() { return .None }
+    let to = start
+    let last: u64 = 1
+    while to < count {
+        let head = take_count(folded, mut at)
+        let again = take_count(folded, mut at)
+        let fresh = head >> 1
+        if head & 1 == 0 { last = take_count(folded, mut at) }
+        if (fresh == 0 && again == 0) || fresh > count - to || again > count - to - fresh || at + fresh * 4 > end { return .None }
+        out.copy_from_slice(to * 4, folded, at, fresh * 4)
+        at += fresh * 4
+        to += fresh
+        if again != 0 && (last == 0 || last > to - start) { return .None }
+        for k in to..to + again {
+            let word = word_at(out, k - last)
+            std.bytes.store_u32_le_slice(mut out, k * 4, word)
+        }
+        to += again
+    }
+    if at != end { return .None }
+    .Some(end)
+}

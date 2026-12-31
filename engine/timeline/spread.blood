@@ -1,0 +1,213 @@
+namespace bleed_engine.timeline
+
+// A clip that stands for several sounds: a tune (`notes` on an instrument) or wordless chatter (`syllables` of one
+// voice). Both are spread into single sounds with their moments here, the same way for a cue and for a sound track of
+// a sequence. An instrument is either recordings, each with the pitch it was made at (`sound` and `pitches`), or a
+// wave that the speaker makes (`wave`); pitches are MIDI numbers (69 is 440 Hz).
+
+/// One note of a tune: a pitch (nothing is a rest), its length in beats and, for a slide, the pitch it ends at.
+pub struct Step {
+    pub pitch: Option<f64> = .None,
+    pub beats: f64 = 1.0,
+    pub to: Option<f64> = .None
+}
+
+pub struct Tune {
+    pub notes: Vec<Step>,
+    /// The pitch of each of the clip's recordings; the nearest one is retuned to the note.
+    pub pitches: Vec<f64> = [],
+    pub wave: str = "",
+    /// Beats a minute.
+    pub tempo: f64 = 120.0,
+    /// Added to every pitch; with a scale it is the root.
+    pub key: f64 = 0.0,
+    /// Semitones of the steps of a scale: with it the notes are degrees of the scale.
+    pub scale: Vec<f64> = [],
+    /// Every note sounds once for each, this many semitones higher.
+    pub voices: Vec<f64> = [0.0],
+    /// The share of notes that come out wrong, a step off.
+    pub wrong: f64 = 0.0,
+    /// The share of its length a note sounds; above 1 it rings into the next.
+    pub hold: f64 = 1.0,
+    /// Each sound starts up to this many seconds late.
+    pub spread: f64 = 0.0
+}
+
+pub struct Chatter {
+    /// How many syllables, how many of them in a sentence, and the pause between sentences in seconds.
+    pub syllables: Range,
+    pub sentence: Range = Range { low: 4.0, high: 11.0 },
+    pub pause: Range = Range { low: 0.18, high: 0.55 },
+    /// The next syllable comes after this share of the recording of the one before.
+    pub over: Range = Range { low: 0.72, high: 0.98 },
+    /// How much lower and quieter the voice is at the end of a sentence than at its start, as a share.
+    pub fall: f64 = 0.2
+}
+
+/// How long a syllable is taken to last where the recording is not known: on a sound track of a sequence.
+pub const SYLLABLE: f64 = 0.16
+
+/// The seconds a beat of the tune lasts.
+pub fn Tune.beat(t: Tune) -> f64 { 60.0 / t.tempo.max(1.0) }
+
+/// How long the whole tune takes, rests counted.
+pub fn Tune.seconds(t: Tune) -> f64 {
+    let beats: f64 = 0.0
+    for i in 0..t.notes.len() { beats += t.notes[i].beats }
+    beats * t.beat()
+}
+
+/// The pitch a written number stands for, `off` steps of the scale (or semitones) away from it.
+fn Tune.pitch_of(t: Tune, written: f64, off: f64) -> f64 {
+    let n = t.scale.len()
+    if n == 0 { return t.key + written + off }
+    let degree = std.f64.floor(written + off + 0.5)
+    let round = std.f64.floor(degree / n.to_f64())
+    t.key + 12.0 * round + t.scale[(degree - round * n.to_f64()).trunc().to_u64()]
+}
+
+/// A single sound of a clip that stands for several.
+pub struct Note {
+    /// Seconds after the start of the clip.
+    pub at: f64,
+    /// How long it sounds.
+    pub length: f64,
+    pub name: str,
+    pub wave: str = "",
+    /// The frequency of a wave at speed 1.
+    pub hz: f64 = 0.0,
+    pub speed: f64,
+    pub volume: f64,
+    pub side: f64,
+    /// What the speed is multiplied by, as points (seconds from the start of this sound, factor): a slide.
+    pub speeds: Vec<(f64, f64)> = [],
+    /// Where the frequency of a struck wave slides to; 0 for no slide.
+    pub to: f64 = 0.0,
+    /// The rise and the fade of this sound alone; 0 for the clip's.
+    pub attack: f64 = 0.0,
+    pub release: f64 = 0.0
+}
+
+fn frequency(pitch: f64) -> f64 { 440.0 * std.f64.pow(2.0, (pitch - 69.0) / 12.0) }
+
+/// The notes of the clip's tune, each voice of each note a sound of its own.
+pub fn notes_of(c: Clip, t: Tune, mut seed: u64) -> Vec<Note> {
+    let out: Vec<Note> = []
+    let at: f64 = 0.0
+    for i in 0..t.notes.len() {
+        let seconds = t.notes[i].beats * t.beat()
+        if t.notes[i].pitch is .Some(written) {
+            let off: f64 = 0.0
+            if t.wrong > 0.0 && next_share(mut seed) < t.wrong {
+                off = if next_share(mut seed) < 0.5 { -1.0 } else { 1.0 }
+            }
+            for voice in t.voices {
+                let pitch = t.pitch_of(written, off) + voice
+                let late = if t.spread > 0.0 { next_share(mut seed) * t.spread } else { 0.0 }
+                let speed = draw(mut seed, Range { low: c.speed_low, high: c.speed_high })
+                let note = Note {
+                    at: at + late, length: seconds * t.hold, name: "", speed,
+                    volume: draw(mut seed, Range { low: c.volume_low, high: c.volume_high }),
+                    side: draw(mut seed, Range { low: c.side, high: c.cueing.side_high })
+                }
+                if t.wave.len() > 0 {
+                    note.wave = t.wave.clone()
+                    note.hz = frequency(pitch)
+                } else {
+                    if c.sounds.len() == 0 { continue }
+                    let best: u64 = 0
+                    let count = if c.sounds.len() < t.pitches.len() { c.sounds.len() } else { t.pitches.len() }
+                    for k in 1..count {
+                        if (t.pitches[k] - pitch).abs() < (t.pitches[best] - pitch).abs() { best = k }
+                    }
+                    note.name = c.sounds[best].clone()
+                    let made_at = if best < t.pitches.len() { t.pitches[best] } else { 69.0 }
+                    note.speed = speed * std.f64.pow(2.0, (pitch - made_at) / 12.0)
+                }
+                if t.notes[i].to is .Some(end) {
+                    let ratio = std.f64.pow(2.0, (t.pitch_of(end, off) + voice - pitch) / 12.0)
+                    // A struck wave slides by its own frequency, exponentially; others by their speed.
+                    if c.synth.decay && t.wave.len() > 0 { note.to = note.hz * ratio }
+                    else { note.speeds = [(0.0, 1.0), (seconds, ratio)] }
+                }
+                if t.wave.len() > 0 && c.synth.partials.len() > 0 { ring(note, c, mut out) } else { out.push(move note) }
+            }
+        }
+        at += seconds
+    }
+    out
+}
+
+/// A note of an instrument: one wave for each of its partials, started together.
+fn ring(note: Note, c: Clip, mut out: Vec<Note>) {
+    for p in c.synth.partials {
+        let one = note.clone()
+        one.hz *= p.ratio
+        one.to *= p.ratio
+        one.volume *= p.level
+        one.attack = p.attack
+        if p.release > 0.0 {
+            if c.synth.decay { one.length = p.release } else { one.release = p.release }
+        }
+        out.push(move one)
+    }
+}
+
+/// One syllable of chatter as it is drawn: its sound, how much comes after the one before as a pause (between
+/// sentences), and the share of its recording after which the next one comes.
+pub struct Syllable {
+    pub pause: f64,
+    pub over: f64,
+    pub name: str,
+    pub speed: f64,
+    pub volume: f64,
+    pub side: f64
+}
+
+/// The syllables of the clip's chatter.
+pub fn chattered(c: Clip, t: Chatter, mut seed: u64) -> Vec<Syllable> {
+    let out: Vec<Syllable> = []
+    if c.sounds.len() == 0 { return out }
+    let count = draw_whole(mut seed, t.syllables).max(0.0).to_u64()
+    let in_sentence: u64 = 0
+    let sentence = draw_whole(mut seed, t.sentence).max(1.0).to_u64()
+    let pause: f64 = 0.0
+    for _ in 0..count {
+        let done = in_sentence.to_f64() / sentence.to_f64()
+        let falling = 1.0 - t.fall * done
+        out.push(Syllable {
+            pause, over: draw(mut seed, t.over),
+            name: c.sounds[if c.sounds.len() > 1 { pick_number(mut seed, c.sounds.len()) } else { 0 }].clone(),
+            speed: draw(mut seed, Range { low: c.speed_low, high: c.speed_high }) * falling,
+            volume: draw(mut seed, Range { low: c.volume_low, high: c.volume_high }) * falling,
+            side: draw(mut seed, Range { low: c.side, high: c.cueing.side_high })
+        })
+        pause = 0.0
+        in_sentence += 1
+        if in_sentence >= sentence {
+            in_sentence = 0
+            sentence = draw_whole(mut seed, t.sentence).max(1.0).to_u64()
+            pause = draw(mut seed, t.pause)
+        }
+    }
+    out
+}
+
+/// How long chatter takes on a sound track of a sequence, where a syllable comes every `every` seconds.
+pub fn chatter_seconds(t: Chatter, every: f64) -> f64 {
+    let n = t.syllables.low.max(0.0)
+    n * every + std.f64.floor(n / t.sentence.low.max(1.0)) * t.pause.low
+}
+
+/// The chatter of a clip on a sound track: the syllables one `every` after another.
+pub fn chattered_in_time(c: Clip, t: Chatter, mut seed: u64) -> Vec<Note> {
+    let every = if c.cueing.every is .Some(r) { r.low } else { SYLLABLE }
+    let at: f64 = 0.0
+    let out: Vec<Note> = []
+    for s in chattered(c, t, mut seed) {
+        at += s.pause
+        out.push(Note { at, length: every * 2.0, name: s.name.clone(), speed: s.speed, volume: s.volume, side: s.side })
+        at += every
+    }
+    out
+}

@@ -31,7 +31,7 @@ pub fn read_sequence(v: bleed_engine.data.Value) -> Sequence {
     let length = v.number_or("length", 0.0)
     let s = Sequence {
         scene: v.text_or("scene", ""), length, told: length, once: v.truth_or("once", false), tracks: move tracks,
-        markers: move markers, loop_from, loop_to,
+        markers: move markers, loop_from, loop_to, rest: range_of(v, "rest"),
         fade: v.number_or("fade", 0.35), gives_way: v.truth_or("givesWay", false),
         repeat_from, repeat_to, repeat_times: if repeat_to > repeat_from { repeat_times } else { 0 },
         feet_stay: v.text_or("feet", "") == "stay", limbs_adapt: v.truth_or("inverseKinematics", true)
@@ -63,15 +63,7 @@ fn read_track(v: bleed_engine.data.Value) -> Track {
     for i in 0..record.names.len() {
         channels.push(Channel { name: record.names[i].clone(), keys: read_keys(record.items[i]) })
     }
-    let clips: Vec<Clip> = []
-    let clip_list = child(v, "clips")
-    for i in 0..clip_list.items.len() {
-        let clip = read_clip(clip_list.items[i])
-        // Where a clip that follows another stands on the timeline: as early as it can come.
-        if i > 0 && clip.cueing.after is .Some(gap) { clip.start = clips[i - 1].start + gap.low }
-        if i > 0 && clip.cueing.then is .Some(gap) { clip.start = clips[i - 1].start + clips[i - 1].length + gap.low }
-        clips.push(move clip)
-    }
+    let clips = read_clips(child(v, "clips"))
     let events: Vec<Event> = []
     let event_list = child(v, "events")
     for i in 0..event_list.items.len() {
@@ -86,8 +78,20 @@ fn read_track(v: bleed_engine.data.Value) -> Track {
         mute: v.truth_or("mute", false), solo: v.truth_or("solo", false), lock: v.truth_or("lock", false),
         pick_one: v.text_or("pick", "") == "one" || v.text_or("pick", "") == "other",
         other: v.text_or("pick", "") == "other", channels: move channels, clips: move clips, events: move events,
-        looks: read_looks(child(record, "head"))
+        looks: read_looks(child(record, "head")), at: read_point(child(v, "at")), near: v.text_or("near", ""), range: v.number_or("range", 0.0), yields: read_yields(child(v, "yields"))
     }
+}
+
+fn read_clips(clip_list: bleed_engine.data.Value) -> Vec<Clip> {
+    let clips: Vec<Clip> = []
+    for i in 0..clip_list.items.len() {
+        let clip = read_clip(clip_list.items[i])
+        // Where a clip that follows another stands on the timeline: as early as it can come.
+        if i > 0 && clip.cueing.after is .Some(gap) { clip.start = clips[i - 1].start + gap.low }
+        if i > 0 && clip.cueing.then is .Some(gap) { clip.start = clips[i - 1].start + clips[i - 1].length + gap.low }
+        clips.push(move clip)
+    }
+    clips
 }
 
 /// The keys of the head say whom the person looks at; nothing when no key says it.
@@ -161,18 +165,142 @@ fn read_clip(v: bleed_engine.data.Value) -> Clip {
     let (start, start_high) = read_range(v, "start", 0.0)
     let (side, side_high) = read_range(v, "side", 0.0)
     let (from, _) = read_range(v, "from", 0.0)
-    let whole = sounds.len() > 0 && !v.has("length")
+    let partials = read_partials(child(v, "partials"))
+    let tune = read_tune(v)
+    // One sound of an instrument with no notes is one note at its frequency, lasting the clip's length.
+    if tune is .None && partials.len() > 0 && v.text_or("wave", "").len() > 0 && v.text_or("wave", "") != "noise" { tune = .Some(one_note(v)) }
+    let chatter = read_chatter(v)
+    let inner = read_clips(child(v, "clips"))
+    let whole = sounds.len() > 0 && !v.has("length") && tune is .None && chatter is .None && inner.len() == 0
     let cueing = Cueing {
         start_high, after: range_of(v, "after"), then: range_of(v, "then"), from: range_of(v, "from"), side_high,
         repeat: range_of(v, "repeat").unwrap_or(Range { low: 1.0, high: 1.0 }), every: range_of(v, "every"),
-        rest: range_of(v, "rest"), over: v.number_or("over", 1.0), chance: v.number_or("chance", 1.0),
-        weight: v.number_or("weight", 1.0), group: v.text_or("group", ""), variant: range_of(v, "variant"), whole
+        rest: range_of(v, "rest"), over: if chatter is .Some(_) { 1.0 } else { v.number_or("over", 1.0) }, chance: v.number_or("chance", 1.0),
+        weight: v.number_or("weight", 1.0), group: v.text_or("group", ""), variant: range_of(v, "variant"), whole,
+        counted: v.text_or("repeat", "") == "times" || v.text_or("syllables", "") == "times"
+    }
+    let length = if whole { NOMINAL }
+        else if v.has("length") && v.text_or("length", "") != "given" { read_range(v, "length", 0.0).0 }
+        else if inner.len() > 0 { group_length(inner, cueing) }
+        else if tune is .Some(t) { t.seconds() }
+        else if chatter is .Some(t) { chatter_seconds(t, if cueing.every is .Some(e) { e.low } else { SYLLABLE }) }
+        else if v.has("wave") { NOMINAL }
+        else { 0.0 }
+    let wave = v.text_or("wave", "")
+    let noise = wave == "noise"
+    let synth = Synth {
+        wave: wave.clone(), hz: v.number_or("frequency", 440.0), to: v.number_or("to", 0.0), filter: v.text_or("filter", ""),
+        q: v.number_or("q", 1.0), decay: noise || v.truth_or("decay", false), partials: move partials
     }
     Clip {
-        start, length: if whole { NOMINAL } else { v.number_or("length", 0.0) }, sounds: move sounds, other_take: v.text_or("pick", "") == "other",
+        synth: move synth, start, length, sounds: move sounds, other_take: v.text_or("pick", "") == "other",
         from, volume_low, volume_high, speed_low, speed_high,
         fade_in: v.number_or("fadeIn", 0.0), fade_out: v.number_or("fadeOut", 0.0), side,
         looped: v.truth_or("loop", false), volume_keys: read_keys(child(v, "volumeKeys")),
-        who: v.text_or("who", ""), text: v.text_or("text", ""), talk: v.text_or("talk", ""), cueing: move cueing
+        speed_keys: read_keys(child(v, "speedKeys")), lowpass_keys: read_keys(child(v, "lowpassKeys")), tune: move tune, chatter: move chatter,
+        who: v.text_or("who", ""), text: v.text_or("text", ""), talk: v.text_or("talk", ""), cueing: move cueing,
+        clips: move inner, drift: read_drift(child(v, "drift")), rhythm: v.text_or("rhythm", ""), by: v.number_or("by", -1.0),
+        number: v.number_or("number", 0.0), at: read_point(child(v, "at")), near: v.text_or("near", ""), range: v.number_or("range", 0.0),
+        stretched: v.text_or("length", "") == "given", length_high: read_range(v, "length", 0.0).1
     }
+}
+
+/// How long the rounds of a clip of clips take, as far as lengths are written.
+fn group_length(inner: Vec<Clip>, cueing: Cueing) -> f64 {
+    let end: f64 = 0.0
+    for i in 0..inner.len() { end = end.max(inner[i].start + inner[i].length) }
+    let rounds = cueing.repeat.low.max(1.0)
+    let each = if cueing.every is .Some(e) { e.low } else if cueing.rest is .Some(r) { end + r.low } else { end }
+    (rounds - 1.0) * each + end
+}
+
+fn read_yields(v: bleed_engine.data.Value) -> Option<Yields> {
+    if v.kind != bleed_engine.data.Kind.Record { return .None }
+    let near = child(v, "near")
+    let when = v.text_or("when", "")
+    let other = when.len() > 0 || near.kind == bleed_engine.data.Kind.Record
+    .Some(Yields {
+        within: v.number_or("within", 1.0), width: v.number_or("width", 0.8), braking: v.number_or("braking", 0.0),
+        talking: v.truth_or("talking", false), all: v.truth_or("all", false),
+        way: !other || v.has("within") || v.has("width"), when: move when, near: near.text_or("of", ""),
+        near_within: near.number_or("within", 1.0), ahead: near.truth_or("ahead", false),
+        at_most: v.number_or("atMost", 0.0), pose: v.text_or("pose", "")
+    })
+}
+
+/// A place written as [x, y, z]; empty for anything else.
+fn read_point(v: bleed_engine.data.Value) -> Vec<f64> {
+    if v.items.len() != 3 { return [] }
+    [v.items[0].x, v.items[1].x, v.items[2].x]
+}
+
+fn read_drift(v: bleed_engine.data.Value) -> Option<Drift> {
+    if v.kind != bleed_engine.data.Kind.Record { return .None }
+    let (volume_from, volume_to) = read_range(v, "volume", 1.0)
+    let (speed_from, speed_to) = read_range(v, "speed", 1.0)
+    .Some(Drift { volume_from, volume_to, speed_from, speed_to })
+}
+
+fn read_partials(list: bleed_engine.data.Value) -> Vec<Partial> {
+    let out: Vec<Partial> = []
+    for i in 0..list.items.len() {
+        let p = list.items[i].clone()
+        if p.items.len() == 0 { continue }
+        out.push(Partial {
+            ratio: p.items[0].x, level: if p.items.len() > 1 { p.items[1].x } else { 1.0 },
+            attack: if p.items.len() > 2 { p.items[2].x } else { 0.0 }, release: if p.items.len() > 3 { p.items[3].x } else { 0.0 }
+        })
+    }
+    out
+}
+
+fn midi_of(hz: f64) -> f64 { 69.0 + 12.0 * std.f64.log2(hz.max(1.0) / 440.0) }
+
+fn one_note(v: bleed_engine.data.Value) -> Tune {
+    let lasting = if v.has("length") { read_range(v, "length", 0.0).0 } else { NOMINAL }
+    let to: Option<f64> = .None
+    if v.number_or("to", 0.0) > 0.0 { to = .Some(midi_of(v.number_or("to", 0.0))) }
+    Tune {
+        notes: [Step { pitch: .Some(midi_of(v.number_or("frequency", 440.0))), beats: lasting, to }], pitches: [],
+        wave: v.text_or("wave", ""), tempo: 60.0, key: 0.0, scale: [], voices: [0.0], wrong: 0.0, hold: 1.0, spread: 0.0
+    }
+}
+
+/// The tune of a clip that has `notes`.
+fn read_tune(v: bleed_engine.data.Value) -> Option<Tune> {
+    let list = child(v, "notes")
+    if list.items.len() == 0 { return .None }
+    let notes: Vec<Step> = []
+    for i in 0..list.items.len() {
+        let n = list.items[i].clone()
+        let pitch: Option<f64> = .None
+        let to: Option<f64> = .None
+        if n.items.len() > 0 && n.items[0].kind == bleed_engine.data.Kind.Number { pitch = .Some(n.items[0].x) }
+        if n.items.len() > 2 { to = .Some(n.items[2].x) }
+        notes.push(Step { pitch, beats: if n.items.len() > 1 { n.items[1].x.max(0.0) } else { 1.0 }, to })
+    }
+    let voices = numbers_in(v, "voices")
+    if voices.len() == 0 { voices = [0.0] }
+    .Some(Tune {
+        notes: move notes, pitches: numbers_in(v, "pitches"), wave: v.text_or("wave", ""), tempo: v.number_or("tempo", 120.0),
+        key: v.number_or("key", 0.0), scale: numbers_in(v, "scale"), voices: move voices, wrong: v.number_or("wrong", 0.0),
+        hold: v.number_or("hold", 1.0), spread: v.number_or("spread", 0.0)
+    })
+}
+
+/// The chatter of a clip that has `syllables`.
+fn read_chatter(v: bleed_engine.data.Value) -> Option<Chatter> {
+    // "times": as many as the start of the cue says; this many when it says nothing.
+    let syllables = range_of(v, "syllables").unwrap_or(Range { low: 8.0, high: 8.0 })
+    if range_of(v, "syllables") is .None && v.text_or("syllables", "") != "times" { return .None }
+    let out = Chatter { syllables, fall: v.number_or("fall", 0.2) }
+    if range_of(v, "sentence") is .Some(r) { out.sentence = r }
+    if range_of(v, "pause") is .Some(r) { out.pause = r }
+    if range_of(v, "over") is .Some(r) { out.over = r }
+    .Some(out)
+}
+
+fn numbers_in(v: bleed_engine.data.Value, name: str) -> Vec<f64> {
+    let list = child(v, name)
+    [list.items[i].x for i in 0..list.items.len()]
 }

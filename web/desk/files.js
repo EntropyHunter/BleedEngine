@@ -76,7 +76,11 @@ export class Files {
   }
 
   list() {
-    return Packs.list('').map((file) => ({ file: file.replace(/^data\//, ''), size: Packs.info(file)?.size ?? 0 }));
+    return Packs.list('').map((file) => {
+      const { size = 0, sound, variant } = Packs.info(file) ?? {};
+      // The first take of a sound says which file the name that scripts and cues use is heard from.
+      return { file: file.replace(/^data\//, ''), size, sound: sound && !variant ? sound : undefined };
+    });
   }
 
   read(name) {
@@ -104,8 +108,8 @@ export class Files {
       await out.close();
     };
     let count = 0;
-    for (const name of await Packs.changed()) {
-      if (!Packs.info(name)) continue;
+    const changed = await Packs.changed();
+    for (const name of changed.filter((one) => Packs.info(one))) {
       const steps = name.split('/');
       const file = steps.pop();
       let folder = root;
@@ -115,7 +119,24 @@ export class Files {
       if (Object.keys(extra).length) await put(folder, `${file}.info.json`, JSON.stringify(extra));
       count += 1;
     }
+    await this.dropMoved(root, changed.filter((one) => /^sounds\/(voices|takes)\//.test(one) && !Packs.info(one)));
     return count;
+  }
+
+  /** A recording that moved to another name, written above, must not stay under its old one too. */
+  async dropMoved(root, names) {
+    for (const name of names) {
+      const steps = name.split('/');
+      const file = steps.pop();
+      try {
+        let folder = root;
+        for (const step of steps) folder = await folder.getDirectoryHandle(step);
+        await folder.removeEntry(file);
+        await folder.removeEntry(`${file}.info.json`);
+      } catch {
+        // the folder never had it
+      }
+    }
   }
 
   /** Gives a file to the person. */

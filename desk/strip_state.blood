@@ -85,8 +85,23 @@ pub struct StripState {
     pub places: bool = false,
     /// Moments that stand too close on the screen to be told apart.
     pub crowd: Vec<f64> = [],
+    /// The room waits take on the time line.
+    pub elastic: bleed_engine.timeline.Elastic = bleed_engine.timeline.Elastic {},
+    /// The clip of clips whose inside is shown: the file, the track and the clip.
+    pub opened: Option<(str, u64, u64)> = .None,
     /// What the wheel was opened over.
-    aim: StripAim = StripAim {}
+    aim: StripAim = StripAim {},
+    /// The open movement as a place of the scene uses it.
+    pub placed: Option<Placed> = .None,
+    /// The rows show what is heard when it goes back.
+    pub closing: bool = false,
+    pub fitted: f64 = 0.0,
+    /// A turned dial changes the same movement everywhere it is, and the files written for that.
+    pub everywhere: bool = false,
+    pub everywhere_of: str = "",
+    pub touched: Vec<str> = [],
+    /// The folded parts of the card that are open.
+    pub open_parts: Vec<str> = []
 }
 
 pub fn App.strip_shown(s: App) -> bool { s.moving_tab() && s.line.file.len() > 0 }
@@ -98,15 +113,40 @@ pub fn App.strip_drawn(s: App) -> bool { s.strip_shown() && s.line.strip.mode !=
 pub fn App.strip_under(s: App) -> f64 { if s.pieces_on() { PIECE_TILES_HIGH.to_f64() } else { STRIP_BAR } }
 
 /// Where a time stands across the strip.
-pub fn App.strip_x(s: App, time: f64) -> f64 { s.line.span.x(time) + STRIP_SHIFT }
+pub fn App.strip_x(s: App, time: f64) -> f64 { s.line.span.x(s.line.strip.elastic.shown(time)) + STRIP_SHIFT }
 
-pub fn App.strip_time(s: App, x: f64) -> f64 { s.line.span.time(x - STRIP_SHIFT) }
+pub fn App.strip_time(s: App, x: f64) -> f64 { s.line.strip.elastic.real(s.line.span.time(x - STRIP_SHIFT)) }
+
+/// Where a place of the strip is for the code shared with the dope sheet, which knows nothing of waits.
+pub fn App.strip_along(s: App, x: f64) -> f64 { s.line.span.x(s.strip_time(x)) }
+
+/// Where a block ends: one the clock waits for takes the room of the wait.
+pub fn App.block_right(s: App, i: u64, b: u64) -> f64 {
+    let gate = s.line.strip.rows[i].row.blocks[b].gate
+    if gate < 0.0 { return s.strip_x(s.line.strip.rows[i].row.blocks[b].to) }
+    s.strip_x(gate) + s.line.strip.elastic.room(gate) * s.line.span.zoom
+}
+
+/// The room every wait of the open movement takes: the reading of a talk, else a second. The dope sheet has none.
+fn App.strip_waits(mut s: App, q: bleed_engine.timeline.Sequence) -> bleed_engine.timeline.Elastic {
+    let out = bleed_engine.timeline.Elastic {}
+    if s.line.strip.mode == StripMode.Moments { return out }
+    for w in bleed_engine.timeline.waits_of(q) {
+        let wide = 0.0
+        if w.clip { wide = s.talk_long(q.tracks[w.track].clips[w.item].talk) }
+        out.add(w.at, if wide > 0.0 { wide } else { bleed_engine.timeline.WAIT_SHOWN })
+    }
+    out
+}
 
 /// Fits the whole movement into the width.
 pub fn App.strip_fit(mut s: App) {
     let pieces = s.pieces_on()
     // Pieces keep room for “+ then…” after the last one.
-    let length = s.sequence().length.max(if pieces { 2.0 } else { 0.2 })
+    let q = s.sequence()
+    s.line.strip.elastic = s.strip_waits(q)
+    let length = s.line.strip.elastic.shown(q.length).max(if pieces { 2.0 } else { 0.2 })
+    if s.line.strip.placed is .Some(_) { length = length.max(s.placed_length()) }
     let room = s.line.width - STRIP_NAMES - if pieces { 130.0 } else { 40.0 }
     s.line.span = bleed_engine.timeline.Span { from: 0.0, zoom: (room / length).max(4.0).min(2000.0) }
     s.line.scroll = 0.0
@@ -134,27 +174,49 @@ pub fn App.strip_build(mut s: App) {
     }
     if !s.strip_shown() || !s.studio.has_file(s.line.file) { s.line.strip.stamp = ""; return }
     let curves = s.line.strip.mode == StripMode.Curves
-    let stamp = "${s.line.file} ${s.studio.version_of(s.line.file)} ${s.studio.scene} ${s.studio.version_of(s.studio.scene)} ${s.line.span.zoom} ${s.line.waves.len()} ${s.moving.moves.len()} ${s.line.width} $curves ${s.talks_come()} ${s.pieces_on()}"
+    let stamp = "${s.line.file} ${s.studio.version_of(s.line.file)} ${s.studio.scene} ${s.studio.version_of(s.studio.scene)} ${s.line.span.zoom} ${s.line.waves.len()} ${s.moving.moves.len()} ${s.line.width} $curves ${s.talks_come()} ${s.pieces_on()} ${s.line.strip.mode == StripMode.Moments} ${s.place_shown()} ${s.line.strip.opened is .Some(_)}"
     if stamp == s.line.strip.stamp { return }
     s.line.strip.stamp = stamp
     let q = s.sequence()
     s.line.strip.length = q.length
     s.line.strip.loops = q.loop_to > q.loop_from
+    s.line.strip.elastic = s.strip_waits(q)
     s.strip_head_words(q)
     let rows: Vec<StripShown> = []
     // "Curves" shows the curves alone.
     let read = if curves { [] } else { bleed_engine.timeline.strip_rows(q) }
+    if s.line.strip.opened is .Some(o) {
+        let (file, t, i) = o
+        if !curves && file == s.line.file && t < q.tracks.len() && i < q.tracks[t].clips.len() && q.tracks[t].clips[i].clips.len() > 0 { read = bleed_engine.timeline.group_rows(q, t, i) }
+        else if !curves { s.line.strip.opened = .None }
+    }
     bleed_engine.timeline.name_tool(mut read, s.studio.value_at(s.line.file, "").text_or("label", ""))
     let body_done: Vec<u64> = []
     for i in 0..read.len() {
         let t = read[i].track
         if q.tracks[t].kind == "body" && !body_done.contains(t) { body_done.push(t); rows.push(s.body_row(q, t)) }
         let shown = s.shown_row(q, read[i])
-        if shown.row.look == bleed_engine.timeline.StripLook.Words { s.words_row(q, mut shown) }
+        if shown.row.look == bleed_engine.timeline.StripLook.Words && shown.row.list.len() == 0 { s.words_row(q, mut shown) }
         rows.push(move shown)
     }
-    s.line.strip.crowd = bleed_engine.timeline.crowded_moments(read, CROWDED / s.line.span.zoom)
+    // What stands close together is judged as drawn: a wait keeps moments apart.
+    let drawn: Vec<bleed_engine.timeline.StripRow> = []
+    for i in 0..read.len() {
+        let one = read[i].clone()
+        one.moments = [s.line.strip.elastic.shown(m) for m in read[i].moments]
+        drawn.push(move one)
+    }
+    s.line.strip.crowd = bleed_engine.timeline.crowded_moments(drawn, CROWDED / s.line.span.zoom)
     if s.pieces_on() { rows = s.piece_rows(q, move rows) }
+    if s.line.strip.everywhere_of != s.line.file {
+        s.line.strip.everywhere_of = s.line.file.clone()
+        s.line.strip.everywhere = false
+        s.line.strip.closing = false
+    }
+    s.line.strip.placed = s.placed_read()
+    if s.line.strip.placed is .Some(_) { s.placed_rows(q, mut rows) }
+    // The sound it sets off with names it: "Cupboard opens".
+    if s.line.strip.placed is .Some(placed) && placed.sounds.len() > 0 && !placed.sounds[0].closing { s.line.strip.title = placed.sounds[0].title.clone() }
     let y = STRIP_RULER
     for i in 0..rows.len() { rows[i].top = y; y += rows[i].high }
     let lanes = if curves { s.strip_curve_lanes(q, y) } else { [] }
@@ -165,6 +227,12 @@ pub fn App.strip_build(mut s: App) {
     }
     s.line.strip.curves = move lanes
     s.line.strip.rows = move rows
+    // The sounds come after the movement is open: the whole of it is fitted once they are known.
+    let long = (s.placed_length() * 100.0).round() / 100.0
+    if s.line.strip.placed is .Some(_) && long != s.line.strip.fitted {
+        s.line.strip.fitted = long
+        s.strip_fit()
+    }
 }
 
 /// The name of the movement and when it starts.
@@ -217,7 +285,7 @@ fn start_words(press: str, m: bleed_engine.moves.Move) -> str {
 
 /// The figures of a body over the whole movement.
 fn App.body_row(s: App, q: bleed_engine.timeline.Sequence, track: u64) -> StripShown {
-    let across = (s.line.width - STRIP_NAMES - 40.0).min(q.length * s.line.span.zoom)
+    let across = (s.line.width - STRIP_NAMES - 40.0).min(s.line.strip.elastic.shown(q.length) * s.line.span.zoom)
     let room = (across / FIGURE_WIDE).max(1.0).trunc().to_u64()
     let times = bleed_engine.timeline.pose_times(q.length, room)
     let movement = bleed_engine.people.Movement.of(s.sequence())
@@ -320,16 +388,21 @@ fn App.shown_row(mut s: App, q: bleed_engine.timeline.Sequence, r: bleed_engine.
         let b = r.blocks[i].clone()
         if r.look == bleed_engine.timeline.StripLook.Steps {
             let told = s.step_said(q.tracks[t].events[b.item].call)
-            if told.len() > 0 { b.said = told }
+            if told.len() > 0 { b.said = bleed_engine.timeline.with_argument(told, q.tracks[t].events[b.item].arguments) }
         }
         if r.look == bleed_engine.timeline.StripLook.Sound || r.look == bleed_engine.timeline.StripLook.Music {
             let peaks: Vec<bleed_engine.timeline.Peak> = []
-            if q.tracks[t].clips[b.item].sounds.len() > 0 && s.wave_number(q.tracks[t].clips[b.item].sounds[0]) is .Some(n) {
+            let clip = clip_of_block(q, t, r.list, b.item)
+            if clip.sounds.len() > 0 && s.wave_number(clip.sounds[0]) is .Some(n) {
                 let columns = ((b.to - b.from) * s.line.span.zoom / 3.0).max(1.0).min(600.0).trunc().to_u64()
-                peaks = bleed_engine.timeline.clip_peaks(s.line.waves[n].peaks, s.line.waves[n].rate, q.tracks[t].clips[b.item], b.from, b.to, columns)
+                // As it stands on the line: a clip of a group is counted from its round.
+                clip.start = b.from
+                peaks = bleed_engine.timeline.clip_peaks(s.line.waves[n].peaks, s.line.waves[n].rate, clip, b.from, b.to, columns)
             }
             waves.push(move peaks)
         }
+        if r.look == bleed_engine.timeline.StripLook.Words && r.list.len() == 0 && q.tracks[t].clips[b.item].talk.len() > 0 { b.gate = q.tracks[t].clips[b.item].start + q.tracks[t].clips[b.item].length }
+        if r.look == bleed_engine.timeline.StripLook.Steps && q.tracks[t].events[b.item].wait { b.gate = q.tracks[t].events[b.item].time + q.tracks[t].events[b.item].seconds }
         blocks.push(move b)
     }
     let icon = match r.look {
@@ -345,6 +418,14 @@ fn App.shown_row(mut s: App, q: bleed_engine.timeline.Sequence, r: bleed_engine.
     row.blocks = move blocks
     let high = if row.look == bleed_engine.timeline.StripLook.Camera { CAMERA_HIGH } else { ROW_HIGH }
     StripShown { row: move row, title, sentence, icon, gone, waves: move waves, kind, high }
+}
+
+/// The clip a block of a row of sounds shows: one of the track, or one inside an opened clip of clips.
+fn clip_of_block(q: bleed_engine.timeline.Sequence, t: u64, list: str, item: u64) -> bleed_engine.timeline.Clip {
+    if list.len() == 0 { return q.tracks[t].clips[item].clone() }
+    let parts = list.split("/")
+    let outer = (bleed_engine.editor.sum_of(parts[1]) ?? 0.0).to_u64()
+    q.tracks[t].clips[outer].clips[item].clone()
 }
 
 /// A lane for every number that changes, each with its own ends.

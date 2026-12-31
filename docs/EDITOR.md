@@ -47,7 +47,7 @@ walls and floors, clicks and loops. They come from [library/](../library), under
 The window is a tree of areas. The first button in an area's header chooses what it shows:
 
 - **3D viewport**, **Outliner**, **Properties**, **Story map**, **Problems**, **History**, **Section and time**
-- **Timeline**, **Talk rehearsal**
+- **Timeline**, **Talk rehearsal**, **Talks**
 - **Node graph**, **Graphs**, **Usages**
 - **Data**, **Models**, **Textures**, **Sounds**
 
@@ -94,7 +94,8 @@ The **Properties** show one page about what is chosen:
 
 - its picture, name and room;
 - **What happens here**: the texts read when the player looks at it (**Edit texts**), and the places in scripts that
-  answer to it, each with **Open steps** or **Open talk**. **+ Talk**, **+ Script**, **+ Sound** add one, and **▶ Try it
+  answer to it, each with **Open steps** or **Open talk**; for a person whose talks only scripts start, those talks,
+  the first with its lines. **+ Talk**, **+ Script**, **+ Sound** add one, and **▶ Try it
   here** starts the game beside the thing. **Open steps** (or **Enter**) goes to the line: the step is chosen and in
   view, in whichever look one is in; a line in no function (an entry of a table) opens as text;
 - **Settings**: every setting of its kind; one that is not written shows in grey what holds then;
@@ -342,11 +343,6 @@ that call elsewhere come first.
 | **Ctrl+1**–**9**, then **1**–**9** | store a view and go back to it |
 | **N** | show or hide the side panel |
 
-### Talk rehearsal
-
-**▶ Rehearse** above a talk plays it without the game: choose answers, step with **Next**, start again with **Repeat** or
-**Restart**, and set the facts the talk asks about. **Edit recording** opens the sound of the current line.
-
 ## Scripts as steps
 
 **Steps** above a script shows a function as a list, one statement to a row, with the number of its line. A condition or
@@ -482,15 +478,34 @@ be set** (a tick makes a slider for everyone who uses it) and **Used in N places
 all** opens the animation itself, which changes it everywhere; **Make a copy for …** gives this place its own, and
 **Take it off** removes it from this one (it stays in Mine). On a person other than the one it was made on, a note in
 the view says so and how they differ in height. Where a talk of the person would win over a press, the card says it
-under **When does it start?**.
+under **When does it start?**. A kept animation of one thing keeps the card of that place; press a piece in the strip for
+the card of pieces.
 
 A kept movement still has its dials (*Movement: …*). Turning one writes the keys again. If the keys were edited by
 hand, the card says so and offers to make them from the dials again; **Turn into moments** forgets the dials.
 
-**When does it start?** is *The player presses E at …* (with the words offered, and whether the next press plays it
-back), *A script says so*, *The player comes near* (how near, and whether it goes back after) or *It moves all the
+**When does it start?** is *The player presses E at …* (the key is the project's `press` in data/editor.json, docs/PROJECT.md; without one the sentence says *acts* and the
+card says so; with the words offered, and whether the next press plays it back), *A script says so*, *The player comes near* (how near, and whether it goes back after) or *It moves all the
 time*. It is written in the scene's list `movements` (docs/SCENES.md), which the game runs with
 `library/scripts/movements.bleed`.
+
+### A movement of a place
+
+A movement the scene lists with a start of the player (a cupboard, a drawer, a fridge) is shown whole.
+
+- **The view** looks at it from before it, near.
+- **The strip** has a row for every thing that moves, with its picture (two doors are *Left door* and *Right door*),
+  then a row for every recording of the sound it sets off with: its waveform, how loud it is or how often it plays,
+  and how many takes it has. A clip of a cue may carry `label` (the row's name); its block says the folder of the
+  recording. When the script that names the sequence has somebody speak afterwards, *Then … says* shows the first of
+  the texts and after how long. Under the strip, **Closing: … show** shows the sounds of going back instead.
+- **The words about parts** come from the sequence's data: in `made`, `noun` is what one moving part is called
+  (*door*, *lid*, *hatch*) and `of` what they belong to. Without them the rows and the card say *part*; nothing is
+  guessed from the names of things, and it works the same for something 10 cm or 5 m big.
+- **The card** says *What happens here* (with **Open steps**, **Try in the game** and **+ Script**), the dials of
+  the movement, *does the same* for a second door (taken off, each door gets its own dials), *Closing goes the same
+  way back*, and *Same movement elsewhere*: with **Change all** a turned dial is turned in every place that moves the
+  same way, with **Only this one** only here. *Place*, *Moments and curves* and *Technical* are folded.
 
 ### Animations put together from pieces
 
@@ -550,6 +565,11 @@ pose by pose and tried on that person.
   (once, some times or until stopped; the ends of the green bar say which poses), *What can be set later*, the sliders
   offered where the animation is used, and *When does it start?* (the player presses E at the person, a script says so,
   the player comes near, or they do it all the time). The head turning after the player is not shown in the editor.
+- **The view** shows the person whole and from the front, in plain textures (*Textured*), while one of their movements
+  is made or put on: what stands well before them (a wall the camera would be behind) is not drawn, and the scene keeps
+  it. Where no way from the front is free, what stands between is left out too. The shading chosen before comes back afterwards. The camera moves only when the person changes, so it can be turned.
+- A new animation of a person starts with *How many times*, *How long* and *How high the hand goes* (or *How far it
+  goes*) ticked.
 - **Hands that hold things**: pull a hand's ball onto a thing and let go. From this pose on the hand stays on it, also
   while the thing moves; the trunk leans and the knees bend by themselves. While the ball is over a thing it is
   outlined and the status line says what a release would do; hold **Alt** to never take hold. A held ball is green, with
@@ -613,16 +633,42 @@ looking through the camera, **Play in game**, the steps, **Auto key**, **Snappin
   **block** with the way of getting there drawn inside it; a **dot** is a moment. Drag a dot to move it in time, or the
   edge of a sound or a line to change how long it lasts. Sounds show their wave and the name of their recording, and
   a person's **Whole body** row small figures of the poses.
-- A talk's row is called by who speaks, and its block says the first line. Every step of a script has a row of its
-  own with its time; the block says what the step does: a line it says, the comment above it, or the first thing its
-  code does. The camera's row shows small pictures of what the camera sees at its moments.
+- A talk's row is called by who speaks, and its block says the first line (or the talk's name). Every step of a
+  script has a row of its own with its time; the block says what the step does (a line it says, the comment above it,
+  or the first thing its code does) and the first thing the call is given. The camera's row shows small pictures of
+  what the camera sees at its moments.
+- A talk and a waited-for step take no time in the file, but have a width on the strip: the time it takes to read the
+  talk, else a second. The ruler says **waits** over that room, the block ends in three dots, and everything later is
+  drawn further right. The times in the file do not change.
+- Where a camera or a value only jumps (keys that **hold**), the strip shows still pieces apart from each other: the
+  value held, or for the camera *cuts to another place*, each with its own small picture.
+- A clip with a line of **speed** or **low-pass** has a row of points under its track: drag a point in time, set its
+  value on the card, delete it with Delete.
+- A **click on a sound** puts its card on the right: start, length (a range, or **given at the start**), volume,
+  speed, how often and how far apart, how they change over the times, the rhythm its loudness goes by, where it is
+  heard from, and **+ Speed point** / **+ Low-pass point**. A sound can be made **a tune of notes** (the notes in one
+  line, `pitch:beats:to`, `-` for a rest; beats a minute, wave) or **chatter of syllables** (how many, a sentence, the
+  pause, how it falls). A double click on a **clip of clips** shows its clips as
+  rows (drag to move, the card for the rest); **Esc** goes back.
+- With a row chosen by its name the card also has, for a sound, where the whole track is heard from, and for a thing
+  or a person, **Waits for what is in its way**; and always **Rests between rounds**.
+- The card of a moment of a place or a gaze can **fasten** it to somebody or something (which, its part, follows while
+  it lasts, lag, the offset), and a moment of a place can say **walks along points from here** (points, speed, a step
+  every so many metres, its sound).
+- After a walk the playhead still shows the time written in the file; while the walk lasts it stands where the walk
+  starts.
+- A lamp track aimed at a rhythm or a group (`rhythm:…`, `group:…`) lights those lamps of the scene in the view as
+  bright as its **power** says.
+- Played here, a sound goes by its rhythm, and one heard from a place is quieter the farther the camera is and comes
+  from its side. The game's own stage may do it differently.
 - Moments too close to tell apart are named at the bottom, with a button that spreads the first second.
 - A row whose thing is no longer in the scene (and that no script builds) is red; a click on its name offers another.
 - **Blocks** (**Poses** for a person), **Moments** (the single keys of every channel) and **Curves** (every changing
   number with a scale and unit of its own; drag its dots and handles) are the three looks, at the bottom right.
 - **+ Add** puts a movement, sound, line, lamp, camera moment or script step at the playhead.
 - **A click on a moment** puts its card on the right: **When**, the values with their units (for the camera where it
-  stands, what it looks at, the lens and the tilt), six ways from here to the next moment (**Own** opens the curve),
+  stands, what it looks at, the lens and the tilt), six ways from here to the next moment (**Own** opens the curve;
+  for words a seventh, **Written**, letter by letter),
   **Copy**, **Paste**, **Delete**, **The same for all** and **Make it softer**.
 - **The right button** opens a wheel: over a block **Duplicate**, **Later or sooner**, **Softness**, **How long** and
   **How far**; over a dot **Duplicate**, **Later or sooner**, **Softness**, **Wait here** and, for the camera, **From
@@ -649,7 +695,9 @@ timeline after a click in it.
 | **Home** | show the whole sequence |
 
 A solid, group or
-model that gets its first key is switched to **Animatable in sequences** by itself.
+model that gets its first key is switched to **Animatable in sequences** by itself. Its page of motion also lists
+what **moves by itself** (`motion`): the kind (also **jump** and **rhythm**, which asks for the rhythm) and the field
+are picked from lists.
 
 **… → Play in game** shows the file as it is now in the running game, started in the scene the file names (else
 the one on view). A sequence with a camera plays as a cut scene; a movement of things plays where they stand; a
@@ -706,6 +754,64 @@ every time it plays.
 sound is chosen. **Delete variant** removes it. **Load your own file…** adds an mp3, ogg or wav file as a new mono
 recording, and **Export WAV** saves the result to disk. A dialogue line is found by its speaker and text, so to change
 how a line sounds, edit its own recording rather than making a variant.
+
+## Talks
+
+The **Talks** workspace is one screen: who says something at the left, the talk in the middle, and everything about the
+chosen line at the right.
+
+- **The list** shows **People** or **Places**, by scene, the open one first. The search looks in the words of all talks;
+  the chips keep only those **Here**, with **Questions** or with **No recording**, which counts the lines that should
+  have a voice and have none (not narration, nor the speakers marked `silent` in `data/recordings.json`). Under a name
+  stands where they are in the scene, when something there tells it (what a seated one sits on, a room, a solid thing
+  that stays, or who they are with), and how many talks they have. **+ New talk** adds one.
+- A speaker is shown by their initials in a circle of their own colour.
+- **The strip** above the talk has one bar for each talk of the person, under the stages it belongs to when the project
+  has stages (`data/facts.json`): the stages of its condition, else those of the condition under which a scene has the
+  person (without the stages an earlier way of the talk takes for itself). A stage with a talk of this person shows its
+  name; the others are thin columns that tell their name under the mouse, and **+** there adds a version said in that
+  stage. A talk with no `title` and no condition is named by its first words.
+- **Script** shows the talk as it is said; **Blocks** shows the same talk as joined blocks on a board: the
+  **wheel** zooms, dragging the bare board moves it, **Home** shows all of it, **Tab** goes back to Script and **Space**
+  tries the talk up to the chosen line. Click a line to change its
+  words where they stand. **Enter** writes the next line (the other speaker), in Script **Tab** turns it into narration and back,
+  **Backspace** in an empty line removes it, **/** (or the **/** button) opens the list of other steps: a question,
+  a sound, a memory and whatever the project describes in `data/steps.json`. Drag a line to move it. **Ctrl+Z** takes a
+  change back.
+- In **Layout** a person chosen in the list is shown from the front, drawn in their pose, with their talks listed in
+  the order of the stages. A condition that asks only about the stage (**There when**) is said with the names of the
+  stages and picked from them.
+- **At the right**: the words and the speaker, the **Recording** (see below), **Only when…**, how it is shown, when the
+  talk starts, what it changes (with the places that use it) and, folded, the file.
+- A talk is listed under the one the player talks with; thoughts and talks with nobody else under the player (the
+  speaker marked `"player": true` in `speakers.json`).
+- A flag is shown in the project's words, `"called": { "metAnna": "she has met Anna" }` under `flags` in
+  `data/facts.json`; without them its name is written apart. **Name it…** writes the words there.
+- **▶ Try it** (or **Space**) plays the talk without the game, from the talk's own stage and with what its condition
+  asks for. **Space** says the next line, **1**–**9** answer, **←**
+  goes one step back, **Esc** stops. At the right are the place as one before the person sees it, with the person in the pose of their `posture`
+  (`data/poses.json`) and the box of the talk over it (**Bigger**), what has
+  already happened, which you can change, the stage of the story, ready situations, what was remembered since the start
+  and **While trying**. Nothing done there is saved.
+
+## Recordings of lines
+
+The chosen line has a **Recording** card. A speaker listed as silent (`silent` in `data/recordings.json`) has none.
+
+- **Record** reads the line into the microphone; the button turns into **Stop** with the running time and level. The
+  silence at both ends is cut short and the loudness matched to the speaker's other recordings. The microphone is let
+  go at once, and recording stops by itself after two minutes or when the Talks tab is left.
+- **Add a file…**, or drop one mp3, ogg or wav file on the line. Files dropped anywhere else become ordinary sounds.
+- Nothing is overwritten: a new recording becomes the heard one (blue) and the old one stays as a take. Click another
+  take to make it the heard one; its triangle only plays it.
+- When the words or the speaker of a line change, its recording goes along as a take marked with the old words. The
+  game does not play it until **Use it anyway**. Undo brings the line and its recording back.
+- **Voice of …** plays another line of the speaker, and **List for recording…** saves a CSV file with speaker, line
+  and file name for the lines without a recording. Drop files named that way, several at once: each finds its line,
+  the others are chosen by hand, then **Put them in**.
+
+Recordings are saved in this browser at once and are part of **Export changes**, **Save files to a folder**, the whole
+project file and the next **Play**. "No recording" in Problems follows them.
 
 ## Particles
 
@@ -772,6 +878,28 @@ reaches it, it holds, and everything the game did from there to the end of that 
 - **Values now** lists the variables. Press an object to see its fields, and any other value to watch it: **Watched**
   draws how it changed. **Called by** leads to the calls around.
 - **▶ Resume** (**F5**) lets the game go on.
+
+## Performance overlay
+
+**Overlays → Performance** in the view, the same switch in the overlays over the running game, **More → Performance overlay** in the wheel, or **Shift+P**,
+shows a small panel at the bottom left of the picture:
+
+- frames a second, the work of a frame and the longest frame of the last five seconds. In the editor's view, which
+  draws only when something changes, it says **still** while nothing moves;
+- the last 120 frames, one bar each: the time from the frame before while the drawing goes on (a frame after a rest has
+  only its work), with the work in a stronger colour, on a fixed scale of 50 ms. Lines mark 16.7 and 33.3 ms; a later frame
+  is amber or red. Over the game the work is split into scripts,
+  drawing, people, shadows and the rest, for a game whose scripts count them. Point at a bar for its numbers;
+- memory with a line of its last minute (after the first ten seconds): the engine's, what its textures, buffers and render targets take on the graphics card,
+  and the page's scripts where the browser says;
+- draw calls and triangles drawn in the last frame, and the time of the graphics card where the browser can measure it.
+
+**Work** is the time the page itself spends on a frame. In the editor's view that is the whole redraw: handling the
+input, the panels and what is written over the view, painting the window and drawing the 3D picture. In the game it is
+the frame of the game's page. Not counted: the time the graphics card needs afterwards (shown apart where the browser can
+measure it), what the browser does to put the page on the screen, and the overlay's own repainting.
+
+Over the game a click on it opens the **Profiler**. A narrow view shows only the first row and the chart.
 
 ## Bring changes back to the sources
 

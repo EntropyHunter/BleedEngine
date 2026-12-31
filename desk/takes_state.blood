@@ -1,0 +1,432 @@
+namespace desk
+
+// What the window knows about the recordings of lines, and what it asks of the page (web/desk/takes.js). The rules of
+// files and takes are the engine's (engine/project/takes.blood); the page only moves bytes, records and measures.
+
+/// A request about the recordings of lines.
+pub enum TakesMsg {
+    /// Hear the recording that the game plays for a line: (speaker, words).
+    Play(str, str),
+    /// Hear one file.
+    Hear(str),
+    /// Make a take the heard one: (speaker, words, file).
+    Use(str, str, str),
+    Record(str, str),
+    Stop,
+    Add(str, str),
+    /// Folds "Voice of …" open or shut.
+    Voice,
+    /// Hear another line of the speaker: (speaker, words of the line shown).
+    Another(str, str),
+    /// Save the list of the lines a speaker has to read.
+    ListFor(str),
+    /// The box of many files: asks which line file number … is for; gives it one; searches; puts them in; gives up.
+    Choose(u64),
+    Chosen(u64, str, str),
+    Search(str),
+    PutThem,
+    Cancel
+}
+
+/// Recording stops by itself after this many seconds.
+const LONGEST_TAKE: f64 = 120.0
+
+/// How long a recording is and how loud along it.
+pub struct Measured { pub name: str, pub seconds: f64, pub peaks: Vec<f64> }
+
+/// The microphone while it records a line.
+pub struct Microphone { pub who: str, pub said: str, pub seconds: f64, pub level: f64 }
+
+/// A dropped file that waits to be put in; `line` is the line it is for, when known.
+pub struct Dropped { pub number: u64, pub name: str, pub line: Option<(str, str)> }
+
+pub struct Takes {
+    /// Every recording of a line in the packs.
+    pub all: Vec<bleed_engine.project.Recording>,
+    pub measured: Vec<Measured>,
+    pub mic: Vec<Microphone>,
+    /// Why the microphone could not be used.
+    pub trouble: str,
+    /// The line a dragged file is over.
+    pub over: Option<(str, str)>,
+    pub dropped: Vec<Dropped>,
+    pub choosing: Option<u64>,
+    pub search: str,
+    /// The line that the chosen file of the computer is for.
+    pub adding: Option<(str, str)>,
+    pub voice_open: bool,
+    /// The data file whose lines are on the screen.
+    pub watched: str
+}
+
+pub fn Takes.new() -> Takes {
+    Takes { all: [], measured: [], mic: [], trouble: "", over: .None, dropped: [], choosing: .None, search: "", adding: .None, voice_open: false, watched: "" }
+}
+
+pub fn App.takes_update(mut s: App, what: TakesMsg) needs { bleed_engine.gl.Gl } {
+    match what {
+        .Play(who, said) => s.play_line(who, said)
+        .Hear(name) => s.hear_file(name)
+        .Use(who, said, name) => s.apply_takes(bleed_engine.project.use_take(s.takes.all, who, said, name), "")
+        .Record(who, said) => s.record_line(who, said)
+        .Stop => s.stop_recording(true)
+        .Add(who, said) => { s.takes.adding = .Some((who.clone(), said.clone())); s.order(deed("takesPick")) }
+        .Voice => s.takes.voice_open = !s.takes.voice_open
+        .Another(who, said) => s.play_another(who, said)
+        .ListFor(who) => s.save_recording_list(who)
+        .Choose(n) => { s.takes.choosing = if s.takes.choosing == .Some(n) { .None } else { .Some(n) }; s.takes.search = "" }
+        .Chosen(n, who, said) => s.line_for_file(n, who, said)
+        .Search(words) => s.takes.search = words.clone()
+        .PutThem => s.put_dropped()
+        .Cancel => s.forget_dropped()
+    }
+}
+
+// ---- what a line has ----
+
+/// Whether a speaker only has their words shown.
+pub fn App.voice_is_silent(s: App, who: str) -> bool { has_text(s.whole.known.silent, who) }
+
+pub fn App.measured_of(s: App, name: str) -> Option<u64> {
+    for i in 0..s.takes.measured.len() { if s.takes.measured[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The length of the recording that the game plays for this line; `.None` when there is none or it is not measured yet.
+pub fn App.line_seconds(s: App, who: str, said: str) -> Option<f64> {
+    if s.voice_is_silent(who) { return .None }
+    let .Some(take) = bleed_engine.project.heard_take(s.takes.all, who, said) else { return .None }
+    let .Some(i) = s.measured_of(take.name) else { return .None }
+    .Some(s.takes.measured[i].seconds)
+}
+
+/// Asks the page for the lengths of the recordings of the lines of one data file.
+pub fn App.measure_takes(mut s: App, file: str) {
+    s.takes.watched = file.clone()
+    s.measure_watched()
+}
+
+fn App.measure_watched(mut s: App) {
+    if s.takes.watched.len() == 0 { return }
+    let names: Vec<bleed_engine.data.Value> = []
+    let lines = bleed_engine.project.lines_said(s.studio.value_at(s.takes.watched, ""))
+    for i in 0..lines.len() {
+        let (who, said) = lines[i].clone()
+        for take in bleed_engine.project.takes_of(s.takes.all, who, said) {
+            if s.measured_of(take.name) is .None { names.push(bleed_engine.data.text(take.name.clone())) }
+        }
+    }
+    if names.len() > 0 { s.order(deed("takesMeasure").with("names", bleed_engine.data.list(move names))) }
+}
+
+/// A file that is dragged over the window is over this line.
+pub fn App.take_over(s: App, who: str, said: str) -> bool {
+    let .Some((w, t)) = s.takes.over else { return false }
+    w == who && t == said
+}
+
+// ---- hearing ----
+
+fn App.hear_file(mut s: App, name: str) {
+    s.order(file_deed("sound", name).with("quiet", bleed_engine.data.truth(true)))
+}
+
+fn App.hear_file_of(mut s: App, who: str, said: str) {
+    if bleed_engine.project.heard_take(s.takes.all, who, said) is .Some(take) { s.hear_file(take.name) }
+}
+
+pub fn App.play_line(mut s: App, who: str, said: str) {
+    if bleed_engine.project.heard_take(s.takes.all, who, said) is .None { s.say("This line has no recording yet.", false); return }
+    s.hear_file_of(who, said)
+}
+
+/// Another recorded line of the speaker, a different one each time: to hear how the voice sounds.
+fn App.play_another(mut s: App, who: str, said: str) {
+    let key = bleed_engine.project.voice_key(who, said)
+    let others: Vec<str> = []
+    for i in 0..s.takes.all.len() {
+        if s.takes.all[i].who == who && s.takes.all[i].heard() && s.takes.all[i].key != key { others.push(s.takes.all[i].name.clone()) }
+    }
+    if others.len() == 0 { s.say("$who has no other recording yet.", false); return }
+    s.message_number += 1
+    s.hear_file(others[s.message_number % others.len()].clone())
+}
+
+// ---- changing ----
+
+fn record_of(take: bleed_engine.project.Recording) -> bleed_engine.data.Value {
+    let out = bleed_engine.data.record().with("who", bleed_engine.data.text(take.who.clone())).with("take", bleed_engine.data.number(take.take.to_f64()))
+    // Only the heard one says `key`: that is what a game reads.
+    out = out.with(if take.heard() { "key" } else { "of" }, bleed_engine.data.text(take.key.clone()))
+    if take.before.len() > 0 { out = out.with("before", bleed_engine.data.text(take.before.clone())) }
+    if take.by.len() > 0 { out = out.with("by", bleed_engine.data.text(take.by.clone())) }
+    if take.pitch > 0.0 { out = out.with("pitch", bleed_engine.data.number(take.pitch)) }
+    out
+}
+
+/// Has the page move, copy and store recordings; `source` says where the new sound of a `Put` is.
+fn App.apply_takes(mut s: App, move steps: Vec<bleed_engine.project.TakeStep>, source: str) {
+    if steps.len() == 0 { return }
+    let list: Vec<bleed_engine.data.Value> = []
+    for i in 0..steps.len() {
+        let how = match steps[i].how { .Move => "move", .Copy => "copy", .Put => "put" }
+        let from = steps[i].from.clone()
+        let to = steps[i].to.name.clone()
+        list.push(bleed_engine.data.record().with("how", bleed_engine.data.text("$how")).with("from", bleed_engine.data.text(from.clone())).with("to", bleed_engine.data.text(to.clone())).with("info", record_of(steps[i].to)).with("source", bleed_engine.data.text(source.clone())))
+        if steps[i].how == bleed_engine.project.TakeHow.Move { s.move_recipe(from, to) }
+    }
+    s.order(deed("takesApply").with("steps", bleed_engine.data.list(move list)))
+}
+
+/// Changes made in Sound stay with the recording they were made to.
+fn App.move_recipe(mut s: App, from: str, to: str) {
+    if s.recipe_number(from) is .None { return }
+    let old = s.recipe_of(from)
+    let record = bleed_engine.data.record()
+    for k in 0..old.names.len() { record = record.with(old.names[k], if old.names[k] == "sound" { bleed_engine.data.text(to.clone()) } else { old.items[k].clone() }) }
+    s.drop_recipe(from, "Recording moved")
+    s.put_recipe(move record, "Recording moved", true)
+}
+
+/// The words or the speaker of a line have changed: its recording goes along.
+pub fn App.line_reworded(mut s: App, who: str, before: str, now_who: str, now_said: str) {
+    s.apply_takes(bleed_engine.project.carry_takes(s.takes.all, who, before, now_who, now_said), "")
+}
+
+// ---- the microphone ----
+
+fn App.record_line(mut s: App, who: str, said: str) {
+    if s.takes.mic.len() > 0 { return }
+    s.takes.trouble = ""
+    s.takes.mic.push(Microphone { who: who.clone(), said: said.clone(), seconds: 0.0, level: 0.0 })
+    s.order(deed("micStart"))
+}
+
+fn App.stop_recording(mut s: App, keep: bool) {
+    if s.takes.mic.len() == 0 { return }
+    // How loud the speaker's other recordings are.
+    let like: Vec<bleed_engine.data.Value> = []
+    for i in 0..s.takes.all.len() {
+        if like.len() < 4 && s.takes.all[i].heard() && s.takes.all[i].who == s.takes.mic[0].who { like.push(bleed_engine.data.text(s.takes.all[i].name.clone())) }
+    }
+    s.order(deed("micStop").with("keep", bleed_engine.data.truth(keep)).with("like", bleed_engine.data.list(move like)))
+}
+
+/// The page has the sound, or says why there is none.
+fn App.recorded(mut s: App, what: bleed_engine.data.Value) {
+    if s.takes.mic.len() == 0 { return }
+    let who = s.takes.mic[0].who.clone()
+    let said = s.takes.mic[0].said.clone()
+    s.takes.mic = []
+    s.takes.trouble = what.text_or("error", "")
+    if s.takes.trouble.len() > 0 { s.say(s.takes.trouble.clone(), true); return }
+    if !what.truth_or("ok", false) { return }
+    s.apply_takes(bleed_engine.project.add_take(s.takes.all, who, said, "wav"), "mic")
+    s.say("Recorded: it is now the line's recording.", false)
+}
+
+/// The microphone is not left on when the screen is left: what was said is kept.
+pub fn App.takes_after(mut s: App) {
+    if s.takes.mic.len() > 0 && s.spaces[s.space].name != "Talks" { s.stop_recording(true) }
+}
+
+// ---- files from the computer ----
+
+fn ending_in(file: str) -> str {
+    let parts = file.split(".")
+    parts[parts.len() - 1].lower()
+}
+
+/// The lines that want a recording, each once: (speaker, words).
+fn App.lines_to_record(s: App) -> Vec<(str, str)> {
+    let lines = s.whole.index.spoken_lines()
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<(str, str)> = []
+    for i in 0..lines.len() {
+        let (who, said, file) = lines[i].clone()
+        if !s.whole.known.wants_recording(who, said) { continue }
+        let key = bleed_engine.project.voice_key(who, said)
+        if (try seen.get(key)) is .Ok(_) { continue }
+        let _ = seen.insert(key, true)
+        out.push((who.clone(), said.clone()))
+    }
+    out
+}
+
+fn line_of_file(lines: [(str, str)], file: str) -> Option<(str, str)> {
+    for i in 0..lines.len() {
+        let (who, said) = lines[i].clone()
+        if bleed_engine.project.file_is_for(file, who, said) { return .Some((who.clone(), said.clone())) }
+    }
+    .None
+}
+
+/// Sound files were dropped on the window: on a line they are its recording, elsewhere ordinary sounds.
+fn App.sounds_dropped(mut s: App, what: bleed_engine.data.Value) needs { bleed_engine.gl.Gl } {
+    s.takes.over = .None
+    let .Some(names) = what.find("names") else { return }
+    let under = s.line_at(what.number_or("x", 0.0).to_f32(), what.number_or("y", 0.0).to_f32())
+    if names.items.len() == 1 && under is .Some((who, said)) && !s.voice_is_silent(who) {
+        s.takes.adding = .Some((who.clone(), said.clone()))
+        s.take_file(0, names.items[0].s)
+        return
+    }
+    let lines = s.lines_to_record()
+    let list: Vec<Dropped> = []
+    let named = 0u64
+    for i in 0..names.items.len() {
+        let line = line_of_file(lines, names.items[i].s)
+        if line is .Some(_) { named += 1 }
+        list.push(Dropped { number: i, name: names.items[i].s.clone(), line })
+    }
+    if named == 0 && !(names.items.len() > 1 && under is .Some(_)) { s.order(deed("dropImport")); return }
+    s.takes.dropped = move list
+    s.takes.choosing = .None
+    s.show_talks()
+}
+
+fn App.show_talks(mut s: App) needs { bleed_engine.gl.Gl } {
+    for i in 0..s.spaces.len() { if s.spaces[i].name == "Talks" { s.go_space(i) } }
+}
+
+/// One file of the computer becomes the recording of the line that waits for it.
+fn App.take_file(mut s: App, number: u64, file: str) {
+    let .Some((a, b)) = s.takes.adding else { return }
+    let (who, said) = (a.clone(), b.clone())
+    s.takes.adding = .None
+    s.apply_takes(bleed_engine.project.add_take(s.takes.all, who, said, ending_in(file)), "$number")
+    s.say("$file is now the recording of the line.", false)
+}
+
+fn App.line_for_file(mut s: App, number: u64, who: str, said: str) {
+    for i in 0..s.takes.dropped.len() {
+        if s.takes.dropped[i].number == number { s.takes.dropped[i].line = .Some((who.clone(), said.clone())) }
+    }
+    s.takes.choosing = .None
+}
+
+fn App.put_dropped(mut s: App) {
+    let steps: Vec<bleed_engine.data.Value> = []
+    let count = 0u64
+    // Each file sees what the ones before it have done.
+    let all: Vec<bleed_engine.project.Recording> = []
+    for i in 0..s.takes.all.len() { all.push(s.takes.all[i].duplicate()) }
+    for i in 0..s.takes.dropped.len() {
+        let .Some((who, said)) = s.takes.dropped[i].line else { continue }
+        let todo = bleed_engine.project.add_take(all, who, said, ending_in(s.takes.dropped[i].name))
+        for k in 0..todo.len() { bleed_engine.project.follow(mut all, todo[k]) }
+        s.apply_takes(move todo, "${s.takes.dropped[i].number}")
+        count += 1
+    }
+    s.takes.dropped = []
+    s.say("Recordings put in: $count", false)
+}
+
+fn App.forget_dropped(mut s: App) {
+    s.takes.dropped = []
+    s.order(deed("dropForget"))
+}
+
+// ---- the list to read from ----
+
+/// The speaker's lines without a recording; all of their lines when none is missing.
+pub fn App.lines_of_voice(s: App, who: str) -> (Vec<(str, str)>, u64) {
+    let all: Vec<(str, str)> = []
+    let missing: Vec<(str, str)> = []
+    let lines = s.lines_to_record()
+    for i in 0..lines.len() {
+        let (speaker, said) = lines[i].clone()
+        if speaker != who { continue }
+        all.push((speaker.clone(), said.clone()))
+        if bleed_engine.project.heard_take(s.takes.all, speaker, said) is .None { missing.push((speaker.clone(), said.clone())) }
+    }
+    let n = missing.len()
+    (if n > 0 { missing } else { all }, n)
+}
+
+fn App.save_recording_list(mut s: App, who: str) {
+    let (lines, missing) = s.lines_of_voice(who)
+    let name = "lines-${bleed_engine.project.plain_name(who)}.csv"
+    s.order(deed("offerList").with("name", bleed_engine.data.text(name.clone())).with("text", bleed_engine.data.text(bleed_engine.project.recording_list(lines))))
+    s.say("$name: ${lines.len()} lines. Files named as in it find their line when dropped.", false)
+}
+
+// ---- what the page says ----
+
+pub fn App.takes_told(mut s: App, what: bleed_engine.data.Value) needs { bleed_engine.gl.Gl } {
+    match what.text_or("do", "") {
+        "recordings" => s.take_recordings(what)
+        "measured" => s.take_measured(what)
+        "recording" => if s.takes.mic.len() > 0 {
+            s.takes.mic[0].seconds = what.number_or("seconds", 0.0)
+            s.takes.mic[0].level = what.number_or("level", 0.0)
+            if s.takes.mic[0].seconds > LONGEST_TAKE { s.stop_recording(true) }
+        }
+        // "recorded" comes after Stop, or at once when there is no microphone.
+        "recorded" => s.recorded(what)
+        "picked" => s.take_file(0, what.text_or("name", ""))
+        "dragOver" => s.takes.over = s.line_at(what.number_or("x", 0.0).to_f32(), what.number_or("y", 0.0).to_f32())
+        "dragEnd" => s.takes.over = .None
+        "soundsDropped" => s.sounds_dropped(what)
+        _ => ()
+    }
+}
+
+fn recording_of(f: bleed_engine.data.Value) -> bleed_engine.project.Recording {
+    let name = f.text_or("name", "")
+    let parts = name.split("/")
+    let stem = parts[parts.len() - 1].split(".")[0].split("~")[0].clone()
+    let key = f.text_or("key", f.text_or("of", stem))
+    bleed_engine.project.Recording {
+        name, size: f.number_or("size", 0.0).to_u64(), who: f.text_or("who", ""), key, take: f.number_or("take", 1.0).to_u64(),
+        before: f.text_or("before", ""), by: f.text_or("by", ""), pitch: f.number_or("pitch", 0.0)
+    }
+}
+
+/// All recordings of lines, at the start and after every change of them.
+fn App.take_recordings(mut s: App, what: bleed_engine.data.Value) {
+    let all: Vec<bleed_engine.project.Recording> = []
+    for f in (what.find("list") ?? bleed_engine.data.nothing()).items { all.push(recording_of(f)) }
+    // Lengths of files that were written anew are asked for again.
+    let changed: Vec<str> = [x.s.clone() for x in (what.find("changed") ?? bleed_engine.data.nothing()).items]
+    let kept: Vec<Measured> = []
+    for i in 0..s.takes.measured.len() {
+        if has_text(changed, s.takes.measured[i].name) { continue }
+        let m = s.takes.measured[i].name.clone()
+        kept.push(Measured { name: m, seconds: s.takes.measured[i].seconds, peaks: [p for p in s.takes.measured[i].peaks] })
+    }
+    s.takes.measured = move kept
+    s.takes.all = move all
+    s.list_recordings()
+    s.measure_watched()
+}
+
+/// The files of the window and what "No recording" counts follow the packs.
+fn App.list_recordings(mut s: App) {
+    let there: Map<str, bool> = Map.new()
+    for i in 0..s.takes.all.len() { let _ = there.insert(s.takes.all[i].name.clone(), true) }
+    let files: Vec<File> = []
+    let had: Map<str, bool> = Map.new()
+    for f in s.files {
+        let ours = f.name.starts_with(bleed_engine.project.VOICES) || f.name.starts_with(bleed_engine.project.TAKES)
+        if ours && (try there.get(f.name)) is .Err(_) { continue }
+        let _ = had.insert(f.name.clone(), true)
+        files.push(File { name: f.name.clone(), size: f.size, loaded: f.loaded })
+    }
+    for i in 0..s.takes.all.len() {
+        if (try had.get(s.takes.all[i].name)) is .Ok(_) { continue }
+        files.push(File { name: s.takes.all[i].name.clone(), size: s.takes.all[i].size, loaded: true })
+    }
+    s.files = move files
+    for i in 0..s.takes.all.len() { s.whole.known.add_recording_file(s.takes.all[i].name) }
+    s.whole.problems_old = true
+}
+
+fn App.take_measured(mut s: App, what: bleed_engine.data.Value) {
+    for f in (what.find("list") ?? bleed_engine.data.nothing()).items {
+        let peaks: Vec<f64> = [p.x for p in (f.find("peaks") ?? bleed_engine.data.nothing()).items]
+        let name = f.text_or("name", "")
+        let m = Measured { name: name.clone(), seconds: f.number_or("seconds", 0.0), peaks }
+        if s.measured_of(name) is .Some(i) { s.takes.measured[i] = m } else { s.takes.measured.push(m) }
+    }
+}

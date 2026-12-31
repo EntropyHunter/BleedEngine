@@ -1,0 +1,208 @@
+namespace bleed_engine.graph
+
+// The kinds of steps a talk is made of. The general ones are here; what only one game has it describes in its
+// `data/steps.json`:
+//
+//     { "money": { "title": "money", "colour": "green", "note": "Adds or takes away money.", "new": { "money": -500 },
+//         "changes": { "add": "zlotys" }, "may": { }, "says": "" } }
+//
+// The name of the field is what the step is known by. `new` is a fresh step, `may` the settings it can take besides
+// `when`, each with its usual value, `changes` what it does to the facts that conditions ask about ("set", "add",
+// "put", "take": the field of the state), `says` the words for it, with `{}` for its value.
+
+/// What a step does to the state: `how` is "set", "add", "put" (the named thing is there), "take" (it is not) or "go".
+pub struct Change { pub how: str, pub of: str }
+
+/// A setting that can be added to a step, with its usual value.
+pub struct Setting { pub name: str, pub usual: bleed_engine.data.Value }
+
+/// What a step does: the field it is known by, its title and colour, what it is for, a new one of its kind and what
+/// can be added to it.
+pub struct StepKind {
+    pub key: str,
+    pub title: str,
+    pub colour: u32,
+    pub note: str,
+    pub fresh: bleed_engine.data.Value,
+    pub may: Vec<Setting>,
+    pub changes: Vec<Change>,
+    pub says: str,
+    /// The project's own, not one every project has.
+    pub own: bool
+}
+
+/// The general kinds and the project's, in the order a step is recognised by.
+pub struct StepKinds { pub all: Vec<StepKind> }
+
+/// A general kind: its fresh step as JSON and the names of its settings.
+fn general(key: str, title: str, colour: u32, note: str, fresh: str, may: str) -> StepKind {
+    let settings: Vec<Setting> = []
+    for name in may.split(" ") { if name.len() > 0 { settings.push(Setting { name: name.clone(), usual: usual_setting(name) }) } }
+    let value = (try bleed_engine.data.parse(std.bytes.of_str(fresh))).ok() ?? bleed_engine.data.record()
+    StepKind { key: key.clone(), title: title.clone(), colour, note: note.clone(), fresh: move value, may: move settings, changes: [], says: "", own: false }
+}
+
+/// The value a setting starts with; `when` is filled in from the facts of the project.
+fn usual_setting(name: str) -> bleed_engine.data.Value {
+    match name {
+        "rephrased" => bleed_engine.data.list([bleed_engine.data.text("")])
+        // the camera cut at a line: fields as below, or the name of a shot from "shots" of the file
+        "shot" => bleed_engine.data.record().with("scene", bleed_engine.data.text("")).with("whereFrom", bleed_engine.data.list([])).with("goal", bleed_engine.data.list([])).with("fieldOfView", bleed_engine.data.number(0.7))
+        "important" | "end" => bleed_engine.data.truth(true)
+        "values" => bleed_engine.data.list([])
+        "result" => bleed_engine.data.text("")
+        _ => bleed_engine.data.number(1.0)
+    }
+}
+
+/// The kinds that steer a talk: they come first, so that nothing else takes their steps.
+fn ways_kinds() -> Vec<StepKind> {
+    [
+        general("question", "question", AMBER, "A question and answers; each answer is its own way.", r#"{"who":"","question":"?","answers":[{"text":"Yes"},{"text":"No"}]}"#, "when rephrased"),
+        general("variants", "choose by condition", GREY, "Takes the first way whose condition holds.", r#"{"variants":[{"when":{},"steps":[]},{"steps":[]}]}"#, "when"),
+        general("descriptions", "next each time", GREY, "Takes the next way each time.", r#"{"descriptions":["",""]}"#, "")
+    ]
+}
+
+fn usual_kinds() -> Vec<StepKind> {
+    let out = [
+        general("text", "line", BLUE, "Someone says something. shot: the camera cut at this line.", r#"{"who":"","text":""}"#, "important rephrased shot when"),
+        general("narration", "narration", TEAL, "What the player tells or thinks. shot: the camera cut at this line.", r#"{"narration":""}"#, "rephrased shot when"),
+        general("texts", "line by condition", BLUE, "Says the first text whose condition holds.", r#"{"who":"","texts":[{"when":{},"text":""},{"text":""}]}"#, "important shot when"),
+        general("inTurn", "lines in turn", BLUE, "Says the next text each time.", r#"{"who":"","inTurn":["",""]}"#, "important when"),
+        general("subtitle", "subtitle", VIOLET, "A caption at the bottom of the screen; the game goes on.", r#"{"subtitle":"","seconds":5}"#, "rephrased when"),
+        general("card", "title card", VIOLET, "A black card with text.", r#"{"card":[""]}"#, "when"),
+        general("sound", "sound", 0x34597F, "Plays a sound.", r#"{"sound":"","volume":0.8}"#, "volume tempo lasts from fadeInTime fadeOutTime when"),
+        general("backdrop", "music", 0x34597F, "Music under the scene; empty fades it out.", r#"{"backdrop":"","volume":0.5}"#, "volume fadeInTime fadeOutTime when"),
+        general("effect", "sound effect", 0x34597F, "A ready sound effect.", r#"{"effect":""}"#, "values when"),
+        general("pause", "wait", AMBER, "Waits this many seconds.", r#"{"pause":1}"#, "when"),
+        general("fadeOut", "fade out", VIOLET, "Fades the picture out over this many seconds.", r#"{"fadeOut":0.6}"#, "when"),
+        general("fadeIn", "fade in", VIOLET, "Fades the picture in over this many seconds.", r#"{"fadeIn":0.6}"#, "when"),
+        general("camera", "camera", VIOLET, "Sets the camera; empty gives it back to the player.", r#"{"camera":{"x":0,"y":1.5,"z":0,"turn":0}}"#, "when"),
+        general("shot", "camera shot", VIOLET, "The camera jumps to a new place.", r#"{"shot":{"from":[0,1.5,0],"to":[0,1,1]}}"#, "when"),
+        general("dolly", "camera move", VIOLET, "The camera travels.", r#"{"dolly":{"from":[0,1.5,0],"to":[0,1,1],"seconds":3}}"#, "when"),
+        general("closeUp", "camera zoom", VIOLET, "The camera zooms in.", r#"{"closeUp":{"to":[0,1,1],"seconds":2}}"#, "when"),
+        general("hold", "camera holds", VIOLET, "The camera holds for this many seconds.", r#"{"hold":1}"#, "when"),
+        general("player", "player", AMBER, "standing: the player cannot move, free: free again.", r#"{"player":"standing"}"#, "when"),
+        general("remember", "remember", GREEN, "The game remembers that something happened.", r#"{"remember":{"flag":1}}"#, "when"),
+        general("go", "go to scene", RED, "Goes to another scene.", r#"{"go":{"scene":"","entrance":""}}"#, "when"),
+        general("run", "run", 0x34597F, "An action from a script.", r#"{"run":""}"#, "when end"),
+        general("save", "save", GREEN, "Saves the game.", r#"{"save":true}"#, "when"),
+        general("badge", "badge", VIOLET, "A small caption at the top.", r#"{"badge":""}"#, "when"),
+        general("end", "end", RED, "Ends the talk early.", r#"{"end":true}"#, "result when")
+    ]
+    // Remembering writes the flags, going changes the scene.
+    for i in 0..out.len() {
+        if out[i].key == "remember" { out[i].changes.push(Change { how: "set", of: "flags" }) }
+        if out[i].key == "go" { out[i].changes.push(Change { how: "go", of: "scene" }) }
+    }
+    out
+}
+
+/// The general kinds only.
+pub fn StepKinds.new() -> StepKinds { StepKinds.with(bleed_engine.data.record()) }
+
+/// The general kinds and those of the project's `data/steps.json`.
+pub fn StepKinds.with(file: bleed_engine.data.Value) -> StepKinds {
+    let all = ways_kinds()
+    for i in 0..file.names.len() { if file.items[i].kind == bleed_engine.data.Kind.Record { all.push(own_kind(file.names[i], file.items[i])) } }
+    for k in usual_kinds() {
+        let taken = file.has(k.key)
+        if !taken { all.push(k.duplicate()) }
+    }
+    StepKinds { all }
+}
+
+fn StepKind.duplicate(k: StepKind) -> StepKind {
+    StepKind {
+        key: k.key.clone(), title: k.title.clone(), colour: k.colour, note: k.note.clone(), fresh: k.fresh.clone(),
+        may: [Setting { name: x.name.clone(), usual: x.usual.clone() } for x in k.may], changes: [Change { how: x.how.clone(), of: x.of.clone() } for x in k.changes],
+        says: k.says.clone(), own: k.own
+    }
+}
+
+fn own_kind(key: str, v: bleed_engine.data.Value) -> StepKind {
+    let may: Vec<Setting> = [Setting { name: "when", usual: bleed_engine.data.record() }]
+    let settings = v.find("may") ?? bleed_engine.data.record()
+    for i in 0..settings.names.len() { may.push(Setting { name: settings.names[i].clone(), usual: settings.items[i].clone() }) }
+    let changes: Vec<Change> = []
+    let written = v.find("changes") ?? bleed_engine.data.record()
+    for i in 0..written.names.len() { changes.push(Change { how: written.names[i].clone(), of: written.items[i].s.clone() }) }
+    StepKind {
+        key: key.clone(), title: v.text_or("title", key), colour: colour_named(v.text_or("colour", "")), note: v.text_or("note", ""),
+        fresh: v.find("new") ?? bleed_engine.data.record().with(key, bleed_engine.data.truth(true)),
+        may: move may, changes: move changes, says: v.text_or("says", ""), own: true
+    }
+}
+
+/// A colour by its name or as "#34597F".
+fn colour_named(name: str) -> u32 {
+    match name {
+        "green" => GREEN
+        "red" => RED
+        "amber" => AMBER
+        "violet" => VIOLET
+        "blue" => BLUE
+        "teal" => TEAL
+        _ => if name.starts_with("#") && name.len() == 7 { hex_of(name) } else { GREY }
+    }
+}
+
+fn hex_of(s: str) -> u32 {
+    let n = 0u32
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 0 }
+        n = n * 16 + digit.to_u32()
+    }
+    n
+}
+
+/// Which kind a step is.
+pub fn StepKinds.place(k: StepKinds, step: bleed_engine.data.Value) -> Option<u64> {
+    for i in 0..k.all.len() { if step.has(k.all[i].key) { return .Some(i) } }
+    .None
+}
+
+/// Whether a text typed into this field has to be a number.
+pub fn StepKinds.is_number(k: StepKinds, name: str) -> bool {
+    for n in ["seconds", "volume", "tempo", "lasts", "from", "fadeInTime", "fadeOutTime", "pause", "fadeOut", "fadeIn", "hold"] { if n == name { return true } }
+    for kind in k.all { if kind.own && kind.key == name && kind.fresh.find(name) is .Some(x) && x.kind == bleed_engine.data.Kind.Number { return true } }
+    false
+}
+
+/// What a step without words does, in words: "go to scene: church, entrance".
+pub fn StepKinds.told(k: StepKinds, step: bleed_engine.data.Value) -> str {
+    let .Some(i) = k.place(step) else { return step.write_short() }
+    let value = step.find(k.all[i].key) ?? bleed_engine.data.nothing()
+    if k.all[i].says.len() > 0 { return k.all[i].says.replace("{}", signed(k.all[i], value)) }
+    let name = k.all[i].title.clone()
+    let what = as_words(value)
+    if what.len() == 0 { name } else { "$name: $what" }
+}
+
+/// A value as words; what is added keeps its sign: "+1".
+fn signed(k: StepKind, v: bleed_engine.data.Value) -> str {
+    let added = false
+    for c in k.changes { if c.how == "add" { added = true } }
+    if added && v.kind == bleed_engine.data.Kind.Number && v.x > 0.0 { "+${as_words(v)}" } else { as_words(v) }
+}
+
+/// A value as words: texts as they are, fields by their names when they are not just switches.
+fn as_words(v: bleed_engine.data.Value) -> str {
+    match v.kind {
+        .Text => v.s.clone()
+        .Number => bleed_engine.data.number_text(v.x)
+        .List => joined([as_words(x) for x in v.items], ", ")
+        .Record => {
+            let parts: Vec<str> = []
+            for i in 0..v.names.len() {
+                let x = v.items[i].clone()
+                if x.kind == bleed_engine.data.Kind.Truth || x.kind == bleed_engine.data.Kind.Number && x.x == 1.0 { parts.push(v.names[i].clone()) }
+                else { parts.push("${v.names[i]} ${as_words(x)}") }
+            }
+            joined(parts, ", ")
+        }
+        _ => ""
+    }
+}

@@ -1,0 +1,177 @@
+namespace bleed_engine.talks
+
+// A talk of the data as it is read on the screen: lines, narration, questions with their ways, frames of "only when"
+// and small marks for everything else. Every block knows the place of its step in the file, so an edit changes only
+// that place.
+
+@derive(Copy, Eq)
+pub enum Shape { Line, Narration, Question, Choice, Turns, Frame, Mark }
+
+pub struct Block {
+    pub shape: Shape,
+    /// The step in the file.
+    pub path: str,
+    /// The field that holds the words, "" when there are none.
+    pub field: str,
+    pub who: str,
+    pub text: str,
+    /// The condition of a frame or of a question, as data.
+    pub when: bleed_engine.data.Value,
+    /// The frame ends the talk.
+    pub ends: bool,
+    pub ways: Vec<Way>
+}
+
+pub struct Way {
+    /// The list of steps of this way; "" when the way is a single step or a single text.
+    pub list: str,
+    /// What the way is taken for: the answer, or the condition.
+    pub head: str,
+    /// Where the words of the head stand; "" when they are made up.
+    pub head_path: str,
+    pub when: bleed_engine.data.Value,
+    pub blocks: Vec<Block>
+}
+
+fn block(shape: Shape, path: str, field: str, who: str, text: str) -> Block {
+    Block { shape, path: path.clone(), field: field.clone(), who: who.clone(), text: text.clone(), when: bleed_engine.data.nothing(), ends: false, ways: [] }
+}
+
+/// The blocks of the list of steps at `list`. A path that leads to one step gives that step.
+pub fn blocks_of(data: bleed_engine.data.Value, list: str, kinds: bleed_engine.graph.StepKinds) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let .Some(at) = data.find(list) else { return out }
+    if at.kind != bleed_engine.data.Kind.List { add_step(at, list, kinds, mut out); return out }
+    let i: u64 = 0
+    while i < at.items.len() {
+        let step = at.items[i].clone()
+        let path = bleed_engine.data.join(list, "$i")
+        let when = step.find("when") ?? bleed_engine.data.nothing()
+        if when.kind == bleed_engine.data.Kind.Nothing || step.has("variants") { add_step(step, path, kinds, mut out); i += 1; continue }
+        // Steps in a row with the same condition stand in one frame.
+        let frame = block(Shape.Frame, path, "", "", "")
+        frame.when = when.clone()
+        let inside: Vec<Block> = []
+        while i < at.items.len() {
+            let next = at.items[i].clone()
+            let .Some(c) = next.find("when") else { break }
+            if next.has("variants") || !bleed_engine.graph.same_value(c, when) { break }
+            if next.truth_or("end", false) { frame.ends = true } else { add_step(next, bleed_engine.data.join(list, "$i"), kinds, mut inside) }
+            i += 1
+        }
+        frame.ways.push(Way { list: "", head: "", head_path: "", when: when.clone(), blocks: inside })
+        out.push(frame)
+    }
+    out
+}
+
+/// The words of a step, with the field that holds them.
+pub fn words_of(step: bleed_engine.data.Value) -> Option<(Shape, str, str)> {
+    if step.has("question") { return .Some((Shape.Question, "question", step.text_or("question", ""))) }
+    if step.has("narration") { return .Some((Shape.Narration, "narration", step.text_or("narration", ""))) }
+    if step.has("text") && step.has("who") { return .Some((Shape.Line, "text", step.text_or("text", ""))) }
+    .None
+}
+
+fn add_step(step: bleed_engine.data.Value, path: str, kinds: bleed_engine.graph.StepKinds, mut out: Vec<Block>) {
+    let who = step.text_or("who", "")
+    if step.has("question") {
+        let q = block(Shape.Question, path, "question", who, step.text_or("question", ""))
+        add_answers(step, path, kinds, mut q.ways)
+        out.push(q)
+    } else if step.has("variants") {
+        let c = block(Shape.Choice, path, "", who, "")
+        add_ways(step.find("variants") ?? bleed_engine.data.nothing(), "$path/variants", who, kinds, mut c.ways)
+        out.push(c)
+    } else if step.has("descriptions") {
+        let t = block(Shape.Turns, path, "", who, "")
+        add_ways(step.find("descriptions") ?? bleed_engine.data.nothing(), "$path/descriptions", who, kinds, mut t.ways)
+        out.push(t)
+    } else if step.has("inTurn") {
+        let t = block(Shape.Turns, path, "", who, "")
+        add_ways(step.find("inTurn") ?? bleed_engine.data.nothing(), "$path/inTurn", who, kinds, mut t.ways)
+        out.push(t)
+    } else if step.has("texts") {
+        let c = block(Shape.Choice, path, "", who, "")
+        add_ways(step.find("texts") ?? bleed_engine.data.nothing(), "$path/texts", who, kinds, mut c.ways)
+        out.push(c)
+    } else if words_of(step) is .Some((shape, field, said)) {
+        out.push(block(shape, path, field, who, said))
+    } else {
+        out.push(mark(step, path, who, kinds))
+    }
+}
+
+/// A step without words. Its field is the key of its kind; `ends` says that the kind is the project's own.
+fn mark(step: bleed_engine.data.Value, path: str, who: str, kinds: bleed_engine.graph.StepKinds) -> Block {
+    if step.find("remember") is .Some(flags) {
+        let said = ""
+        for i in 0..flags.names.len() { let one = flags.names[i].clone(); said = if i == 0 { one } else { "$said, $one" } }
+        return block(Shape.Mark, path, "remember", who, "Remembers: $said")
+    }
+    let out = block(Shape.Mark, path, "", who, kinds.told(step))
+    if kinds.place(step) is .Some(k) {
+        out.field = kinds.all[k].key.clone()
+        out.ends = kinds.all[k].own
+    }
+    out
+}
+
+fn add_answers(step: bleed_engine.data.Value, path: str, kinds: bleed_engine.graph.StepKinds, mut ways: Vec<Way>) {
+    let answers = step.find("answers") ?? bleed_engine.data.nothing()
+    for k in 0..answers.items.len() {
+        let a = answers.items[k].clone()
+        let list = "$path/answers/$k/steps"
+        let blocks = if a.has("steps") { blocks_of_value(a.find("steps") ?? bleed_engine.data.nothing(), list, kinds) } else { [] }
+        ways.push(Way { list: list.clone(), head: a.text_or("text", ""), head_path: "$path/answers/$k/text", when: a.find("when") ?? bleed_engine.data.nothing(), blocks })
+    }
+}
+
+/// `blocks_of` for a list that is already in hand.
+fn blocks_of_value(list: bleed_engine.data.Value, path: str, kinds: bleed_engine.graph.StepKinds) -> Vec<Block> {
+    let inside: Vec<Block> = blocks_of(bleed_engine.data.record().with("at", list.clone()), "at", kinds)
+    [moved(b, "at", path) for b in inside]
+}
+
+/// The same block with the start of its paths changed.
+fn moved(b: Block, from: str, to: str) -> Block {
+    let out = b.clone()
+    out.path = prefixed(b.path, from, to)
+    let ways: Vec<Way> = []
+    for w in b.ways {
+        ways.push(Way { list: prefixed(w.list, from, to), head: w.head.clone(), head_path: prefixed(w.head_path, from, to), when: w.when.clone(), blocks: [moved(x, from, to) for x in w.blocks] })
+    }
+    out.ways = ways
+    out
+}
+
+fn prefixed(path: str, from: str, to: str) -> str {
+    if path == from { return to.clone() }
+    if path.starts_with("$from/") { return "$to${path[from.len()..path.len()]}" }
+    path.clone()
+}
+
+/// The ways of variants, texts, descriptions or lines in turn.
+fn add_ways(all: bleed_engine.data.Value, path: str, who: str, kinds: bleed_engine.graph.StepKinds, mut ways: Vec<Way>) {
+    for k in 0..all.items.len() {
+        let x = all.items[k].clone()
+        let at = "$path/$k"
+        let when = x.find("when") ?? bleed_engine.data.nothing()
+        let list = ""
+        let blocks: Vec<Block> = []
+        if x.kind == bleed_engine.data.Kind.Text { blocks.push(block(Shape.Line, at, "", who, x.s)) }
+        else if x.kind == bleed_engine.data.Kind.List { list = at.clone(); blocks = blocks_of_value(x, at, kinds) }
+        else if x.has("steps") { list = "$at/steps"; blocks = blocks_of_value(x.find("steps") ?? bleed_engine.data.nothing(), list, kinds) }
+        else if x.has("text") && !x.has("who") { blocks.push(block(Shape.Line, at, "text", who, x.text_or("text", ""))) }
+        else { add_step(x, at, kinds, mut blocks) }
+        ways.push(Way { list, head: "", head_path: "", when, blocks })
+    }
+}
+
+/// Every block, those inside of others too, in the order they are read.
+pub fn all_blocks(blocks: Vec<Block>, mut out: Vec<Block>) {
+    for b in blocks {
+        out.push(b.clone())
+        for w in b.ways { all_blocks(w.blocks, mut out) }
+    }
+}

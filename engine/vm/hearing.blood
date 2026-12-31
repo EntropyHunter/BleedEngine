@@ -73,6 +73,12 @@ struct HearingNames {
     nxt: u32 = 0
     source: u32 = 0
     range: u32 = 0
+    carried_by: u32 = 0
+    carried_at: u32 = 0
+    by_speed: u32 = 0
+    carried_was: u32 = 0
+    carried_when: u32 = 0
+    carried_share: u32 = 0
     human_voice: u32 = 0
     someone_speaks: u32 = 0
     play: u32 = 0
@@ -103,6 +109,8 @@ fn Vm.make_hearing(mut vm: Vm) {
         turns: vm.st.word("turns"), group: vm.st.word("group"), name: vm.st.word("name"), after: vm.st.word("after"), quiet: vm.st.word("quiet"),
         to: vm.st.word("to"), nxt: vm.st.word("nxt"), source: vm.st.word("source"),
         range: vm.st.word("range"),
+        carried_by: vm.st.word("carriedBy"), carried_at: vm.st.word("carriedAt"), by_speed: vm.st.word("bySpeed"),
+        carried_was: vm.st.word("carriedWas"), carried_when: vm.st.word("carriedWhen"), carried_share: vm.st.word("carriedShare"),
         human_voice: vm.st.word("humanVoice"), someone_speaks: vm.st.word("someoneSpeaksUntil"), play: vm.st.word("play"),
         pause: vm.st.word("pause"), pause_times: vm.st.word("pauseTimes"),
     }
@@ -161,7 +169,7 @@ fn Vm.renew_sources(mut vm: Vm, mixer: u64, now: f64, scene: u64, ear: u64, arou
     let loud: Vec<Audible> = []
     for i in 0..vm.list_length(sources)? {
         let source = vm.bat(sources, i)?
-        let spot = vm.source_spot(source, ear)?
+        let spot = vm.source_spot(source, ear, scene)?
         let masonry = vm.bor(source, n.masonry, 0.0)?
         let h = vm.hear(spot, vm.bn(source, n.range)?, ear, scene, masonry, vm.bor(source, n.falloff, 1.7)?)?
         let volume = h.volume * vm.bn(source, n.volume)?
@@ -170,6 +178,8 @@ fn Vm.renew_sources(mut vm: Vm, mixer: u64, now: f64, scene: u64, ear: u64, arou
         let condition = vm.bf(source, n.condition)?
         if vm.truthy(condition) && !vm.truthy(vm.call(condition, source, [])?) { volume = 0.0 }
         if vm.bt(source, n.mains_powered)? { volume *= electricity }
+        let full = vm.bor(source, n.by_speed, 0.0)?
+        if full > 0.0 { volume *= vm.speed_share(source, spot, now, full)? }
         let hushed = vm.bn(source, n.hushed_until)? > now
         if hushed { volume *= 0.04 }
         if listening {
@@ -214,12 +224,45 @@ fn Vm.renew_sources(mut vm: Vm, mixer: u64, now: f64, scene: u64, ear: u64, arou
     }
 }
 
+/// How much of its loudness a source has that is as loud as what it rides with is fast: nothing while that stands, all
+/// from `full` metres a second.
+fn Vm.speed_share(mut vm: Vm, source: u64, spot: [f64; 3], now: f64, full: f64) -> f64 needs { Page } fails { Thrown } {
+    let n = vm.hearing_names
+    let share = vm.bor(source, n.carried_share, 0.0)?
+    let was = vm.bf(source, n.carried_was)?
+    if vm.truthy(was) {
+        let passed = now - vm.bor(source, n.carried_when, now)?
+        // Too short a time says nothing about a speed.
+        if passed < 0.05 { return share }
+        let before = vm.triple(was)?
+        let far = ((spot[0] - before[0]) * (spot[0] - before[0]) + (spot[1] - before[1]) * (spot[1] - before[1]) + (spot[2] - before[2]) * (spot[2] - before[2])).sqrt()
+        share = (far / passed / full).min(1.0)
+    }
+    let kept = vm.blist([spot[0], spot[1], spot[2]])
+    vm.set(source, n.carried_was, kept)?
+    vm.bset(source, n.carried_when, now)?
+    vm.bset(source, n.carried_share, share)?
+    share
+}
+
 /// Where a source stands for somebody at `ear`. Its data may put it at the nearest of several points (`near`), somewhere
 /// else while the listener is in one of its `areas` ({x: [from, to], z: [from, to], position}) and let it go after the
 /// listener on some axes (`follow`: {x, y, z}, each a number added to the listener's place, or {add, min, max}, or
 /// {add, step: [from, rise, lowest, highest]} by floors). What only code can say is a function `livePosition(ear)`.
-fn Vm.source_spot(mut vm: Vm, source: u64, ear: u64) -> [f64; 3] needs { Page } fails { Thrown } {
+fn Vm.source_spot(mut vm: Vm, source: u64, ear: u64, scene: u64) -> [f64; 3] needs { Page } fails { Thrown } {
     let n = vm.hearing_names
+    let ridden = vm.bf(source, n.carried_by)?
+    if vm.truthy(ridden) {
+        // A thing, or the name the scene keeps it under.
+        let carrier = if is_str(ridden) && is_obj(scene) { let name = vm.key_atom(ridden)?; vm.bf(scene, name)? } else { ridden }
+        if is_obj(carrier) {
+            let offset = vm.bf(source, n.carried_at)?
+            let ahead: [f64; 3] = if vm.truthy(offset) { vm.triple(offset)? } else { [0.0; 3] }
+            let there = bleed_engine.world.turned_offset(ahead, vm.heading_of(carrier)?)
+            let at = vm.coords(carrier)?
+            return [at[0] + there[0], at[1] + there[1], at[2] + there[2]]
+        }
+    }
     let points = vm.bf(source, n.near)?
     let areas = vm.bf(source, n.areas)?
     let follow = vm.bf(source, n.follow)?

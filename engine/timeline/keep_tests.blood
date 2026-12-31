@@ -1,0 +1,61 @@
+namespace bleed_engine.timeline
+
+// What the editor saves: a file with every field of sounds and movements in time, one number changed, written and read
+// again. And the lists the editor's picks reach inside a clip.
+
+const EVERY_FIELD: str = "{\"length\":20,\"rest\":[1,2],\"tracks\":[{\"kind\":\"sound\",\"name\":\"wind\",\"at\":[1,2,3],\"near\":\"crane\",\"range\":9,\"clips\":[{\"start\":1,\"length\":[2,4],\"sound\":\"gust\",\"speedKeys\":[{\"time\":0,\"value\":1},{\"time\":1,\"value\":0.5}],\"lowpassKeys\":[{\"time\":0.5,\"value\":900}],\"rhythm\":\"gusts\",\"by\":0.5,\"number\":2,\"at\":[4,5,6],\"near\":\"arm\",\"drift\":{\"volume\":[1,0.2],\"speed\":[1,1.5]},\"repeat\":3,\"every\":2},{\"start\":6,\"length\":\"given\",\"sound\":\"motor\"},{\"start\":9,\"repeat\":2,\"rest\":1,\"clips\":[{\"start\":0,\"sound\":\"clank\",\"length\":1},{\"start\":1.5,\"notes\":[[0,1]],\"tempo\":90},{\"start\":3,\"syllables\":\"times\"}]}]},{\"kind\":\"actor\",\"name\":\"truck\",\"target\":\"truck\",\"yields\":{\"within\":12,\"width\":3,\"braking\":1.5,\"talking\":true,\"all\":true},\"channels\":{\"at\":[{\"time\":0,\"value\":[0,0,0]},{\"time\":20,\"value\":[40,0,0]}]}}]}"
+
+fn every_field() -> bleed_engine.editor.Document {
+    bleed_engine.editor.Document.new(bleed_engine.data.parse(std.bytes.of_str(EVERY_FIELD)) ?? bleed_engine.data.nothing())
+}
+
+test "every field of sounds and movements in time stays when one number is changed and saved" {
+    let d = every_field()
+    let before = d.value.write_short()
+    d.start("Follow the rhythm less", false)
+    assert d.put("tracks/0/clips/0/by", bleed_engine.data.number(0.75))
+    let saved = d.value.write_short()
+    let again = bleed_engine.data.parse(std.bytes.of_str(saved)) ?? bleed_engine.data.nothing()
+    assert again.write_short() == before.replace("\"by\":0.5", "\"by\":0.75")
+    let q = read_sequence(again)
+    assert q.rest is .Some(r) && r.high == 2.0
+    assert q.tracks[0].clips[0].by == 0.75
+    assert q.tracks[0].clips[1].stretched
+    assert q.tracks[0].clips[2].clips.len() == 3
+    assert q.tracks[1].yields is .Some(y) && y.within == 12.0 && y.all
+}
+
+test "a point of a line of a clip is moved and taken out like a key" {
+    let d = every_field()
+    d.start("Move a point", false)
+    let moved = move_picks(mut d, [pick(0, "clips/0/speedKeys", 1)], 0.25)
+    assert moved.len() == 1
+    assert read_sequence(d.value).tracks[0].clips[0].speed_keys[1].time == 1.25
+    delete_picks(mut d, moved)
+    assert read_sequence(d.value).tracks[0].clips[0].speed_keys.len() == 1
+}
+
+test "a clip inside a group is moved along the line like any clip" {
+    let d = every_field()
+    d.start("Move a clip", false)
+    let _ = move_picks(mut d, [pick(0, "clips/2/clips", 0)], 0.75)
+    let inner = read_sequence(d.value).tracks[0].clips[2].clips
+    assert inner.len() == 3
+    assert inner[0].start == 0.75
+    assert d.value.find("tracks/0/clips/2/clips/0/time") is .None
+}
+
+test "lines of clips and the clips of an opened group have rows of their own" {
+    let q = read_sequence(every_field().value)
+    let rows = strip_rows(q)
+    assert rows[0].list == ""
+    assert rows[1].list == "clips/0/speedKeys"
+    assert rows[1].moments[0] == 1.0 && rows[1].moments[1] == 2.0
+    assert rows[1].blocks[0].said == "1 → 0.5"
+    assert rows[2].list == "clips/0/lowpassKeys"
+    let inside = group_rows(q, 0, 2)
+    assert inside.len() == 3
+    assert inside[0].list == "clips/2/clips"
+    assert inside[0].blocks[0].from == 9.0
+    assert inside[1].blocks[0].said == "notes"
+}

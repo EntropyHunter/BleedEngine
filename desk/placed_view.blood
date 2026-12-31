@@ -1,0 +1,231 @@
+namespace desk
+
+// A movement of a place on view: the rows of what is heard and said with it, the words about going back, and the card
+// on the right.
+
+const PART_INK: u32 = 0x3A3A3A
+const PART_PAD: f32 = 10.0
+const EXTRA_HIGH: f64 = 44.0
+/// How long the line said after it is drawn.
+pub const SAID_LONG: f64 = 0.85
+/// Names listed before the rest is counted.
+const NAMES_SHOWN: u64 = 5
+
+/// The rows under the movement: the recordings of the cue of this way, then what is said after it.
+fn paint_placed(s: App, mut v: ui.View<Msg>, mut tiles: Vec<(u32, f32)>, w: f64, h: f64) {
+    let .Some(placed) = s.line.strip.placed else { return }
+    let top = STRIP_RULER
+    if s.line.strip.rows.len() > 0 {
+        let last = s.line.strip.rows.len() - 1
+        top = s.line.strip.rows[last].top + s.line.strip.rows[last].high
+    }
+    top -= s.line.scroll
+    for n in 0..placed.sounds.len() {
+        if placed.sounds[n].closing != s.line.strip.closing { continue }
+        if top < h {
+            extra_names(mut v, mut tiles, MOVES_WAVE, placed.sounds[n].title, placed.sounds[n].sentence, top, w)
+            s.paint_heard(mut v, placed.sounds[n], top, w)
+        }
+        top += EXTRA_HIGH
+    }
+    if placed.who.len() == 0 || s.line.strip.closing || top >= h { return }
+    let from = s.strip_x(placed.wait)
+    let right = s.strip_x(placed.wait + SAID_LONG).max(from + 120.0).min(w - 6.0)
+    let count = if placed.texts > 1 { "one of ${placed.texts} texts" } else { "a line" }
+    extra_names(mut v, mut tiles, MOVES_SAID, "Then ${placed.who} says", "$count · from the script", top, w)
+    let (body, _) = block_colours(bleed_engine.timeline.StripLook.Words)
+    if right > STRIP_NAMES && from < w {
+        strip_paint(mut v, from.max(STRIP_NAMES), top + 6.0, right - from.max(STRIP_NAMES), EXTRA_HIGH - 12.0, body, 6.0)
+        say(mut v, "“${placed.line}”", from.max(STRIP_NAMES) + 8.0, top + EXTRA_HIGH / 2.0 - 8.0, right - from.max(STRIP_NAMES) - 14.0, 11.5, 0xFFFFFF, false)
+    }
+}
+
+fn extra_names(mut v: ui.View<Msg>, mut tiles: Vec<(u32, f32)>, icon: u32, title: str, sentence: str, top: f64, w: f64) {
+    strip_paint(mut v, 0.0, top, STRIP_NAMES - 8.0, EXTRA_HIGH - 1.0, NAME_BACK, 0.0)
+    strip_paint(mut v, 0.0, top + EXTRA_HIGH - 1.0, w, 1.0, STRIP_EDGE, 0.0)
+    strip_paint(mut v, 8.0, top + 7.0, 30.0, 30.0, 0x4A525F, 5.0)
+    if top + 7.0 >= STRIP_RULER { tiles.push((icon, (top + 22.0).to_f32())) }
+    say(mut v, title, 48.0, top + 6.0, STRIP_NAMES - 60.0, 12.5, 0xFFFFFF, false)
+    say(mut v, sentence, 48.0, top + 23.0, STRIP_NAMES - 60.0, 11.0, DIM, false)
+}
+
+/// A recording: its block with the loudness, and beside it what differs from playing to playing.
+fn App.paint_heard(s: App, mut v: ui.View<Msg>, one: PlacedSound, top: f64, w: f64) {
+    let left = s.strip_x(one.from)
+    let right = s.strip_x(one.from + one.long)
+    if right < STRIP_NAMES || left > w { return }
+    let seen = left.max(STRIP_NAMES)
+    let (body, shape) = block_colours(bleed_engine.timeline.StripLook.Sound)
+    strip_paint(mut v, seen + 0.5, top + 5.0, right.min(w) - seen - 1.0, EXTRA_HIGH - 10.0, body, 6.0)
+    let n = one.peaks.len()
+    let step = (right - left) / (if n > 0 { n } else { 1u64 }).to_f64()
+    for k in 0..n {
+        let x = left + k.to_f64() * step
+        if x < seen || x > w { continue }
+        let tall = ((one.peaks[k].high - one.peaks[k].low).to_f64() * (EXTRA_HIGH - 22.0) / 1.4).min(EXTRA_HIGH - 22.0)
+        strip_paint(mut v, x, top + EXTRA_HIGH / 2.0 + 5.0 - tall / 2.0, (step - 1.0).max(1.0), tall.max(1.0), shape, 0.0)
+    }
+    say(mut v, one.said, seen + 6.0, top + 6.0, (right - seen - 8.0).max(90.0), 11.0, 0xFFFFFF, false)
+    let after = right.max(STRIP_NAMES) + 10.0
+    if one.note.len() > 0 && w - after >= 80.0 { say(mut v, one.note, after, top + EXTRA_HIGH / 2.0 - 8.0, w - after - 6.0, 11.0, DIM, false) }
+}
+
+/// "Closing: the same backwards, sound “cupboard-close” · show", in the bar under the rows.
+fn closing_words(s: App, mut v: ui.View<Msg>, room: f32) {
+    let .Some(placed) = s.line.strip.placed else { return }
+    if !placed.back { return }
+    let sound = ""
+    for one in placed.sounds { if one.closing && sound.len() == 0 { sound = ", sound “${one.said}”" } }
+    // The recording that names the cue comes first, so its name stands for it.
+    let shown = s.line.strip.closing
+    let said = if shown { "Shown: closing, the same backwards$sound ·" } else { "Closing: the same backwards$sound ·" }
+    let fitted = fitted_to(said, (room - 50.0).max(0.0), 12.0)
+    let wide = text_wide(fitted, 12.0, false) + 8.0
+    v.stack("closing", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v => words(mut v, fitted, 0.0, 3.0, wide, 12.0, rgb(DIM), .Left, false) }
+    let style = v.style(ui.Style { color: .Some(rgb(0x7FB2F0)), font: face(12.0, false), text_align: .Some(.Center), radius: 4.0, hover_bg: .Some(rgb(0x3A3F49)) })
+    v.button_box("show-closing", if shown { "back" } else { "show" }, ui.Sizing.Fixed { pt: 50.0 }, ui.Sizing.Fixed { pt: 22.0 }, style, Msg.Made(MadeMsg.Closing(!shown)))
+}
+
+// ---- the card ----
+
+/// A part of the card under a head that opens and shuts it; `right` is said at the end of the head.
+fn fold(s: App, mut v: ui.View<Msg>, key: str, title: str, right: str, usual_open: bool, width: f32, body: |mut ui.View<Msg>| -> ()) {
+    let open = usual_open != s.line.strip.open_parts.contains(key)
+    let ground = v.style(ui.Style { bg: .Some(rgb(PART_INK)), radius: 6.0 })
+    let inner = width - 2.0 * PART_PAD
+    let name = key.clone()
+    v.col(key, ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 4.0, pad: ui.Insets.xy(PART_PAD, 6.0) }) { mut v =>
+        v.stack("head", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v =>
+            words(mut v, "${if open { "▾" } else { "▸" }} $title", 0.0, 2.0, inner - 40.0, 12.5, rgb(INK), .Left, true)
+            if right.len() > 0 { words(mut v, fitted_to(right, inner * 0.5, 11.5), inner * 0.5, 3.0, inner * 0.5, 11.5, rgb(DIM), .Right, false) }
+            v.on_input({ move ev => match ev.kind { .Down { button, clicks } => .Send(Msg.Made(MadeMsg.Fold(name.clone())))
+                    _ => .Pass } })
+        }
+        if open { body(mut v) }
+    }
+}
+
+/// "Bedroom · cupboard with 2 doors".
+pub fn App.placed_under(s: App, path: str) -> str {
+    let room = s.room_of(path)
+    let .Some(found) = s.open_made() else { return room }
+    let made = found.1.duplicate()
+    let n = made.twins.len() + 1
+    let noun = if made.noun.len() > 0 { made.noun.clone() } else { "part" }
+    let many = if n == 1 { "" } else { "$n ${bleed_engine.timeline.plural(noun)}" }
+    if made.of.len() > 0 { return if n == 1 { "$room · ${made.of}" } else { "$room · ${made.of} with $many" } }
+    if n == 1 { room } else { "$room · $many" }
+}
+
+pub fn placed_card(s: App, mut v: ui.View<Msg>, made: bleed_engine.timeline.Made, width: f32) {
+    let .Some(placed) = s.line.strip.placed else { return }
+    let path = s.studio.scene_path_of(placed.thing) ?? ""
+    let inner = width - 2.0 * PART_PAD
+    s.happens_here(mut v, placed, made, path, width)
+    let kind = made.kind
+    fold(s, mut v, "movement", "Movement: ${made_done(kind)}", "ready-made", true, width) { mut v =>
+        let alike = made.alike()
+        dial_rows(s, mut v, made.part(0), "", inner)
+        if made.twins.len() > 0 {
+            v.row("twins", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Hug }) { mut v =>
+                made_check(mut v, "${part_name(made, 1)} does the same", alike, inner, Msg.Made(MadeMsg.Alike(!alike)))
+            }
+        }
+        if bleed_engine.timeline.made_to_a_goal(kind) {
+            v.row("back", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Hug }) { mut v =>
+                made_check(mut v, "Closing goes the same way back", placed.back, inner, Msg.Made(MadeMsg.Back(!placed.back)))
+            }
+        }
+        for i in 0..made.twins.len() {
+            if made.twins[i].own.len() == 0 { continue }
+            v.col_at("own", i, ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
+                paragraph(mut v, "name", part_name(made, i + 1), inner, INK)
+                dial_rows(s, mut v, made.part(i + 1), "${i + 1}:", inner)
+            }
+        }
+    }
+    s.same_elsewhere(mut v, placed, width)
+    let node = if path.len() > 0 { s.studio.value_at(s.studio.scene, path) } else { bleed_engine.data.record() }
+    let at = node.find("at")
+    let place = if at is .Some(p) && p.items.len() == 3 { "${bleed_engine.moves.short_number(p.items[0].x)}, ${bleed_engine.moves.short_number(p.items[1].x)}, ${bleed_engine.moves.short_number(p.items[2].x)} m" } else { "" }
+    fold(s, mut v, "place", "Place", place, false, width) { mut v =>
+        paragraph(mut v, "say", "It is moved in the Layout tab.", inner, DIM)
+    }
+    fold(s, mut v, "moments", "Moments and curves", "${if s.line.strip.rows.len() > 0 { s.line.strip.rows[0].row.moments.len() } else { 0u64 }} moments", false, width) { mut v =>
+        made_start_block(s, mut v, if s.listed_now() is .Some(l) { l.starts } else { "" }, placed.label, if s.listed_now() is .Some(l) { l.within } else { 1.5 }, placed.back, kind, inner)
+        v.row("do", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 28.0 }, gap: 4.0, align: ui.Align.Center }) { mut v =>
+            small(mut v, "curves", "Curves", s.line.strip.mode == StripMode.Curves, Msg.Line(LineMsg.Strip(StripMsg.Mode(StripMode.Curves))))
+            small(mut v, "blocks", "Blocks", s.line.strip.mode == StripMode.Blocks, Msg.Line(LineMsg.Strip(StripMsg.Mode(StripMode.Blocks))))
+            small(mut v, "plain", "Turn into moments", false, Msg.Made(MadeMsg.Plain))
+        }
+    }
+    fold(s, mut v, "technical", "Technical", "sequence, target", false, width) { mut v =>
+        paragraph(mut v, "file", s.line.file, inner, DIM)
+        paragraph(mut v, "thing", "${placed.thing} ($path)", inner, DIM)
+        paragraph(mut v, "cues", "cues: ${placed.open_cue}, ${placed.close_cue}", inner, DIM)
+    }
+}
+
+/// The dials of one thing, without the toggle about walls: that stays as it is.
+fn dial_rows(s: App, mut v: ui.View<Msg>, made: bleed_engine.timeline.Made, mark: str, width: f32) {
+    let dials = bleed_engine.timeline.dials_of(made.kind, made.shape)
+    let held = s.made.held.clone()
+    v.col("dials", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 3.0 }) { mut v =>
+        for i in 0..dials.len() {
+            if dials[i].toggle { continue }
+            let value = made.get(dials[i].name)
+            let one = bleed_engine.timeline.Dial { name: "$mark${dials[i].name}", ..dials[i].clone() }
+            v.row_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug }) { mut v =>
+                if dials[i].name == "ease" { made_softness(mut v, value.round().to_u64(), width) }
+                else if dials[i].choices.len() > 0 { made_choices(mut v, one, value, width) }
+                else { made_slider(mut v, one, value, held == one.name, width) }
+            }
+        }
+    }
+}
+
+/// "What happens here": the script that goes with it, in words, and the ways to it and into the game.
+fn App.happens_here(s: App, mut v: ui.View<Msg>, placed: Placed, made: bleed_engine.timeline.Made, path: str, width: f32) {
+    let inner = width - 2.0 * PART_PAD
+    let parts = if made.noun.len() == 0 { if made.twins.len() > 0 { "them" } else { "it" } }
+        else if made.twins.len() > 0 { "the ${bleed_engine.timeline.plural(made.noun)}" } else { "the ${made.noun}" }
+    let what = if made.kind == bleed_engine.timeline.MadeKind.Opens { "open $parts" } else { "move $parts" }
+    let told = "When the player presses E: $what"
+    if placed.who.len() > 0 {
+        let count = if placed.texts > 1 { "one of ${placed.texts} texts" } else { "a line" }
+        if placed.wait > 0.0 { told = "$told, wait ${bleed_engine.timeline.seconds_said(placed.wait)}" }
+        told = "$told, say $count."
+    } else { told = "$told." }
+    fold(s, mut v, "happens", "What happens here", "", true, width) { mut v =>
+        if placed.script.len() > 0 {
+            paragraph(mut v, "where", "${if placed.back { "Opens and closes" } else { "Opens" }} · ${bleed_engine.project.base_name(placed.script)}, line ${placed.at_line}", inner, DIM)
+        }
+        paragraph(mut v, "told", told, inner, INK)
+        v.row("go", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 6.0, align: ui.Align.Center }) { mut v =>
+            if placed.script.len() > 0 { story_button(mut v, "steps", "Open steps", 90.0, "script:${placed.at_line}:${placed.script}", 0x4A4E57) }
+            story_button(mut v, "try", "▶ Try in the game", 130.0, "try:$path", 0x2E7D4F)
+            made_big(mut v, "script", "+ Script", 76.0, 0x4A4A4A, Msg.Made(MadeMsg.LampScript))
+        }
+    }
+}
+
+/// Where else the movement is the same, and whether a dial changes those too.
+fn App.same_elsewhere(s: App, mut v: ui.View<Msg>, placed: Placed, width: f32) {
+    let n = placed.same.len()
+    if n == 0 { return }
+    let inner = width - 2.0 * PART_PAD
+    let names = ""
+    for i in 0..n {
+        if i >= NAMES_SHOWN { break }
+        names = if names.len() == 0 { placed.same[i].0.clone() } else { "$names, ${placed.same[i].0}" }
+    }
+    if n > NAMES_SHOWN { names = "$names and ${n - NAMES_SHOWN} more" }
+    let on = s.line.strip.everywhere
+    fold(s, mut v, "elsewhere", "Same movement elsewhere", "$n", true, width) { mut v =>
+        paragraph(mut v, "names", "$names.", inner, INK)
+        v.row("which", ui.Box { w: ui.Sizing.Fixed { pt: inner }, h: ui.Sizing.Fixed { pt: 26.0 }, gap: 4.0, align: ui.Align.Center }) { mut v =>
+            small(mut v, "all", "Change all ${n + 1}", on, Msg.Made(MadeMsg.Everywhere(true)))
+            small(mut v, "one", "Only this one", !on, Msg.Made(MadeMsg.Everywhere(false)))
+        }
+    }
+}

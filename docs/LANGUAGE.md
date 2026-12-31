@@ -398,11 +398,11 @@ The engine checks conditions such as `{ "stage": ">=2", "has": ["key"] }` with
 `Conditions.holds(condition, facts, values)`. What each field means is told once by the game:
 
 ```
-Conditions.describe({ stage: { compare: "stage" }, has: { every: "inventory" } })
+Conditions.describe({ stage: { asks: "compare", of: "stage" }, has: { asks: "every", of: "inventory" } })
 ```
 
-`compare` checks one fact, `ask` calls a function, `every` and `none` check a list of names, `each` has its own pattern for
-each name. `any`, `all`, `not`, `check` and `checkNot` always exist. A pattern is a value or a text with a sign (`">=3"`,
+`"compare"` checks one fact, `"ask"` calls the description's function `ask`, `"every"` and `"none"` check a list of names,
+`"each"` has its own pattern for each name. Other fields of a description are left alone (see SCENES.md, `data/facts.json`). `any`, `all`, `not`, `check` and `checkNot` always exist. A pattern is a value or a text with a sign (`">=3"`,
 `"!=2"`); `Conditions.fits(value, pattern)` compares a single one. No condition always holds.
 
 ### A picture that changes
@@ -412,6 +412,10 @@ on a window). You may call it as often as you paint: the engine makes the smalle
 graphics card a picture that looks the same as the last one. Take the canvas of such a picture with
 `getContext("2d", { willReadFrequently: true })`: the engine reads its pixels, and without this the browser keeps them on
 the card and waits.
+
+`Draw.putTexture(number, picture)` gives one texture its picture while the others are still on their way; a texture
+painted in the meantime by `changeTexture` stays as painted. See [PROJECT.md](PROJECT.md#firstjson).
+`Draw.readTexture(number, canvas)` copies a texture into a canvas of its size.
 
 ### The look of the whole picture
 

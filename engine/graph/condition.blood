@@ -3,16 +3,17 @@ namespace bleed_engine.graph
 // Conditions of the data, `{ "stage": ">=2", "was": ["metMum"] }`, as one line that is easy to read and to type:
 //
 //     stage >= 2 and was metMum and not was sawShadow and (has key or money >= 500) and not (scene yard)
+//
+// The words are those of the project's facts (see facts.blood); any, all, not and check every project has.
 
 /// A condition as a line. When it holds something the line cannot say, the line is plain JSON.
-pub fn condition_text(v: bleed_engine.data.Value) -> str {
-    let line = say_all(v)
-    match (try condition_of(line)) {
+pub fn condition_text(v: bleed_engine.data.Value, facts: Facts) -> str {
+    let line = say_all(v, facts)
+    match (try condition_of(line, facts)) {
         .Ok(back) => if same_value(back, v) { line } else { v.write_short() }
         .Err(_) => v.write_short()
     }
 }
-
 /// The same fields and elements; the order of fields does not matter.
 pub fn same_value(a: bleed_engine.data.Value, b: bleed_engine.data.Value) -> bool {
     if a.kind != b.kind || a.items.len() != b.items.len() || a.s != b.s || a.x != b.x { return false }
@@ -23,27 +24,34 @@ pub fn same_value(a: bleed_engine.data.Value, b: bleed_engine.data.Value) -> boo
     true
 }
 
-fn say_all(v: bleed_engine.data.Value) -> str {
+fn say_all(v: bleed_engine.data.Value, facts: Facts) -> str {
     let parts: Vec<str> = []
     for i in 0..v.items.len() {
         let name = if i < v.names.len() { v.names[i].clone() } else { "?" }
         let x = v.items[i]
         match name {
-            "stage" | "money" => parts.push("$name ${say_number(x)}")
-            "flags" => { for k in 0..x.items.len() { parts.push("flag ${if k < x.names.len() { x.names[k].clone() } else { "?" }} ${say_number(x.items[k])}") } }
-            "scene" => parts.push("scene ${x.s}")
-            "has" | "lacks" | "was" => { for one in x.items { parts.push("$name ${one.s}") } }
-            "wasNot" => { for one in x.items { parts.push("not was ${one.s}") } }
             "check" => parts.push("check ${x.s}")
             "checkNot" => parts.push("not check ${x.s}")
-            "any" => { let some: Vec<str> = [say_all(one) for one in x.items]; parts.push("(${joined(some, " or ")})") }
-            "all" => { for one in x.items { parts.push("(${say_all(one)})") } }
-            "not" => parts.push("not (${say_all(x)})")
-            _ => parts.push("?")
+            "any" => { let some: Vec<str> = [say_all(one, facts) for one in x.items]; parts.push("(${joined(some, " or ")})") }
+            "all" => { for one in x.items { parts.push("(${say_all(one, facts)})") } }
+            "not" => parts.push("not (${say_all(x, facts)})")
+            _ => if facts.place(name) is .Some(k) { facts.say_fact(k, x, mut parts) } else { parts.push("?") }
         }
     }
     joined(parts, " and ")
 }
+
+fn Facts.say_fact(facts: Facts, k: u64, x: bleed_engine.data.Value, mut parts: Vec<str>) {
+    let word = facts.all[k].word.clone()
+    match facts.all[k].asks {
+        .Every | .None => for one in x.items { parts.push("$word ${one.s}") }
+        .Each => for i in 0..x.items.len() { parts.push("$word ${if i < x.names.len() { x.names[i].clone() } else { "?" }} ${say_number(x.items[i])}") }
+        _ => parts.push("$word ${if is_number_pattern(x) { say_number(x) } else { x.s.clone() }}")
+    }
+}
+
+/// A number or a comparison with one, not a plain word.
+fn is_number_pattern(x: bleed_engine.data.Value) -> bool { x.kind == bleed_engine.data.Kind.Number || x.s.starts_with("<") || x.s.starts_with(">") || x.s.starts_with("!=") || x.s.starts_with("==") }
 
 /// `2` → `== 2`, `">=2"` → `>= 2`.
 fn say_number(x: bleed_engine.data.Value) -> str {
@@ -71,12 +79,12 @@ fn Words.see(w: Words) -> str { if w.at < w.all.len() { w.all[w.at].clone() } el
 fn Words.take(mut w: Words) -> str { let s = w.see(); w.at += 1; s }
 
 /// Reads such a line, or JSON.
-pub fn condition_of(line: str) -> bleed_engine.data.Value fails { Wrong } {
+pub fn condition_of(line: str, facts: Facts) -> bleed_engine.data.Value fails { Wrong } {
     if line.trim().starts_with("{") {
         return match (try bleed_engine.data.parse(std.bytes.of_str(line))) { .Ok(v) => v, .Err(e) => fail unclear(e.message) }
     }
     let w = Words { all: words_of(line), at: 0 }
-    let v = read_all(mut w)?
+    let v = read_all(mut w, facts)?
     if w.at < w.all.len() { fail unclear("Cannot read the condition from “${w.see()}”.") }
     v
 }
@@ -98,10 +106,10 @@ fn words_of(line: str) -> Vec<str> {
 
 fn is_sign(c: u8) -> bool { c == '<' || c == '>' || c == '=' || c == '!' }
 
-fn read_all(mut w: Words) -> bleed_engine.data.Value fails { Wrong } {
+fn read_all(mut w: Words, facts: Facts) -> bleed_engine.data.Value fails { Wrong } {
     let v = bleed_engine.data.record()
     loop {
-        read_one(mut w, mut v)?
+        read_one(mut w, facts, mut v)?
         if w.see() != "and" { break }
         w.at += 1
     }
@@ -120,36 +128,74 @@ fn set_in(mut v: bleed_engine.data.Value, name: str, move x: bleed_engine.data.V
     if v.has(name) { add_to(mut v, "all", bleed_engine.data.record().with(name, move x)) } else { let _ = v.put(name, move x) }
 }
 
-fn read_one(mut w: Words, mut v: bleed_engine.data.Value) fails { Wrong } {
+fn read_one(mut w: Words, facts: Facts, mut v: bleed_engine.data.Value) fails { Wrong } {
     let word = w.take()
+    if facts.worded(word) is .Some(k) { read_fact(mut w, facts, k, mut v)?; return }
     match word {
-        "stage" | "money" => { let n = read_number(mut w)?; set_in(mut v, word, move n) }
-        "flag" => {
-            let name = read_name(mut w)?
-            let n = read_number(mut w)?
-            if v.has("flags/$name") || (v.find("flags/$name") is .Some(_)) { add_to(mut v, "all", bleed_engine.data.record().with("flags", bleed_engine.data.record().with(name, move n))) } else {
-                if !v.has("flags") { let _ = v.put("flags", bleed_engine.data.record()) }
-                let _ = v.put("flags/$name", move n)
-            }
-        }
-        "scene" | "check" => { let name = read_name(mut w)?; set_in(mut v, word, bleed_engine.data.text(name)) }
-        "has" | "lacks" | "was" => { let name = read_name(mut w)?; add_to(mut v, word, bleed_engine.data.text(name)) }
-        "not" => match w.take() {
-            "was" => { let name = read_name(mut w)?; add_to(mut v, "wasNot", bleed_engine.data.text(name)) }
-            "has" => { let name = read_name(mut w)?; add_to(mut v, "lacks", bleed_engine.data.text(name)) }
-            "check" => { let name = read_name(mut w)?; set_in(mut v, "checkNot", bleed_engine.data.text(name)) }
-            "(" => { let inner = read_all(mut w)?; close(mut w)?; set_in(mut v, "not", move inner) }
-            _ => fail unclear("Expected “was”, “has”, “check” or a parenthesis after “not”.")
-        }
+        "check" => { let name = read_name(mut w)?; set_in(mut v, word, bleed_engine.data.text(name)) }
+        "not" => read_not(mut w, facts, mut v)?
         "(" => {
-            let some: Vec<bleed_engine.data.Value> = [read_all(mut w)?]
-            while w.see() == "or" { w.at += 1; some.push(read_all(mut w)?) }
+            let some: Vec<bleed_engine.data.Value> = [read_all(mut w, facts)?]
+            while w.see() == "or" { w.at += 1; some.push(read_all(mut w, facts)?) }
             close(mut w)?
             if some.len() == 1 { add_to(mut v, "all", some[0].clone()) } else { set_in(mut v, "any", bleed_engine.data.list(move some)) }
         }
         "" => fail unclear("A condition is missing.")
-        _ => fail unclear("Unknown condition “$word”. Known: stage, money, flag, scene, has, lacks, was, check.")
+        _ => fail unclear("Unknown condition “$word”. Known: ${facts.known_words()}.")
     }
+}
+
+/// What follows “not”: a fact with its own words, the opposite of one, a check or a parenthesis.
+fn read_not(mut w: Words, facts: Facts, mut v: bleed_engine.data.Value) fails { Wrong } {
+    let next = w.take()
+    if facts.worded("not $next") is .Some(k) { read_fact(mut w, facts, k, mut v)?; return }
+    if facts.opposite(next) is .Some(k) { read_fact(mut w, facts, k, mut v)?; return }
+    match next {
+        "check" => { let name = read_name(mut w)?; set_in(mut v, "checkNot", bleed_engine.data.text(name)) }
+        "(" => { let inner = read_all(mut w, facts)?; close(mut w)?; set_in(mut v, "not", move inner) }
+        _ => fail unclear("Expected a condition or a parenthesis after “not”.")
+    }
+}
+
+fn read_fact(mut w: Words, facts: Facts, k: u64, mut v: bleed_engine.data.Value) fails { Wrong } {
+    let field = facts.all[k].name.clone()
+    match facts.all[k].asks {
+        .Every | .None => { let name = read_name(mut w)?; add_to(mut v, field, bleed_engine.data.text(name)) }
+        .Each => {
+            let name = read_name(mut w)?
+            let n = read_number(mut w)?
+            if v.find("$field/$name") is .Some(_) { add_to(mut v, "all", bleed_engine.data.record().with(field, bleed_engine.data.record().with(name, move n))) } else {
+                if !v.has(field) { let _ = v.put(field, bleed_engine.data.record()) }
+                let _ = v.put("$field/$name", move n)
+            }
+        }
+        _ => {
+            let next = w.see()
+            // A word stands as it is (a scene); a number needs its comparison, which read_number asks for.
+            let is_word = next.len() > 0 && !is_sign(next.byte(0)) && (try bleed_engine.data.parse(std.bytes.of_str(next))) is .Err(_)
+            let n = if is_word { bleed_engine.data.text(read_name(mut w)?) } else { read_number(mut w)? }
+            set_in(mut v, field, move n)
+        }
+    }
+}
+
+fn Facts.worded(facts: Facts, word: str) -> Option<u64> {
+    for i in 0..facts.all.len() { if facts.all[i].word == word { return .Some(i) } }
+    .None
+}
+
+/// For “not has key”: the fact that asks for none of what `word` asks all of.
+fn Facts.opposite(facts: Facts, word: str) -> Option<u64> {
+    let .Some(k) = facts.worded(word) else { return .None }
+    if facts.all[k].asks != Question.Every { return .None }
+    for i in 0..facts.all.len() { if facts.all[i].asks == Question.None && facts.all[i].of == facts.all[k].of { return .Some(i) } }
+    .None
+}
+
+fn Facts.known_words(facts: Facts) -> str {
+    let words: Vec<str> = [f.word.clone() for f in facts.all]
+    words.push("check")
+    joined(words, ", ")
 }
 
 fn close(mut w: Words) fails { Wrong } { if w.take() != ")" { fail unclear("A parenthesis “)” is missing.") } }

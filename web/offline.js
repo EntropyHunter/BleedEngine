@@ -64,39 +64,78 @@ const Offline = (() => {
     return found && found.headers.get('x-bleed-engine-sum') === sum ? found.blob() : null;
   }
 
-  async function intoCache(address, blob, sum) {
-    const headers = { 'content-type': blob.type, 'x-bleed-engine-sum': sum };
-    await (await cache())?.put(address, new Response(blob, { headers })).catch(() => {});
+  /** Whether the browser refused to store more: from then on files stay in memory. */
+  let full = false;
+
+  /**
+   * Puts an answer into the store as it comes, so that it never lies in memory as a whole; true when it is there.
+   * False when the browser stores nothing or has no more room.
+   */
+  async function intoCache(address, answer, sum) {
+    const store = full ? null : await cache();
+    if (!store || !answer.body?.pipeThrough) return false;
+    const headers = { 'content-type': answer.headers.get('content-type') ?? '', 'x-bleed-engine-sum': sum };
+    let broken = null;
+    const pieces = counted(address, answer.body, (error) => { broken = error; });
+    try {
+      await store.put(address, new Response(pieces, { headers }));
+      return true;
+    } catch {
+      // The network failed: nothing is wrong with the store.
+      if (broken) throw broken;
+      full = true;
+      return false;
+    }
   }
 
-  /** The bytes of an answer, counted as they come. */
-  async function counted(address, answer) {
-    if (!answer.body?.getReader) return answer.blob();
-    const reader = answer.body.getReader();
-    const pieces = [];
+  /** The same stream, with its bytes counted as they pass. */
+  function counted(address, body, failed) {
+    const reader = body.getReader();
     let bytes = 0;
-    try {
-      for (let piece = await reader.read(); !piece.done; piece = await reader.read()) {
-        pieces.push(piece.value);
-        bytes += piece.value.length;
-        come.set(address, bytes);
-      }
-    } finally {
-      come.delete(address);
-    }
-    return new Blob(pieces, { type: answer.headers.get('content-type') ?? '' });
+    return new ReadableStream({
+      async pull(out) {
+        try {
+          const { done, value } = await reader.read();
+          if (!done) {
+            bytes += value.length;
+            come.set(address, bytes);
+            out.enqueue(value);
+            return;
+          }
+          come.delete(address);
+          out.close();
+        } catch (error) {
+          come.delete(address);
+          failed?.(error);
+          out.error(error);
+        }
+      },
+      cancel(reason) {
+        come.delete(address);
+        return reader.cancel(reason);
+      },
+    });
   }
 
   async function obtain(address, priority) {
     const { sum } = listed.get(address);
-    const earlier = await fromCache(address, sum);
+    const earlier = await fromCache(address, sum).catch(() => null);
     if (earlier) return earlier;
     // The browser may still hold the file of an earlier version: ask the server.
-    const answer = await network(address, { priority, cache: 'no-cache' });
-    if (!answer.ok) throw new Error(`There is no file ${address} (${answer.status})`);
-    const blob = await counted(address, answer);
-    await intoCache(address, blob, sum);
-    return blob;
+    const ask = async () => {
+      const answer = await network(address, { priority, cache: 'no-cache' });
+      if (!answer.ok) throw new Error(`There is no file ${address} (${answer.status})`);
+      return answer;
+    };
+    let answer = await ask();
+    if (await intoCache(address, answer, sum)) {
+      const stored = await fromCache(address, sum).catch(() => null);
+      if (stored) return stored;
+    }
+    // Part of the answer may have gone into the store that then refused it.
+    if (answer.bodyUsed) answer = await ask();
+    if (!answer.body?.getReader) return answer.blob();
+    return new Response(counted(address, answer.body), { headers: { 'content-type': answer.headers.get('content-type') ?? '' } }).blob();
   }
 
   /** The file, fetched once however many ask for it. */

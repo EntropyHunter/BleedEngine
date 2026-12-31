@@ -1,0 +1,280 @@
+namespace desk
+
+// A movement as one place of the scene uses it: what is heard when it sets off and when it goes back, what the script
+// does then, and where else the same movement is. Read together with the rows of the strip.
+
+/// One recording of a cue, as a row under the movement.
+pub struct PlacedSound {
+    pub title: str,
+    pub sentence: str,
+    /// The words in its block.
+    pub said: str,
+    /// What differs from playing to playing.
+    pub note: str,
+    pub from: f64,
+    pub long: f64,
+    pub peaks: Vec<bleed_engine.timeline.Peak>,
+    /// Heard when it goes back, not when it sets off.
+    pub closing: bool
+}
+
+pub struct Placed {
+    pub thing: str,
+    pub label: str,
+    pub back: bool,
+    pub sounds: Vec<PlacedSound> = [],
+    pub open_cue: str = "",
+    pub close_cue: str = "",
+    /// Who says something then, "" nobody, the first of it and how many there are to choose from.
+    pub who: str = "",
+    pub line: str = "",
+    pub texts: u64 = 0,
+    pub wait: f64 = 0.0,
+    pub script: str = "",
+    pub at_line: u64 = 0,
+    /// Other places with the same movement: their names and files.
+    pub same: Vec<(str, str)> = []
+}
+
+/// The entry of the scene that starts the open movement, as it is written.
+fn App.placed_entry(s: App) -> Option<bleed_engine.data.Value> {
+    let (thing, sequence) = s.listed_pair()?
+    let list = s.studio.value_at(s.studio.scene, "").find("movements")?
+    for one in list.items {
+        if one.text_or("thing", "") == thing && one.text_or("sequence", "") == sequence { return .Some(one.clone()) }
+    }
+    .None
+}
+
+/// A file the rows are made of; one not read yet is asked for, and the rows are read again when it has come.
+fn App.placed_file(mut s: App, file: str) -> Option<bleed_engine.data.Value> {
+    if !s.line.strip.talk_files.contains(file) { s.line.strip.talk_files.push(file.clone()) }
+    if !s.studio.has(file) {
+        if s.file_number(file) is .Some(_) { s.order(file_deed("read", file)) }
+        return .None
+    }
+    .Some(s.studio.value_at(file, ""))
+}
+
+/// Whether the open movement is shown as the one of a place: the scene lists it and it opens or shuts something with
+/// ready-made dials. One put together from pieces keeps its own strip.
+pub fn App.place_shown(s: App) -> bool {
+    if s.listed_pair() is .None || s.line.file.len() == 0 || !s.studio.has_file(s.line.file) { return false }
+    if s.studio.value_at(s.line.file, "").has("stands") { return false }
+    let .Some(found) = s.open_made() else { return false }
+    bleed_engine.timeline.made_to_a_goal(found.1.kind)
+}
+
+pub fn App.placed_read(mut s: App) -> Option<Placed> {
+    if !s.place_shown() { return .None }
+    let entry = s.placed_entry()?
+    let out = Placed { thing: entry.text_or("thing", ""), label: entry.text_or("label", ""), back: entry.truth_or("back", false),
+        open_cue: entry.text_or("openSound", ""), close_cue: entry.text_or("closeSound", "") }
+    if out.open_cue.len() > 0 { s.placed_cue(out.open_cue.clone(), false, mut out.sounds) }
+    if out.close_cue.len() > 0 { s.placed_cue(out.close_cue.clone(), true, mut out.sounds) }
+    s.placed_said(bleed_engine.project.base_name(s.line.file), mut out)
+    s.placed_same(mut out)
+    .Some(move out)
+}
+
+/// The recordings of a cue, the loudest first: that one gives the cue its name.
+fn App.placed_cue(mut s: App, cue: str, closing: bool, mut out: Vec<PlacedSound>) {
+    let .Some(value) = s.placed_file("cues/$cue.json") else { return }
+    let clips: Vec<bleed_engine.data.Value> = []
+    for track in (value.find("tracks") ?? bleed_engine.data.list([])).items {
+        if track.text_or("kind", "") != "sound" { continue }
+        for clip in (track.find("clips") ?? bleed_engine.data.list([])).items {
+            let at: u64 = 0
+            while at < clips.len() && clips[at].number_or("volume", 1.0) >= clip.number_or("volume", 1.0) { at += 1 }
+            let _ = (try clips.insert(at, clip.clone())).ok()
+        }
+    }
+    for n in 0..clips.len() { out.push(s.placed_sound(clips[n], cue, n == 0, closing)) }
+}
+
+fn App.placed_sound(mut s: App, clip: bleed_engine.data.Value, cue: str, main: bool, closing: bool) -> PlacedSound {
+    let name = clip.text_or("sound", "")
+    let label = clip.text_or("label", "")
+    let title = if label.len() > 0 { label } else if main { bleed_engine.moves.readable_name(cue) } else { bleed_engine.moves.readable_name(name) }
+    let file = s.sound_file(name) ?? name.clone()
+    // The folder of its recordings says what is heard: "cupboard-open".
+    let parts = file.split("/")
+    let said = if parts.len() > 1 { parts[parts.len() - 2].clone() } else { name.clone() }
+    let chance = clip.number_or("chance", 1.0)
+    let sentence = if chance < 0.999 { "sound · ${(chance * 10.0).round().to_i64()} times in 10" } else { "sound · ${(clip.number_or("volume", 1.0) * 100.0).round().to_i64()}% loud" }
+    let from = middle_of_range(clip, "start", 0.0)
+    let long: f64 = 0.5
+    let peaks: Vec<bleed_engine.timeline.Peak> = []
+    s.ask_wave(file.clone())
+    if s.wave_number(file) is .Some(n) {
+        long = s.line.waves[n].seconds / middle_of_range(clip, "speed", 1.0).max(0.1)
+        let columns = (long * s.line.span.zoom / 3.0).max(1.0).min(600.0).trunc().to_u64()
+        let whole = bleed_engine.timeline.Clip { start: 0.0, length: long, sounds: [file.clone()] }
+        peaks = bleed_engine.timeline.clip_peaks(s.line.waves[n].peaks, s.line.waves[n].rate, whole, 0.0, long, columns)
+    }
+    let notes: Vec<str> = []
+    let takes = s.takes_of(name)
+    if takes > 1 { notes.push("other each time: $takes recordings") }
+    if clip.find("speed") is .Some(r) && r.items.len() == 2 {
+        let low = ((r.items[0].x - 1.0) * 100.0).round().to_i64()
+        let high = ((r.items[1].x - 1.0) * 100.0).round().to_i64()
+        if low >= 0 && high > 0 { notes.push("$low–$high% faster") }
+    }
+    let note = ""
+    for one in notes { note = if note.len() == 0 { one.clone() } else { "$note, $one" } }
+    PlacedSound { title, sentence, said, note, from, long, peaks: move peaks, closing }
+}
+
+/// A number, or the middle of a range `[low, high]`.
+fn middle_of_range(v: bleed_engine.data.Value, key: str, usual: f64) -> f64 {
+    if v.find(key) is .Some(r) && r.items.len() == 2 { return (r.items[0].x + r.items[1].x) / 2.0 }
+    v.number_or(key, usual)
+}
+
+/// How many takes the list of recordings has for a sound.
+fn App.takes_of(mut s: App, name: str) -> u64 {
+    let .Some(list) = s.placed_file("recordings.json") else { return 0 }
+    let .Some(sounds) = list.find("sounds") else { return 0 }
+    for group in sounds.items {
+        if group.find(name) is .Some(takes) { return takes.items.len() }
+    }
+    0
+}
+
+/// What the script does once it has happened.
+fn App.placed_said(mut s: App, sequence: str, mut out: Placed) {
+    for i in 0..s.scripts.len() {
+        let .Some(found) = bleed_engine.steps.reaction_to(s.scripts[i].text, sequence) else { continue }
+        out.script = s.scripts[i].name.clone()
+        out.at_line = found.line
+        let says = false
+        for k in 0..s.scripts.len() {
+            let .Some(what) = bleed_engine.steps.called(s.scripts[k].text, found.function) else { continue }
+            out.wait = what.wait
+            says = what.says
+            break
+        }
+        if !says || found.texts.len() == 0 { return }
+        out.who = s.player_name()
+        s.placed_line(found.texts[0], found.listed, mut out)
+        return
+    }
+}
+
+/// The first of the texts at a place of the data: "decor.flat.cupboard" is the list under flat.cupboard of
+/// texts/decor.json; a line of it is words or a pair of who and words.
+fn App.placed_line(mut s: App, place: str, listed: u64, mut out: Placed) {
+    out.texts = listed
+    let parts = place.split(".")
+    let .Some(tree) = s.placed_file("texts/${parts[0]}.json") else { return }
+    let at = tree
+    for i in 1..parts.len() {
+        let .Some(next) = at.find(parts[i]) else { return }
+        at = next.clone()
+    }
+    let first = at.clone()
+    if at.items.len() > 0 && at.names.len() == 0 {
+        if out.texts == 0 { out.texts = at.items.len() }
+        first = at.items[0].clone()
+    }
+    if out.texts == 0 { out.texts = 1 }
+    if first.items.len() == 2 {
+        out.who = first.items[0].s.clone()
+        out.line = first.items[1].s.clone()
+    } else { out.line = first.s.clone() }
+}
+
+/// Where else the same movement is, as far as the files of the movements have been read.
+fn App.placed_same(mut s: App, mut out: Placed) {
+    let .Some(here) = bleed_engine.timeline.read_made(s.studio.value_at(s.line.file, "")) else { return }
+    for i in 0..s.moving.moves.len() {
+        let file = movement_path(s.moving.moves[i].file)
+        if file == s.line.file || !file.starts_with("sequences/") { continue }
+        let .Some(value) = s.placed_file(file) else { continue }
+        let .Some(there) = bleed_engine.timeline.read_made(value) else { continue }
+        if !bleed_engine.timeline.same_movement(here.1, there.1) { continue }
+        let name = s.moving.moves[i].name.clone()
+        let scene = "scenes/${value.text_or("scene", "")}.json"
+        let sequence = bleed_engine.project.base_name(file)
+        if s.studio.has(scene) && s.studio.value_at(scene, "").find("movements") is .Some(list) {
+            for one in list.items { if one.text_or("sequence", "") == sequence && one.text_or("label", "").len() > 0 { name = one.text_or("label", "") } }
+        }
+        out.same.push((name, file))
+    }
+}
+
+/// A dial that was turned is turned the same way everywhere the movement is, when that was asked for.
+pub fn App.placed_everywhere(mut s: App, part: u64, name: str, value: f64) {
+    if !s.line.strip.everywhere { return }
+    let .Some(placed) = s.line.strip.placed else { return }
+    let files: Vec<str> = [f.1.clone() for f in placed.same]
+    for file in files {
+        if !s.studio.has(file) { continue }
+        let tree = s.studio.value_at(file, "")
+        if !bleed_engine.timeline.still_made(tree) { continue }
+        let .Some(found) = bleed_engine.timeline.read_made(tree) else { continue }
+        let made = found.1.duplicate()
+        made.set_part(part, name, value)
+        bleed_engine.timeline.write_made(mut tree, made, found.0)
+        for field in ["tracks", "made", "length", "label"] {
+            if tree.find(field) is .Some(v) { let _ = s.studio.put(file, field, move v, "Turn a dial", true) }
+        }
+        s.placed_touched(file)
+    }
+}
+
+fn App.placed_touched(mut s: App, file: str) {
+    if !s.line.strip.touched.contains(file) { s.line.strip.touched.push(file.clone()) }
+}
+
+/// The dial is let go: every file it was written into has its step ended.
+pub fn App.placed_done(mut s: App) {
+    for file in s.line.strip.touched { s.studio.end_step(file) }
+    s.line.strip.touched = []
+}
+
+/// The rows of a movement of a place: two doors are called by their sides, and each has its thing's picture.
+pub fn App.placed_rows(mut s: App, q: bleed_engine.timeline.Sequence, mut rows: Vec<StripShown>) {
+    let .Some(found) = s.open_made() else { return }
+    let made = found.1.duplicate()
+    for i in 0..rows.len() {
+        let target = q.tracks[rows[i].row.track].target.clone()
+        let part: u64 = 0
+        let ours = target == found.0
+        for k in 0..made.twins.len() { if made.twins[k].who == target { part = k + 1; ours = true } }
+        if !ours { continue }
+        rows[i].of_row = target.clone()
+        s.picture_wanted(target)
+        if made.kind != bleed_engine.timeline.MadeKind.Opens { continue }
+        for b in 0..rows[i].row.blocks.len() {
+            if rows[i].row.blocks[b].said.starts_with("turns ") { rows[i].row.blocks[b].said = "opens ${rows[i].row.blocks[b].said[6..rows[i].row.blocks[b].said.len()]}" }
+        }
+        if made.twins.len() == 0 { continue }
+        rows[i].title = part_name(made, part)
+        if part > 0 && made.twins[part - 1].own.len() == 0 { rows[i].sentence = "the same, to the other side" }
+    }
+}
+
+/// Several parts are told apart by where their hinges are: "Left door", or "Left part" of a thing that does not say.
+pub fn part_name(made: bleed_engine.timeline.Made, part: u64) -> str {
+    let hinge = made.part(part).get("hinge").to_u64()
+    let side = if hinge == 0 { "Left" } else if hinge == 1 { "Right" } else if hinge == 2 { "Upper" } else { "Lower" }
+    "$side ${if made.noun.len() > 0 { made.noun.clone() } else { "part" }}"
+}
+
+/// Asks for the small picture of a thing of the scene.
+fn App.picture_wanted(mut s: App, row: str) {
+    let scene = s.studio.scene.clone()
+    for one in s.pieces.pictures { if one.scene == scene && one.row == row { return } }
+    let .Some(path) = s.studio.scene_path_of(row) else { return }
+    s.pieces.pictures.push(Pictured { scene, row: row.clone(), path })
+}
+
+/// How long the movement and everything heard and said with it lasts.
+pub fn App.placed_length(s: App) -> f64 {
+    let out = s.line.strip.length
+    let .Some(placed) = s.line.strip.placed else { return out }
+    for one in placed.sounds { if one.closing == s.line.strip.closing { out = out.max(one.from + one.long) } }
+    if placed.who.len() > 0 && !s.line.strip.closing { out = out.max(placed.wait + SAID_LONG) }
+    out
+}

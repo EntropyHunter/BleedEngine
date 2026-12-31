@@ -23,7 +23,32 @@ pub struct Audible {
     pub side: f64,
     pub looped: bool,
     /// The volume line: (seconds from the start of this sound, volume), joined by straight lines.
-    pub envelope: Vec<(f64, f64)>
+    pub envelope: Vec<(f64, f64)>,
+    /// A wave the speaker makes instead of a recording, and its frequency at speed 1.
+    pub wave: str = "",
+    pub hz: f64 = 0.0,
+    /// Lines like the envelope: what the speed is multiplied by, and the cutoff of a low-pass filter in hertz. Empty
+    /// when the clip has none.
+    pub speeds: Vec<(f64, f64)> = [],
+    pub lowpass: Vec<(f64, f64)> = [],
+    /// A struck or made sound (see `Synth`): where the frequency slides to, the filter of noise, whether it falls
+    /// exponentially from `volume`, rising over `fade_in` (0: the speaker's own short rise).
+    pub to: f64 = 0.0,
+    pub filter: str = "",
+    pub q: f64 = 1.0,
+    pub decay: bool = false,
+    pub volume: f64 = 1.0,
+    pub fade_in: f64 = 0.0,
+    /// The rhythm the loudness goes by ("" for none), its `by` and `number`, and the moment of the sequence the
+    /// sound's first point is at.
+    pub rhythm: str = "",
+    pub by: f64 = -1.0,
+    pub number: f64 = 0.0,
+    pub since: f64 = 0.0,
+    /// Where it is heard from: a place (empty for none), or what it stays with.
+    pub at: Vec<f64> = [],
+    pub near: str = "",
+    pub range: f64 = 0.0
 }
 
 pub struct Due {
@@ -43,7 +68,12 @@ pub struct Running {
     /// The moment time does not pass while something of the game is going on; negative when there is none.
     pub gate: f64 = -1.0,
     /// Which playing this is: clips that take another recording each time go by it.
-    pub take: u64 = 0
+    pub take: u64 = 0,
+    /// For tracks that yield: the share of its speed each goes at, and how far behind it has fallen.
+    pub paces: Vec<f64> = [],
+    pub lags: Vec<f64> = [],
+    /// For how long what holds each has held it.
+    pub stood: Vec<f64> = []
 }
 
 /// Starts at the given moment; what is before it does not happen.
@@ -61,7 +91,7 @@ pub fn Running.advance(mut r: Running, to: f64) -> Due {
     }
     if r.gate >= 0.0 { to = to.min(r.gate) }
     r.position = to.max(r.position)
-    let finished = r.position >= r.sequence.length && r.gate < 0.0
+    let finished = r.position >= r.sequence.length + r.behind() && r.gate < 0.0
     // At the end everything that is left happens, also what stands exactly at the end.
     // At a gate what stands exactly there happens before the waiting.
     let limit = if finished { 1.0e18 } else if r.gate >= 0.0 && r.position >= r.gate { r.gate + AT } else { r.position + AT }
@@ -74,12 +104,13 @@ pub fn Running.advance(mut r: Running, to: f64) -> Due {
     for t in 0..r.sequence.tracks.len() {
         if !track_plays(r.sequence, t) { continue }
         for i in 0..r.sequence.tracks[t].clips.len() {
-            if r.sequence.tracks[t].clips[i].sounds.len() == 0 || r.was_given(t, i) { continue }
+            if !is_heard(r.sequence.tracks[t].clips[i]) || r.was_given(t, i) { continue }
             let start = r.sequence.tracks[t].clips[i].start
             if start >= r.position + AHEAD || start >= r.sequence.length { continue }
             r.given.push((t, i))
-            if start + r.sequence.tracks[t].clips[i].length <= r.position { continue }
-            sounds.push(audible(r.sequence.tracks[t], t, i, r.position, r.take))
+            // A clip of clips may draw its rests longer than written; each of its sounds is asked by itself.
+            if r.sequence.tracks[t].clips[i].clips.len() == 0 && start + r.sequence.tracks[t].clips[i].length <= r.position { continue }
+            sounding(r.sequence.tracks[t], t, i, r.position, r.take, mut sounds)
         }
     }
     Due { sounds: move sounds, happenings: move happenings, finished }
@@ -140,6 +171,9 @@ pub fn Running.skip(mut r: Running) -> Vec<Happening> {
         return move out
     }
     r.position = r.sequence.length
+    r.lags.clear()
+    r.paces.clear()
+    r.stood.clear()
     r.done_to = 1.0e18
     r.given.clear()
     for t in 0..r.sequence.tracks.len() {
@@ -148,16 +182,166 @@ pub fn Running.skip(mut r: Running) -> Vec<Happening> {
     out
 }
 
+/// Whether a clip is something for the speaker.
+fn is_heard(c: Clip) -> bool {
+    if c.clips.len() > 0 {
+        for i in 0..c.clips.len() { if is_heard(c.clips[i]) { return true } }
+        return false
+    }
+    if c.tune is .Some(t) { return c.sounds.len() > 0 || t.wave.len() > 0 }
+    c.sounds.len() > 0 || c.synth.wave.len() > 0
+}
+
+/// The sounds of a clip from the moment `position` of the sequence on: one, or the notes or syllables it stands for,
+/// those already over left out. The same playing draws them the same way every time.
+fn sounding(t: Track, track: u64, index: u64, position: f64, take: u64, mut out: Vec<Audible>) {
+    if t.clips[index].clips.len() > 0 { sounding_group(t, track, index, position, take, mut out); return }
+    let seed = (take + 1) * 1_000_003 + track * 10_007 + index * 101 + 7
+    let notes: Vec<Note> = []
+    if t.clips[index].tune is .Some(tune) { let drawn = seed; notes = notes_of(t.clips[index], tune, mut drawn) }
+    else if t.clips[index].chatter is .Some(talk) { notes = chattered_in_time(t.clips[index], talk, mut seed) }
+    else {
+        let c = t.clips[index].clone()
+        if c.speed_high == c.speed_low && c.volume_high == c.volume_low { out.push(audible(t, track, index, position, take)); return }
+        // A speed or a volume written as [low, high] is drawn at each playing.
+        for _ in 0..4 { let _ = next_share(mut seed) }
+        let one = t.clone()
+        one.clips[index].speed_low = draw(mut seed, Range { low: c.speed_low, high: c.speed_high })
+        one.clips[index].volume_low = draw(mut seed, Range { low: c.volume_low, high: c.volume_high })
+        out.push(audible(one, track, index, position, take))
+        return
+    }
+    for note in notes {
+        let start = t.clips[index].start + note.at
+        if start + note.length <= position { continue }
+        out.push(note_audible(t, track, index, note, start, position))
+    }
+}
+
+/// Where a clip is heard from: its own place or its track's.
+fn place_of(t: Track, index: u64) -> Vec<f64> {
+    if t.clips[index].near.len() > 0 { return [] }
+    if t.clips[index].at.len() > 0 { return [x for x in t.clips[index].at] }
+    [x for x in t.at]
+}
+
+/// How far the sound carries: what the clip says, else its track.
+fn range_of_place(t: Track, index: u64) -> f64 {
+    if t.clips[index].range > 0.0 { t.clips[index].range } else { t.range }
+}
+
+fn near_of(t: Track, index: u64) -> str {
+    if t.clips[index].near.len() > 0 || t.clips[index].at.len() > 0 { return t.clips[index].near.clone() }
+    t.near.clone()
+}
+
+/// The rounds of a clip of clips: every clip in it plays in each, moved to the round and drifted.
+fn sounding_group(t: Track, track: u64, index: u64, position: f64, take: u64, mut out: Vec<Audible>) {
+    let group = t.clips[index].clone()
+    let count = std.f64.floor(group.cueing.repeat.low + 0.5).max(0.0).to_u64()
+    let seed = (take + 1) * 7_919 + track * 131 + index + 1
+    for _ in 0..4 { let _ = next_share(mut seed) }
+    let base = group.start
+    for n in 0..count {
+        let end: f64 = 0.0
+        for i in 0..group.clips.len() {
+            let clip = group.clips[i].clone()
+            end = end.max(clip.start + clip.length)
+            if !is_heard(clip) || base + clip.start + clip.length <= position { continue }
+            clip.start += base
+            if group.drift is .Some(d) {
+                let loud = drifted(d.volume_from, d.volume_to, n, count)
+                let fast = drifted(d.speed_from, d.speed_to, n, count)
+                clip.volume_low *= loud
+                clip.volume_high *= loud
+                clip.speed_low *= fast
+                clip.speed_high *= fast
+            }
+            if clip.at.len() == 0 && clip.near.len() == 0 { clip.at = [x for x in group.at]; clip.near = group.near.clone() }
+            if clip.range <= 0.0 { clip.range = group.range }
+            if clip.rhythm.len() == 0 { clip.rhythm = group.rhythm.clone(); clip.by = group.by; clip.number = group.number }
+            let one = t.clone()
+            one.clips = [move clip]
+            let part: Vec<Audible> = []
+            sounding(one, track, 0, position, take + n * 37 + i, mut part)
+            for a in part {
+                let kept = a.clone()
+                kept.index = index
+                out.push(move kept)
+            }
+        }
+        base += if group.cueing.every is .Some(e) { draw(mut seed, e) }
+            else if group.cueing.rest is .Some(r) { end + draw(mut seed, r) }
+            else { end }
+    }
+}
+
 fn audible(t: Track, track: u64, index: u64, position: f64, take: u64) -> Audible {
     let start = t.clips[index].start
     let passed = (position - start).max(0.0)
     let speed = t.clips[index].speed_low
     let length = t.clips[index].length - passed
+    let count = t.clips[index].sounds.len()
+    let name = if count == 0 { "" } else { t.clips[index].sounds[if t.clips[index].other_take { take % count } else { 0 }].clone() }
     Audible {
-        track, index, name: t.clips[index].sounds[if t.clips[index].other_take { take % t.clips[index].sounds.len() } else { 0 }].clone(), kind: t.kind.clone(), delay: (start - position).max(0.0),
+        wave: t.clips[index].synth.wave.clone(), hz: t.clips[index].synth.hz, to: t.clips[index].synth.to,
+        filter: t.clips[index].synth.filter.clone(), q: t.clips[index].synth.q, decay: t.clips[index].synth.decay,
+        volume: t.clips[index].volume_low * track_gain(t, start + passed), fade_in: t.clips[index].fade_in,
+        track, index, name: move name, kind: t.kind.clone(), delay: (start - position).max(0.0),
         offset: recording_time(t.clips[index], passed), length, speed, side: t.clips[index].side,
-        looped: t.clips[index].looped, envelope: envelope(t, index, passed)
+        looped: t.clips[index].looped, envelope: envelope(t, index, passed),
+        speeds: line_of(t.clips[index].speed_keys, passed, t.clips[index].length),
+        lowpass: line_of(t.clips[index].lowpass_keys, passed, t.clips[index].length),
+        rhythm: t.clips[index].rhythm.clone(), by: t.clips[index].by, number: t.clips[index].number,
+        since: t.clips[index].start + passed, at: place_of(t, index), near: near_of(t, index), range: range_of_place(t, index)
     }
+}
+
+/// A note or syllable: its own volume and length, the clip's fades at its ends, and the clip's and the track's lines
+/// over the whole.
+fn note_audible(t: Track, track: u64, index: u64, note: Note, start: f64, position: f64) -> Audible {
+    let passed = (position - start).max(0.0)
+    let points: Vec<(f64, f64)> = []
+    let local = passed
+    let fade_in = (if note.attack > 0.0 { note.attack } else { t.clips[index].fade_in }).min(note.length * 0.5)
+    let fade_out = (if note.release > 0.0 { note.release } else { t.clips[index].fade_out }).min(note.length * 0.5)
+    while true {
+        let gain = note.volume * track_gain(t, start + local)
+        if fade_in > 0.0 && local < fade_in { gain *= local / fade_in }
+        if fade_out > 0.0 && note.length - local < fade_out { gain *= ((note.length - local) / fade_out).max(0.0) }
+        if value_at(t.clips[index].volume_keys, note.at + local, false) is .Some(v) && v.numbers.len() > 0 { gain *= v.numbers[0] }
+        add_point(mut points, local - passed, gain)
+        if local >= note.length { break }
+        let next = (local + 0.05).min(note.length)
+        if fade_in > local && fade_in < next { next = fade_in }
+        if note.length - fade_out > local && note.length - fade_out < next { next = note.length - fade_out }
+        local = next
+    }
+    let speeds: Vec<(f64, f64)> = []
+    for point in note.speeds { speeds.push((point.0 - passed, point.1)) }
+    Audible {
+        track, index, name: note.name.clone(), kind: t.kind.clone(), delay: (start - position).max(0.0), offset: passed * note.speed,
+        length: note.length - passed, speed: note.speed, side: note.side, looped: t.clips[index].looped, envelope: move points,
+        wave: note.wave.clone(), hz: note.hz, speeds: move speeds, to: note.to, decay: t.clips[index].synth.decay,
+        volume: note.volume * track_gain(t, start + passed), fade_in,
+        lowpass: line_of(t.clips[index].lowpass_keys, note.at + passed, note.at + note.length),
+        rhythm: t.clips[index].rhythm.clone(), by: t.clips[index].by, number: t.clips[index].number, since: start + passed,
+        at: place_of(t, index), near: near_of(t, index), range: range_of_place(t, index)
+    }
+}
+
+/// The keys of a clip's line from `passed` seconds into it to `length`, as points (seconds from there, value); nothing
+/// without keys.
+pub fn line_of(keys: Vec<Key>, passed: f64, length: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if keys.len() == 0 { return out }
+    let local = passed
+    while true {
+        if value_at(keys, local, false) is .Some(v) && v.numbers.len() > 0 { add_point(mut out, local - passed, v.numbers[0]) }
+        if local >= length { break }
+        local = (local + 0.05).min(length)
+    }
+    out
 }
 
 fn gain_at(t: Track, index: u64, local: f64) -> f64 {

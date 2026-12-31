@@ -9,14 +9,24 @@ pub enum DrawFun {
     Start
     /// resize(width, height): The size of the picture in its big, visible points.
     Resize
-    /// textures(pictures, side): Gives all textures at once: canvases as many points wide as `side`.
+    /// textures(pictures, side): Gives all textures at once: canvases as many points wide as `side`. A number in place of the list only makes room for that many, and `putTexture` brings them.
     Textures
     /// changeTexture(number, picture): Paints a texture anew while the game runs.
     ChangeTexture
+    /// putTexture(number, picture): Gives one texture its picture, for `textures(count, side)`. The canvas may be used again at once. A layer that `changeTexture` has painted keeps what it has.
+    PutTexture
+    /// readTexture(number, canvas): Copies a texture into a canvas of its size, so that a page need not keep the pictures.
+    ReadTexture
+    /// wornTextures(): Numbers of the textures on all meshes made so far: those that must have their pictures before the next frame.
+    WornTextures
     /// mesh(lit): Makes a mesh from lit vertices; gives back what `draw` takes.
     Mesh
     /// squares(lit, side): Cuts a big mesh into squares, so that only those in the picture are drawn.
     Squares
+    /// bake(vertices, lamps, light, covers, options, side): The same as `mesh(Geo.bake(…))`, or with `side` as `squares(Geo.bake(…), side)`, but the lit vertices are never held all at once: a big scene takes a hundred megabytes less while it is made.
+    Bake
+    /// part(vertices, ranges): The same as `mesh(Geo.gather(vertices, ranges))` without holding the gathered vertices.
+    Part
     /// dropMesh(mesh): Frees the memory of a mesh that will not be drawn again.
     DropMesh
     /// begin(camera, around, time, view): Starts a frame and paints the sky; writes into `view` where the camera is and what it sees.
@@ -100,6 +110,8 @@ pub enum DrawFun {
 /// What the engine remembers for drawing.
 pub struct Drawing {
     renderer: bleed_engine.draw.Renderer
+    /// Textures that some mesh wears, a bit for each.
+    worn: [u64; 32] = [0u64; 32]
     around: bleed_engine.draw.Surroundings
     shadows: bleed_engine.draw.Shadows
     names: DrawNames
@@ -219,8 +231,17 @@ fn Vm.native_draw(mut vm: Vm, f: DrawFun, at: u64, n: u64) -> u64 needs { Page }
         }
         .Textures => vm.give_textures(a, vm.number_of(b)?.to_u32())?
         .ChangeTexture => vm.draw.renderer.change_texture(vm.number_of(a)?.to_u32(), vm.thing_number(b)?)
+        .PutTexture => vm.draw.renderer.put_texture(vm.number_of(a)?.to_u32(), vm.thing_number(b)?)
+        .WornTextures => return vm.worn_textures()
+        .ReadTexture => vm.draw.renderer.read_texture(vm.number_of(a)?.to_u32(), vm.thing_number(b)?)
         .Mesh => return vm.mesh_of(a)?
         .Squares => return vm.square_meshes(a, vm.number_of(b)?)?
+        .Bake => {
+            let job = vm.light_job(b, c, d, vm.arg(at, n, 4))?
+            let side = vm.arg(at, n, 5)
+            return if vm.truthy(side) { vm.lit_squares(a, move job, vm.number_of(side)?)? } else { vm.lit_mesh(a, move job)? }
+        }
+        .Part => return vm.gathered_mesh(a, b)?
         .DropMesh => {
             if !vm.truthy(a) { return UNDEF }
             bleed_engine.gl.Gl.drop_mesh(vm.whole(a, vm.draw.names.mesh)?)
@@ -349,6 +370,10 @@ fn Vm.numbered(mut vm: Vm, atom: u32, number: u32) -> u64 {
 // ---------- meshes and textures ----------
 
 fn Vm.give_textures(mut vm: Vm, pictures: u64, side: u32) needs { Page } fails { Thrown } {
+    if is_num(pictures) {
+        vm.draw.renderer.make_textures(as_num(pictures).to_u32(), side)
+        return
+    }
     let count = vm.list_length(pictures)?
     vm.draw.renderer.make_textures(count.to_u32(), side)
     for i in 0..count {
@@ -372,18 +397,151 @@ fn Vm.byte_pictures(mut vm: Vm, list: u64, side: u32) -> u64 needs { Page } fail
 
 /// Lit vertices go to the graphics card; back comes `{ meshNumber, vertexCount, bounds }`, or null when there are none.
 fn Vm.mesh_of(mut vm: Vm, lit: u64) -> u64 needs { Page } fails { Thrown } {
-    let data = vm.floats32_of(lit)?
-    if data.len() == 0 { return NULL }
-    vm.new_mesh(data, vm.byte_field(lit, vm.geo.blink)?, vm.byte_field(lit, vm.geo.shade)?, bleed_engine.geo.bounds(data))
+    let count = vm.floats_count(lit)? / bleed_engine.geo.LIT
+    if count == 0 { return NULL }
+    let blink = vm.byte_field(lit, vm.geo.blink)?
+    let shade = vm.byte_field(lit, vm.geo.shade)?
+    let filling = Filling.new(count)
+    let from: u64 = 0
+    while from < count {
+        let to = std.num.min(count, from + PART)
+        let data: Vec<f32> = Vec.with_capacity((to - from) * bleed_engine.geo.LIT)
+        for x in vm.floats_between(lit, from * bleed_engine.geo.LIT, to * bleed_engine.geo.LIT)? { data.push(x.to_f32()) }
+        // Both may be missing.
+        let (blinks, shades) = (if blink.len() != 0 { 2u64 } else { 0 }, if shade.len() != 0 { 1u64 } else { 0 })
+        filling.add(data, blink[from * blinks..to * blinks], shade[from * shades..to * shades])
+        from = to
+    }
+    vm.filled_mesh(filling)
+}
+
+/// Vertices that go to the graphics card at once. A copy of a whole scene would take tens of megabytes.
+const PART: u64 = 24_000
+
+/// A mesh of the graphics card that is filled part by part.
+@derive(Copy)
+struct Filling { mesh: u32, count: u64, done: u64 = 0, bounds: [f64; 6] = bleed_engine.geo.EMPTY_BOX, worn: [u64; 32] = [0u64; 32] }
+
+fn Filling.new(count: u64) -> Filling needs { bleed_engine.gl.Gl } { Filling { mesh: bleed_engine.gl.Gl.empty_mesh((count * 32).to_u32()), count } }
+
+/// Puts the next lit vertices into the mesh.
+fn Filling.add(mut f: Filling, data: [f32], blink: [u8], shade: [u8]) needs { bleed_engine.gl.Gl } {
+    if data.len() == 0 { return }
+    bleed_engine.gl.Gl.change_mesh(f.mesh, (f.done * 32).to_u32(), bleed_engine.geo.pack_vertices(data, blink, shade))
+    bleed_engine.geo.join(mut f.bounds, bleed_engine.geo.bounds(data))
+    note_layers(mut f.worn, data)
+    f.done += data.len() / bleed_engine.geo.LIT
+}
+
+fn Vm.filled_mesh(mut vm: Vm, f: Filling) -> u64 {
+    for i in 0..32 { vm.draw.worn[i] = vm.draw.worn[i] | f.worn[i] }
+    vm.mesh_record(f.mesh, f.count, f.bounds)
+}
+
+/// Marks the textures of lit vertices, a bit for each.
+fn note_layers(mut worn: [u64; 32], data: [f32]) {
+    let i: u64 = 5
+    while i < data.len() {
+        let layer = data[i].to_f64().to_i64().to_u64() & 2047
+        worn[layer / 64] = worn[layer / 64] | (1u64 << (layer % 64))
+        i += bleed_engine.geo.LIT
+    }
+}
+
+/// The numbers of the textures on all meshes made so far.
+fn Vm.worn_textures(mut vm: Vm) -> u64 {
+    let out: Vec<u64> = []
+    for layer in 0..2048u64 { if vm.draw.worn[layer / 64] & (1u64 << (layer % 64)) != 0 { out.push(num(layer.to_f64())) } }
+    vm.array(move out)
+}
+
+/// `{ meshNumber, vertexCount, bounds }`
+fn Vm.mesh_record(mut vm: Vm, number: u32, count: u64, bounds: [f64]) -> u64 {
+    let mesh = vm.numbered(vm.draw.names.mesh, number)
+    vm.put_own(id_of(mesh), vm.draw.names.count, num(count.to_f64()))
+    let box = vm.numbers_value(bounds)
+    vm.put_own(id_of(mesh), vm.bind.bounds, box)
+    mesh
 }
 
 fn Vm.new_mesh(mut vm: Vm, data: [f32], blink: [u8], shade: [u8], bounds: [f64]) -> u64 needs { Page } {
     let number = bleed_engine.gl.Gl.mesh(bleed_engine.geo.pack_vertices(data, blink, shade))
-    let mesh = vm.numbered(vm.draw.names.mesh, number)
-    vm.put_own(id_of(mesh), vm.draw.names.count, num((data.len() / 12).to_f64()))
-    let box = vm.numbers_value(bounds)
-    vm.put_own(id_of(mesh), vm.bind.bounds, box)
-    mesh
+    note_layers(mut vm.draw.worn, data)
+    vm.mesh_record(number, data.len() / bleed_engine.geo.LIT, bounds)
+}
+
+/// `{ mesh, bounds }` of one square of a scene.
+fn Vm.square_record(mut vm: Vm, mesh: u64) -> u64 needs { Page } fails { Thrown } {
+    let record = vm.plain()
+    vm.put_own(record, vm.bind.mesh_obj, mesh)
+    vm.put_own(record, vm.bind.bounds, vm.get(mesh, vm.bind.bounds)?)
+    obj_value(record)
+}
+
+/// Vertices lit part by part, every part straight to the graphics card.
+fn Vm.lit_mesh(mut vm: Vm, vertices: u64, move job: LightJob) -> u64 needs { Page } fails { Thrown } {
+    let count = vm.floats_count(vertices)? / bleed_engine.geo.VERTEX
+    if count == 0 { return NULL }
+    let filling = Filling.new(count)
+    for (from, to) in parts_of(count * bleed_engine.geo.VERTEX) {
+        let part = vm.light_part(mut job, vm.floats_between(vertices, from, to)?)
+        filling.add(part.data, part.blink, part.shade)
+    }
+    vm.filled_mesh(filling)
+}
+
+/// The same cut into squares. The light is counted in the order of the vertices, because close ones share it and the
+/// first of them decides; the squares are filled as their triangles come, for which it is known beforehand how many each
+/// of them has.
+fn Vm.lit_squares(mut vm: Vm, vertices: u64, move job: LightJob, side: f64) -> u64 needs { Page } fails { Thrown } {
+    let triangle = 3 * bleed_engine.geo.VERTEX
+    let parts = parts_of(vm.floats_count(vertices)? / triangle * triangle)
+    let plan = bleed_engine.geo.SquareCount.new(side)
+    // The square of every triangle.
+    let place: Vec<u32> = []
+    for (from, to) in parts {
+        let some = vm.floats_between(vertices, from, to)?
+        for t in 0..some.len() / triangle {
+            let i = t * triangle
+            let (second, third) = (i + bleed_engine.geo.VERTEX, i + 2 * bleed_engine.geo.VERTEX)
+            place.push(plan.add(some[i] + some[second] + some[third], some[i + 2] + some[second + 2] + some[third + 2]))
+        }
+    }
+    let squares = [Filling.new(n.to_u64() * 3) for n in plan.counts]
+    for (from, to) in parts {
+        let lit = vm.light_part(mut job, vm.floats_between(vertices, from, to)?)
+        let first = from / triangle
+        for (number, own) in bleed_engine.geo.by_square(lit, place[first..first + (to - from) / triangle]) {
+            squares[number].add(own.data, own.blink, own.shade)
+        }
+    }
+    let out: Vec<u64> = []
+    for filling in squares {
+        let mesh = vm.filled_mesh(filling)
+        out.push(vm.square_record(mesh)?)
+    }
+    vm.array(move out)
+}
+
+/// Ranges of vertices as a mesh of their own, with place and texture and no light.
+fn Vm.gathered_mesh(mut vm: Vm, vertices: u64, ranges: u64) -> u64 needs { Page } fails { Thrown } {
+    let spans = vm.spans_of(ranges)?
+    let count: u64 = 0
+    for (first, end) in spans { count += end.saturating_sub(first) / bleed_engine.geo.VERTEX }
+    if count == 0 { return NULL }
+    let filling = Filling.new(count)
+    // Most ranges are short: they are put together before they go.
+    let waiting: Vec<f32> = []
+    for (first, end) in spans {
+        for (from, to) in parts_of(end.saturating_sub(first)) {
+            waiting.append_copy(bleed_engine.geo.gather(vm.floats_between(vertices, first + from, first + to)?, [(0, to - from)]))
+            if waiting.len() < PART * bleed_engine.geo.LIT { continue }
+            filling.add(waiting, [], [])
+            waiting.clear()
+        }
+    }
+    filling.add(waiting, [], [])
+    vm.filled_mesh(filling)
 }
 
 /// Number `i` of a lit triangle and the same number of its other two corners, together.
@@ -416,10 +574,7 @@ fn Vm.square_meshes(mut vm: Vm, lit: u64, side: f64) -> u64 needs { Page } fails
             if shade.len() != 0 { for k in t * 3..t * 3 + 3 { own_shade.push(shade[k]) } }
         }
         let mesh = vm.new_mesh(data, own_blink, own_shade, bleed_engine.geo.bounds(data))
-        let record = vm.plain()
-        vm.put_own(record, vm.bind.mesh_obj, mesh)
-        vm.put_own(record, vm.bind.bounds, vm.get(mesh, vm.bind.bounds)?)
-        out.push(obj_value(record))
+        out.push(vm.square_record(mesh)?)
     }
     vm.array(move out)
 }

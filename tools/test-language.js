@@ -36,6 +36,44 @@ const MOVEMENTS = fs.readFileSync(path.join(__dirname, '../library/scripts/movem
 const RHYTHMS = JSON.stringify(JSON.parse(fs.readFileSync(path.join(__dirname, '../library/data/lampRhythms.json'), 'utf8')));
 
 const TESTS = {
+    'brightness may grow with a field of another thing': {
+        code: `
+            let door = { ry: 0 }
+            let glow = { power: { with: door, field: "ry", from: 0, to: -1 } }
+            for turn in [0, -0.25, -1.75, 0.5] {
+                door.ry = turn
+                log(World.brightness(glow, 0))
+            }`,
+        expect: [0, 0.25, 1, 0],
+    },
+    'what follows a lamp shines by its own power once': {
+        code: `
+            let bulb = { power: 0.5 }
+            let door = { ry: -0.5 }
+            log(World.brightness({ follows: bulb, power: 0.2 }, 0))
+            log(World.brightness({ follows: [bulb, bulb], power: (moment) => moment }, 0.5))
+            log(World.brightness({ follows: bulb, power: { with: door, field: "ry", from: 0, to: -1 } }, 0))`,
+        expect: [0.1, 0.5, 0.25],
+    },
+    'a rhythm may be dimmed by another, each kept within its own bounds': {
+        code: `
+            World.learnRhythms({ wind: { least: 0, most: 1, parts: [{ level: 1.5 }] }, candle: { least: 0.05, less: { of: "wind", by: 0.45 }, parts: [{ level: 1 }] },
+                out: { least: 0.05, less: { of: "wind", by: 2 }, parts: [{ level: 1 }] } })
+            log(World.brightness({ rhythm: "candle" }, 3))
+            log(World.brightness({ rhythm: "out" }, 3))`,
+        expect: [0.55, 0.05],
+    },
+    'a part of a model can put a record on a list of the mesh, with the place of each instance': {
+        code: `
+            Geo.textures({})
+            Geo.load("models/candle", JSON.stringify({ parts: [{ at: [0, 0.5, 0], item: { list: "glows", form: "at", value: { size: 2 } } }] }))
+            Geo.load("scenes/room", JSON.stringify({ actors: [{ model: "candle", at: [1, 0, 3] }, { model: "candle", at: [4, 1, 3] }] }))
+            let mesh = { vertices: Geo.vertexList(), transparentOnes: Geo.vertexList(), obstacles: [], floors: [], occluders: [],
+                layout: { x: 0, y: 0, z: 0, cosine: 1, sine: 0, scaling: 1 }, layoutStack: [], fineness: 1.4, takenPlanes: new Map(), layerGap: 0.002 }
+            Geo.scene(mesh, "room")
+            for glow in mesh.glows { log("\${glow.size} \${glow.at}") }`,
+        expect: ['2 1,0.5,3', '2 4,1.5,3'],
+    },
     'whoever the data names leaves tracks: a truck its wheels on sand, a bird that flies nothing': {
         code: `
             let laid = []
@@ -218,8 +256,8 @@ const TESTS = {
         code: `let facts = { stage: 3, money: 0, stuff: { key: 1, torch: 0 }, flags: { rang: true, met: 2, name: "ola" } }
             let place = "yard"
             Conditions.describe({
-                stage: { compare: "stage" }, coins: { compare: "money" }, scene: { ask: () => place },
-                has: { every: "stuff" }, lacks: { none: "stuff" }, flags: { each: "flags" },
+                stage: { asks: "compare", of: "stage" }, coins: { asks: "compare", of: "money", title: "Coins" }, scene: { asks: "ask", ask: () => place },
+                has: { asks: "every", of: "stuff" }, lacks: { asks: "none", of: "stuff" }, flags: { asks: "each" },
             })
             let holds = (condition, values) => Conditions.holds(condition, facts, values)
             log([3, ">=3", ">3", "<=2", "<4", "!=3", "!=2", "3", "", "!3", ">"].map((p) => Conditions.fits(3, p) ? 1 : 0).join(""))
@@ -433,6 +471,24 @@ const TESTS = {
             log(last.done)
             log(g.next().done)`,
         expect: [1, 2, true, true],
+    },
+    'a posed key asks a point that is a function, and keeps the shown value when it gives nothing': {
+        code: `Sequence.load("looks", { length: 1, tracks: [{ kind: "person", target: "p",
+                channels: { turn: [{ time: 0, value: { of: "point", shown: 0 } }] } }] })
+            let where = 90
+            log(Sequence.pose("looks", 0, { points: { point: () => where } }).p.turn)
+            where = none
+            log(Sequence.pose("looks", 0, { points: { point: () => where } }).p.turn)`,
+        expect: [Math.PI / 2, 0],
+    },
+    'a posed toward key is seen from where the thing stands at that moment': {
+        code: `Sequence.load("watches", { length: 2, tracks: [{ kind: "person", target: "p",
+                channels: { at: [{ time: 0, value: [0, 0, 0] }, { time: 2, value: [2, 0, 0] }],
+                    turn: [{ time: 0, value: { toward: "lamp", shown: 0 } }] } }] })
+            let seen = (time) => Math.round(Sequence.pose("watches", time, { points: { lamp: [2, 0, 2] } }).p.turn * 1000)
+            log(seen(0))
+            log(seen(2))`,
+        expect: [785, 0],
     },
     'closures keep their own variables': {
         code: `function counter() { let count = 0
@@ -807,6 +863,63 @@ function seenAtStop(module) {
     return machine.trace({ steps: true }).steps[0].values.at;
 }
 
+/**
+ * What reaches the graphics card when a scene is lit straight into meshes, and when it goes through arrays of lit
+ * vertices: both have to be the same bytes.
+ */
+function litBothWays(module) {
+    const meshes = [];
+    const parts = (machine) => {
+        const bytes = (at, n) => Buffer.from(machine.wasm.memory.buffer, at, n);
+        return {
+            gl_mesh: (at, n) => meshes.push(Buffer.from(bytes(at, n))),
+            gl_empty_mesh: (n) => meshes.push(Buffer.alloc(n)),
+            gl_change_mesh: (mesh, from, at, n) => bytes(at, n).copy(meshes[mesh - 1], from),
+        };
+    };
+    const machine = new BleedEngine.Machine(module, { parts });
+    let told = [];
+    machine.globals.log = (x) => told.push(x);
+    machine.run('lit.bleed', `
+        Geo.textures({ wall: 3 })
+        let mesh = { vertices: Geo.vertexList(), transparentOnes: Geo.vertexList(), obstacles: [], floors: [], occluders: [],
+            layout: { x: 0, y: 0, z: 0, cosine: 1, sine: 0, scaling: 1 }, fineness: 0.4, takenPlanes: new Map(), layerGap: 0.002 }
+        for i in 0..40 { Geo.box(mesh, i * 3, 0, i, i * 3 + 2, 2, i + 2, "wall", { glowing: i % 5 == 0 ? 1.5 : 0 }) }
+        let voxels = {}
+        Geo.fillVoxels(voxels, mesh.vertices, 0.22, [-10, -1, -10, 200, 8, 200], () => 1)
+        let lamps = [{ x: 4, y: 3, z: 4, range: 9, color: [1, 0.8, 0.5], lux: 40 }, { x: 40, y: 3, z: 14, range: 9, color: [1, 1, 1], lux: 80, lampIndex: 2, mainsPowered: 1 }]
+        let light = { lightFromAbove: [0.3, 0.3, 0.4], lightFromBelow: [0.1, 0.1, 0.1] }
+        let options = { isOutdoors: 1, range: 1.7, lightCells: voxels }
+        let ranges = [[13 * 3, 13 * 9], [13 * 30, 13 * 60]]
+        let tell = (made) => log(JSON.stringify(made, (key, value) => key == "meshNumber" ? 0 : value))
+        tell(Draw.squares(Geo.bake(mesh.vertices, lamps, light, [], options), 26))
+        tell(Draw.mesh(Geo.bake(mesh.vertices, lamps, light, [], options)))
+        tell(Draw.mesh(Geo.gather(mesh.vertices, ranges)))
+        tell(Draw.bake(mesh.vertices, lamps, light, [], options, 26))
+        tell(Draw.bake(mesh.vertices, lamps, light, [], options))
+        tell(Draw.part(mesh.vertices, ranges))
+        log(mesh.vertices.length)
+        let folded = Geo.fold(mesh.vertices)
+        let back = Geo.unfold(folded)
+        log(folded.folded.length * 6 < mesh.vertices.length * 4 and back.length == mesh.vertices.length and back.every((x, i) => x == mesh.vertices[i]))
+        let sameCubes = {}
+        Geo.fillVoxels(sameCubes, folded, 0.22, [-10, -1, -10, 200, 8, 200], () => 1)
+        log(JSON.stringify(voxels) == JSON.stringify(sameCubes))
+        folded = Geo.fold(mesh.vertices, true)
+        log(mesh.vertices.length)
+        Draw.bake(folded, lamps, light, [], options, 26)
+        Draw.bake(folded, lamps, light, [], options)
+        Draw.part(folded, ranges)`);
+    assert.deepStrictEqual(told.splice(-2), [true, 0]);
+    const half = meshes.length / 3;
+    assert.ok(half > 4 && told.pop() === true && told.pop() > 24000 * 13, 'the scene is big enough');
+    assert.deepStrictEqual(told.slice(3), told.slice(0, 3));
+    for (let i = 0; i < half; i++) {
+        assert.ok(meshes[i].equals(meshes[half + i]), `mesh ${i} of ${half}`);
+        assert.ok(meshes[i].equals(meshes[2 * half + i]), `mesh ${i} of ${half} from folded vertices`);
+    }
+}
+
 async function main() {
     const wasm = process.argv[2] || path.join(__dirname, '../web/bleed-engine.wasm');
     const module = await WebAssembly.compile(fs.readFileSync(wasm));
@@ -831,7 +944,13 @@ async function main() {
         failed += 1;
         console.log(`FAILED: the values seen at a stop are those of their own fields\n${error.message}`);
     }
-    console.log(`Language tests: ${Object.keys(TESTS).length + 2 - failed} of ${Object.keys(TESTS).length + 2}.`);
+    try {
+        litBothWays(module);
+    } catch (error) {
+        failed += 1;
+        console.log(`FAILED: a scene lit straight into meshes looks as one lit in an array\n${error.message}`);
+    }
+    console.log(`Language tests: ${Object.keys(TESTS).length + 3 - failed} of ${Object.keys(TESTS).length + 3}.`);
     process.exit(failed ? 1 : 0);
 }
 

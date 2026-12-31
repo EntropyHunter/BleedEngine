@@ -88,6 +88,7 @@ a picture of the editor's wheel, such as `search`, `eye`, `spark` or `power` (se
 | `look` | `look`, `wires`, `marks` | What the picture shows: `""` the game, `unlit`, `light`, `shadows`, `facing`, `distance`, `wire`; `wires` adds edges of triangles; `marks` lists outlines: `obstacles`, `walls`, `floors`, `places`, `people`, `triggers` |
 | `lamps` | `on` | Draws the lamps over the picture |
 | `profile` | `on` | While on, a `profile` message every second |
+| `perf` | `on` | While on, a `perf` message four times a second, for the performance overlay |
 | `stop` | | Takes the game off the page |
 
 Fields of `start`: `turn` and `tilt` are in degrees (`turn` as `rotation` of a scene's entrances). `files` are the
@@ -97,19 +98,20 @@ states to start from: `[{name, title, state}]`.
 
 ## State
 
-`{ stage, chapter, money, scene, flags, things, answers, hour, weather, weatherNow, weathers,
-light: { night, power, torch } }`
+`{ scene, answers, hour, weather, weatherNow, weathers, light: { night, power, torch } }` and the fields of the
+game's state that its `data/facts.json` looks at (`of`), such as `stage`, `flags` or `stuff`
 
 The game's `readState` and `setState` decide what the fields mean; a game gives those it has, and the editor shows rows
 for those only.
 
-- `flags`, `things` (name → 1) and `answers` are whole records: what is sent replaces what there was.
+- Records of names (name → 1, such as `flags`) and `answers` are whole records: what is sent replaces what there was.
 - `hour` sets the time of day; `null` gives it back to the story.
 - `weather` is a name, or `null` for the story's own. `weatherNow` is read only.
 - `weathers` is a list of names that the editor's weather button goes through; without it the button does nothing.
 - `light`: `night` and `power` (0 to 1) stay as set until `null`; `torch` is true or false.
 
-The editor sends only the field that changed. Its stage buttons step through the stages named by the ready situations.
+The editor sends only the field that changed. It shows − and + for the numbers the facts compare; the stage buttons
+step through the stages named by the ready situations.
 
 ## Game → editor
 
@@ -130,6 +132,7 @@ The editor sends only the field that changed. Its stage buttons step through the
 | `light` | `at`, `color: [r, g, b]`, `darkness` 0–1, `shadows: [{lamp, strength, does}]` |
 | `tab` | `tab`, `lines` |
 | `pressed` | `button`, `on`, `text`, `failed` |
+| `perf` | `frames` since the last one (a `Float64Array`, 8 numbers a frame: when, gap, work, scripts, drawing, people, shadows, sound), `engine`, `graphics`, `page` (bytes; `page` -1 when unknown), `calls`, `triangles` (the last frame), `gpu` (ms, -1 when unknown) |
 | `profile` | `frames` in the last second, `frame: {ms, scripts, drawing, people, shadows, sound}` (ms a frame), `drawCalls`, `triangles` (a frame), `objects`, `all`, `functions: [{function, file, line, own, whole, calls, made}]` |
 
 In a shadow, `lamp` is `torch`, `moon`, `sky` or the number of a lamp (`0` for a lamp of another scene). `does` says what

@@ -72,8 +72,8 @@ The page of a game loads `offline.js`, `gl.js`, `host.js`, `packs.js` and `game.
 
 1. the engine is compiled and `packs.json` read;
 2. a machine is made, with the functions for the graphics card;
-3. the page gives scripts `openDrawing`, `runScripts`, `fetch`, `packIndex`, `loadPack`, `packBytes` and
-   `loadTextures`;
+3. the page gives scripts `openDrawing`, `runScripts`, `fetch`, `packIndex`, `loadPack`, `packBytes`,
+   `loadTextures` and `bringTextures`;
 4. the script `start.bleed` runs.
 
 Everything else is the game's. In the cellar, `start.bleed` reads `scripts.json`, loads the models, scenes and lamp
@@ -83,6 +83,10 @@ rhythms, runs the other scripts in the listed order and calls `launch()`.
 file from the packs comes in its compact form, which the engine reads directly.
 
 With `?play` in the address the page is the editor's play mode instead ([PLAY.md](PLAY.md)).
+
+**Memory of the page.** Containers are not held in memory. `offline.js` writes each file into the browser's store as it
+comes, and `packs.js` reads from there the pieces that are asked for and lets go of them after 15 s without use. A browser
+that stores nothing (a private window) or has no room keeps the files itself; the game notices no difference.
 
 **Without network.** `offline.js` fetches in the background every file listed in `offline.json` (made by
 `tools/make-offline.js`); the page does not wait, and a corner shows how much is left. After a new version is put on
@@ -310,7 +314,7 @@ Using the editor is described in [EDITOR.md](EDITOR.md), the commands it sends t
 | `node tools/test-data-binary.js` | the compact form of data agrees with `JSON.parse` |
 | `node tools/test-packs.js` | containers, projects and carrying changes to a new version |
 | `tools/check-boards.sh <scripts>` | every function goes to a board and back without changing |
-| `node tools/check-scripts.js <game>` | every script compiles; listed scripts, sequences and cues exist |
+| `node tools/check-scripts.js <game>` | every script compiles; listed scripts, sequences and cues exist; each scene file holds what its build asks for |
 | `tools/pack-game.sh <game> [<out>]` | checks the scripts, copies the engine, editor and page, packs the rest, writes the offline list |
 | `tools/pack-game.sh <game> --unpack <folder> [--all]` | takes textures and sounds (with `--all` also scripts and data) out of the containers |
 | `node tools/make-packs.js <folder> <out>` | packs any folder tree into containers |

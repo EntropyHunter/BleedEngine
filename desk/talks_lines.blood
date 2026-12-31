@@ -1,0 +1,112 @@
+namespace desk
+
+// Where the lines of the talk stand in the window: for dragged steps and dropped files, and for the field that is
+// typed into, which lies over its line.
+
+fn App.talk_origin(s: App) -> Option<(f32, f32, f32)> {
+    for p in s.places { if s.kind_at(p.node) == AreaKind.Talks && s.has_leaf(p.node) { return .Some((p.x, p.y, p.w)) } }
+    .None
+}
+
+/// Where the talk begins in the window.
+pub fn App.talk_page_top(s: App) -> f32 {
+    let top = if s.talk_origin() is .Some((_, y, _)) { y } else { 0.0 }
+    top + TALK_BAR + s.bars_high() + 1.0
+}
+
+pub fn App.talk_hit(s: App, x: f32, y: f32) -> Option<TalkPiece> {
+    let .Some((left, _, width)) = s.talk_origin() else { return .None }
+    let (side, middle, _) = talk_widths(width)
+    let px = x - left - side - 4.0
+    let py = y - s.talk_page_top() + s.talks.scroll
+    if y < s.talk_page_top() { return .None }
+    let found: Option<TalkPiece> = .None
+    for p in s.talk_pieces(middle) {
+        if p.part == TalkPart.Frame || p.part == TalkPart.Branch || p.part == TalkPart.Wire || p.part == TalkPart.Note { continue }
+        if px >= p.x && px <= p.x + p.w && py >= p.y && py <= p.y + p.h { found = .Some(p.clone()) }
+    }
+    found
+}
+
+/// (speaker, words) of the line under a point of the window.
+pub fn App.line_at(s: App, x: f32, y: f32) -> Option<(str, str)> {
+    if !s.talks_shown() { return .None }
+    let .Some(p) = s.talk_hit(x, y) else { return .None }
+    if p.part != TalkPart.Line || p.who.len() == 0 { return .None }
+    .Some((p.who.clone(), s.whole_said(p)))
+}
+
+/// The field of the chosen line, so that it can be given the keyboard.
+pub fn talk_line_field() -> ui.Id { ui.Id.root().child("root").child("talkline").child("across").child("rows").child("r0").child("line") }
+
+/// The field over the chosen line, and the list of steps at the place that asked for it.
+pub fn talk_layer(s: App, mut v: ui.View<Msg>) {
+    if !s.talks_shown() || s.covered() || s.talks.trying { return }
+    let .Some((left, _, width)) = s.talk_origin() else { return }
+    let (side, middle, _) = talk_widths(width)
+    let x = left + side + 4.0
+    let top = s.talk_page_top()
+    for p in s.talk_pieces(middle) {
+        let y = top + p.y - s.talks.scroll
+        if y < top - 1.0 || y > s.height - 60.0 { continue }
+        if (p.part == TalkPart.Line || p.part == TalkPart.Narration || p.part == TalkPart.Ask && p.n > 0) && p.path == s.talks.chosen { line_field(s, mut v, p, x, y) }
+        if p.part == TalkPart.Next && s.talks.slot == p.path && s.talks.slot_at == p.n { slot_list(s, mut v, x + p.x + 60.0, (y + 30.0).min(s.height - 340.0)) }
+    }
+}
+
+/// The field stands where the words of the line stood and cuts them into the same rows.
+fn line_field(s: App, mut v: ui.View<Msg>, p: TalkPiece, x: f32, y: f32) {
+    let z = s.zoom()
+    let left: f32 = if s.talks.blocks { 10.0 * z } else if p.w < 560.0 { 52.0 } else { 66.0 }
+    let down: f32 = if s.talks.blocks { 30.0 * z } else if p.part == TalkPart.Narration { 5.0 } else { 20.0 }
+    let room = s.line_room(p)
+    v.col("talkline", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+        v.spacer("down", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: (y + down - 1.0).max(0.0) })
+        v.row("across", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+            v.spacer("along", ui.Sizing.Fixed { pt: x + p.x + left - FIELD_EDGE }, ui.Sizing.Fixed { pt: 1.0 })
+            v.col("rows", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => row_fields(mut v, s.said_rows(room), room * z + 2.0 * FIELD_EDGE, SAY_HIGH * z, SAY * z, "line", false) }
+        }
+    }
+}
+
+/// What a field of the window keeps between its edge and its words.
+const FIELD_EDGE: f32 = 10.0
+
+/// How wide the words of this piece stand, at full size.
+pub fn App.line_room(s: App, p: TalkPiece) -> f32 { said_room(p.w / s.zoom(), s.talks.blocks) }
+
+/// The steps that can be added: the general ones that are used most, then the project's own, or all after "More…".
+fn slot_list(s: App, mut v: ui.View<Msg>, x: f32, y: f32) {
+    let rows: Vec<(str, str, str)> = [("question", "Question with answers", "the player chooses"), ("line", "Line", "somebody says it"), ("narration", "Narration", "nobody says it"),
+        ("sound", "Sound", "a door, steps, paper"), ("remember", "Remember", "so that others know"), ("when", "Only when…", "not always there")]
+    let words = s.talks.slot_words.lower()
+    let all = s.talks.slot_more || words.len() > 0
+    for k in s.catalog.rules.steps.all {
+        let listed = false
+        for r in rows { if r.0 == k.key { listed = true } }
+        if listed || k.key == "text" || !(k.own || all) { continue }
+        rows.push((k.key.clone(), bleed_engine.talks.capital(k.title), if k.own { "only this game" } else { "" }))
+    }
+    let shown: Vec<(str, str, str)> = [(r.0.clone(), r.1.clone(), r.2.clone()) for r in rows if words.len() == 0 || r.1.lower().contains(words)]
+    v.col("slot", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+        v.spacer("down", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: y.max(0.0) })
+        v.row("across", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+            v.spacer("along", ui.Sizing.Fixed { pt: x }, ui.Sizing.Fixed { pt: 1.0 })
+            let back = v.style(ui.Style { bg: .Some(rgb(MENU)), radius: 6.0, overlay: true, blocks_input: true })
+            v.col("list", ui.Box { style: back, w: ui.Sizing.Fixed { pt: 340.0 }, h: ui.Sizing.Hug, pad: ui.Insets.xy(5.0, 5.0) }) { mut v =>
+                v.field("steps", "Search the steps", s.talks.slot_words, ui.FieldSpec { w: ui.Sizing.Fixed { pt: 330.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, font: .Some(face(12.5, false)) }, { move t => Msg.Talks(TalkMsg.SlotWords(t.clone())) })
+                for i in 0..if shown.len() < 12 { shown.len() } else { 12 } {
+                    let (key, title, note) = (shown[i].0.clone(), shown[i].1.clone(), shown[i].2.clone())
+                    let style = v.style(ui.Style { hover_bg: .Some(rgb(BLUE)), radius: 4.0 })
+                    v.row_at("kind", i, ui.Box { style, w: ui.Sizing.Fixed { pt: 330.0 }, h: ui.Sizing.Fixed { pt: 27.0 }, align: ui.Align.Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                        talk_text(mut v, "title", title, 190.0, 17.0, 13.0, false, INK)
+                        talk_text(mut v, "note", note, 122.0, 16.0, 12.0, false, DIM)
+                        v.on_click(Msg.Talks(TalkMsg.SlotPick(key.clone())))
+                    }
+                }
+                if !all { small(mut v, "more", "More…  camera, pause, script", false, Msg.Talks(TalkMsg.SlotMore)) }
+                small(mut v, "close", "Close", false, Msg.Talks(TalkMsg.SlotClose))
+            }
+        }
+    }
+}

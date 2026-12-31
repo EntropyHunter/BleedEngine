@@ -122,6 +122,16 @@ pub struct Shape {
 
 pub fn Shape.duplicate(s: Shape) -> Shape { Shape { at: s.at, turn: s.turn, pitch: s.pitch, roll: s.roll, low: s.low, high: s.high } }
 
+/// A second thing that does the same: the other door of a pair. It has its own place and box; with `mirrored` its
+/// hinge is on the other side of the first one's.
+pub struct Twin {
+    pub who: str,
+    pub shape: Shape = Shape {},
+    pub mirrored: bool = false,
+    /// Dials of its own; none while it does the same as the first one.
+    pub own: Vec<(str, f64)> = []
+}
+
 /// What a movement is made of.
 pub struct Made {
     pub kind: MadeKind,
@@ -132,11 +142,74 @@ pub struct Made {
     /// How far the amount gets before something is in the way; below 0 nothing is.
     pub reached: f64 = -1.0,
     /// The recording that goes with the movement, "" none: a clip of a sound track of its own.
-    pub sound: str = ""
+    pub sound: str = "",
+    /// What the scene calls one of the moving parts and the whole they belong to, for the words about them; "" not said.
+    pub noun: str = "",
+    pub of: str = "",
+    pub twins: Vec<Twin> = []
 }
 
 pub fn Made.duplicate(m: Made) -> Made {
-    Made { kind: m.kind, shape: m.shape.duplicate(), values: [(v.0.clone(), v.1) for v in m.values], path: [p for p in m.path], reached: m.reached, sound: m.sound.clone() }
+    Made { kind: m.kind, shape: m.shape.duplicate(), values: [(v.0.clone(), v.1) for v in m.values], path: [p for p in m.path], reached: m.reached, sound: m.sound.clone(), noun: m.noun.clone(), of: m.of.clone(),
+        twins: [Twin { who: t.who.clone(), shape: t.shape.duplicate(), mirrored: t.mirrored, own: [(v.0.clone(), v.1) for v in t.own] } for t in m.twins] }
+}
+/// The same movement as a twin makes it.
+fn twin_made(m: Made, t: Twin) -> Made {
+    let values = if t.own.len() > 0 { t.own } else { m.values }
+    let out = Made { kind: m.kind, shape: t.shape.duplicate(), values: [(v.0.clone(), v.1) for v in values], path: [p for p in m.path], reached: m.reached }
+    let hinge = out.get("hinge")
+    if t.own.len() == 0 && t.mirrored && m.kind == MadeKind.Opens && hinge < 1.5 { out.set("hinge", 1.0 - hinge) }
+    out
+}
+
+/// The movement of one of the things it moves: 0 the first one, then the twins.
+pub fn Made.part(m: Made, part: u64) -> Made {
+    if part == 0 || part > m.twins.len() { return m.duplicate() }
+    twin_made(m, m.twins[part - 1])
+}
+
+/// Sets a dial for one of the things: of a twin with its own dials only its own, else the one all of them follow.
+pub fn Made.set_part(mut m: Made, part: u64, name: str, value: f64) {
+    if part == 0 || part > m.twins.len() || m.twins[part - 1].own.len() == 0 { m.set(name, value); return }
+    let one = m.part(part)
+    one.set(name, value)
+    m.twins[part - 1].own = [(v.0.clone(), v.1) for v in one.values]
+}
+
+/// Whether every twin does the same as the first thing.
+pub fn Made.alike(m: Made) -> bool {
+    for t in m.twins { if t.own.len() > 0 { return false } }
+    true
+}
+
+/// With `same` the twins follow the first thing's dials again; without it each starts with dials of its own that give
+/// what it did until now.
+pub fn Made.set_alike(mut m: Made, same: bool) {
+    for i in 0..m.twins.len() {
+        if same { m.twins[i].own = []; continue }
+        if m.twins[i].own.len() > 0 { continue }
+        let one = m.part(i + 1)
+        m.twins[i].own = [(d.name.clone(), one.get(d.name)) for d in dials_of(one.kind, one.shape)]
+    }
+}
+
+fn made_in_metres(kind: MadeKind) -> bool {
+    kind == MadeKind.Slides || kind == MadeKind.Bounces || kind == MadeKind.Shakes || kind == MadeKind.Floats
+}
+
+/// "door" as more than one.
+pub fn plural(noun: str) -> str {
+    let hisses = noun.ends_with("s") || noun.ends_with("x") || noun.ends_with("ch") || noun.ends_with("sh")
+    if hisses { "${noun}es" } else { "${noun}s" }
+}
+
+/// Two movements are the same one used twice: of one kind, over as many things, equally far, long and soft.
+pub fn same_movement(a: Made, b: Made) -> bool {
+    if a.kind != b.kind || a.twins.len() != b.twins.len() || !a.alike() || !b.alike() { return false }
+    let amount = made_amount(a.kind)
+    // Within a degree, or half a centimetre; the time and the softness as they are written.
+    if amount.len() > 0 && (a.get(amount) - b.get(amount)).abs() > (if made_in_metres(a.kind) { 0.005 } else { 1.0 }) { return false }
+    (a.get("seconds") - b.get("seconds")).abs() < 0.001 && a.get("ease") == b.get("ease")
 }
 
 fn size_of(s: Shape, axis: u64) -> f64 { s.high[axis] - s.low[axis] }
@@ -661,6 +734,22 @@ fn clear(m: Made, walls: Vec<[f64; 6]>) -> bool {
     true
 }
 
+/// Which way the front of a thing faces.
+pub fn front_of(shape: Shape) -> bleed_engine.space.Vec3 { rotation_of(shape.turn, shape.pitch, shape.roll).way(bleed_engine.space.Vec3.new(0.0, 0.0, 1.0)) }
+
+/// The box around everything that moves, as it stands before it sets off.
+pub fn made_bounds(m: Made) -> bleed_engine.space.Bounds {
+    let box = bleed_engine.space.Bounds.nothing()
+    for part in 0..m.twins.len() + 1 {
+        let shape = if part == 0 { m.shape } else { m.twins[part - 1].shape }
+        for corner in 0..8u32 {
+            let p = moved(shape, [if corner % 2 == 0 { shape.low[0] } else { shape.high[0] }, if corner / 2 % 2 == 0 { shape.low[1] } else { shape.high[1] }, if corner / 4 == 0 { shape.low[2] } else { shape.high[2] }], shape.turn, shape.pitch, shape.roll)
+            box.add(bleed_engine.space.Vec3.new(p[0], p[1], p[2]))
+        }
+    }
+    box
+}
+
 /// How far the thing gets before it runs into one of the boxes, set as `reached`. What it touches where it stands is
 /// not counted. Without the dial "stops", or with nothing in the way, `reached` says nothing.
 pub fn stop_at(mut m: Made, walls: Vec<[f64; 6]>) {
@@ -717,24 +806,15 @@ pub fn channels_value(plan: Plan) -> bleed_engine.data.Value {
     out
 }
 
-/// The field "made" of a sequence.
-pub fn made_value(m: Made, who: str) -> bleed_engine.data.Value {
-    let dials = bleed_engine.data.record()
-    for d in dials_of(m.kind, m.shape) { let _ = dials.put(d.name, bleed_engine.data.number(thousandth(m.get(d.name)))) }
-    let start = bleed_engine.data.record().with("at", triple(m.shape.at)).with("turn", bleed_engine.data.number(m.shape.turn))
-        .with("pitch", bleed_engine.data.number(m.shape.pitch)).with("roll", bleed_engine.data.number(m.shape.roll))
-    let out = bleed_engine.data.record().with("kind", bleed_engine.data.text(made_word(m.kind))).with("who", bleed_engine.data.text(who.clone()))
-        .with("start", move start).with("box", bleed_engine.data.list([triple(m.shape.low), triple(m.shape.high)])).with("dials", move dials)
-    if m.kind == MadeKind.Follows { let _ = out.put("path", bleed_engine.data.list([triple(p) for p in m.path])) }
-    if m.reached >= 0.0 { let _ = out.put("reached", bleed_engine.data.number(thousandth(m.reached))) }
-    if m.sound.len() > 0 { let _ = out.put("sound", bleed_engine.data.text(m.sound.clone())) }
-    out
+fn start_value(shape: Shape) -> bleed_engine.data.Value {
+    bleed_engine.data.record().with("at", triple(shape.at)).with("turn", bleed_engine.data.number(shape.turn))
+        .with("pitch", bleed_engine.data.number(shape.pitch)).with("roll", bleed_engine.data.number(shape.roll))
 }
 
-/// What a sequence says it is made of, and who moves. Nothing for plain keys.
-pub fn read_made(sequence: bleed_engine.data.Value) -> Option<(str, Made)> {
-    let .Some(v) = sequence.find("made") else { return .None }
-    let kind = made_kind(v.text_or("kind", ""))?
+fn box_value(shape: Shape) -> bleed_engine.data.Value { bleed_engine.data.list([triple(shape.low), triple(shape.high)]) }
+
+/// The shape from the "start" and "box" of a record.
+fn read_shape(v: bleed_engine.data.Value) -> Shape {
     let shape = Shape {}
     if v.find("start") is .Some(s) {
         if s.find("at") is .Some(at) { shape.at = triple_of(at, shape.at) }
@@ -746,9 +826,54 @@ pub fn read_made(sequence: bleed_engine.data.Value) -> Option<(str, Made)> {
         shape.low = triple_of(b.items[0], shape.low)
         shape.high = triple_of(b.items[1], shape.high)
     }
-    let m = Made { kind, shape: move shape, reached: v.number_or("reached", -1.0), sound: v.text_or("sound", "") }
+    shape
+}
+
+/// The field "made" of a sequence.
+pub fn made_value(m: Made, who: str) -> bleed_engine.data.Value {
+    let dials = bleed_engine.data.record()
+    for d in dials_of(m.kind, m.shape) { let _ = dials.put(d.name, bleed_engine.data.number(thousandth(m.get(d.name)))) }
+    let out = bleed_engine.data.record().with("kind", bleed_engine.data.text(made_word(m.kind))).with("who", bleed_engine.data.text(who.clone()))
+        .with("start", start_value(m.shape)).with("box", box_value(m.shape)).with("dials", move dials)
+    if m.noun.len() > 0 { let _ = out.put("noun", bleed_engine.data.text(m.noun.clone())) }
+    if m.of.len() > 0 { let _ = out.put("of", bleed_engine.data.text(m.of.clone())) }
+    if m.twins.len() > 0 {
+        let twins: Vec<bleed_engine.data.Value> = []
+        for t in m.twins {
+            let one = bleed_engine.data.record().with("who", bleed_engine.data.text(t.who.clone())).with("start", start_value(t.shape)).with("box", box_value(t.shape))
+            if t.mirrored { let _ = one.put("mirrored", bleed_engine.data.truth(true)) }
+            if t.own.len() > 0 {
+                let own = bleed_engine.data.record()
+                for v in t.own { let _ = own.put(v.0, bleed_engine.data.number(thousandth(v.1))) }
+                let _ = one.put("dials", move own)
+            }
+            twins.push(move one)
+        }
+        let _ = out.put("twins", bleed_engine.data.list(move twins))
+    }
+    if m.kind == MadeKind.Follows { let _ = out.put("path", bleed_engine.data.list([triple(p) for p in m.path])) }
+    if m.reached >= 0.0 { let _ = out.put("reached", bleed_engine.data.number(thousandth(m.reached))) }
+    if m.sound.len() > 0 { let _ = out.put("sound", bleed_engine.data.text(m.sound.clone())) }
+    out
+}
+
+/// What a sequence says it is made of, and who moves. Nothing for plain keys.
+pub fn read_made(sequence: bleed_engine.data.Value) -> Option<(str, Made)> {
+    let .Some(v) = sequence.find("made") else { return .None }
+    let kind = made_kind(v.text_or("kind", ""))?
+    let shape = read_shape(v)
+    let m = Made { kind, shape: move shape, reached: v.number_or("reached", -1.0), sound: v.text_or("sound", ""), noun: v.text_or("noun", ""), of: v.text_or("of", "") }
     if v.find("dials") is .Some(d) {
         for i in 0..d.names.len() { m.values.push((d.names[i].clone(), d.items[i].x)) }
+    }
+    if v.find("twins") is .Some(t) {
+        for one in t.items {
+            let twin = Twin { who: one.text_or("who", ""), shape: read_shape(one), mirrored: one.truth_or("mirrored", false) }
+            if one.find("dials") is .Some(d) {
+                for i in 0..d.names.len() { twin.own.push((d.names[i].clone(), d.items[i].x)) }
+            }
+            m.twins.push(move twin)
+        }
     }
     if v.find("path") is .Some(p) {
         for i in 0..p.items.len() { m.path.push(triple_of(p.items[i], [0.0; 3])) }
@@ -765,6 +890,19 @@ fn track_of(sequence: bleed_engine.data.Value, who: str) -> Option<u64> {
     .None
 }
 
+/// The keys of one that moves, in its track, which is added when there is none.
+fn put_channels(mut sequence: bleed_engine.data.Value, kind: MadeKind, who: str, plan: Plan) {
+    if !sequence.has("tracks") { let _ = sequence.put("tracks", bleed_engine.data.list([])) }
+    if track_of(sequence, who) is .None {
+        let word = if made_for_people(kind) { "body" } else { "actor" }
+        let track = bleed_engine.data.record().with("kind", bleed_engine.data.text(word)).with("name", bleed_engine.data.text(who.clone()))
+            .with("target", bleed_engine.data.text(who.clone()))
+        if sequence.where_is("tracks") is .Some(t) { sequence.items[t].items.push(move track) }
+    }
+    let i = track_of(sequence, who) ?? 0
+    let _ = sequence.put("tracks/$i/channels", channels_value(plan))
+}
+
 /// Writes the movement into the sequence: its track (added when there is none), the length and what it is made of.
 /// Other tracks stay.
 pub fn write_made(mut sequence: bleed_engine.data.Value, m: Made, who: str) {
@@ -773,16 +911,8 @@ pub fn write_made(mut sequence: bleed_engine.data.Value, m: Made, who: str) {
     let was = if read_made(sequence) is .Some(found) { made_sentence(found.1) } else { "" }
     let said = sequence.text_or("label", "")
     if said.len() == 0 || said == was { let _ = sequence.put("label", bleed_engine.data.text(made_sentence(m))) }
-    if !sequence.has("tracks") { let _ = sequence.put("tracks", bleed_engine.data.list([])) }
-    let at = track_of(sequence, who)
-    if at is .None {
-        let kind = if made_for_people(m.kind) { "body" } else { "actor" }
-        let track = bleed_engine.data.record().with("kind", bleed_engine.data.text(kind)).with("name", bleed_engine.data.text(who.clone()))
-            .with("target", bleed_engine.data.text(who.clone()))
-        if sequence.where_is("tracks") is .Some(t) { sequence.items[t].items.push(move track) }
-    }
-    let i = track_of(sequence, who) ?? 0
-    let _ = sequence.put("tracks/$i/channels", channels_value(plan))
+    put_channels(mut sequence, m.kind, who, plan)
+    for t in m.twins { put_channels(mut sequence, m.kind, t.who, plan_of(twin_made(m, t))) }
     if plan.looped { let _ = sequence.put("loop", numbers([0.0, plan.length])) } else { let _ = sequence.take("loop") }
     write_sound(mut sequence, m)
     let length = plan.length
@@ -835,17 +965,33 @@ pub fn made_sentence(m: Made) -> str {
     if name.len() == 0 { return made_title(m.kind) }
     let asked = m.get(name)
     let amount = if m.reached >= 0.0 && m.reached < asked { m.reached } else { asked }
-    if name == "angle" { return "${made_title(m.kind)} ${amount.round().to_i64()}°" }
+    if name == "angle" && m.kind == MadeKind.Opens && m.twins.len() > 0 {
+        let count = "${m.twins.len() + 1} ${if m.noun.len() > 0 { plural(m.noun) } else { "parts" }} open"
+        for t in m.twins { if t.own.len() > 0 && (twin_made(m, t).get(name) - asked).abs() > 0.5 { return count } }
+        return "$count ${amount.round().to_i64()}°"
+    }
+    let said = made_title(m.kind)
+    // Below the thing or above it, where its hinge is, says which way a part of it goes.
+    if m.kind == MadeKind.Opens && m.get("hinge") > 1.5 { said = if m.get("hinge") < 2.5 { "Comes up" } else { "Comes down" } }
+    if m.kind == MadeKind.Slides && m.get("way") < 0.5 { said = "Slides out" }
+    if m.kind == MadeKind.Opens && m.noun.len() > 0 { said = "${m.noun[0..1].upper()}${m.noun[1..m.noun.len()]} ${said.lower()}" }
+    if name == "angle" { return "$said ${amount.round().to_i64()}°" }
     if amount < 0.005 { return made_title(m.kind) }
-    "${made_title(m.kind)} ${(amount * 100.0).round().to_i64()} cm"
+    "$said ${(amount * 100.0).round().to_i64()} cm"
 }
 
 /// Whether the keys of the sequence are still the ones its "made" gives: false once a key was changed by hand.
 pub fn still_made(sequence: bleed_engine.data.Value) -> bool {
     let .Some((who, m)) = read_made(sequence) else { return true }
+    if !track_made(sequence, who, plan_of(m)) { return false }
+    for t in m.twins { if !track_made(sequence, t.who, plan_of(twin_made(m, t))) { return false } }
+    true
+}
+
+fn track_made(sequence: bleed_engine.data.Value, who: str, plan: Plan) -> bool {
     let .Some(i) = track_of(sequence, who) else { return false }
     let have = sequence.find("tracks/$i/channels") ?? bleed_engine.data.record()
-    let want = channels_value(plan_of(m))
+    let want = channels_value(plan)
     for k in 0..want.names.len() {
         let .Some(channel) = have.find(want.names[k]) else { return false }
         if channel.write_short() != want.items[k].write_short() { return false }

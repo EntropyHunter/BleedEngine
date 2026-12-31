@@ -46,6 +46,10 @@ pub enum GeoFun {
     FillVoxels
     /// squeeze(voxels): Packs the cubes so that they take less memory.
     Squeeze
+    /// fold(numbers, andEmpty): The numbers of a typed array packed small, to keep what will be needed much later; vertices of a scene take a sixth. Gives `{ folded, length }`, which `fillVoxels`, `bake`, `Draw.bake` and others that read vertices in order take as it is, without unpacking all of it. With `andEmpty` the array itself is emptied, so that its memory is free at once.
+    Fold
+    /// unfold(folded): A new array with the numbers that `fold` packed.
+    Unfold
     /// unsqueeze(voxels): Unpacks cubes.
     Unsqueeze
     /// density(voxels, x, y, z): How full the cube at this point is.
@@ -77,6 +81,8 @@ pub enum GeoFun {
 pub struct GeoNames {
     // The builder of meshes.
     vertices: u32 = 0
+    /// What `fold` packed.
+    folded: u32 = 0
     glass: u32 = 0
     place: u32 = 0
     detail: u32 = 0
@@ -193,6 +199,7 @@ pub struct GeoNames {
 fn Vm.name_geo(mut vm: Vm) {
     let n = GeoNames {}
     n.vertices = vm.st.word("vertices")
+    n.folded = vm.st.word("folded")
     n.glass = vm.st.word("transparentOnes")
     n.place = vm.st.word("layout")
     n.detail = vm.st.word("fineness")
@@ -332,6 +339,8 @@ fn Vm.native_geo(mut vm: Vm, f: GeoFun, at: u64, n: u64) -> u64 needs { Page } f
         .FillVoxels => vm.geo_fill(a[0], a[1], a[2], a[3], a[4])?
         .Squeeze => vm.geo_squeeze(a[0])?
         .Unsqueeze => vm.geo_unsqueeze(a[0])?
+        .Fold => vm.geo_fold(a[0], a[1])?
+        .Unfold => vm.geo_unfold(a[0])?
         .Density => vm.geo_density(a[0], [a[1], a[2], a[3]])?
         .Path => vm.geo_path(a[0], [a[1], a[2], a[3]], [a[4], a[5], a[6]], a[7], a[8])?
         .Openness => vm.geo_openness(a[0], [a[1], a[2], a[3]], [a[4], a[5], a[6]], a[7])?
@@ -413,7 +422,9 @@ fn Vm.floats(mut vm: Vm, v: u64) -> Vec<f64> needs { Page } fails { Thrown } {
 /// How many numbers a list holds.
 fn Vm.floats_count(mut vm: Vm, v: u64) -> u64 needs { Page } fails { Thrown } {
     let kind = vm.kind_of(v)
-    if kind == Kind.Array || kind == Kind.Typed { vm.length_of(id_of(v)) } else { vm.floats(v)?.len() }
+    if kind == Kind.Array || kind == Kind.Typed { return vm.length_of(id_of(v)) }
+    if vm.folded_in(v)? is .Some(_) { return vm.number_of(vm.of(v, vm.names.length)?)?.to_u64() }
+    vm.floats(v)?.len()
 }
 
 /// Cuts so many numbers of vertices into spans of whole triangles. A list of a big scene is lent to the engine span by
@@ -431,9 +442,16 @@ fn parts_of(count: u64) -> Vec<(u64, u64)> {
 
 /// Numbers `from`..`to` of a list.
 fn Vm.floats_between(mut vm: Vm, v: u64, from: u64, to: u64) -> Vec<f64> needs { Page } fails { Thrown } {
-    let out: Vec<f64> = []
-    out.reserve(to - from)
     if vm.kind_of(v) == Kind.Typed { return vm.typed_numbers(id_of(v), from, to) }
+    let out: Vec<f64> = Vec.with_capacity(to - from)
+    if vm.folded_in(v)? is .Some(inside) {
+        let (buf, first, end) = vm.byte_range(inside)
+        let folded: [u8] = vm.bufs[buf].bytes[first..end]
+        let part: Option<Vec<u8>> = if folded.len() != 0 && folded[0] == 7 { bleed_engine.data.unfold_words(folded, from, to) } else { .None }
+        let .Some(bytes) = part else { fail vm.error("These are not vertices that `Geo.fold` packed") }
+        for k in 0..to - from { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, k * 4)).to_f64()) }
+        return out
+    }
     if vm.kind_of(v) != Kind.Array { return vm.floats(v)?[from..to].to_vec() }
     let o = id_of(v).to_u64()
     for k in from..to {
@@ -633,14 +651,22 @@ fn Vm.geo_standing(mut vm: Vm, groups: u64, vertices: u64) -> u64 needs { Page }
     vm.array(move out)
 }
 
-fn Vm.geo_gather(mut vm: Vm, vertices: u64, ranges: u64) -> u64 needs { Page } fails { Thrown } {
+/// Ranges `[from, to]` of numbers in a list of vertices.
+fn Vm.spans_of(mut vm: Vm, ranges: u64) -> Vec<(u64, u64)> needs { Page } fails { Thrown } {
     let spans: Vec<(u64, u64)> = []
     for i in 0..vm.list_length(ranges)? {
         let span = vm.entry(ranges, i)?
         let from = vm.number_at(span, 0)?.to_u64()
         spans.push((from, vm.number_at(span, 1)?.to_u64()))
     }
-    let out: Vec<u8> = []
+    spans
+}
+
+fn Vm.geo_gather(mut vm: Vm, vertices: u64, ranges: u64) -> u64 needs { Page } fails { Thrown } {
+    let spans = vm.spans_of(ranges)?
+    let count: u64 = 0
+    for (first, end) in spans { count += end.saturating_sub(first) / bleed_engine.geo.VERTEX }
+    let out: Vec<u8> = Vec.with_capacity(count * bleed_engine.geo.LIT * 4)
     for (first, end) in spans {
         for (from, to) in parts_of(end.saturating_sub(first)) {
             let part = bleed_engine.geo.gather(vm.floats_between(vertices, first + from, first + to)?, [(0, to - from)])
@@ -778,6 +804,41 @@ fn Vm.geo_unsqueeze(mut vm: Vm, voxels: u64) -> u64 needs { Page } fails { Throw
     voxels
 }
 
+fn Vm.geo_fold(mut vm: Vm, numbers: u64, and_empty: u64) -> u64 needs { Page } fails { Thrown } {
+    if vm.kind_of(numbers) != Kind.Typed { fail vm.error("Only the numbers of a typed array can be folded") }
+    let o = id_of(numbers).to_u64()
+    let (buf, from, to) = vm.byte_range(numbers)
+    let count = vm.objs[o].len
+    let packed = vm.typed_of(1, bleed_engine.data.fold(vm.bufs[buf].bytes[from..to], vm.objs[o].y.to_u8()))
+    if vm.truthy(and_empty) {
+        if vm.objs[o].off != 0 || vm.bufs[buf].mirror != 0 { fail vm.error("This typed array is a view of another and cannot be emptied") }
+        vm.objs[o].len = 0
+        vm.bufs[buf].bytes = []
+    }
+    let out = vm.plain()
+    vm.put_own(out, vm.geo.folded, packed)
+    vm.put_own(out, vm.names.length, int(count.to_u64()))
+    obj_value(out)
+}
+
+fn Vm.geo_unfold(mut vm: Vm, folded: u64) -> u64 needs { Page } fails { Thrown } {
+    let (buf, from, to) = vm.byte_range(vm.of(folded, vm.geo.folded)?)
+    match bleed_engine.data.unfold(vm.bufs[buf].bytes[from..to]) {
+        .Some(found) => {
+            let (kind, bytes) = move found
+            vm.typed_of(kind.to_u32(), move bytes)
+        }
+        .None => fail vm.error("This is not what `Geo.fold` gave")
+    }
+}
+
+/// The array inside what `fold` gave, or nothing when it is any other value.
+fn Vm.folded_in(mut vm: Vm, v: u64) -> Option<u64> needs { Page } fails { Thrown } {
+    if vm.kind_of(v) != Kind.Plain { return .None }
+    let inside = vm.of(v, vm.geo.folded)?
+    if vm.kind_of(inside) == Kind.Typed { .Some(inside) } else { .None }
+}
+
 /// The arrays a squeezed or full grid is read from: cells (or kept blocks) and block numbers (or none).
 fn Vm.geo_cube_arrays(mut vm: Vm, voxels: u64) -> ((u64, u64, u64), (u64, u64, u64)) needs { Page } fails { Thrown } {
     let cells = vm.of(voxels, vm.geo.cells)?
@@ -880,8 +941,10 @@ fn Vm.geo_sky(mut vm: Vm, light: u64) -> bleed_engine.geo.Sky needs { Page } fai
     sky
 }
 
-/// Gives a `Float32Array` of lit vertices with `lampIndex` and `textureBrightnesses`.
-fn Vm.geo_bake(mut vm: Vm, vertices: u64, lamps: u64, light: u64, covers: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
+/// All that the light of a mesh depends on besides its vertices, read once for all its parts.
+pub struct LightJob { baker: bleed_engine.geo.Baker, boxes: Vec<f64>, cells: (u64, u64, u64), near: (u64, u64, u64) }
+
+fn Vm.light_job(mut vm: Vm, lamps: u64, light: u64, covers: u64, options: u64) -> LightJob needs { Page } fails { Thrown } {
     let boxes = vm.covers_of_list(covers)?
     let settings = bleed_engine.geo.BakeSettings {
         outdoors: vm.field_true(options, vm.geo.outdoors)?, reach: vm.field_or(options, vm.geo.reach, 0.95)?,
@@ -909,20 +972,32 @@ fn Vm.geo_bake(mut vm: Vm, vertices: u64, lamps: u64, light: u64, covers: u64, o
     let list = vm.geo_lamps(lamps, options, grid is .Some(_), settings.outdoors)?
     let sky = vm.geo_sky(light)?
     if grid is .Some(g) && cells.2 - cells.1 != g.cells() { fail vm.error("Bad size of the voxel array") }
-    let count = vm.floats_count(vertices)? / bleed_engine.geo.VERTEX
     let baker = bleed_engine.geo.Baker.new(0, list, sky, boxes, settings, grid, vm.bufs[cells.0].bytes[cells.1..cells.2])
+    LightJob { baker: move baker, boxes: move boxes, cells, near }
+}
+
+/// The light of some vertices, on its own.
+fn Vm.light_part(vm: Vm, mut job: LightJob, vertices: [f64]) -> bleed_engine.geo.Baked {
+    let (cells, near) = (job.cells, job.near)
+    job.baker.light_part(vertices, job.boxes, vm.bufs[cells.0].bytes[cells.1..cells.2], vm.bufs[near.0].bytes[near.1..near.2])
+}
+
+/// Gives a `Float32Array` of lit vertices with `lampIndex` and `textureBrightnesses`.
+fn Vm.geo_bake(mut vm: Vm, vertices: u64, lamps: u64, light: u64, covers: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
+    let job = vm.light_job(lamps, light, covers, options)?
+    let count = vm.floats_count(vertices)? / bleed_engine.geo.VERTEX
     let data: Vec<u8> = Vec.filled(count * bleed_engine.geo.LIT * 4, 0u8)
-    let blinks: Vec<u8> = []
-    let shades: Vec<u8> = []
+    let blinks: Vec<u8> = Vec.with_capacity(count * 2)
+    let shades: Vec<u8> = Vec.with_capacity(count)
     let at: u64 = 0
     for (from, to) in parts_of(count * bleed_engine.geo.VERTEX) {
-        let part = baker.light_part(vm.floats_between(vertices, from, to)?, boxes, vm.bufs[cells.0].bytes[cells.1..cells.2], vm.bufs[near.0].bytes[near.1..near.2])
+        let part = vm.light_part(mut job, vm.floats_between(vertices, from, to)?)
         for x in part.data {
             std.bytes.store_u32_le_slice(mut data, at, std.f32.to_bits(x))
             at += 4
         }
-        blinks.append_move(move part.blink)
-        shades.append_move(move part.shade)
+        blinks.append_copy(part.blink)
+        shades.append_copy(part.shade)
     }
     let lit = vm.typed_of(7, move data)
     let blink = vm.typed_of(1, move blinks)

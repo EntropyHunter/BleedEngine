@@ -9,9 +9,11 @@ struct Level {
     /// The bytes of the scene files (text or compact): a parsed yard takes hundreds of megabytes, so it is parsed only
     /// while it is built.
     scenes: Map<str, Vec<u8>>
-    /// The bytes of the model files; `models` holds those that have been asked for, parsed.
+    /// The bytes of the model files; `models` holds those that were asked for lately, parsed, and `parsed` tells how many
+    /// bytes of files they are. A parsed model takes some twenty times as much as its file.
     model_files: Map<str, Vec<u8>>
     models: Map<str, bleed_engine.data.Value>
+    parsed: u64 = 0
     noting: bleed_engine.geo.Noting = bleed_engine.geo.Noting {}
     /// Number of the ceiling's texture, -1 until it is known.
     ceiling: f64 = -1.0
@@ -344,13 +346,21 @@ fn Vm.geo_cross(mut vm: Vm, mesh: u64, shape: [u64; 5], name: u64, options: u64)
 
 // ---- scenes and models from files ----
 
+/// Bytes of model files that are kept parsed: enough for the things that a scene repeats.
+const PARSED_MODELS: u64 = 100_000
+
+/// Forgets the parsed models when there are many. Only for a moment when nothing is being built from them.
+fn Level.tidy(mut l: Level) {
+    if l.parsed <= PARSED_MODELS { return }
+    l.models = Map.new()
+    l.parsed = 0
+}
+
 /// Parses the models that the value names, and those that they name, unless it was done before.
 fn Vm.need_models(mut vm: Vm, value: bleed_engine.data.Value) needs { Page } fails { Thrown } {
-    for i in 0..value.items.len() {
-        let is_name = value.kind == bleed_engine.data.Kind.Record && value.names[i] == "model"
-        if !is_name { vm.need_models(value.items[i])?; continue }
-        vm.need_model(value.items[i].s)?
-    }
+    let named: Vec<str> = []
+    models_in(value, mut named)
+    for name in named { vm.need_model(name)? }
 }
 
 fn Vm.need_model(mut vm: Vm, name: str) needs { Page } fails { Thrown } {
@@ -360,9 +370,19 @@ fn Vm.need_model(mut vm: Vm, name: str) needs { Page } fails { Thrown } {
         .Ok(data) => data
         .Err(e) => fail vm.error("Error in model file “$name”: ${e.message}")
     }
+    let named: Vec<str> = []
+    models_in(file, mut named)
+    vm.level.parsed += source.len()
     // Put in before looking inside, so that a model that names itself stops here.
-    vm.level.models.insert(name.clone(), file.clone())
-    vm.need_models(file)?
+    vm.level.models.insert(name.clone(), move file)
+    for other in named { vm.need_model(other)? }
+}
+
+/// Names of the models that a value is made of.
+fn models_in(value: bleed_engine.data.Value, mut out: Vec<str>) {
+    for i in 0..value.items.len() {
+        if value.kind == bleed_engine.data.Kind.Record && value.names[i] == "model" { out.push(value.items[i].s.clone()) } else { models_in(value.items[i], mut out) }
+    }
 }
 
 /// Builds a file into the script's mesh and notes on its lists what the game needs besides the vertices.
@@ -386,6 +406,12 @@ fn Vm.take_built(mut vm: Vm, mesh: u64, first: u64, mut built: bleed_engine.geo.
         let p = item.place
         let turn = p.rotation.turn_angle()
         let value = if item.form == "place" { vm.numbers_value([p.x, p.y, p.z, turn]) } else if item.form == "ground" { vm.numbers_value([p.x, p.z]) } else { vm.object_of(item.value)? }
+        // a record that keeps its own fields and also says where its node stands
+        if item.form == "at" {
+            let at = vm.numbers_value([p.x, p.y, p.z])
+            let key = vm.st.word("at")
+            vm.set(value, key, at)?
+        }
         vm.add_to(mesh, atom, value)?
     }
 }
@@ -415,6 +441,9 @@ fn Vm.vertex_numbers(mut vm: Vm, mesh: u64) -> u64 needs { Page } fails { Thrown
     vm.floats_count(vm.of(mesh, vm.geo.vertices)?)?
 }
 
+/// So many numbers of vertices are built before the script's mesh gets them.
+const HANDED_OVER: u64 = 200_000
+
 /// Builds the nodes of a scene file that belong to a layer: those without `after` for the empty one. Every now and then
 /// it hands over what it has, because two copies of a big scene would take hundreds of megabytes. Gives the things that
 /// move and the problems.
@@ -436,11 +465,12 @@ fn Vm.build_layer(mut vm: Vm, mesh: u64, id: str, text: [u8], layer: str) -> (Ve
             .Err(e) => fail vm.error("Error in scene file “$id”: ${e.message}")
         }
         if node.text_or("after", "") == layer {
+            vm.level.tidy()
             vm.need_models(node)?
             building.add(node, k, vm.level.models, textures)
         }
         k += 1
-        if building.size() < 1_000_000 { continue }
+        if building.size() < HANDED_OVER { continue }
         let built = building.taken()
         vm.take_built(mesh, first, mut built)?
         apart.append_move(move built.apart)
@@ -466,6 +496,7 @@ fn Vm.geo_scene(mut vm: Vm, mesh: u64, name: u64, layer: u64) -> u64 needs { Pag
     let detail = file.number_or("detail", 0.0)
     if detail != 0.0 && wanted.len() == 0 { vm.set(mesh, vm.geo.detail, num(detail))? }
     let (apart, complaints) = vm.build_layer(mesh, id, text, wanted)?
+    vm.level.tidy()
     let out = vm.plain()
     let lamps = if wanted.len() == 0 { file.find("lights") ?? bleed_engine.data.list([]) } else { bleed_engine.data.list([]) }
     let lights = vm.object_of(lamps)?
@@ -506,6 +537,7 @@ fn Vm.apart_value(mut vm: Vm, a: bleed_engine.geo.Apart) -> u64 needs { Page } f
 
 fn Vm.geo_model(mut vm: Vm, mesh: u64, name: u64, changes: u64) -> u64 needs { Page } fails { Thrown } {
     let id = vm.name_of(name)
+    vm.level.tidy()
     vm.need_model(id)?
     let .Some(file) = vm.level.models.get_cloned(id) else { fail vm.error("There is no model “$id”") }
     let own: Option<bleed_engine.data.Value> = if vm.truthy(changes) { .Some(vm.data_of(changes)?) } else { .None }

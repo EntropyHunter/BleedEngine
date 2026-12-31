@@ -25,8 +25,10 @@ export class Editor {
 
   /** What the module asks the page for; `pictures` are the images of the textures, by their number. */
   given(module, gl, pictures) {
+    this.gl = gl;
+    this.drawing = glForEngine(gl, this, pictures, true);
     const given = {
-      ...glForEngine(gl, this, pictures, true),
+      ...this.drawing,
       js_address: (at) => at,
       js_address_of_text: (at) => at,
       js_address_of_words: (at) => at,

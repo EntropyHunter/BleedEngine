@@ -15,7 +15,11 @@ pub enum StripMsg {
     /// Widens the time axis around moments that stand too close.
     Spread,
     /// A button of the card of a moment.
-    Card(CardMsg)
+    Card(CardMsg),
+    /// A double click: opens a clip of clips, or closes the opened one.
+    Open(f32, f32),
+    /// A button of the fields of a sound, "<what>|<path>".
+    Field(str)
 }
 
 pub fn App.strip_update(mut s: App, msg: StripMsg) needs { bleed_engine.gl.Gl } {
@@ -28,6 +32,8 @@ pub fn App.strip_update(mut s: App, msg: StripMsg) needs { bleed_engine.gl.Gl } 
         .Add => s.strip_add_menu()
         .Spread => s.strip_spread()
         .Card(what) => s.moment_act(what)
+        .Open(x, y) => s.strip_open(x.to_f64(), y.to_f64())
+        .Field(asked) => { s.field_button(asked); s.line.strip.stamp = "" }
     }
 }
 
@@ -40,6 +46,56 @@ pub fn App.moment_picked(s: App, track: u64, channel: str, time: f64) -> bool {
         if (at - time).abs() < 0.001 { return true }
     }
     false
+}
+
+/// Whether a row shows the points of a line of a clip.
+pub fn App.points_row(s: App, i: u64) -> bool {
+    let list = s.line.strip.rows[i].row.list
+    list.len() > 0 && !bleed_engine.timeline.holds_clips_list(list)
+}
+
+/// Whether the dot of a row at a time is among what is chosen.
+pub fn App.dot_picked(s: App, i: u64, time: f64) -> bool {
+    let t = s.line.strip.rows[i].row.track
+    if !s.points_row(i) { return s.moment_picked(t, s.line.strip.rows[i].row.channel, time) }
+    for k in 0..s.line.strip.rows[i].row.moments.len() {
+        if (s.line.strip.rows[i].row.moments[k] - time).abs() < 0.001 {
+            return bleed_engine.timeline.holds(s.line.picks, bleed_engine.timeline.pick(t, s.line.strip.rows[i].row.list, k))
+        }
+    }
+    false
+}
+
+/// The list the blocks of a row of sounds are in.
+pub fn App.clips_list(s: App, i: u64) -> str {
+    let list = s.line.strip.rows[i].row.list
+    if list.len() > 0 { list.clone() } else { "clips" }
+}
+
+/// A double click on a clip of clips shows what it holds; one anywhere else in it goes back.
+fn App.strip_open(mut s: App, x: f64, y: f64) {
+    if x < STRIP_NAMES || y < STRIP_RULER { return }
+    let inside = s.line.strip.opened is .Some(_)
+    if s.strip_row_at(y) is .Some(i) {
+        let look = s.line.strip.rows[i].row.look
+        let sounds = look == bleed_engine.timeline.StripLook.Sound || look == bleed_engine.timeline.StripLook.Music || look == bleed_engine.timeline.StripLook.Words
+        for b in 0..s.line.strip.rows[i].row.blocks.len() {
+            let from = s.line.strip.rows[i].row.blocks[b].from
+            if x < s.strip_x(from) - NEAR || x > s.block_right(i, b) + NEAR { continue }
+            if inside { return }
+            let t = s.line.strip.rows[i].row.track
+            let item = s.line.strip.rows[i].row.blocks[b].item
+            let q = s.sequence()
+            if sounds && s.line.strip.rows[i].row.list.len() == 0 && item < q.tracks[t].clips.len() && q.tracks[t].clips[item].clips.len() > 0 {
+                s.line.strip.opened = .Some((s.line.file.clone(), t, item))
+                s.line.strip.stamp = ""
+                s.line.picks = []
+                s.line.scroll = 0.0
+            }
+            return
+        }
+    }
+    if inside { s.line.strip.opened = .None; s.line.strip.stamp = ""; s.line.picks = [] }
 }
 
 /// Chooses all keys of a row at a time.
@@ -78,9 +134,9 @@ fn App.strip_down(mut s: App, button: u32, x: f64, y: f64, more: bool) needs { b
     if s.line.grabbed { s.end_grab(button == 0u32); return }
     if s.line.menu.len() > 0 { s.strip_menu_press(x, y); return }
     if !s.studio.has_file(s.line.file) { return }
-    // The engine's line starts further left than the strip's.
-    let along = x - STRIP_SHIFT
-    if button == 1u32 { s.strip_hold(LineGrab.Pan, along, y); return }
+    // The engine's line starts further left than the strip's, and knows nothing of the room of waits.
+    let along = s.strip_along(x)
+    if button == 1u32 { s.strip_hold(LineGrab.Pan, x - STRIP_SHIFT, y); return }
     if y < STRIP_RULER {
         if button == 0u32 && x >= STRIP_NAMES { s.strip_hold(LineGrab.Playhead, along, y); s.line_move(along, y) }
         return
@@ -118,6 +174,20 @@ fn App.strip_down(mut s: App, button: u32, x: f64, y: f64, more: bool) needs { b
         s.seek(at)
         return
     }
+    if s.points_row(i) {
+        for k in 0..s.line.strip.rows[i].row.moments.len() {
+            let m = s.line.strip.rows[i].row.moments[k]
+            if (s.strip_x(m) - x).abs() > NEAR { continue }
+            s.line.picks = [bleed_engine.timeline.pick(t, s.line.strip.rows[i].row.list, k)]
+            s.strip_hold(LineGrab.Items, along, y)
+            s.line.held.time = m
+            return
+        }
+        s.line.picks = []
+        s.strip_hold(LineGrab.Playhead, along, y)
+        s.line_move(along, y)
+        return
+    }
     let dot: Option<f64> = .None
     for m in s.line.strip.rows[i].row.moments { if (s.strip_x(m) - x).abs() <= NEAR { dot = .Some(m) } }
     if dot is .Some(m) {
@@ -131,12 +201,17 @@ fn App.strip_down(mut s: App, button: u32, x: f64, y: f64, more: bool) needs { b
         let from = s.line.strip.rows[i].row.blocks[b].from
         let to = s.line.strip.rows[i].row.blocks[b].to
         let item = s.line.strip.rows[i].row.blocks[b].item
-        if x < s.strip_x(from) - NEAR || x > s.strip_x(to) + NEAR { continue }
+        let right = s.block_right(i, b)
+        let waits = s.line.strip.rows[i].row.blocks[b].gate >= 0.0
+        if x < s.strip_x(from) - NEAR || x > right + NEAR { continue }
         let look = s.line.strip.rows[i].row.look
         if look == bleed_engine.timeline.StripLook.Sound || look == bleed_engine.timeline.StripLook.Music || look == bleed_engine.timeline.StripLook.Words {
-            s.line.picks = [bleed_engine.timeline.pick(t, "clips", item)]
+            let inner = s.line.strip.rows[i].row.list.len() > 0
+            s.line.picks = [bleed_engine.timeline.pick(t, s.clips_list(i), item)]
             if button == 2u32 { s.strip_row_wheel(i, time, true); return }
-            let what = if x < s.strip_x(from) + NEAR { LineGrab.LeftEdge } else if x > s.strip_x(to) - NEAR { LineGrab.RightEdge } else { LineGrab.Items }
+            // The end of what the clock waits for is no length of the clip, so it is not dragged.
+            // A clip inside a group is only moved here; its length is in the card.
+            let what = if inner { LineGrab.Items } else if x < s.strip_x(from) + NEAR { LineGrab.LeftEdge } else if x > right - NEAR && !waits { LineGrab.RightEdge } else { LineGrab.Items }
             s.strip_hold(what, along, y)
             s.line.held.track = t
             s.line.held.index = item
@@ -176,7 +251,7 @@ fn App.choose_rows_thing(mut s: App, track: u64) {
 fn App.strip_move(mut s: App, x: f64, y: f64) {
     if s.line.strip.curve_held is .Some(held) { s.lane_drag(held, x, y); return }
     if s.piece_held() { s.piece_move(x, y); return }
-    s.line_move(x - STRIP_SHIFT, y)
+    s.line_move(if s.line.held.what == LineGrab.Pan { x - STRIP_SHIFT } else { s.strip_along(x) }, y)
 }
 
 fn App.strip_wheel(mut s: App, x: f64, dx: f64, dy: f64, ctrl: bool) {

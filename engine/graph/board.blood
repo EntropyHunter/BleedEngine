@@ -14,6 +14,8 @@ pub struct Board {
     pub talks: Vec<Talk>,
     /// The data file with the talks.
     pub data: bleed_engine.data.Value,
+    /// The project's steps and facts, as the catalog last gave them.
+    pub rules: TalkRules,
     pub graph: Graph,
     pub looks: Vec<Look>,
     pub problems: Vec<Problem>,
@@ -55,7 +57,7 @@ pub struct Board {
 pub fn Board.open(file: str, text: str, piece: u64, kept: bleed_engine.data.Value, c: Catalog) -> Board fails { Wrong } {
     let script = Script.open(text)?
     let b = Board {
-        file: file.clone(), script: move script, piece, talks: [], data: bleed_engine.data.nothing(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0, folded: [], loose: [], open: "", faces: [], tucked: [], lore: bleed_engine.steps.Lore {}, said: Map.new(), hand: false, hand_before: false, unfolded: [], rows: [], row_of: Map.new(), row_said: Map.new(), born: 0
+        file: file.clone(), script: move script, piece, talks: [], data: bleed_engine.data.nothing(), rules: TalkRules.new(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0, folded: [], loose: [], open: "", faces: [], tucked: [], lore: bleed_engine.steps.Lore {}, said: Map.new(), hand: false, hand_before: false, unfolded: [], rows: [], row_of: Map.new(), row_said: Map.new(), born: 0
     }
     b.show(piece, kept, c)?
     b
@@ -63,10 +65,10 @@ pub fn Board.open(file: str, text: str, piece: u64, kept: bleed_engine.data.Valu
 
 /// Opens a talk of a data file.
 pub fn Board.open_talk(file: str, move data: bleed_engine.data.Value, talk: u64, kept: bleed_engine.data.Value, c: Catalog) -> Board fails { Wrong } {
-    let talks = talks_in(data)
+    let talks = talks_in(data, c.rules.steps)
     if talk >= talks.len() { fail Wrong { message: "There is no such talk in this file.", at: 0 } }
     let b = Board {
-        file: file.clone(), script: Script { pieces: [] }, piece: talk, talks, data: move data, graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0, folded: [], loose: [], open: "", faces: [], tucked: [], lore: bleed_engine.steps.Lore {}, said: Map.new(), hand: false, hand_before: false, unfolded: [], rows: [], row_of: Map.new(), row_said: Map.new(), born: 0
+        file: file.clone(), script: Script { pieces: [] }, piece: talk, talks, data: move data, rules: c.rules.duplicate(), graph: Graph.new(), looks: [], problems: [], owner: "", version: 1, undone: [], done: [], next_id: 0, folded: [], loose: [], open: "", faces: [], tucked: [], lore: bleed_engine.steps.Lore {}, said: Map.new(), hand: false, hand_before: false, unfolded: [], rows: [], row_of: Map.new(), row_said: Map.new(), born: 0
     }
     b.show(talk, kept, c)?
     b
@@ -75,7 +77,7 @@ pub fn Board.open_talk(file: str, move data: bleed_engine.data.Value, talk: u64,
 pub fn Board.is_talk(b: Board) -> bool { b.talks.len() > 0 }
 
 /// What can be put on this board.
-pub fn Board.choices(b: Board, words: str, most: u64, c: Catalog, want: Want) -> Vec<Choice> { if b.is_talk() { search_steps(words, most) } else { c.search_for(words, most, want) } }
+pub fn Board.choices(b: Board, words: str, most: u64, c: Catalog, want: Want) -> Vec<Choice> { if b.is_talk() { search_steps(words, most, c.rules) } else { c.search_for(words, most, want) } }
 
 /// The number of a function by its title.
 pub fn Script.find(s: Script, title: str) -> Option<u64> {
@@ -153,6 +155,7 @@ pub fn Board.refresh(mut b: Board, c: Catalog) {
 }
 
 fn Board.look_again(mut b: Board, c: Catalog) {
+    if b.is_talk() { b.rules = c.rules.duplicate() }
     b.looks = looks(b.graph, c, b.owner)
     for i in 0..b.graph.nodes.len() { if b.folded.contains(b.graph.nodes[i].id) { b.looks[i].fold() } }
     b.loose = b.find_loose()
@@ -198,7 +201,7 @@ fn says(p: Piece, text: str) -> bool {
 
 fn Board.write_talk(mut b: Board) {
     let path = b.talks[b.piece].path.clone()
-    let (list, problems) = talk_of_graph(b.graph, path)
+    let (list, problems) = talk_of_graph(b.graph, path, b.rules)
     b.problems = move problems
     if b.problems.len() == 0 { let _ = b.data.put(path, list) }
 }
@@ -413,7 +416,7 @@ pub fn Board.type_in(mut b: Board, id: str, pin: str, text: str, c: Catalog) {
     let is_field = false
     for p in b.looks[i].ins { if p.name == pin { is_field = p.use_as == Use.Field } }
     b.begin("value")
-    if b.graph.nodes[i].kind == "step" { type_in_step(mut b.graph.nodes[i], pin, text); return b.look_again(c) }
+    if b.graph.nodes[i].kind == "step" { type_in_step(mut b.graph.nodes[i], pin, text, c.rules); return b.look_again(c) }
     if !is_field { let _ = b.graph.nodes[i].pins.put(pin, bleed_engine.data.text(text.clone())) } else {
         // The sign of `set` is shown with `=`.
         let clean = if b.graph.nodes[i].kind == "set" && pin == "op" { without_equals(text) } else { text.clone() }
@@ -483,7 +486,7 @@ pub fn Board.add_pin(mut b: Board, id: str, c: Catalog) {
     b.begin("new pin")
     let kind = b.graph.nodes[i].kind.clone()
     if kind == "step" {
-        let k = add_to_step(mut b.graph.nodes[i])
+        let k = add_to_step(mut b.graph.nodes[i], c.rules.facts)
         for w in 0..b.graph.wires.len() { if b.graph.wires[w].from == id { b.graph.wires[w].out = shifted(b.graph.wires[w].out, "arm", k, 1) } }
         return b.look_again(c)
     }

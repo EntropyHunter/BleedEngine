@@ -26,7 +26,8 @@ const OVER_PACKS = ['sounds', 'textures', 'graphs'];
 const INFO = '.info.json';
 
 const order = new Intl.Collator('en', { numeric: true }).compare;
-const groupOf = (packFile) => packFile.replace(/-\d+\.pak$/, '');
+/** A group and its files that come first (see withFirst) are one group when they are read again. */
+const groupOf = (packFile) => packFile.replace(/(-first)?-\d+\.pak$/, '');
 const folderOf = (name) => name.slice(0, name.lastIndexOf('/') + 1);
 
 /** Names of the files of one folder of the game, with `/`, sorted as the packs hold them. */
@@ -84,10 +85,36 @@ function withSources(game, groups) {
     const all = [...groups.values()];
     const group = all.find((files) => files.has(name))
       ?? all.find((files) => [...files.keys()].some((other) => folderOf(other) === folderOf(name)));
-    const target = group ?? groups.get(name.split('/')[0]) ?? groups.set(name.split('/')[0], new Map()).get(name.split('/')[0]);
+    // Takes of lines that no game plays get containers of their own, so that no player waits for them.
+    const first = name.startsWith('sounds/takes/') ? 'takes' : name.split('/')[0];
+    const target = group ?? groups.get(first) ?? groups.set(first, new Map()).get(first);
     target.set(name, fromFolder(game, name, target.get(name)));
   }
   return groups;
+}
+
+/**
+ * Takes the files that <game>/first.json names out of their groups into groups of their own, `<group>-first`, which
+ * come before the others: the page starts with them and fetches the rest behind its menu.
+ */
+function withFirst(game, groups) {
+  const list = path.join(game, 'first.json');
+  if (!fs.existsSync(list)) return groups;
+  const names = new Set(JSON.parse(fs.readFileSync(list, 'utf8')));
+  const before = new Map();
+  for (const [group, files] of groups) {
+    const chosen = new Map([...files].filter(([name]) => names.has(name)));
+    if (!chosen.size) continue;
+    for (const name of chosen.keys()) {
+      files.delete(name);
+      names.delete(name);
+    }
+    chosen.packed = files.packed;
+    chosen.first = true;
+    before.set(`${group}-first`, chosen);
+  }
+  if (names.size) console.warn(`first.json names files that are not there: ${[...names].slice(0, 5).join(', ')}`);
+  return new Map([...before, ...[...groups].filter(([, files]) => files.size)]);
 }
 
 /** The textures that a model of the library wears. */
@@ -146,8 +173,8 @@ async function main(args) {
   const page = path.resolve(given ?? path.join(game, 'dist'));
   const groups = await packed(game);
   if (to) return unpack(groups, to, everything);
-  const out = [...withSources(game, groups)].map(([name, files]) => (
-    { name, entries: [...files.values()].map((one) => one.entry), data: (entry) => files.get(entry.name).bytes, packed: files.packed }));
+  const out = [...withFirst(game, withSources(game, groups))].map(([name, files]) => (
+    { name, entries: [...files.values()].map((one) => one.entry), data: (entry) => files.get(entry.name).bytes, packed: files.packed, first: files.first }));
   // Written beside the old packs and moved over them only when every one is made.
   const fresh = path.join(page, 'packs.new');
   fs.rmSync(fresh, { recursive: true, force: true });

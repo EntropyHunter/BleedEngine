@@ -1,0 +1,324 @@
+namespace desk
+
+// The performance overlay: a small panel over the picture with frames a second, a chart of the last frames, memory and
+// what was drawn. The page measures (web/desk/meter.js, web/play.js) and tells the numbers; here they are kept and drawn.
+
+/// The place of the page that takes the mouse over the panel while the game is seen: the game's page lies under it.
+const PERF_SLOT: u32 = 9999999u32
+const PERF_WIDE: f32 = 276.0
+/// The narrowest view that has room for more than the first row and the chart.
+const PERF_NARROW: f32 = 420.0
+const PERF_SMALL_HIGH: f32 = 82.0
+const PERF_CHART_HIGH: f32 = 48.0
+const PERF_CHART_TOP: f32 = 30.0
+const PERF_BAR: f32 = 2.0
+
+/// How wide the bar of one frame is in a panel this wide: all the kept ones and the labels of the lines fit in it.
+fn perf_bar_wide(panel: f32) -> f32 { PERF_BAR.min((panel - 36.0) / bleed_engine.perf.KEPT.to_f32()) }
+
+pub struct Perf {
+    /// The switch "Performance", kept with the other settings of the view.
+    pub on: bool,
+    /// The numbers are of the running game, not of the editor's view.
+    game: bool,
+    /// The work of the game's frames came split into parts.
+    split: bool,
+    frames: bleed_engine.perf.Frames,
+    memory: bleed_engine.perf.Trend,
+    /// When the numbers were last told, by the page's clock.
+    now: f64,
+    engine: f64,
+    graphics: f64,
+    /// Below 0: the browser doesn't say, or the card can't measure.
+    page: f64,
+    gpu: f64,
+    calls: f64,
+    triangles: f64,
+    /// The bar under the mouse, -1 for none.
+    hover: i64,
+    /// A frame came since the last telling, and what was shown then.
+    fresh: bool,
+    was_still: bool,
+    was_memory: u64,
+    was_longest: f64
+}
+
+pub fn Perf.new() -> Perf {
+    Perf {
+        on: false, game: false, split: false, frames: bleed_engine.perf.Frames.new(), memory: bleed_engine.perf.Trend.new(), now: 0.0,
+        engine: 0.0, graphics: 0.0, page: -1.0, gpu: -1.0, calls: 0.0, triangles: 0.0, hover: -1i64, fresh: false, was_still: true,
+        was_memory: 0u64, was_longest: 0.0
+    }
+}
+
+/// Forgets what was measured, to measure the editor's view or the game.
+pub fn Perf.start_over(mut p: Perf, game: bool) {
+    p.game = game
+    p.split = false
+    p.frames.clear()
+    p.memory.clear()
+    p.engine = 0.0
+    p.graphics = 0.0
+    p.page = -1.0
+    p.gpu = -1.0
+    p.calls = 0.0
+    p.triangles = 0.0
+    p.hover = -1i64
+    p.fresh = false
+    p.was_still = true
+}
+
+/// A frame the page measured. `parts`: scripts, drawing, people, shadows and the rest.
+pub fn Perf.frame(mut p: Perf, at: f64, gap: f64, work: f64, parts: [f64; 5]) {
+    p.frames.push(at, gap, work, parts)
+    if parts[1] + parts[2] + parts[3] + parts[4] > 0.0 { p.split = true }
+    p.fresh = true
+}
+
+/// The numbers that are not of one frame, told four times a second; whether the panel looks different for them.
+pub fn Perf.numbers(mut p: Perf, now: f64, engine: f64, graphics: f64, page: f64, calls: f64, triangles: f64, gpu: f64) -> bool {
+    p.now = now
+    p.engine = engine
+    p.graphics = graphics
+    p.page = page
+    p.calls = calls
+    p.triangles = triangles
+    p.gpu = gpu
+    p.memory.note(now, p.total())
+    let still = p.frames.still(now)
+    let memory = (p.total() / 1048576.0).round().to_u64()
+    let longest = p.frames.longest(now)
+    // The line of memory appears once it has enough points, also while nothing else changes.
+    let changed = p.memory.len() == PERF_LINE_FROM || p.fresh || still != p.was_still || memory != p.was_memory || longest != p.was_longest
+    p.fresh = false
+    p.was_still = still
+    p.was_memory = memory
+    p.was_longest = longest
+    changed
+}
+
+fn Perf.total(p: Perf) -> f64 { p.engine + p.graphics + p.page.max(0.0) }
+
+/// Switches the overlay and tells the page to measure or to stop.
+pub fn App.set_perf(mut s: App, on: bool) {
+    if s.perf.on == on { return }
+    s.perf.on = on
+    s.perf.start_over(s.playing)
+    s.order(deed("perf").with("on", bleed_engine.data.truth(on)))
+}
+
+/// A click on the panel over the game goes to the profiler, which has the functions.
+pub fn App.perf_click(mut s: App) {
+    if !s.playing || !s.play.can.contains("measure") || s.play.side == Side.Profile { return }
+    s.pick_side(Side.Profile)
+}
+
+/// Where the panel stands in a view of this size, as left, top, width and height: at the bottom left, to the right of
+/// the tools and above whatever else is written at the bottom. None when it is off or there is no room.
+pub fn App.perf_box(s: App, width: f32, height: f32, game: bool) -> Option<[f32; 4]> {
+    if !s.perf.on { return .None }
+    let x: f32 = if !game && !s.shelf_hidden { TOOL_WIDE + 16.0 } else { 8.0 }
+    let w = PERF_WIDE.min(width - x - 8.0)
+    if w < 200.0 { return .None }
+    let bottom: f32 = 8.0
+    if !game {
+        if s.light < 1.0 { bottom = bottom.max(28.0) }
+        if s.studio.is_carrying() && x + w > width / 2.0 - 240.0 { bottom = bottom.max(40.0) }
+        let adjust = s.adjust_high()
+        if adjust > 0.0 { bottom = bottom.max(8.0 + adjust + 6.0) }
+        let shown = if s.moving_tab() { 0.0 } else { s.show_bar_wide(width, height) }
+        if shown > 0.0 && x + w > (width - shown) / 2.0 - 6.0 { bottom = bottom.max(52.0) }
+        if s.dark_noted() && x + w > width / 2.0 - 190.0 { bottom = bottom.max(104.0) }
+    }
+    let split = game && s.perf.split
+    let full: f32 = 163.0 + if split { 14.0 } else { 0.0 }
+    let high = if width < PERF_NARROW || height - bottom - full < 36.0 { PERF_SMALL_HIGH } else { full }
+    let y = height - bottom - high
+    if y < 36.0 { .None } else { .Some([x, y, w, high]) }
+}
+
+/// The bar of the chart at this place of the panel, -1 for none.
+fn perf_bar_at(x: f32, y: f32, bar: f32, frames: u64) -> i64 {
+    if x < 8.0 || y < PERF_CHART_TOP - 4.0 || y > PERF_CHART_TOP + PERF_CHART_HIGH + 2.0 { return -1i64 }
+    let place = ((x - 8.0) / bar).floor().to_i64()
+    let i = place - (bleed_engine.perf.KEPT - frames).to_i64()
+    if i < 0 || i >= frames.to_i64() { -1i64 } else { i }
+}
+
+/// The panel over the view; `game`: the view shows the running game.
+pub fn perf_overlay(s: App, mut v: ui.View<Msg>, width: f32, height: f32, game: bool) {
+    let .Some(b) = s.perf_box(width, height, game) else { return }
+    let small_one = b[3] <= PERF_SMALL_HIGH
+    v.col("perf-room", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad: ui.Insets { left: b[0], top: b[1], right: 0.0, bottom: 0.0 } }) { mut v =>
+        // Over the game the panel is painted above the game's page.
+        let back = v.style(ui.Style { overlay: game, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x161616, 0.84)), radius: 8.0, clip_children: true })
+        v.stack("perf", ui.Box { style: back, w: ui.Sizing.Fixed { pt: b[2] }, h: ui.Sizing.Fixed { pt: b[3] } }) { mut v =>
+            perf_first_row(s, mut v, b[2])
+            perf_chart(s, mut v, perf_bar_wide(b[2]))
+            // Before the game has said anything there is nothing to tell below.
+            if !small_one && s.perf.total() > 0.0 { perf_lower_rows(s, mut v, b[2], game) }
+            if game { v.surface("perf-hit", PERF_SLOT, ui.Sizing.Fixed { pt: b[2] }, ui.Sizing.Fixed { pt: b[3] }) }
+        }
+        let frames = s.perf.frames.len()
+        let hover = s.perf.hover
+        let bar = perf_bar_wide(b[2])
+        v.on_input({ move ev =>
+            match ev.kind {
+                .Down { button, clicks } => .Send(Msg.PerfClick)
+                // Said again to keep the view under the panel from hearing it.
+                .Up { button } => .Send(Msg.PerfHover(hover))
+                .Move => .Send(Msg.PerfHover(perf_bar_at(ev.x, ev.y, bar, frames)))
+                .Leave => .Send(Msg.PerfHover(-1i64))
+                _ => .Pass
+            }
+        })
+    }
+}
+
+const PERF_PALE: u32 = 0x9AA0A6u32
+const PERF_BRIGHT: u32 = 0xF2F2F2u32
+
+/// A number that ends at `right`, so that it doesn't jump when it grows.
+fn perf_figure(mut v: ui.View<Msg>, text: str, right: f32, y: f32, size: f32, colour: u32) {
+    words(mut v, text, right - 60.0, y, 60.0, size, rgb(colour), .Right, size > 12.0)
+}
+
+fn perf_said(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, colour: u32) {
+    words(mut v, text, x, y, w, 12.0, rgb(colour), .Left, false)
+}
+
+fn perf_heat_colour(ms: f64, calm: u32) -> u32 {
+    match bleed_engine.perf.heat(ms) { 0u32 => calm, 1u32 => 0xF0B429u32, _ => 0xF06A5Au32 }
+}
+
+fn perf_first_row(s: App, mut v: ui.View<Msg>, panel: f32) {
+    let p = s.perf.frames.len()
+    let hover = s.perf.hover
+    if hover >= 0i64 && hover.to_u64() < p {
+        let i = hover.to_u64()
+        let gap = s.perf.frames.gap_of(i)
+        perf_said(mut v, if gap > 0.0 { "frame after" } else { "first after a rest" }, 8.0, 8.0, 110.0, PERF_PALE)
+        if gap > 0.0 { perf_figure(mut v, "${bleed_engine.perf.ms_words(gap)} ms", 140.0, 8.0, 12.0, perf_heat_colour(gap, PERF_BRIGHT)) }
+        perf_said(mut v, "work", 156.0, 8.0, 40.0, PERF_PALE)
+        perf_figure(mut v, "${bleed_engine.perf.ms_words(s.perf.frames.work_of(i))} ms", 244.0, 8.0, 12.0, PERF_BRIGHT)
+        return
+    }
+    let fps = s.perf.frames.fps(s.perf.now)
+    if fps > 0.0 {
+        perf_figure(mut v, "${fps.round().to_u64()}", 38.0, 4.0, 17.0, PERF_BRIGHT)
+        perf_said(mut v, "fps", 42.0, 8.0, 24.0, PERF_PALE)
+    } else {
+        words(mut v, "still", 8.0, 4.0, 56.0, 17.0, rgb(PERF_PALE), .Left, true)
+    }
+    if p == 0 { return }
+    perf_figure(mut v, bleed_engine.perf.ms_words(s.perf.frames.work_now()), 96.0, 8.0, 12.0, PERF_BRIGHT)
+    perf_said(mut v, "ms work", 100.0, 8.0, 52.0, PERF_PALE)
+    let longest = s.perf.frames.longest(s.perf.now)
+    if longest <= 0.0 || panel < 244.0 { return }
+    perf_said(mut v, "worst", 154.0, 8.0, 38.0, PERF_PALE)
+    perf_figure(mut v, "${bleed_engine.perf.ms_words(longest)} ms", 238.0, 8.0, 12.0, perf_heat_colour(longest, PERF_BRIGHT))
+    perf_said(mut v, "(5 s)", 242.0, 8.0, 30.0, PERF_PALE)
+}
+
+/// The colours of the parts of a frame's work: scripts, drawing, people, shadows and the rest.
+fn perf_part_colour(k: u64) -> u32 {
+    match k { 0u64 => 0x5A9BD8u32, 1u64 => 0x6FCF97u32, 2u64 => 0xC792EAu32, 3u64 => 0x8C8CF0u32, _ => 0xD9C27Au32 }
+}
+
+fn perf_part_name(k: u64) -> str {
+    return match k { 0u64 => "scripts", 1u64 => "drawing", 2u64 => "people", 3u64 => "shadows", _ => "other" }
+}
+
+/// One bar a frame: the time from the one before, and in it the work, in stronger colour.
+fn perf_chart(s: App, mut v: ui.View<Msg>, bar: f32) {
+    let floor = PERF_CHART_TOP + PERF_CHART_HIGH
+    let long = bleed_engine.perf.KEPT.to_f32() * bar
+    let high = PERF_CHART_HIGH.to_f64()
+    box_mark(mut v, 8.0, PERF_CHART_TOP, long, PERF_CHART_HIGH, ui.Color.from_rgb(0xFFFFFF, 0.04), 0.0)
+    let n = s.perf.frames.len()
+    let first = 8.0 + (bleed_engine.perf.KEPT - n).to_f32() * bar
+    let split = s.perf.game && s.perf.split
+    for i in 0..n {
+        let x = first + i.to_f32() * bar
+        let tall = s.perf.frames.tall(i)
+        let work = s.perf.frames.work_of(i)
+        let all = bleed_engine.perf.tall_on(tall, high).to_f32().max(1.0)
+        box_mark(mut v, x, floor - all, bar - 0.5, all, ui.Color.from_rgb(perf_heat_colour(tall, 0x8A929C), 0.42), 0.0)
+        if split {
+            let under: f64 = 0.0
+            for k in 0..bleed_engine.perf.PARTS {
+                let from = bleed_engine.perf.tall_on(under, high).to_f32()
+                under += s.perf.frames.part_of(i, k)
+                let to = bleed_engine.perf.tall_on(under, high).to_f32()
+                if to - from >= 0.25 { box_mark(mut v, x, floor - to, bar - 0.5, to - from, rgb(perf_part_colour(k)), 0.0) }
+            }
+        } else {
+            let done = bleed_engine.perf.tall_on(work, high).to_f32().max(1.0)
+            box_mark(mut v, x, floor - done, bar - 0.5, done, rgb(perf_heat_colour(tall, 0x5A9BD8)), 0.0)
+        }
+        if tall > bleed_engine.perf.TOP { box_mark(mut v, x, PERF_CHART_TOP - 3.0, bar - 0.5, 2.0, rgb(0xFFFFFF), 0.0) }
+        if s.perf.hover == i.to_i64() { box_mark(mut v, x, PERF_CHART_TOP, bar - 0.5, PERF_CHART_HIGH, ui.Color.from_rgb(0xFFFFFF, 0.35), 0.0) }
+    }
+    for (ms, name) in [(bleed_engine.perf.SMOOTH, "16.7"), (bleed_engine.perf.HALF, "33.3")] {
+        let y = floor - bleed_engine.perf.tall_on(ms, high).to_f32()
+        box_mark(mut v, 8.0, y, long, 1.0, ui.Color.from_rgb(0xFFFFFF, 0.28), 0.0)
+        words(mut v, name, long + 10.0, y - 6.0, 24.0, 9.0, rgb(PERF_PALE), .Left, false)
+    }
+}
+
+/// The legend of the parts, memory, what was drawn and the time of the card.
+fn perf_lower_rows(s: App, mut v: ui.View<Msg>, width: f32, game: bool) {
+    let y = PERF_CHART_TOP + PERF_CHART_HIGH + 4.0
+    if game && s.perf.split {
+        let hover = s.perf.hover
+        let one = hover >= 0i64 && hover.to_u64() < s.perf.frames.len()
+        for k in 0..bleed_engine.perf.PARTS {
+            let x = 8.0 + k.to_f32() * 52.0
+            box_mark(mut v, x, y + 3.0, 6.0, 6.0, rgb(perf_part_colour(k)), 1.0)
+            let name = if one { "${perf_part_name(k)} ${bleed_engine.perf.ms_words(s.perf.frames.part_of(hover.to_u64(), k))}" } else { perf_part_name(k) }
+            words(mut v, name, x + 8.0, y, 44.0, if one { 9.0 } else { 10.0 }, rgb(PERF_PALE), .Left, false)
+        }
+        y += 14.0
+    }
+    perf_said(mut v, "Memory ${bleed_engine.perf.bytes_words(s.perf.total())}", 8.0, y + 1.0, 130.0, PERF_BRIGHT)
+    perf_memory_line(s, mut v, 144.0, y + 1.0, width - 152.0, 14.0)
+    y += 19.0
+    // Columns of one width under their headings: every number begins where it began before, however long.
+    let third = (width - 16.0) / 3.0
+    perf_column(mut v, 8.0, y, third, "engine", "${bleed_engine.perf.megabytes(s.perf.engine)} MB")
+    perf_column(mut v, 8.0 + third, y, third, "graphics", "${bleed_engine.perf.megabytes(s.perf.graphics)} MB")
+    if s.perf.page >= 0.0 { perf_column(mut v, 8.0 + 2.0 * third, y, third, "scripts and page", "${bleed_engine.perf.megabytes(s.perf.page)} MB") }
+    y += 29.0
+    perf_column(mut v, 8.0, y, third, "draw calls", bleed_engine.perf.count_words(s.perf.calls))
+    perf_column(mut v, 8.0 + third, y, third, "triangles drawn", bleed_engine.perf.count_words(s.perf.triangles))
+    if s.perf.gpu >= 0.0 { perf_column(mut v, 8.0 + 2.0 * third, y, third, "graphics card", "${bleed_engine.perf.ms_words(s.perf.gpu)} ms") }
+}
+
+fn perf_column(mut v: ui.View<Msg>, x: f32, y: f32, width: f32, head: str, value: str) {
+    words(mut v, head, x, y, width - 4.0, 9.5, rgb(PERF_PALE), .Left, false)
+    words(mut v, value, x, y + 11.0, width - 4.0, 12.0, rgb(PERF_BRIGHT), .Left, false)
+}
+
+/// So many seconds before there is a line to draw: a few points would look like a mistake.
+const PERF_LINE_FROM: u64 = 10
+
+/// The memory of the last minute as a stepped line over the whole width, the newest at the right.
+fn perf_memory_line(s: App, mut v: ui.View<Msg>, x: f32, y: f32, width: f32, height: f32) {
+    let n = s.perf.memory.len()
+    if n < PERF_LINE_FROM { return }
+    let low = s.perf.memory.of(0)
+    let high = low
+    for i in 1..n { low = low.min(s.perf.memory.of(i)); high = high.max(s.perf.memory.of(i)) }
+    // A change of a few megabytes must not look like a jump; a value that stays runs along the middle.
+    let room = (high - low).max(high * 0.1).max(1.0)
+    let middle = (low + high) / 2.0
+    let each = width / n.to_f32()
+    let before: f32 = 0.0
+    for i in 0..n {
+        let at = y + height / 2.0 - 0.75 - ((s.perf.memory.of(i) - middle) / room).to_f32() * (height - 2.0)
+        let top = if i == 0 { at } else { at.min(before) }
+        let long = if i == 0 { 1.5 } else { (at - before).abs() + 1.5 }
+        box_mark(mut v, x + i.to_f32() * each, top, each + 0.3, long, rgb(0x6FCF97), 0.0)
+        before = at
+    }
+}

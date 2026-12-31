@@ -1,0 +1,586 @@
+namespace desk
+
+// The fields of the card for what is chosen among the sounds: a clip or a clip of a group, a point of a line of a
+// clip, what a track of the lit row says of itself, and the rest between the rounds of the movement. A field is
+// named by its path in the file:
+//   "@line/data/<value while it is not written>/<path>"           a number
+//   "@line/range/<0 or 1>/<value while not written>/<path>"       an end of a number or [low, high]
+//   "@line/text/<path>"                                           a word
+
+/// What a button or a box of these cards asks for, as "<what>|<path>".
+pub fn field_act(what: str, path: str) -> Msg { Msg.Line(LineMsg.Strip(StripMsg.Field("$what|$path"))) }
+
+/// The absent value and the path in the file of a number's field.
+fn split_field(path: str) -> (f64, u64, bool, str) {
+    let parts = path.split("/")
+    let range = parts[1] == "range"
+    let at: u64 = if range { 3 } else { 2 }
+    let end: u64 = if range && parts[2] == "1" { 1 } else { 0 }
+    let absent = bleed_engine.editor.sum_of(parts[at]) ?? 0.0
+    let file = ""
+    for i in at + 1..parts.len() { file = if file.len() > 0 { "$file/${parts[i]}" } else { parts[i].clone() } }
+    (absent, end, range, file)
+}
+
+pub fn is_data_field(path: str) -> bool { path.starts_with("@line/data/") || path.starts_with("@line/range/") }
+
+pub fn App.data_number(s: App, path: str) -> f64 {
+    let (absent, end, range, file) = split_field(path)
+    let v = s.studio.value_at(s.line.file, file)
+    if range && v.kind == bleed_engine.data.Kind.List && v.items.len() == 2 { return v.items[end].x }
+    if v.kind == bleed_engine.data.Kind.Number { v.x } else { absent }
+}
+
+pub fn App.set_data_number(mut s: App, path: str, x: f64) {
+    let (absent, end, range, file) = split_field(path)
+    if !s.line.strip.writing { s.studio.end_step(s.line.file) }
+    s.line.strip.writing = s.dragging == Dragging.Number || s.editing.len() > 0
+    s.line.focused = true
+    let value = bleed_engine.data.number(x)
+    if range {
+        let other = s.data_number("@line/range/${1 - end}/$absent/$file")
+        let low = if end == 0 { x } else { other }
+        let high = if end == 1 { x } else { other }
+        // Two ends that meet are one number again.
+        value = if (high - low).abs() < 0.0005 { bleed_engine.data.number(low) } else { bleed_engine.data.list([bleed_engine.data.number(low), bleed_engine.data.number(high)]) }
+    }
+    s.put_made(file, move value)
+    if !s.line.strip.writing { s.studio.end_step(s.line.file) }
+}
+
+/// Writes a value, making the records on the way to it.
+fn App.put_made(mut s: App, path: str, move value: bleed_engine.data.Value) {
+    let steps = bleed_engine.data.steps(path)
+    let way = ""
+    for i in 0..steps.len() - 1 {
+        way = bleed_engine.data.join(way, steps[i])
+        if s.studio.value_at(s.line.file, way).kind == bleed_engine.data.Kind.Nothing { let _ = s.studio.put(s.line.file, way, bleed_engine.data.record(), "Change value", true) }
+    }
+    let _ = s.studio.put(s.line.file, path, move value, "Change value", true)
+}
+
+/// A word typed into a field; no word takes the field out.
+pub fn App.set_data_text(mut s: App, path: str, what: str) {
+    let file = path[11..path.len()].clone()
+    s.studio.end_step(s.line.file)
+    if what.len() == 0 { s.take_field(file) }
+    else if file.ends_with("/notes") { s.put_made(file, notes_of_words(what)) }
+    else { s.put_made(file, bleed_engine.data.text(what.clone())) }
+    s.studio.end_step(s.line.file)
+}
+
+/// What a box of words shows for a place in the file.
+pub fn App.line_text(s: App, file: str) -> str {
+    let v = s.studio.value_at(s.line.file, file)
+    if file.ends_with("/notes") { words_of_notes(v) } else { v.s.clone() }
+}
+
+/// The `notes` of a clip as one line: a note is "pitch", "pitch:beats" or "pitch:beats:to", a rest "-" or "-:beats".
+pub fn words_of_notes(v: bleed_engine.data.Value) -> str {
+    let out = ""
+    for i in 0..v.items.len() {
+        let n = v.items[i].clone()
+        if n.items.len() == 0 { continue }
+        let word = if n.items[0].kind == bleed_engine.data.Kind.Number { bleed_engine.data.number_text(n.items[0].x) } else { "-" }
+        let beats = if n.items.len() > 1 { n.items[1].x } else { 1.0 }
+        if n.items.len() > 2 { word = "$word:${bleed_engine.data.number_text(beats)}:${bleed_engine.data.number_text(n.items[2].x)}" }
+        else if (beats - 1.0).abs() > 0.0000001 { word = "$word:${bleed_engine.data.number_text(beats)}" }
+        out = if out.len() == 0 { word } else { "$out $word" }
+    }
+    out
+}
+
+/// Back again; what is not a note is left out, as while it is still being typed.
+pub fn notes_of_words(words: str) -> bleed_engine.data.Value {
+    let notes: Vec<bleed_engine.data.Value> = []
+    for word in words.split(" ") {
+        let parts = word.split(":")
+        if parts.len() == 0 || parts[0].len() == 0 { continue }
+        let pitch = bleed_engine.data.nothing()
+        if parts[0] != "-" {
+            let .Some(x) = bleed_engine.editor.sum_of(parts[0]) else { continue }
+            pitch = bleed_engine.data.number(x)
+        }
+        let beats: f64 = if parts.len() > 1 { bleed_engine.editor.sum_of(parts[1]) ?? 1.0 } else { 1.0 }
+        let one: Vec<bleed_engine.data.Value> = [move pitch, bleed_engine.data.number(beats)]
+        if parts.len() > 2 { if bleed_engine.editor.sum_of(parts[2]) is .Some(to) { one.push(bleed_engine.data.number(to)) } }
+        notes.push(bleed_engine.data.list(move one))
+    }
+    bleed_engine.data.list(move notes)
+}
+
+fn App.take_field(mut s: App, path: str) {
+    if s.studio.value_at(s.line.file, path).kind == bleed_engine.data.Kind.Nothing { return }
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Change value", false)
+    let _ = d.take(path)
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+}
+
+/// A box or a button of these cards.
+pub fn App.field_button(mut s: App, asked: str) {
+    let parts = asked.split("|")
+    if parts.len() < 2 { return }
+    let what = parts[0].clone()
+    let path = parts[1].clone()
+    s.studio.end_step(s.line.file)
+    s.line.focused = true
+    let now = s.studio.value_at(s.line.file, path)
+    let there = now.kind != bleed_engine.data.Kind.Nothing
+    if what == "flag" {
+        if now.kind == bleed_engine.data.Kind.Truth && now.x != 0.0 { s.take_field(path) } else { s.put_made(path, bleed_engine.data.truth(true)) }
+    } else if what == "given" {
+        // The length it had stays written, as a number to go back to.
+        if now.kind == bleed_engine.data.Kind.Text { s.take_field(path) } else { s.put_made(path, bleed_engine.data.text("given")) }
+    } else if what == "record" {
+        if there { s.take_field(path) } else { s.put_made(path, bleed_engine.data.record()) }
+    } else if what == "range" {
+        let one = bleed_engine.data.number(1.0)
+        if there { s.take_field(path) } else { s.put_made(path, bleed_engine.data.list([bleed_engine.data.number(0.5), move one])) }
+    } else if what == "place" {
+        if there { s.take_field(path) }
+        else { s.put_made(path, bleed_engine.data.list([bleed_engine.data.number(0.0), bleed_engine.data.number(0.0), bleed_engine.data.number(0.0)])) }
+    } else if what == "fasten" || what == "walk" || what == "look" {
+        // The place it had stays as what the editor shows.
+        if now.kind == bleed_engine.data.Kind.Record {
+            if now.find("shown") is .Some(shown) { s.put_made(path, shown.clone()) }
+        } else {
+            let record = if what == "fasten" { bleed_engine.data.record().with("of", bleed_engine.data.text("")).with("live", bleed_engine.data.truth(true)) }
+                else if what == "look" { bleed_engine.data.record().with("toward", bleed_engine.data.text("")) }
+                else { bleed_engine.data.record().with("along", bleed_engine.data.text("way")).with("speed", bleed_engine.data.number(1.0)) }
+            s.put_made(path, record.with("shown", now.clone()))
+        }
+    } else if what == "tune" {
+        if there { s.take_field(path) } else { s.put_made(path, notes_of_words("0 2 4")) }
+    } else if what == "chatter" {
+        if there { s.take_field(path) } else { s.put_made(path, bleed_engine.data.number(8.0)) }
+    } else if what == "times" {
+        // As many as the start says, or a number again.
+        if now.kind == bleed_engine.data.Kind.Text { s.put_made(path, bleed_engine.data.number(8.0)) } else { s.put_made(path, bleed_engine.data.text("times")) }
+    } else if what == "partial" || what == "partialLess" {
+        let list = s.studio.value_at(s.line.file, "$path/partials")
+        let items: Vec<bleed_engine.data.Value> = [x.clone() for x in list.items]
+        if what == "partialLess" { let _ = items.try_pop() }
+        else {
+            // The first is the note itself, each further one the next harmonic, half as loud.
+            let n = items.len().to_f64()
+            items.push(bleed_engine.data.list([bleed_engine.data.number(n + 1.0), bleed_engine.data.number(std.f64.pow(0.5, n)), bleed_engine.data.number(0.0), bleed_engine.data.number(0.0)]))
+        }
+        s.put_made("$path/partials", bleed_engine.data.list(move items))
+    } else if what == "speedKeys" || what == "lowpassKeys" {
+        s.add_line_point(path, what)
+    }
+    s.studio.end_step(s.line.file)
+}
+
+/// A point of a line of the clip at the playhead, or at the clip's start when the playhead is elsewhere.
+fn App.add_line_point(mut s: App, clip: str, line: str) {
+    let q = s.sequence()
+    let parts = clip.split("/")
+    let t = (bleed_engine.editor.sum_of(parts[1]) ?? 0.0).to_u64()
+    let i = (bleed_engine.editor.sum_of(parts[3]) ?? 0.0).to_u64()
+    if t >= q.tracks.len() || i >= q.tracks[t].clips.len() { return }
+    let start = q.tracks[t].clips[i].start
+    let length = q.tracks[t].clips[i].length
+    let list = "clips/$i/$line"
+    if parts.len() > 5 {
+        let k = (bleed_engine.editor.sum_of(parts[5]) ?? 0.0).to_u64()
+        if k >= q.tracks[t].clips[i].clips.len() { return }
+        start += q.tracks[t].clips[i].clips[k].start
+        length = q.tracks[t].clips[i].clips[k].length
+        list = "clips/$i/clips/$k/$line"
+    }
+    let at = s.line.position - start
+    if at < 0.0 || at > length { at = 0.0 }
+    let value = if line == "speedKeys" { 1.0 } else { 2000.0 }
+    let key = bleed_engine.data.record().with("time", bleed_engine.data.number((at * 1000.0).round() / 1000.0)).with("value", bleed_engine.data.number(value))
+    let .Some(d) = s.studio.lend(s.line.file) else { return }
+    d.start("Add a point", false)
+    let added = bleed_engine.timeline.add_item(mut d, t, list, move key)
+    d.finish()
+    s.studio.give_back(s.line.file, move d)
+    if added is .Some(p) { s.line.picks = [move p] }
+}
+
+/// The path of the one chosen clip or point, when a clip or a point is what is chosen.
+pub fn App.picked_sound(s: App) -> Option<(str, bool)> {
+    if s.line.picks.len() != 1 { return .None }
+    let pick = s.line.picks[0].clone()
+    let point = pick.list.ends_with("/speedKeys") || pick.list.ends_with("/lowpassKeys")
+    if !point && !bleed_engine.timeline.holds_clips_list(pick.list) { return .None }
+    let path = "tracks/${pick.track}/${pick.list}/${pick.index}"
+    if s.studio.value_at(s.line.file, path).kind != bleed_engine.data.Kind.Record { return .None }
+    .Some((path, point))
+}
+
+// ---- the cards ----
+
+fn data_field(s: App, mut v: ui.View<Msg>, key: str, label: str, path: str, unit: str, width: f32) {
+    v.row(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: FIELD_ROW }, gap: 6.0 }) { mut v =>
+        v.stack("label", ui.Box { w: ui.Sizing.Fixed { pt: 96.0 }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v => words(mut v, label, 0.0, 5.0, 96.0, 12.0, rgb(DIM), .Right, false) }
+        let look = plain_number(width - 102.0)
+        look.unit = unit.clone()
+        number_field(s, mut v, "field", path, s.data_number(path), look)
+    }
+}
+
+/// The two ends of a number that may be a range.
+fn range_fields(s: App, mut v: ui.View<Msg>, key: str, label: str, file: str, absent: str, unit: str, width: f32) {
+    v.col(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+        data_field(s, mut v, "low", label, "@line/range/0/$absent/$file", unit, width)
+        data_field(s, mut v, "high", "up to", "@line/range/1/$absent/$file", unit, width)
+    }
+}
+
+fn word_field(s: App, mut v: ui.View<Msg>, key: str, label: str, file: str, width: f32) {
+    v.row(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: FIELD_ROW }, gap: 6.0 }) { mut v =>
+        v.stack("label", ui.Box { w: ui.Sizing.Fixed { pt: 96.0 }, h: ui.Sizing.Fixed { pt: FIELD_ROW } }) { mut v => words(mut v, label, 0.0, 5.0, 96.0, 12.0, rgb(DIM), .Right, false) }
+        let path = "@line/text/$file"
+        named_field(mut v, "field", label, width - 102.0, if s.editing == path { s.typed.clone() } else { s.line_text(file) }, path)
+    }
+}
+
+fn tick_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, what: str, file: str, width: f32) {
+    v.row(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: FIELD_ROW }, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => check_box(mut v, "box", label, on, width - 8.0, field_act(what, file)) }
+}
+
+/// Where it is heard from: a thing it stays with, or a place.
+fn heard_fields(s: App, mut v: ui.View<Msg>, at: str, width: f32) {
+    v.col("place", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+        word_field(s, mut v, "near", "Stays with", "$at/near", width)
+        let there = s.studio.value_at(s.line.file, "$at/at").kind == bleed_engine.data.Kind.List
+        tick_row(mut v, "from", "Heard from a place", there, "place", "$at/at", width)
+        if there {
+            data_field(s, mut v, "x", "X", "@line/data/0/$at/at/0", " m", width)
+            data_field(s, mut v, "y", "Height", "@line/data/0/$at/at/1", " m", width)
+            data_field(s, mut v, "z", "Z", "@line/data/0/$at/at/2", " m", width)
+        }
+        if there || s.studio.value_at(s.line.file, "$at/near").kind == bleed_engine.data.Kind.Text {
+            data_field(s, mut v, "range", "Heard within", "@line/data/14/$at/range", " m", width)
+        }
+    }
+}
+
+/// The card of the one chosen clip or point.
+pub fn sound_card(s: App, mut v: ui.View<Msg>, path: str, point: bool, width: f32) {
+    if point {
+        v.col("point", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+            let speed = path.contains("/speedKeys/")
+            card_line(mut v, "head", if speed { "Point of the speed" } else { "Point of the low-pass" }, "", width)
+            data_field(s, mut v, "time", "From the start", "@line/data/0/$path/time", " s", width)
+            data_field(s, mut v, "value", if speed { "Times as fast" } else { "Cuts above" }, "@line/data/${if speed { "1" } else { "2000" }}/$path/value", if speed { "" } else { " Hz" }, width)
+            v.row("acts", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 24.0 } }) { mut v => card_button(mut v, "delete", "Delete", 60.0, .Delete) }
+        }
+        return
+    }
+    let clip = s.studio.value_at(s.line.file, path)
+    let group = clip.has("clips")
+    v.col("clip", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+        card_line(mut v, "head", if group { "This group of clips" } else if clip.has("talk") || clip.has("text") { "This line" } else { "This sound" }, "", width)
+        if group { card_words(mut v, "open", "Double click its block to open it.", width) }
+        data_field(s, mut v, "start", "Starts", "@line/range/0/0/$path/start", " s", width)
+        let given = clip.text_or("length", "") == "given"
+        if !group && !given { range_fields(s, mut v, "length", "Length", "$path/length", "0", " s", width) }
+        tick_row(mut v, "given", "Length given at the start", given, "given", "$path/length", width)
+        if !group {
+            range_fields(s, mut v, "volume", "Volume", "$path/volume", "1", "", width)
+            range_fields(s, mut v, "speed", "Speed", "$path/speed", "1", "", width)
+        }
+        range_fields(s, mut v, "repeat", "Times", "$path/repeat", "1", "", width)
+        range_fields(s, mut v, "every", "Every", "$path/every", "0", " s", width)
+        range_fields(s, mut v, "rest", "Rest between", "$path/rest", "0", " s", width)
+        let drifts = clip.has("drift")
+        tick_row(mut v, "drifts", "Changes over the times", drifts, "record", "$path/drift", width)
+        if drifts {
+            data_field(s, mut v, "v0", "Volume from", "@line/range/0/1/$path/drift/volume", "", width)
+            data_field(s, mut v, "v1", "to", "@line/range/1/1/$path/drift/volume", "", width)
+            data_field(s, mut v, "s0", "Speed from", "@line/range/0/1/$path/drift/speed", "", width)
+            data_field(s, mut v, "s1", "to", "@line/range/1/1/$path/drift/speed", "", width)
+        }
+        word_field(s, mut v, "rhythm", "Goes by rhythm", "$path/rhythm", width)
+        if clip.has("rhythm") {
+            data_field(s, mut v, "by", "How much", "@line/data/1/$path/by", "", width)
+            data_field(s, mut v, "number", "Which one", "@line/data/0/$path/number", "", width)
+        }
+        if !group && !clip.has("talk") && !clip.has("text") { made_of_sound_fields(s, mut v, path, width) }
+        heard_fields(s, mut v, path, width)
+        v.row("lines", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 5.0 }) { mut v =>
+            line_button(mut v, "speed", "+ Speed point", "speedKeys", path, 110.0)
+            line_button(mut v, "lowpass", "+ Low-pass point", "lowpassKeys", path, 130.0)
+        }
+    }
+}
+
+/// A tune of notes or chatter of syllables, made of the clip's recording (or, for notes, of a wave).
+fn made_of_sound_fields(s: App, mut v: ui.View<Msg>, path: str, width: f32) {
+    synth_fields(s, mut v, path, width)
+    let clip = s.studio.value_at(s.line.file, path)
+    v.col("made", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+        let tune = clip.has("notes")
+        let chatter = clip.has("syllables")
+        if !chatter { tick_row(mut v, "tune", "A tune of notes", tune, "tune", "$path/notes", width) }
+        if tune {
+            word_field(s, mut v, "notes", "Notes", "$path/notes", width)
+            card_words(mut v, "how", "pitch:beats:to, - is a rest", width)
+            data_field(s, mut v, "tempo", "Beats a minute", "@line/data/120/$path/tempo", "", width)
+            word_field(s, mut v, "wave", "Wave", "$path/wave", width)
+        }
+        if !tune { tick_row(mut v, "chatter", "Chatter of syllables", chatter, "chatter", "$path/syllables", width) }
+        if chatter {
+            let counted = clip.text_or("syllables", "") == "times"
+            tick_row(mut v, "times", "As many as the start says", counted, "times", "$path/syllables", width)
+            if !counted { range_fields(s, mut v, "syllables", "Syllables", "$path/syllables", "8", "", width) }
+            range_fields(s, mut v, "sentence", "A sentence", "$path/sentence", "4", "", width)
+            range_fields(s, mut v, "pause", "Pause", "$path/pause", "0.18", " s", width)
+            data_field(s, mut v, "fall", "Falls at the end", "@line/data/0.2/$path/fall", "", width)
+        }
+    }
+}
+
+/// A wave or noise the speaker makes: its kind, frequency, slide, filter and whether it falls like a struck sound.
+fn synth_fields(s: App, mut v: ui.View<Msg>, path: str, width: f32) {
+    let clip = s.studio.value_at(s.line.file, path)
+    if !clip.has("wave") && clip.has("sound") { return }
+    v.col("synth", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+        word_field(s, mut v, "kind", "Made wave", "$path/wave", width)
+        if clip.has("wave") {
+            let noise = clip.text_or("wave", "") == "noise"
+            if !clip.has("notes") {
+                data_field(s, mut v, "frequency", "Frequency", "@line/data/440/$path/frequency", " Hz", width)
+                data_field(s, mut v, "to", "Slides to", "@line/data/0/$path/to", " Hz", width)
+            }
+            if noise {
+                word_field(s, mut v, "filter", "Filter", "$path/filter", width)
+                data_field(s, mut v, "q", "Quality", "@line/data/1/$path/q", "", width)
+            } else {
+                tick_row(mut v, "decay", "Struck: falls away", clip.truth_or("decay", false), "flag", "$path/decay", width)
+                partial_fields(s, mut v, path, width)
+            }
+        }
+    }
+}
+
+/// The waves of an instrument: of each its multiple of the note, loudness, rise and fading.
+fn partial_fields(s: App, mut v: ui.View<Msg>, path: str, width: f32) {
+    let count = s.studio.value_at(s.line.file, "$path/partials").items.len()
+    for i in 0..count {
+        data_field(s, mut v, "ratio$i", "Wave times", "@line/data/1/$path/partials/$i/0", "", width)
+        data_field(s, mut v, "level$i", "Loudness", "@line/data/1/$path/partials/$i/1", "", width)
+        data_field(s, mut v, "attack$i", "Rises in", "@line/data/0/$path/partials/$i/2", " s", width)
+        data_field(s, mut v, "release$i", "Dies in", "@line/data/0/$path/partials/$i/3", " s", width)
+    }
+    v.row("partials", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 5.0 }) { mut v =>
+        line_button(mut v, "more", "+ Partial wave", "partial", path, 110.0)
+        if count > 0 { line_button(mut v, "less", "- Last one", "partialLess", path, 90.0) }
+    }
+}
+
+fn line_button(mut v: ui.View<Msg>, key: str, label: str, what: str, path: str, width: f32) {
+    let style = v.style(ui.Style { radius: 4.0, font: face(12.0, false), text_align: .Some(.Center), color: .Some(rgb(INK)), pad: ui.Insets.xy(0.0, 4.0), bg: .Some(rgb(0x4A4E57)), hover_bg: .Some(rgb(0x5A5F6A)) })
+    v.button_box(key, label, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 23.0 }, style, field_act(what, path))
+}
+
+/// What the track of the lit row says of itself: where its sounds are heard from, or what it waits for.
+pub fn track_fields(s: App, mut v: ui.View<Msg>, t: u64, kind: str, width: f32) {
+    let at = "tracks/$t"
+    if kind == "sound" || kind == "music" || kind == "voice" {
+        heard_fields(s, mut v, at, width)
+        return
+    }
+    if kind != "actor" && kind != "person" && kind != "body" { return }
+    v.col("yields", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+        let on = s.studio.value_at(s.line.file, "$at/yields").kind == bleed_engine.data.Kind.Record
+        tick_row(mut v, "on", "Waits for what is in its way", on, "record", "$at/yields", width)
+        if on {
+            data_field(s, mut v, "within", "Sees ahead", "@line/data/1/$at/yields/within", " m", width)
+            data_field(s, mut v, "wide", "Way wide", "@line/data/0.8/$at/yields/width", " m", width)
+            data_field(s, mut v, "braking", "Braking", "@line/data/0/$at/yields/braking", " m/s²", width)
+            tick_row(mut v, "talking", "Also while it talks or looks", s.studio.value_at(s.line.file, "$at/yields/talking").x != 0.0, "flag", "$at/yields/talking", width)
+            tick_row(mut v, "all", "Everything waits with it", s.studio.value_at(s.line.file, "$at/yields/all").x != 0.0, "flag", "$at/yields/all", width)
+            word_field(s, mut v, "when", "While this holds", "$at/yields/when", width)
+            let near = s.studio.value_at(s.line.file, "$at/yields/near").kind == bleed_engine.data.Kind.Record
+            tick_row(mut v, "near", "While somebody is near", near, "record", "$at/yields/near", width)
+            if near {
+                word_field(s, mut v, "of", "Who", "$at/yields/near/of", width)
+                data_field(s, mut v, "nearly", "Closer than", "@line/data/1/$at/yields/near/within", " m", width)
+                tick_row(mut v, "ahead", "Only in front", s.studio.value_at(s.line.file, "$at/yields/near/ahead").x != 0.0, "flag", "$at/yields/near/ahead", width)
+            }
+            data_field(s, mut v, "most", "Stands at most", "@line/data/0/$at/yields/atMost", " s", width)
+            word_field(s, mut v, "pose", "Pose while it stands", "$at/yields/pose", width)
+        }
+    }
+}
+
+/// The pause between the rounds of a movement that repeats.
+pub fn movement_fields(s: App, mut v: ui.View<Msg>, width: f32) {
+    v.col("rest", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+        let on = s.studio.value_at(s.line.file, "rest").kind != bleed_engine.data.Kind.Nothing
+        tick_row(mut v, "on", "Rests between rounds", on, "range", "rest", width)
+        if on { range_fields(s, mut v, "long", "Rests", "rest", "0", " s", width) }
+    }
+}
+
+/// The names one can write in, in a line.
+fn names_to_write(names: Vec<str>) -> str {
+    let out = ""
+    for name in names { out = if out.len() == 0 { name.clone() } else { "$out, $name" } }
+    if out.len() == 0 { "a name the script gives" } else { "In this scene: $out; or a name the script gives" }
+}
+
+/// Whether the place of a key is fastened to something or walks along points, and what it says of that.
+pub fn fastened_fields(s: App, mut v: ui.View<Msg>, key: str, channel: str, width: f32) {
+    let value = "$key/value"
+    let now = s.studio.value_at(s.line.file, value)
+    let fast = now.kind == bleed_engine.data.Kind.Record && now.has("of")
+    let walks = now.kind == bleed_engine.data.Kind.Record && now.has("along")
+    let angle = channel == "turn" || channel == "pitch"
+    let looks = now.kind == bleed_engine.data.Kind.Record && now.has("toward") && !now.has("of")
+    v.col("fastened", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, gap: 4.0 }) { mut v =>
+        if angle && !fast { tick_row(mut v, "look", "Looks at…", looks, "look", value, width) }
+        if looks {
+            if now.find("toward") is .Some(toward) && toward.kind == bleed_engine.data.Kind.List {
+                data_field(s, mut v, "tx", "X", "@line/data/0/$value/toward/0", " m", width)
+                data_field(s, mut v, "ty", "Height", "@line/data/0/$value/toward/1", " m", width)
+                data_field(s, mut v, "tz", "Z", "@line/data/0/$value/toward/2", " m", width)
+            } else {
+                word_field(s, mut v, "toward", "Point or thing", "$value/toward", width)
+                card_words(mut v, "known", names_to_write(s.studio.place_names()), width)
+            }
+            word_field(s, mut v, "part", "Its part", "$value/part", width)
+            if now.has("add") {
+                data_field(s, mut v, "x", "X off", "@line/data/0/$value/add/0", " m", width)
+                data_field(s, mut v, "y", "Above", "@line/data/0/$value/add/1", " m", width)
+                data_field(s, mut v, "z", "Z off", "@line/data/0/$value/add/2", " m", width)
+            } else { tick_row(mut v, "off", "Set off from it", false, "place", "$value/add", width) }
+        }
+        if !walks && !looks { tick_row(mut v, "of", if channel == "lookAt" { "Looks at somebody or something" } else { "Fastened to something" }, fast, "fasten", value, width) }
+        if fast {
+            word_field(s, mut v, "whom", "Which", "$value/of", width)
+            word_field(s, mut v, "part", "Its part", "$value/part", width)
+            tick_row(mut v, "live", "Follows while it lasts", now.truth_or("live", false), "flag", "$value/live", width)
+            if now.truth_or("live", false) { data_field(s, mut v, "lag", "Lag", "@line/data/0/$value/lag", " s", width) }
+            if now.has("add") {
+                data_field(s, mut v, "x", "Aside", "@line/data/0/$value/add/0", " m", width)
+                data_field(s, mut v, "y", "Above", "@line/data/0/$value/add/1", " m", width)
+                data_field(s, mut v, "z", "Ahead", "@line/data/0/$value/add/2", " m", width)
+            } else { tick_row(mut v, "off", "Set off from it", false, "place", "$value/add", width) }
+        }
+        if channel == "at" && !fast {
+            tick_row(mut v, "walk", "Walks along points from here", walks, "walk", value, width)
+            if walks {
+                if now.find("along") is .Some(way) && way.kind == bleed_engine.data.Kind.List { card_words(mut v, "points", "${way.items.len()} points of the file", width) }
+                else { word_field(s, mut v, "along", "Points", "$value/along", width) }
+                data_field(s, mut v, "speed", "Speed", "@line/data/1/$value/speed", " m/s", width)
+                data_field(s, mut v, "stride", "A step every", "@line/data/0/$value/stride", " m", width)
+                word_field(s, mut v, "sound", "Step sound", "$value/sound", width)
+            }
+        }
+    }
+}
+
+// ---- the preview ----
+
+/// A sound as the editor lets it be heard: its loudness goes by the rhythm it names, and one that comes from a place
+/// is quieter the farther the camera is from it and heard from its side. The game's stage has its own way for that.
+pub fn App.as_heard(s: App, a: bleed_engine.timeline.Audible) -> bleed_engine.timeline.Audible {
+    let out = a.clone()
+    if a.rhythm.len() > 0 { out.envelope = s.by_rhythm(a) }
+    let place = [x for x in a.at]
+    if a.near.len() > 0 && bleed_engine.editor.path_of_id(s.studio.value_at(s.studio.scene, ""), a.near) is .Some(path) {
+        let m = s.studio.middle_of(path)
+        place = [m.x, m.y, m.z]
+    }
+    if place.len() != 3 { return out }
+    let camera = s.studio.viewer.camera
+    let way = bleed_engine.space.Vec3.new(place[0] - camera.at.x, place[1] - camera.at.y, place[2] - camera.at.z)
+    let far = way.dot(way).sqrt()
+    let gain = 1.0 / (1.0 + far / HALVED_AT)
+    out.envelope = [(p.0, p.1 * gain) for p in out.envelope]
+    let right = bleed_engine.space.Vec3.new(std.f64.cos(camera.turn), 0.0, std.f64.sin(camera.turn))
+    if far > 0.001 { out.side = (a.side + right.dot(way) / far).max(-1.0).min(1.0) }
+    out
+}
+
+/// How far a sound is heard at half its loudness in the editor, in metres.
+const HALVED_AT: f64 = 8.0
+
+fn App.by_rhythm(s: App, a: bleed_engine.timeline.Audible) -> Vec<(f64, f64)> {
+    let table = s.studio.value_at("lampRhythms.json", "")
+    let kept = [(p.0, p.1) for p in a.envelope]
+    let .Some(data) = table.find(a.rhythm) else { return kept }
+    let .Ok(rhythm) = try bleed_engine.world.read_rhythm(data) else { return kept }
+    if a.envelope.len() == 0 { return kept }
+    let out: Vec<(f64, f64)> = []
+    let end = a.envelope[a.envelope.len() - 1].0
+    let time = a.envelope[0].0
+    let k: u64 = 1
+    while true {
+        while k < a.envelope.len() && a.envelope[k].0 < time { k += 1 }
+        let value = if k >= a.envelope.len() { a.envelope[a.envelope.len() - 1].1 } else {
+            let (t0, low) = a.envelope[k - 1]
+            let (t1, high) = a.envelope[k]
+            if t1 > t0 { low + (high - low) * ((time - t0) / (t1 - t0)).max(0.0).min(1.0) } else { high }
+        }
+        out.push((time, value * rhythm.at(a.since + time, a.number, a.by).max(0.0)))
+        if time >= end { break }
+        time = (time + 0.05).min(end)
+    }
+    out
+}
+
+// ---- lamps of a rhythm or a group ----
+
+/// The lamps of the scene that the lamp tracks "rhythm:x" and "group:x" light, each with its path and the colour it has
+/// `time` seconds in: its tint as bright as the `power` of its tracks says.
+fn App.lamps_of(s: App, q: bleed_engine.timeline.Sequence, time: f64) -> Vec<(str, [f64; 3])> {
+    let gains: Vec<(str, f64)> = []
+    for t in 0..q.tracks.len() {
+        let target = q.tracks[t].target.clone()
+        if q.tracks[t].kind != "lamp" || !bleed_engine.timeline.track_plays(q, t) || (!target.starts_with("rhythm:") && !target.starts_with("group:")) { continue }
+        let .Some(v) = q.tracks[t].at("power", time) else { continue }
+        if v.numbers.len() > 0 { gains.push((move target, v.numbers[0])) }
+    }
+    let out: Vec<(str, [f64; 3])> = []
+    if gains.len() == 0 { return out }
+    let lamps = s.studio.value_at(s.studio.scene, "lights")
+    for k in 0..lamps.items.len() {
+        let by_rhythm = "rhythm:${lamps.items[k].text_or("rhythm", "")}"
+        let by_group = "group:${lamps.items[k].text_or("group", "")}"
+        let by: f64 = 1.0
+        let named = false
+        for g in gains { if g.0 == by_rhythm || g.0 == by_group { by *= g.1; named = true } }
+        if !named { continue }
+        let colour: [f64; 3] = [by, by, by]
+        if lamps.items[k].find("tint") is .Some(tint) && tint.items.len() == 3 { for n in 0..3u64 { colour[n] = tint.items[n].x * by } }
+        out.push(("lights/$k", colour))
+    }
+    out
+}
+
+/// Shows those lamps as the sequence has them at this moment. The room is lit anew once, with the lamps on their own;
+/// after that only their brightness changes.
+pub fn App.line_lamps(mut s: App, q: bleed_engine.timeline.Sequence, time: f64) needs { bleed_engine.gl.Gl } {
+    // The drawer of one lamp shows that lamp by itself.
+    if s.lamps_shown() { s.line.lamps_apart = ""; return }
+    let lit = s.lamps_of(q, time)
+    if lit.len() == 0 { s.line_lamps_rest(); return }
+    let paths: Vec<str> = [l.0.clone() for l in lit]
+    let key = "${s.studio.scene} ${s.studio.version_of(s.studio.scene)}"
+    for p in paths { key = "$key $p" }
+    if key != s.line.lamps_apart {
+        s.studio.lamps_apart(paths)
+        s.line.lamps_apart = key
+    }
+    let colours: Vec<[f64; 3]> = []
+    for l in lit { colours.push(l.1) }
+    s.studio.lamps_shine(colours)
+    s.view_changed = true
+}
+
+pub fn App.line_lamps_rest(mut s: App) needs { bleed_engine.gl.Gl } {
+    if s.line.lamps_apart.len() == 0 { return }
+    s.line.lamps_apart = ""
+    s.studio.lamp_rest()
+    s.view_changed = true
+}

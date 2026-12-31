@@ -11,6 +11,73 @@ function drawn(picture, side) {
 /** All pictures of a stack have one size: one that is larger or smaller is drawn anew. */
 const squared = (picture, side) => (picture.width === side && picture.height === side ? picture : drawn(picture, side));
 
+/** Bytes of one point of a texture, by its format. */
+const POINT = { rgba8: 4, rgba16f: 8, rgba32f: 16, depth: 4 };
+
+/** Bytes of a texture with its smaller copies, `levels` in all. */
+function textureBytes(width, height, layers, point, levels = 1) {
+  let points = 0;
+  for (let level = 0; level < levels; level++) points += Math.max(1, width >> level) * Math.max(1, height >> level);
+  return points * layers * point;
+}
+
+/**
+ * Counts what `gl` is told to draw from now until `stop()`, for the performance overlay; set `calls` and `triangles`
+ * back to 0 where a frame begins.
+ */
+function countDraws(gl) {
+  const count = { calls: 0, triangles: 0 };
+  const add = (mode, vertices, copies) => {
+    count.calls++;
+    count.triangles += (mode === 4 ? vertices / 3 : mode >= 5 ? vertices - 2 : 0) * copies;
+  };
+  const { drawArrays, drawElements, drawArraysInstanced, drawElementsInstanced } = gl;
+  gl.drawArrays = (mode, first, n) => (add(mode, n, 1), drawArrays.call(gl, mode, first, n));
+  gl.drawElements = (mode, n, type, at) => (add(mode, n, 1), drawElements.call(gl, mode, n, type, at));
+  gl.drawArraysInstanced = (mode, first, n, copies) => (add(mode, n, copies), drawArraysInstanced.call(gl, mode, first, n, copies));
+  gl.drawElementsInstanced = (mode, n, type, at, copies) => (add(mode, n, copies), drawElementsInstanced.call(gl, mode, n, type, at, copies));
+  count.stop = () => {
+    for (const name of ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced']) delete gl[name];
+  };
+  return count;
+}
+
+/** The time of the graphics card for what is drawn between `begin` and `end`; null where it can't be measured. */
+function gpuTimer(gl) {
+  const clock = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+  if (!clock) return null;
+  // A few, used in turn: an answer comes some frames later.
+  const queries = [0, 1, 2, 3].map(() => gl.createQuery());
+  const waiting = [];
+  let next = 0;
+  let open = false;
+  let last = -1;
+  return {
+    begin() {
+      if (open || waiting.length === queries.length) return;
+      gl.beginQuery(clock.TIME_ELAPSED_EXT, queries[next]);
+      open = true;
+    },
+    /** `drew`: false when nothing was drawn, so there is nothing to learn. */
+    end(drew = true) {
+      if (!open) return;
+      open = false;
+      gl.endQuery(clock.TIME_ELAPSED_EXT);
+      if (!drew) return;
+      waiting.push(queries[next]);
+      next = (next + 1) % queries.length;
+    },
+    /** Milliseconds of the newest frame that is answered, below 0 before the first. */
+    read() {
+      while (waiting.length && gl.getQueryParameter(waiting[0], gl.QUERY_RESULT_AVAILABLE)) {
+        const query = waiting.shift();
+        if (!gl.getParameter(clock.GPU_DISJOINT_EXT)) last = gl.getQueryParameter(query, gl.QUERY_RESULT) / 1e6;
+      }
+      return last;
+    },
+  };
+}
+
 /**
  * Functions for the engine; `machine` gives its memory, `pictures` are images waiting for textures. When the page has
  * no canvas yet, `gl` is null and `open(gl)` gives it later. `wantsDeep`: keep depths from 1 near to 0 far if the card
@@ -36,6 +103,13 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
   let empty = null;
   /** Setters of uniforms by their kind, for `gl_set`. */
   let setters = null;
+  /** Bytes of the buffers, textures and render targets that exist, for the performance overlay. */
+  let held = 0;
+  /** `thing` (a buffer or a texture) has `size` bytes from now on. */
+  const holds = (thing, size) => {
+    held += size - (thing.held ?? 0);
+    thing.held = size;
+  };
 
   function shader(kind, source) {
     const s = gl.createShader(kind);
@@ -51,6 +125,7 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
 
   function open(context) {
     gl = context;
+    held = 0;
     usedArray = nothing = null;
     usedTextures.length = 0;
     usedProgram = usedBlend = usedDepth = usedView = null;
@@ -113,6 +188,7 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
     const buffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(gl.ARRAY_BUFFER, numbers(at, n), gl.STATIC_DRAW);
+    holds(buffer, n * 4);
     const whole = sizes.reduce((sum, size) => sum + size, 0) * 4;
     let from = 0;
     sizes.forEach((size, i) => {
@@ -138,12 +214,14 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
     gl.activeTexture(gl.TEXTURE0 + BENCH);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    holds(texture, POINT.rgba8);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     return { kind: gl.TEXTURE_2D, texture };
   }
 
   function forgetTexture(texture) {
     gl.deleteTexture(texture);
+    holds(texture, 0);
     usedTextures.forEach((used, slot) => { if (used === texture) usedTextures[slot] = null; });
   }
 
@@ -166,9 +244,37 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
     ]);
   }
 
+  /** Where a single picture gets its smaller copies, and the frame that layers are read through. */
+  let lateStack = null;
+  let lateFrame = null;
+  let lateSide = 0;
+
+  /** A mesh of vertices of 32 bytes: with these bytes, or with room for so many. */
+  function litMesh(content) {
+    const array = gl.createVertexArray();
+    const buffer = gl.createBuffer();
+    useArray(array);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, content, gl.STATIC_DRAW);
+    holds(buffer, content.byteLength ?? content);
+    // place, texture, layer, two lights (always on, electric), blinking lamp and its strength
+    [
+      [0, 3, gl.FLOAT, false, 0], [1, 2, gl.FLOAT, false, 12], [2, 1, gl.UNSIGNED_SHORT, false, 20],
+      [5, 2, gl.UNSIGNED_BYTE, false, 22], [3, 4, gl.UNSIGNED_INT_2_10_10_10_REV, true, 24],
+      [4, 4, gl.UNSIGNED_INT_2_10_10_10_REV, true, 28],
+    ].forEach(([i, size, kind, normalized, from]) => {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, size, kind, normalized, 32, from);
+    });
+    return keep({ array, buffer });
+  }
+
   if (gl) open(gl);
   return {
     open,
+    /** For the performance overlay: the bytes held on the card, and what draws. */
+    bytesHeld: () => held,
+    context: () => gl,
     gl_program(vertexAt, vertexSize, fragmentAt, fragmentSize, namesAt, namesSize) {
       try {
         const program = gl.createProgram();
@@ -213,23 +319,8 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
     gl_uniform_list: (place, size, at, n) => gl[`uniform${size}fv`](things[place], numbers(at, n)),
     gl_uniform_matrix: (place, at, n) => gl.uniformMatrix4fv(things[place], false, numbers(at, n)),
 
-    gl_mesh(at, n) {
-      const array = gl.createVertexArray();
-      const buffer = gl.createBuffer();
-      useArray(array);
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(machine.wasm.memory.buffer, at, n), gl.STATIC_DRAW);
-      // place, texture, layer, two lights (always on, electric), blinking lamp and its strength
-      [
-        [0, 3, gl.FLOAT, false, 0], [1, 2, gl.FLOAT, false, 12], [2, 1, gl.UNSIGNED_SHORT, false, 20],
-        [5, 2, gl.UNSIGNED_BYTE, false, 22], [3, 4, gl.UNSIGNED_INT_2_10_10_10_REV, true, 24],
-        [4, 4, gl.UNSIGNED_INT_2_10_10_10_REV, true, 28],
-      ].forEach(([i, size, kind, normalized, from]) => {
-        gl.enableVertexAttribArray(i);
-        gl.vertexAttribPointer(i, size, kind, normalized, 32, from);
-      });
-      return keep({ array, buffer });
-    },
+    gl_mesh: (at, n) => litMesh(new Uint8Array(machine.wasm.memory.buffer, at, n)),
+    gl_empty_mesh: (n) => litMesh(n),
     gl_simple_mesh(size) {
       const array = gl.createVertexArray();
       const buffer = gl.createBuffer();
@@ -242,6 +333,7 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
     gl_fill_simple_mesh(mesh, at, n) {
       gl.bindBuffer(gl.ARRAY_BUFFER, things[mesh].buffer);
       gl.bufferData(gl.ARRAY_BUFFER, numbers(at, n), gl.DYNAMIC_DRAW);
+      holds(things[mesh].buffer, n * 4);
     },
     gl_change_mesh(mesh, from, at, n) {
       gl.bindBuffer(gl.ARRAY_BUFFER, things[mesh].buffer);
@@ -252,7 +344,11 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
       if (usedArray === things[mesh].array) useArray(empty);
       gl.deleteVertexArray(things[mesh].array);
       gl.deleteBuffer(things[mesh].buffer);
-      if (things[mesh].shape) gl.deleteBuffer(things[mesh].shape);
+      holds(things[mesh].buffer, 0);
+      if (things[mesh].shape) {
+        gl.deleteBuffer(things[mesh].shape);
+        holds(things[mesh].shape, 0);
+      }
       drop(mesh);
     },
     gl_bind_mesh: (mesh) => useArray(mesh ? things[mesh].array : empty),
@@ -289,6 +385,7 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
       gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 6, gl.RGBA8, side, side, Math.max(1, layers));
+      holds(texture, textureBytes(side, side, Math.max(1, layers), POINT.rgba8, 6));
       setting(gl.TEXTURE_2D_ARRAY, [
         [gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.NEAREST],
         [gl.TEXTURE_WRAP_S, gl.REPEAT], [gl.TEXTURE_WRAP_T, gl.REPEAT],
@@ -299,6 +396,44 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
       const { texture, side } = things[stack];
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
       gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, side, side, 1, gl.RGBA, gl.UNSIGNED_BYTE, squared(pictures[picture], side));
+    },
+    /**
+     * One picture with its smaller copies. Those of a whole stack take long to make, so the picture gets them in a
+     * stack of its own and all of them are copied over: they are the same as if the whole stack had come at once.
+     */
+    gl_late_picture(stack, layer, picture) {
+      const { texture, side } = things[stack];
+      lateStack ??= gl.createTexture();
+      lateFrame ??= gl.createFramebuffer();
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, lateStack);
+      if (lateSide !== side) {
+        gl.deleteTexture(lateStack);
+        lateStack = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, lateStack);
+        gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 6, gl.RGBA8, side, side, 1);
+        lateSide = side;
+      }
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, side, side, 1, gl.RGBA, gl.UNSIGNED_BYTE, squared(pictures[picture], side));
+      gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+      const before = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, lateFrame);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
+      for (let step = 0, size = side; step < 6 && size; step++, size >>= 1) {
+        gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, lateStack, step, 0);
+        gl.copyTexSubImage3D(gl.TEXTURE_2D_ARRAY, step, 0, 0, layer, 0, 0, size, size);
+      }
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, before);
+    },
+    gl_copy_layer(stack, layer, picture) {
+      const { texture, side } = things[stack];
+      const points = new ImageData(side, side);
+      const before = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+      lateFrame ??= gl.createFramebuffer();
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, lateFrame);
+      gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture, 0, layer);
+      gl.readPixels(0, 0, side, side, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(points.data.buffer));
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, before);
+      pictures[picture].getContext('2d').putImageData(points, 0, 0);
     },
     gl_make_smaller(stack) {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, things[stack].texture);
@@ -323,6 +458,7 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
       gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, side, side, Math.max(1, layers));
+      holds(texture, textureBytes(side, side, Math.max(1, layers), POINT.rgba8));
       flatTexture(gl.TEXTURE_2D_ARRAY, true);
       return keep({ texture, kind: gl.TEXTURE_2D_ARRAY, side });
     },
@@ -338,6 +474,7 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texStorage2D(gl.TEXTURE_2D, 1, mixed ? gl.RGBA16F : gl.RGBA32F, width, height);
+      holds(texture, textureBytes(width, height, 1, mixed ? POINT.rgba16f : POINT.rgba32f));
       flatTexture(gl.TEXTURE_2D, mixed);
       return keep({ texture, kind: gl.TEXTURE_2D, width });
     },
@@ -364,6 +501,7 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
       gl.texImage2D(
         gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, side, side, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null,
       );
+      holds(texture, textureBytes(side, side, 1, POINT.depth));
       flatTexture(gl.TEXTURE_2D, true);
       setting(gl.TEXTURE_2D, [
         [gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL],
@@ -384,12 +522,14 @@ function glForEngine(gl, machine, pictures, wantsDeep = false) {
       ];
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      holds(texture, textureBytes(width, height, 1, POINT.rgba8));
       setting(gl.TEXTURE_2D, sharp);
       gl.bindTexture(gl.TEXTURE_2D, depth);
       gl.texImage2D(
         gl.TEXTURE_2D, 0, deep ? gl.DEPTH_COMPONENT32F : gl.DEPTH_COMPONENT24, width, height, 0, gl.DEPTH_COMPONENT,
         deep ? gl.FLOAT : gl.UNSIGNED_INT, null,
       );
+      holds(depth, textureBytes(width, height, 1, POINT.depth));
       setting(gl.TEXTURE_2D, sharp);
       gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);

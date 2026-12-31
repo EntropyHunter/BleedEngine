@@ -71,6 +71,8 @@ pub struct Movement {
     /// After `length` it goes back to `again`; without that it ends.
     pub looped: bool
     pub again: f64
+    /// A pause at the end of every round, drawn from these seconds; nothing moves meanwhile.
+    pub rest: Option<bleed_engine.timeline.Range> = .None
     /// How long it takes to come in and to go out.
     pub fade: f64
     /// It ends as soon as the person has something else to do: walks, talks, holds something.
@@ -94,7 +96,7 @@ pub fn Movement.of(written: bleed_engine.timeline.Sequence) -> Movement {
     let s = bleed_engine.timeline.unrolled(written.clone())
     let m = Movement {
         length: s.length.max(1.0 / RATE), looped: s.loop_to > s.loop_from, again: s.loop_from, fade: s.fade.max(0.001),
-        gives_way: s.gives_way, cues: [], holds: [], touches: [], limbs_adapt: s.limbs_adapt, starts: [-1; 14], samples: [], weights: []
+        gives_way: s.gives_way, rest: s.rest, cues: [], holds: [], touches: [], limbs_adapt: s.limbs_adapt, starts: [-1; 14], samples: [], weights: []
     }
     if m.looped { m.length = s.loop_to }
     for t in 0..s.tracks.len() {
@@ -221,6 +223,11 @@ pub struct Mover {
     /// The movement that stopped last and how far it was, so that it can be taken up again.
     pub left: i64 = -1
     pub left_time: f64 = 0.0
+    /// The pause at the end of this round: how long it is (-1 outside one), how much of it has gone by, and how many
+    /// rounds have been.
+    waiting: f64 = -1.0
+    waited: f64 = 0.0
+    rounds: u64 = 0
     /// Whom the head turns to, how far the turn has come (0 to 1) and where they are.
     pub gaze_at: str = ""
     pub gaze: f64 = 0.0
@@ -284,14 +291,29 @@ pub fn Mover.step(mut m: Mover, of: Movement, dt: f64) -> Passed {
         m.time += dt
         if m.time >= of.length {
             if of.looped {
-                let span = of.length - of.again
-                m.time = of.again + (if span > 0.0 { (m.time - of.length) % span } else { 0.0 })
-                passed.around = true
+                if of.rest is .Some(rest) && m.waiting < 0.0 {
+                    m.waiting = rest.low + (rest.high - rest.low) * bleed_engine.timeline.share_of(m.rounds)
+                    m.rounds += 1
+                    m.waited = 0.0
+                }
+                let past = m.time - of.length
+                if m.waited + past < m.waiting {
+                    m.waited += past
+                    m.time = of.length
+                } else {
+                    let over = if m.waiting > 0.0 { past - (m.waiting - m.waited) } else { past }
+                    let span = of.length - of.again
+                    m.time = of.again + (if span > 0.0 { over % span } else { 0.0 })
+                    m.waiting = -1.0
+                    passed.around = true
+                }
             } else {
                 m.time = of.length
                 passed.ended = true
             }
         }
+        // A pause left over from a movement given up counts for nothing.
+        if m.time < of.length { m.waiting = -1.0 }
         passed.to = m.time
     }
     let whom = if plays && !passed.ended { of.looks_at(m.time) } else { "" }

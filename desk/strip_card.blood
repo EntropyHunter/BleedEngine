@@ -4,7 +4,7 @@ namespace desk
 // with it.
 
 /// The six ways of easing as they are offered; the last one opens the curve.
-const EASE_NAMES: [str; 6] = ["Even", "Slow start", "Slow end", "Slow both", "At once", "Own"]
+const EASE_NAMES: [str; 7] = ["Even", "Slow start", "Slow end", "Slow both", "At once", "Own", "Written"]
 const TILE: f32 = 42.0
 
 fn ease_at(n: u64) -> bleed_engine.timeline.Ease {
@@ -14,6 +14,7 @@ fn ease_at(n: u64) -> bleed_engine.timeline.Ease {
         2u64 => bleed_engine.timeline.Ease.Out
         3u64 => bleed_engine.timeline.Ease.InOut
         4u64 => bleed_engine.timeline.Ease.Hold
+        6u64 => bleed_engine.timeline.Ease.Write
         _ => bleed_engine.timeline.Ease.Curve
     }
 }
@@ -113,6 +114,15 @@ pub fn App.set_card_number(mut s: App, path: str, x: f64) {
         let at = "tracks/$t/channels/$channel/${s.line.picks[i].index}/value"
         let node = s.studio.value_at(s.line.file, at)
         let number = bleed_engine.data.number(kept)
+        // A place fastened to something stays one: its offset moves instead.
+        if node.kind == bleed_engine.data.Kind.Record {
+            let .Some(shown) = s.sequence().tracks[t].at(channel, time) else { continue }
+            let numbers = [x for x in shown.numbers]
+            if part < numbers.len() { numbers[part] = kept }
+            let value = bleed_engine.data.list([bleed_engine.data.number(x) for x in numbers])
+            let _ = s.studio.put(s.line.file, at, bleed_engine.timeline.keep_place(node, value), "Change a moment", s.line.strip.writing)
+            continue
+        }
         let to = if node.kind == bleed_engine.data.Kind.List { "$at/$part" } else { at }
         let _ = s.studio.put(s.line.file, to, move number, "Change a moment", s.line.strip.writing)
     }
@@ -198,7 +208,9 @@ pub fn moment_card(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
             card_words(mut v, "next", "From here to the next moment", wide)
             let now = s.moment_ease(t, time)
             v.row("eases", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: TILE + 18.0 }, gap: 2.0 }) { mut v =>
-                for n in 0..6u64 { ease_tile(mut v, n, now == ease_at(n), (wide - 10.0) / 6.0, Msg.Line(LineMsg.Strip(StripMsg.Card(.Ease(n.to_u32()))))) }
+                // Writing letter by letter is only for what holds words.
+                let ways: u64 = if has_words(q.tracks[t]) { 7 } else { 6 }
+                for n in 0..ways { ease_tile(mut v, n, now == ease_at(n), (wide - 2.0 * (ways - 1).to_f32()) / ways.to_f32(), Msg.Line(LineMsg.Strip(StripMsg.Card(.Ease(n.to_u32()))))) }
             }
             v.row("acts", ui.Box { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 5.0 }) { mut v =>
                 card_button(mut v, "copy", "Copy", 56.0, .Copy)
@@ -270,6 +282,14 @@ fn value_rows(s: App, mut v: ui.View<Msg>, q: bleed_engine.timeline.Sequence, t:
             }
             row += 1
         }
+        if channel == "at" || channel == "turn" || channel == "pitch" || channel == "lookAt" {
+            for i in 0..s.line.picks.len() {
+                if channel_of(s.line.picks[i]) != channel { continue }
+                v.row_ix(row, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug }) { mut v => fastened_fields(s, mut v, "tracks/$t/channels/$channel/${s.line.picks[i].index}", channel, width) }
+                row += 1
+                break
+            }
+        }
     }
 }
 
@@ -278,6 +298,11 @@ fn camera_rows(s: App, mut v: ui.View<Msg>, q: bleed_engine.timeline.Sequence, t
     for (channel, label, key) in [("at", "Stands", "stands"), ("lookAt", "Looks at", "looks")] {
         if q.tracks[t].at(channel, time) is .None { continue }
         card_said(mut v, key, label, s.camera_place(q, t, channel, time), width)
+        for i in 0..s.line.picks.len() {
+            if channel_of(s.line.picks[i]) != channel { continue }
+            v.col("fast-$key", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug }) { mut v => fastened_fields(s, mut v, "tracks/$t/channels/$channel/${s.line.picks[i].index}", channel, width) }
+            break
+        }
     }
     for (channel, label, key) in [("angle", "Lens", "lens"), ("roll", "Tilt", "tilt")] {
         if q.tracks[t].at(channel, time) is .None { continue }
@@ -321,6 +346,14 @@ fn card_button(mut v: ui.View<Msg>, key: str, label: str, width: f32, what: Card
     v.button_box(key, label, ui.Sizing.Fixed { pt: width }, ui.Sizing.Fixed { pt: 23.0 }, style, Msg.Line(LineMsg.Strip(StripMsg.Card(what))))
 }
 
+/// Whether a channel of the track holds words.
+fn has_words(t: bleed_engine.timeline.Track) -> bool {
+    for c in 0..t.channels.len() {
+        for k in 0..t.channels[c].keys.len() { if t.channels[c].keys[k].value.word.len() > 0 { return true } }
+    }
+    false
+}
+
 /// A point of the little curve of a way of easing; "own" is drawn with an overshoot.
 fn ease_point(n: u64, u: f32, width: f32) -> ui.canvas.Pt {
     let share = bleed_engine.timeline.eased(ease_at(n), [0.3, 1.3, 0.7, -0.3], u.to_f64()).to_f32()
@@ -341,6 +374,14 @@ fn ease_tile(mut v: ui.View<Msg>, n: u64, on: bool, width: f32, move msg: Msg) {
                 c.line(ease_point(n, 0.0, width), ui.canvas.Pt.new(left + across, TILE - 9.0), line)
                 c.line(ui.canvas.Pt.new(left + across, TILE - 9.0), ui.canvas.Pt.new(left + across, 9.0), line)
                 c.line(ui.canvas.Pt.new(left + across, 9.0), ui.canvas.Pt.new(left + across + 4.0, 9.0), line)
+            } else if n == 6 {
+                // Letter by letter: steps.
+                for k in 0..4 {
+                    let from = ui.canvas.Pt.new(left + across * k.to_f32() / 4.0, TILE - 9.0 - (TILE - 18.0) * k.to_f32() / 4.0)
+                    let over = ui.canvas.Pt.new(left + across * (k + 1).to_f32() / 4.0, from.y)
+                    c.line(from, over, line)
+                    c.line(over, ui.canvas.Pt.new(over.x, from.y - (TILE - 18.0) / 4.0), line)
+                }
             } else {
                 for k in 0..12 { c.line(ease_point(n, k.to_f32() / 12.0, width), ease_point(n, (k + 1).to_f32() / 12.0, width), line) }
             }

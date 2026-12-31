@@ -44,6 +44,8 @@ pub struct MotionShow {
     pub play_from: f64 = -1.0,
     /// A file asked to be played here as soon as it is read.
     pub play_wanted: bool = false,
+    /// Where walks put time into the open sequence, see `walk_delays`.
+    pub delays: Vec<(f64, f64)> = [],
     /// Where the mannequin of the open file stands: place and turn in degrees.
     pub mannequin: Option<[f64; 4]> = .None,
     mannequin_of: str = "",
@@ -516,6 +518,14 @@ pub fn App.motion_refresh(mut s: App, q: bleed_engine.timeline.Sequence) {
         }
     }
     let q = bleed_engine.timeline.placed(q, bleed_engine.timeline.now_marks(q, stands))
+    // Keys that look toward a point are turned as for the moment shown.
+    let names = s.studio.place_names()
+    let points: Vec<[f64; 3]> = []
+    let found: Vec<str> = []
+    for name in names {
+        if s.studio.named_place(name) is .Some(at) { found.push(name.clone()); points.push(at) }
+    }
+    let q = bleed_engine.timeline.aimed(q, s.line.position, found, points)
     s.line.motion.strokes = []
     s.line.motion.spots = []
     s.line.motion.labels = []
@@ -584,6 +594,7 @@ pub fn App.motion_look(mut s: App) {
     let points: Vec<bleed_engine.space.Vec3> = [sp.at for sp in s.line.motion.spots]
     for stroke in s.line.motion.strokes { for p in stroke.points { points.push(p) } }
     if s.look_at_camera_way() { return }
+    if s.look_at_front() { return }
     // A movement of no place of its own is looked at where its mannequin stands, near enough to work on the pose.
     if s.line.motion.placeless && s.line.motion.mannequin is .Some(place) {
         s.line.motion.seen = s.line.file.clone()
@@ -604,6 +615,24 @@ pub fn App.motion_look(mut s: App) {
     let around = bleed_engine.space.Vec3.new(0.8, 0.8, 0.8)
     s.studio.look_to(bleed_engine.space.Bounds { low: box.low.minus(around), high: box.high.plus(around) })
     s.view_changed = true
+}
+
+/// What a place of the scene opens or shuts is looked at from before it, near.
+fn App.look_at_front(mut s: App) -> bool {
+    if s.listed_pair() is .None { return false }
+    let .Some(found) = s.open_made() else { return false }
+    if !bleed_engine.timeline.made_to_a_goal(found.1.kind) { return false }
+    let front = bleed_engine.timeline.front_of(found.1.shape)
+    if front.x.abs() + front.z.abs() < 0.3 { return false }
+    s.line.motion.seen = s.line.file.clone()
+    s.studio.viewer.camera.turn = std.f64.atan2(-front.x, front.z)
+    let box = bleed_engine.timeline.made_bounds(found.1)
+    let size = box.high.minus(box.low)
+    // What lies flat, as the lid of a box, is seen from above more.
+    s.studio.viewer.camera.tilt = if size.y < 0.5 * size.x.max(size.z) && size.x.min(size.z) > size.y { -0.7 } else { -0.12 }
+    s.studio.viewer.show_near(box)
+    s.view_changed = true
+    true
 }
 
 /// A movement of the camera is looked at from where its whole way fits, from above when the eye does not have it so.
@@ -671,7 +700,13 @@ fn App.grab_dot(mut s: App, dot: u64) needs { bleed_engine.gl.Gl } {
     s.open_dock(Dock.Timeline)
     // Ctrl+Z after this undoes it, though the mouse was in the 3D view.
     s.line.focused = true
-    let time = s.sequence().tracks[g.track].channels
+    let written = s.sequence()
+    // The points of a walk are not keys of the file and cannot be pulled.
+    let walked = bleed_engine.timeline.walked(written.clone(), bleed_engine.data.record())
+    for c in 0..written.tracks[g.track].channels.len() {
+        if written.tracks[g.track].channels[c].name == g.channel && written.tracks[g.track].channels[c].keys.len() != walked.tracks[g.track].channels[c].keys.len() { return }
+    }
+    let time = written.tracks[g.track].channels
     for c in time { if c.name == g.channel && g.key < c.keys.len() { s.line.position = c.keys[g.key].time } }
     s.line.picks = [bleed_engine.timeline.Pick { track: g.track, list: "channels/${g.channel}", index: g.key }]
     s.line.motion.pulling = .Some(Pulling { grip: move g, turned: 0.0 })
@@ -820,8 +855,9 @@ pub fn motion_overlay(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
             }
         }
         if s.line.motion.grips.len() > 0 && !pieces {
-            let first = "Pull a dot"
-            let second = if s.line.motion.grips[0].angle { "to turn more or less · Ctrl: every 15°" } else { "to move that moment · Ctrl: every 5 cm" }
+            let opens = s.place_shown() && s.open_made() is .Some(found) && found.1.kind == bleed_engine.timeline.MadeKind.Opens
+            let first = if opens { "Pull the orange dot" } else { "Pull a dot" }
+            let second = if opens { "to open more or less · Ctrl: every 15°" } else if s.line.motion.grips[0].angle { "to turn more or less · Ctrl: every 15°" } else { "to move that moment · Ctrl: every 5 cm" }
             v.stack("hint", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v => way_hint(mut v, first, second, width, height) }
         }
         if s.line.motion.note.len() > 0 {

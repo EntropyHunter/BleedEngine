@@ -89,3 +89,59 @@ test "cut off or broken compact data is refused" {
     let long_count: [u8; 8] = [0u8, 'B', 'D', 1, 0, 12, 200, 1]
     assert (try parse(long_count)) is .Err(_)
 }
+
+fn words(xs: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in xs { out.push_u32_le(std.f32.to_bits(x)) }
+    out
+}
+
+test "an array that repeats itself is folded small and comes back the same" {
+    let xs: Vec<f32> = []
+    for i in 0..3000 {
+        let corner = i % 6
+        xs.push((i / 6).to_f32() * 0.37)
+        xs.push(if corner < 3 { 0.0 } else { 2.5 })
+        for k in 0..11 { xs.push(k.to_f32() * 0.1) }
+    }
+    let bytes = words(xs)
+    let small = fold(bytes, 7)
+    assert small.len() * 6 < bytes.len()
+    let .Some(back) = unfold(small) else { assert false; return }
+    assert back.0 == 7 && back.1 == bytes
+}
+
+test "a part of a long array is unfolded alone" {
+    let xs: Vec<f32> = []
+    for i in 0..200_001 { xs.push((i % 700).to_f32() + (i / 9000).to_f32() * 0.5) }
+    let bytes = words(xs)
+    let small = fold(bytes, 7)
+    let .Some(back) = unfold(small) else { assert false; return }
+    assert back.1 == bytes
+    for (from, to) in [(0u64, 200_001u64), (0, 5), (77_999, 78_001), (78_000, 156_000), (150_000, 200_001), (200_001, 200_001)] {
+        let .Some(part) = unfold_words(small, from, to) else { assert false; return }
+        assert part == bytes[from * 4..to * 4].to_vec()
+    }
+    assert unfold_words(small, 5, 200_002) is .None
+}
+
+test "arrays without repeats, with loose bytes and empty ones are folded too" {
+    let seed: u32 = 77
+    let bytes: Vec<u8> = []
+    for n in 0..1031 {
+        let small = fold(bytes, 1)
+        let .Some(back) = unfold(small) else { assert false; return }
+        assert back.1 == bytes
+        seed = (seed & 0xFFFF) * 25173 + 13849
+        bytes.push(if n % 97 < 40 { 5 } else { ((seed >> 7) & 255).to_u8() })
+    }
+}
+
+test "bytes that were not folded are refused" {
+    assert unfold([]) is .None
+    assert unfold([1, 9, 3, 4, 5, 6, 7, 8, 9]) is .None
+    let small = fold(words([1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 3.0]), 7)
+    assert unfold(small[0..small.len() - 1]) is .None
+    small[4] = 200
+    assert unfold(small) is .None
+}

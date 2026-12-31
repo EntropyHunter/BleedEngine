@@ -18,6 +18,12 @@ pub fn value_at(keys: Vec<Key>, time: f64, angle: bool) -> Option<Sample> {
     if n == 0 { return .None }
     if time < keys[0].time { return if keys[0].cut { .None } else { .Some(keys[0].value.clone()) } }
     let i = last_key_before(keys, time)
+    // The next word grows out of this one, or from nothing when it does not begin with it.
+    if i + 1 < n && keys[i].ease == Ease.Write && !keys[i + 1].cut && keys[i + 1].value.word.len() > 0 {
+        let long = keys[i + 1].time - keys[i].time
+        let share = if long > 0.0 { (time - keys[i].time) / long } else { 1.0 }
+        return .Some(Sample { word: written_so_far(keys[i].value.word, keys[i + 1].value.word, share) })
+    }
     if i + 1 == n || keys[i].ease == Ease.Hold || keys[i + 1].cut || keys[i].value.numbers.len() == 0 {
         return .Some(keys[i].value.clone())
     }
@@ -38,6 +44,18 @@ pub fn value_at(keys: Vec<Key>, time: f64, angle: bool) -> Option<Sample> {
     .Some(Sample { numbers: move numbers })
 }
 
+/// The part of `to` that stands after the share of the time: what both begin with is there from the start.
+fn written_so_far(from: str, to: str, share: f64) -> str {
+    // The places between letters, in bytes: a letter of several bytes is written at once.
+    let ends: Vec<u64> = []
+    for i in 1..to.len() + 1 { if i == to.len() || to.byte(i) >= 192 || to.byte(i) < 128 { ends.push(i) } }
+    let had: u64 = if to.starts_with(from) { from.len() } else { 0 }
+    let kept: u64 = 0
+    for end in ends { if end <= had { kept += 1 } }
+    let letters = kept + (share.max(0.0).min(1.0) * (ends.len() - kept).to_f64() + 0.000001).trunc().to_u64()
+    if letters == 0 { "" } else { to[0..ends[(if letters < ends.len() { letters } else { ends.len() }) - 1]].clone() }
+}
+
 /// The number of the last key that is not after the time; the time is not before the first key.
 fn last_key_before(keys: Vec<Key>, time: f64) -> u64 {
     let low: u64 = 0
@@ -55,7 +73,7 @@ fn number_of(k: Key, c: u64, otherwise: f64) -> f64 { if c < k.value.numbers.len
 pub fn eased(ease: Ease, handles: Vec<f64>, u: f64) -> f64 {
     match ease {
         .Hold => 0.0
-        .Line | .Smooth => u
+        .Line | .Smooth | .Write => u
         .In => u * u
         .Out => u * (2.0 - u)
         .InOut | .Turn => u * u * (3.0 - 2.0 * u)
@@ -113,7 +131,34 @@ fn speed_at(keys: Vec<Key>, i: u64, c: u64, angle: bool) -> f64 {
 pub fn gone_round(s: Sequence, time: f64) -> f64 {
     let round = s.loop_to - s.loop_from
     if round <= 0.0 || time < s.loop_to { return time }
+    if s.rest is .Some(rest) { return rested(s, time, rest) }
     s.loop_from + (time - s.loop_from) % round
+}
+
+/// Gone round with a pause before every further round, held at the end of the round. Round `k` begins about `k` times
+/// the round and the middle pause later, moved by its own draw, so that every pause lies in the range.
+fn rested(s: Sequence, time: f64, rest: Range) -> f64 {
+    let round = s.loop_to - s.loop_from
+    let middle = (rest.low + rest.high) / 2.0
+    let swing = (rest.high - rest.low) / 4.0
+    let each = round + middle
+    let k = std.f64.floor((time - s.loop_to - middle) / each) + 1.0
+    while k >= 0.0 {
+        let begins = s.loop_to + k * each + middle + swing * (2.0 * share_of(k.to_u64()) - 1.0)
+        if begins <= time {
+            let into = time - begins
+            return if into < round { s.loop_from + into } else { s.loop_to }
+        }
+        k -= 1.0
+    }
+    s.loop_to
+}
+
+/// The same number from 0 to 1 for the same round, every time.
+pub fn share_of(n: u64) -> f64 {
+    let seed = n * 2_654_435_761 + 1_234_567
+    for _ in 0..4 { let _ = next_share(mut seed) }
+    next_share(mut seed)
 }
 
 /// The value of the track's channel with this name.

@@ -1,0 +1,240 @@
+namespace bleed_engine.project
+
+// The recordings of lines. The one that a game plays for a line lies in sounds/voices/<folder>/<key>.<ext>, the key
+// being `voice_key(who, words)`. Its other takes lie in sounds/takes/<folder>/<key>~<number>.<ext>, where no game looks.
+// Nothing here ever drops a recording: what gives way to a new one stays as a take.
+
+pub const VOICES: str = "sounds/voices/"
+pub const TAKES: str = "sounds/takes/"
+
+/// A recording of a line as the packs hold it.
+pub struct Recording {
+    pub name: str,
+    pub size: u64,
+    pub who: str,
+    pub key: str,
+    /// Its number among the takes of the line.
+    pub take: u64,
+    /// The words it was said with, when the line has other words now.
+    pub before: str,
+    /// Who said it, when the line is somebody else's now.
+    pub by: str,
+    /// How much faster the game plays the speaker's voice; 0 when it says nothing.
+    pub pitch: f64
+}
+
+pub fn Recording.heard(r: Recording) -> bool { r.name.starts_with(VOICES) }
+
+pub fn Recording.duplicate(r: Recording) -> Recording {
+    Recording { name: r.name.clone(), size: r.size, who: r.who.clone(), key: r.key.clone(), take: r.take, before: r.before.clone(), by: r.by.clone(), pitch: r.pitch }
+}
+
+/// What the page does with the packs, in this order. `Put` stores the new sound that the caller holds.
+@derive(Copy, Eq)
+pub enum TakeHow { Move, Copy, Put }
+
+pub struct TakeStep { pub how: TakeHow, pub from: str, pub to: Recording }
+
+/// Small letters and digits, Polish marks dropped, anything else one underscore.
+pub fn plain_name(text: str) -> str {
+    let out = ""
+    let digits = "abcdefghijklmnopqrstuvwxyz0123456789"
+    for c in text.lower().chars() {
+        let plain = match c {
+            261u32 => "a", 263u32 => "c", 281u32 => "e", 322u32 => "l", 324u32 => "n", 243u32 => "o", 347u32 => "s", 378u32 => "z", 380u32 => "z",
+            _ => ""
+        }
+        if plain.len() > 0 { out.push(plain) }
+        else if (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) {
+            let at = (if c >= 97u32 { c - 97u32 } else { c - 48u32 + 26u32 }).to_u64()
+            out.push(digits[at..at + 1])
+        }
+        else if out.len() > 0 && !out.ends_with("_") { out.push("_") }
+    }
+    if out.ends_with("_") { return out[0..out.len() - 1].clone() }
+    out
+}
+
+/// The folder a name of VOICES or TAKES lies in: "sounds/voices/mum/x.mp3" → "mum".
+fn folder_in(name: str) -> str {
+    let parts = name.split("/")
+    if parts.len() < 4 { "" } else { parts[2].clone() }
+}
+
+fn ending_of(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() < 2 { "mp3" } else { parts[parts.len() - 1].lower() }
+}
+
+/// The takes of one line, the newest first.
+pub fn takes_of(all: [Recording], who: str, said: str) -> Vec<Recording> {
+    let key = voice_key(who, said)
+    let out: Vec<Recording> = []
+    for i in 0..all.len() { if all[i].key == key { out.push(all[i].duplicate()) } }
+    out.sort_by_key { x => 1000000000u64 - x.take }
+    out
+}
+
+/// The take that the game plays.
+pub fn heard_take(all: [Recording], who: str, said: str) -> Option<Recording> {
+    let key = voice_key(who, said)
+    for i in 0..all.len() { if all[i].key == key && all[i].heard() { return .Some(all[i].duplicate()) } }
+    .None
+}
+
+/// The folder of a speaker: where most of their recordings are; for a new voice one named after them.
+pub fn voice_folder(all: [Recording], who: str) -> str {
+    let found: Map<str, u64> = Map.new()
+    let best = ""
+    let most = 0u64
+    for i in 0..all.len() {
+        if all[i].who != who || !all[i].heard() { continue }
+        let folder = folder_in(all[i].name)
+        let n = ((try found.get(folder)).ok() ?? 0u64) + 1
+        let _ = found.insert(folder.clone(), n)
+        if n > most { most = n; best = folder }
+    }
+    if most > 0 { return best }
+    let base = plain_name(who)
+    if base.len() == 0 { base = "voice" }
+    let name = base.clone()
+    let k = 2u64
+    while folder_taken(all, name, who) { name = "${base}_$k"; k += 1 }
+    name
+}
+
+fn folder_taken(all: [Recording], folder: str, who: str) -> bool {
+    for i in 0..all.len() { if all[i].who != who && folder_in(all[i].name) == folder { return true } }
+    false
+}
+
+/// The folder for a line: that of its takes, else that of its speaker.
+fn line_folder(all: [Recording], who: str, said: str) -> str {
+    let takes = takes_of(all, who, said)
+    if takes.len() > 0 { folder_in(takes[0].name) } else { voice_folder(all, who) }
+}
+
+fn next_take(takes: [Recording]) -> u64 {
+    let most = 0u64
+    for i in 0..takes.len() { if takes[i].take > most { most = takes[i].take } }
+    most + 1
+}
+
+fn pitch_of(all: [Recording], who: str) -> f64 {
+    for i in 0..all.len() { if all[i].who == who && all[i].pitch > 0.0 { return all[i].pitch } }
+    0.0
+}
+
+fn take_name(folder: str, key: str, take: u64, from: str) -> str { "$TAKES$folder/$key~$take.${ending_of(from)}" }
+
+/// The heard take steps aside, under a name of its own.
+fn put_aside(old: Recording, mut out: Vec<TakeStep>) {
+    let to = old.duplicate()
+    to.name = take_name(folder_in(old.name), old.key, old.take, old.name)
+    out.push(TakeStep { how: TakeHow.Move, from: old.name.clone(), to })
+}
+
+/// A new recording of a line becomes the one that is heard; `ending` is that of its file.
+pub fn add_take(all: [Recording], who: str, said: str, ending: str) -> Vec<TakeStep> {
+    let out: Vec<TakeStep> = []
+    let key = voice_key(who, said)
+    let folder = line_folder(all, who, said)
+    let takes = takes_of(all, who, said)
+    if heard_take(all, who, said) is .Some(old) { put_aside(old, mut out) }
+    let to = Recording { name: "$VOICES$folder/$key.$ending", size: 0, who: who.clone(), key, take: next_take(takes), before: "", by: "", pitch: pitch_of(all, who) }
+    out.push(TakeStep { how: TakeHow.Put, from: "", to })
+    out
+}
+
+/// Makes another take the heard one; "Use it anyway" for a take said with other words.
+pub fn use_take(all: [Recording], who: str, said: str, name: str) -> Vec<TakeStep> {
+    let out: Vec<TakeStep> = []
+    for t in takes_of(all, who, said) {
+        if t.name != name || t.heard() { continue }
+        if heard_take(all, who, said) is .Some(old) { put_aside(old, mut out) }
+        let to = t.duplicate()
+        to.name = "$VOICES${folder_in(t.name)}/${t.key}.${ending_of(t.name)}"
+        to.before = ""
+        to.by = ""
+        out.push(TakeStep { how: TakeHow.Move, from: t.name.clone(), to })
+    }
+    out
+}
+
+/// The words or the speaker of a line changed. Its recordings go along as takes that the game does not play, marked
+/// with what they were said with; the old heard one also stays where it is, so that undo brings the line back whole.
+pub fn carry_takes(all: [Recording], who: str, before: str, now_who: str, now_said: str) -> Vec<TakeStep> {
+    let out: Vec<TakeStep> = []
+    let old_key = voice_key(who, before)
+    let key = voice_key(now_who, now_said)
+    if old_key == key { return out }
+    let olds = takes_of(all, who, before)
+    if olds.len() == 0 { return out }
+    let news = takes_of(all, now_who, now_said)
+    let folder = if who == now_who { folder_in(olds[0].name) } else { line_folder(all, now_who, now_said) }
+    let number = next_take(news)
+    for t in olds {
+        if has_size(news, t.size) { continue }
+        // A take that was itself carried here moves on; anything else stays and is copied.
+        let moves = !t.heard() && t.before.len() > 0
+        let to = t.duplicate()
+        to.name = take_name(folder, key, number, t.name)
+        to.key = key.clone()
+        to.who = now_who.clone()
+        to.take = number
+        if to.before.len() == 0 { to.before = before.clone() }
+        if to.by.len() == 0 && who != now_who { to.by = who.clone() }
+        to.pitch = pitch_of(all, now_who)
+        out.push(TakeStep { how: if moves { TakeHow.Move } else { TakeHow.Copy }, from: t.name.clone(), to })
+        number += 1
+    }
+    out
+}
+
+fn has_size(list: [Recording], size: u64) -> bool {
+    for i in 0..list.len() { if list[i].size == size { return true } }
+    false
+}
+
+// ---- files named for a list ----
+
+/// The file name (without ending) that "List for recording…" gives a line.
+pub fn recording_stem(who: str, said: str) -> str {
+    let words = plain_name(said).split("_")
+    let first = ""
+    for i in 0..words.len() {
+        if i < 4 { first = if i == 0 { words[i].clone() } else { "${first}_${words[i]}" } }
+    }
+    "${plain_name(who)}-$first-${voice_key(who, said)}"
+}
+
+/// Whether a dropped file is named for this line; the ending does not matter, nor what stands before the key.
+pub fn file_is_for(file: str, who: str, said: str) -> bool {
+    let parts = file.split(".")
+    let stem = if parts.len() < 2 { file.clone() } else { file[0..file.len() - parts[parts.len() - 1].len() - 1].clone() }
+    let key = voice_key(who, said)
+    stem == key || stem.ends_with("-$key")
+}
+
+fn quoted(text: str) -> str { "\"${text.replace("\"", "\"\"")}\"" }
+
+/// The list to read from: speaker, line and file name, as a CSV file.
+pub fn recording_list(lines: [(str, str)]) -> str {
+    let out = "speaker,line,file name\n"
+    for i in 0..lines.len() {
+        let (who, said) = lines[i].clone()
+        out = "$out${quoted(who)},${quoted(said)},${recording_stem(who, said)}.mp3\n"
+    }
+    out
+}
+
+/// The recordings as they are after a step, for planning several changes at once.
+pub fn follow(mut all: Vec<Recording>, step: TakeStep) {
+    let rest: Vec<Recording> = []
+    for i in 0..all.len() {
+        let gone = step.how == TakeHow.Move && all[i].name == step.from
+        if !gone && all[i].name != step.to.name { rest.push(all[i].duplicate()) }
+    }
+    rest.push(step.to.duplicate())
+    all = move rest
+}

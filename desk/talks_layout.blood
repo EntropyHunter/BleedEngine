@@ -1,0 +1,189 @@
+namespace desk
+
+// Where everything of a talk stands: a flat list of pieces with their places, from the top of the talk. The same list
+// draws the Script look and the Blocks look, and tells what lies under the pointer.
+
+@derive(Copy, Eq)
+pub enum TalkPart { Line, Narration, Mark, Frame, Note, Head, Branch, Wire, Next, More,
+    /// Of the board only: a condition, a question, a red pill, a small word, a wire across and a bent one.
+    Cond, Ask, Pill, Label, Across, Elbow }
+
+pub struct TalkPiece {
+    pub part: TalkPart,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// The step, answer or list the piece is of.
+    pub path: str,
+    pub who: str,
+    /// The words, cut into lines.
+    pub lines: Vec<str>,
+    /// The number of an answer, the number of a place to add at, or 1 for the project's own mark.
+    pub n: u64,
+    pub ends: bool,
+    /// Of a part that the tried talk skips.
+    pub dim: bool
+}
+
+/// The size of the words of a line, and how high one row of them is.
+pub const SAY: f32 = 14.5
+pub const SAY_HIGH: f32 = 20.0
+/// The widest a talk is shown.
+pub const TALK_WIDE: f32 = 780.0
+
+pub fn lines_in(what: str, room: f32, size: f32) -> Vec<str> { wrap_words(what, (room * 12.5 / size).max(40.0)) }
+
+fn talk_piece(part: TalkPart, x: f32, y: f32, w: f32, h: f32, path: str, who: str, move lines: Vec<str>) -> TalkPiece {
+    TalkPiece { part, x, y, w, h, path: path.clone(), who: who.clone(), lines: move lines, n: 0, ends: false, dim: false }
+}
+
+/// What the layout needs to know besides the blocks.
+pub struct Lay { pub stages: Vec<bleed_engine.graph.NamedValue>, pub facts: bleed_engine.graph.Facts, pub blocks_look: bool, pub called: bleed_engine.data.Value,
+    /// The state the talk is tried from; nothing when it is not tried.
+    pub tried: bleed_engine.data.Value,
+    /// The question that waits for an answer, "" when none does.
+    pub asking: str,
+    /// How wide the screen's middle is, for what stands side by side.
+    pub wide: f32 }
+
+/// How wide the words of a line stand in a piece of this width.
+pub fn said_room(w: f32, blocks_look: bool) -> f32 { if blocks_look { w - 24.0 } else if w < 560.0 { w - 142.0 } else { w - 162.0 } }
+
+/// The blocks of one list from `y` down, `w` wide; gives where they end.
+pub fn lay_list(l: Lay, blocks: Vec<bleed_engine.talks.Block>, list: str, x: f32, y: f32, w: f32, mut out: Vec<TalkPiece>) -> f32 {
+    let at = y
+    for b in blocks { at = lay_block(l, b, x, at, w, mut out) + 2.0 }
+    if list.len() > 0 {
+        let next = talk_piece(TalkPart.Next, x, at, w, 30.0, list, "", [])
+        next.n = blocks.len()
+        out.push(next)
+        at += 32.0
+    }
+    at
+}
+
+fn said_box(l: Lay, part: TalkPart, b: bleed_engine.talks.Block, x: f32, y: f32, w: f32, mut out: Vec<TalkPiece>) -> f32 {
+    let lines = lines_in(b.text, said_room(w, false), SAY)
+    let head: f32 = if part == TalkPart.Narration { 0.0 } else { 15.0 }
+    let h = (15.0 + head + lines.len().to_f32() * SAY_HIGH).max(if part == TalkPart.Narration { 34.0 } else { 46.0 })
+    out.push(talk_piece(part, x, y, w, h, b.path, b.who, move lines))
+    y + h
+}
+
+fn lay_block(l: Lay, b: bleed_engine.talks.Block, x: f32, y: f32, w: f32, mut out: Vec<TalkPiece>) -> f32 {
+    match b.shape {
+        .Line => said_box(l, TalkPart.Line, b, x, y, w, mut out)
+        .Narration => said_box(l, TalkPart.Narration, b, x, y, w, mut out)
+        .Mark => {
+            let said = if b.field == "remember" { remembers_said(b.text, l.called) } else { b.text.clone() }
+            let lines = lines_in(said, w - 130.0, 12.5)
+            let h = 30.0 + (lines.len().to_f32() - 1.0).max(0.0) * 17.0
+            let mark = talk_piece(TalkPart.Mark, x, y, w, h, b.path, "", move lines)
+            mark.n = if b.field == "remember" { 0 } else if b.ends { 1 } else { 2 }
+            out.push(mark)
+            y + h
+        }
+        .Frame => {
+            let words = only_when(l, b.when)
+            let ways = [w.clone() for w in b.ways]
+            let inside = if ways.len() > 0 { ways[0].blocks.clone() } else { [] }
+            lay_framed(l, b.path, words, b.when, b.ends, inside, "", x, y, w, mut out)
+        }
+        .Choice | .Turns => {
+            let at = y
+            for k in 0..b.ways.len() {
+                let way = b.ways[k].clone()
+                let words = if b.shape == bleed_engine.talks.Shape.Turns { "Time ${k + 1}" }
+                    else if way.when.kind == bleed_engine.data.Kind.Nothing { "Otherwise" }
+                    else { only_when(l, way.when) }
+                at = lay_framed(l, b.path, words, way.when, false, way.blocks, way.list, x, at, w, mut out) + 6.0
+            }
+            at
+        }
+        .Question => lay_question(l, b, x, y, w, mut out)
+    }
+}
+
+/// The words of a condition's chip.
+fn only_when(l: Lay, when: bleed_engine.data.Value) -> str { "Only when ${bleed_engine.talks.plainly(l.facts, when, l.stages, l.called)}" }
+
+/// A dashed frame with a chip over what it holds; dimmed while the tried start does not meet its condition.
+fn lay_framed(l: Lay, path: str, words: str, when: bleed_engine.data.Value, ends: bool, blocks: Vec<bleed_engine.talks.Block>, list: str, x: f32, y: f32, w: f32, mut out: Vec<TalkPiece>) -> f32 {
+    let inside = [b.clone() for b in blocks]
+    let into = list.clone()
+    let over = ends
+    // A way that ends the talk says so at its top and takes no more lines.
+    if inside.len() > 0 && inside[inside.len() - 1].field == "end" { let _ = (try inside.pop()).ok(); into = ""; over = true }
+    let skipped = l.tried.kind != bleed_engine.data.Kind.Nothing && when.kind != bleed_engine.data.Kind.Nothing && !bleed_engine.graph.Situation.of_value(l.tried.clone()).meets(l.facts, when)
+    let said = if skipped { skipped_words(words.replace("Only when ", "")) } else if over { "then the talk ends here" } else { "" }
+    let lines = lines_in(words, (w - 210.0).max(120.0), 12.0)
+    let chip = (lines.len().to_f32() - 1.0).max(0.0) * 16.0
+    let frame = talk_piece(TalkPart.Frame, x, y, w, 0.0, path, said, move lines)
+    let place = out.len()
+    out.push(frame)
+    let end = lay_list(l, inside, into, x + 6.0, y + 34.0 + chip, w - 12.0, mut out)
+    out[place].h = end - y + 6.0
+    if skipped { for k in place..out.len() { out[k].dim = true } }
+    end + 8.0
+}
+
+fn lay_question(l: Lay, b: bleed_engine.talks.Block, x: f32, y: f32, w: f32, mut out: Vec<TalkPiece>) -> f32 {
+    let at = said_box(l, TalkPart.Line, b, x, y, w, mut out)
+    let waits = l.asking.len() > 0 && l.asking == b.text
+    let note = talk_piece(TalkPart.Note, x + 66.0, at, w - 66.0, 18.0, "", "", [if waits { "Your turn: click an answer or press its number" } else { "The player answers:" }])
+    note.n = if waits { 1 } else { 0 }
+    out.push(note)
+    at += 22.0
+    let count = b.ways.len()
+    // Ways stand side by side while each has room, else under one another.
+    let across = if w >= 700.0 && count >= 3 { 3 } else if w >= 520.0 && count >= 2 { 2 } else { 1 }
+    let gap: f32 = 24.0
+    let outer = if w >= 700.0 && across == 2 { w + 48.0 } else { w }
+    let left = x - (outer - w) / 2.0
+    let each = (outer - gap * (across - 1).to_f32()) / across.to_f32()
+    let wire = talk_piece(TalkPart.Wire, left + each / 2.0, at, outer - each, 22.0, "", "", [])
+    wire.n = across
+    out.push(wire)
+    at += 22.0
+    let row = 0u64
+    while row < count {
+        let low = at
+        let places: Vec<u64> = []
+        for i in 0..across {
+            let k = row + i
+            if k >= count { break }
+            let way = b.ways[k].clone()
+            let wx = left + (each + gap) * i.to_f32()
+            let head = lines_in(way.head, each - 54.0, SAY)
+            let hh = 18.0 + head.len().to_f32() * SAY_HIGH
+            let branch = talk_piece(TalkPart.Branch, wx, at, each, 0.0, way.list, "", [])
+            places.push(out.len())
+            out.push(branch)
+            let answer = talk_piece(TalkPart.Head, wx, at, each, hh, way.head_path, "", move head)
+            answer.n = k + 1
+            out.push(answer)
+            let start = at + hh + 8.0
+            let end = lay_list(l, way.blocks, way.list, wx + 6.0, start, each - 12.0, mut out)
+            low = low.max(end + 8.0)
+        }
+        for p in places { out[p].h = low - at }
+        at = low + 10.0
+        row += across
+    }
+    let back = talk_piece(TalkPart.Wire, left + each / 2.0, at - 8.0, outer - each, 22.0, "up", "", [])
+    back.n = across
+    out.push(back)
+    at + 20.0
+}
+
+/// "Remembers: a, b" with the project's words for the flags.
+pub fn remembers_said(text: str, called: bleed_engine.data.Value) -> str {
+    let names = text.replace("Remembers: ", "").split(", ")
+    let out = ""
+    for n in names {
+        let words = bleed_engine.talks.flag_words(n, called)
+        out = if out.len() == 0 { words } else { "$out, $words" }
+    }
+    "Remembers: $out"
+}

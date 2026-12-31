@@ -1,0 +1,74 @@
+namespace bleed_engine.timeline
+
+// A key of `turn` or `pitch` may say `{"toward": a point or [x, y, z], "add": [x, y, z]}`: the angle at which that point
+// is seen from where the thing of the track stands at this moment, so that it stays looked at while it walks. The move
+// towards such a key eases as towards any other, the shorter way round.
+
+/// Whether the place of a key looks toward a point. (`{"of": "ahead", "toward": …}` is a place, not an angle.)
+pub fn looks_toward(place: bleed_engine.data.Value) -> bool {
+    place.kind == bleed_engine.data.Kind.Record && place.has("toward") && !place.has("of")
+}
+
+/// The camera and the player count their angles their own way: see `bearing`.
+pub fn counts_as_eyes(target: str) -> bool { target == "player" || target == "camera" }
+
+/// Degrees at which `to` is seen from `from`, as the channel "turn" or "pitch" counts them. A thing turns from +z
+/// towards +x and a positive pitch lowers its front; the eyes (the camera, the player) turn from -z and a positive
+/// pitch looks up. Nothing for another channel, or straight above and below for "turn".
+pub fn bearing(from: [f64; 3], to: [f64; 3], eyes: bool, channel: str) -> Option<f64> {
+    let dx = to[0] - from[0]
+    let dz = to[2] - from[2]
+    let flat = (dx * dx + dz * dz).sqrt()
+    if channel == "turn" {
+        if flat < 0.000001 { return .None }
+        return .Some(std.f64.atan2(dx, if eyes { -dz } else { dz }) / RADIANS)
+    }
+    if channel != "pitch" { return .None }
+    let up = std.f64.atan2(to[1] - from[1], flat) / RADIANS
+    .Some(if eyes { up } else { -up })
+}
+
+/// Where the `at` channel of a track of `target` has it at `time`.
+pub fn stands_at(s: Sequence, target: str, time: f64) -> Option<[f64; 3]> {
+    for t in 0..s.tracks.len() {
+        if s.tracks[t].target != target || !track_plays(s, t) { continue }
+        for c in 0..s.tracks[t].channels.len() {
+            if s.tracks[t].channels[c].name != "at" { continue }
+            let .Some(sample) = value_at(s.tracks[t].channels[c].keys, time, false) else { continue }
+            if sample.numbers.len() >= 3 { return .Some([sample.numbers[0], sample.numbers[1], sample.numbers[2]]) }
+        }
+    }
+    .None
+}
+
+/// The sequence with every `toward` key given the angle for the moment `time`, for one who shows it without a game:
+/// `names` and `points` say where the named points are. A key whose point or whose own place is not known keeps what it
+/// shows.
+pub fn aimed(s: Sequence, time: f64, names: Vec<str>, points: Vec<[f64; 3]>) -> Sequence {
+    let out = s.clone()
+    for t in 0..out.tracks.len() {
+        let target = out.tracks[t].target.clone()
+        for c in 0..out.tracks[t].channels.len() {
+            let channel = out.tracks[t].channels[c].name.clone()
+            for k in 0..out.tracks[t].channels[c].keys.len() {
+                let place = out.tracks[t].channels[c].keys[k].place.clone()
+                if !looks_toward(place) { continue }
+                let .Some(toward) = place.find("toward") else { continue }
+                let to: [f64; 3] = [0.0, 0.0, 0.0]
+                let known = false
+                if toward.kind == bleed_engine.data.Kind.List && toward.items.len() == 3 {
+                    to = [toward.items[0].x, toward.items[1].x, toward.items[2].x]
+                    known = true
+                } else {
+                    for n in 0..names.len() { if names[n] == toward.s && n < points.len() { to = points[n]; known = true } }
+                }
+                if !known { continue }
+                if place.find("add") is .Some(add) { for n in 0..3u64 { if n < add.items.len() { to[n] += add.items[n].x } } }
+                let .Some(from) = stands_at(s, target, time) else { continue }
+                let .Some(angle) = bearing(from, to, counts_as_eyes(target), channel) else { continue }
+                out.tracks[t].channels[c].keys[k].value = Sample { numbers: [angle] }
+            }
+        }
+    }
+    out
+}

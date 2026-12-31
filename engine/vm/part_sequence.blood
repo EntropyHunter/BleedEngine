@@ -19,22 +19,32 @@ pub enum SequenceFun {
     Cue,
     /// pose(name, time, options): Where the things of a sequence stand `time` seconds into it, as { target: { channel: value } } with angles in radians, and a camera track as camera: { x, y, z, yaw, pitch, roll, fov }; a sequence with a loop goes round in it; nothing plays and nothing is moved, the script keeps the time and does the moving. Options: points (what a key {of: a name, add} means, without it the key's "shown" stays), lasting (the whole sequence squeezed or stretched into this many seconds), since (events after that moment, up to `time`, are called).
     Pose,
+    /// blocked(name, time, points, target): whether a `yields` track of `target` in this sequence has one of the points [x, y, z] ahead of it `time` seconds in; for scripts that keep the time of `pose` themselves and wait.
+    Blocked,
     /// update(): Moves everything that plays on by the time of the stage; call it every frame.
     Update,
     /// skip(): Jumps to the end of what plays and can be skipped.
     Skip,
     /// stop(name): Ends a sequence or cue at once. Without a name ends everything that plays, and whoever waits for it never goes on.
-    Stop
+    Stop,
+    /// given(): What `play` got as `given`, for the sequence whose tracks and events the stage is being asked about; nothing outside of one.
+    Given
 }
 
 /// One sequence or cue that is playing.
 struct Playback {
     handle: u64,
     name: str,
+    /// What it is known by while it plays: the name, or with `on` the things it plays on as well, or `as`.
+    key: str,
+    /// What `on` said: (the name in the file, the thing it is played on).
+    on: Vec<(str, str)>,
     running: bleed_engine.timeline.Running,
     /// The player has skipped it: what only takes time does not any more.
     skipped: bool,
     camera: bool,
+    /// A person track moves the player: the game takes the controls away while it plays.
+    moves_player: bool,
     skippable: bool,
     /// The stage's clock at the last step.
     clock: f64,
@@ -59,8 +69,16 @@ struct Shelf {
     next: u64 = 0,
     playing: Vec<Playback> = [],
     cues: Vec<LoadedCue> = [],
-    posed: Vec<PosedSequence> = []
+    posed: Vec<PosedSequence> = [],
+    /// The playback the stage is being asked about: its handle, 0 for none.
+    current: u64 = 0,
+    /// What playing sequences multiply lamps by: those of one rhythm or one group.
+    gains: Vec<Gain> = []
 }
+
+/// A `lamp` track whose target is "rhythm:<name>" or "group:<name>": by how much every lamp and glow of that rhythm or
+/// group shines while its sequence plays.
+struct Gain { handle: u64, target: str, by: f64 }
 
 /// What a step of a playback asks of the stage, gathered before any script runs.
 struct SequenceStep {
@@ -86,6 +104,8 @@ fn Vm.make_sequence(mut vm: Vm) {
     vm.keep("files", files)
     let promises = obj_value(vm.plain())
     vm.keep("promises", promises)
+    let givens = obj_value(vm.plain())
+    vm.keep("givens", givens)
 }
 
 fn Vm.keep(mut vm: Vm, name: str, v: u64) {
@@ -127,9 +147,11 @@ fn Vm.native_sequence(mut vm: Vm, f: SequenceFun, at: u64, n: u64) -> u64 needs 
         .Play => return vm.start_playback(first, second)?
         .Pose => return vm.pose_of(first, second, vm.arg(at, n, 2))?
         .Cue => return vm.play_cue(first, second)?
+        .Blocked => return boolean(vm.blocked(first, second, vm.arg(at, n, 2), vm.arg(at, n, 3))?)
         .Update => vm.update_playbacks()?
         .Skip => vm.skip_playbacks()?
         .Stop => vm.stop_playbacks(first)?
+        .Given => return vm.given_now()?
     }
     UNDEF
 }
@@ -183,6 +205,12 @@ fn Vm.read_file(mut vm: Vm, name: str) -> bleed_engine.timeline.Sequence needs {
     bleed_engine.timeline.unrolled(bleed_engine.timeline.read_sequence(data))
 }
 
+/// The sequence of this name with the walks written out whose points stand in the file.
+fn Vm.read_walked(mut vm: Vm, name: str) -> bleed_engine.timeline.Sequence needs { Page } fails { Thrown } {
+    let sequence = vm.read_file(name)?
+    bleed_engine.timeline.walked(move sequence, bleed_engine.data.record())
+}
+
 fn Vm.posed_place(vm: Vm, name: str) -> Option<u64> {
     for i in 0..vm.shelf.posed.len() { if vm.shelf.posed[i].name == name { return .Some(i) } }
     .None
@@ -191,7 +219,7 @@ fn Vm.posed_place(vm: Vm, name: str) -> Option<u64> {
 /// The number under which the sequence of this name is kept for poses.
 fn Vm.posed(mut vm: Vm, name: str) -> u64 needs { Page } fails { Thrown } {
     if vm.posed_place(name) is .Some(i) { return i }
-    let sequence = vm.read_file(name)?
+    let sequence = vm.read_walked(name)?
     vm.shelf.posed.push(PosedSequence { name: name.clone(), sequence: move sequence })
     vm.shelf.posed.len() - 1
 }
@@ -209,17 +237,90 @@ fn Vm.numbers_of(mut vm: Vm, v: u64) -> Vec<f64> needs { Page } fails { Thrown }
     numbers
 }
 
-/// The keys of a channel with the places the script knows put in; `add` of a place is added to them.
-fn Vm.keys_at(mut vm: Vm, i: u64, t: u64, c: u64, points: u64) -> Vec<bleed_engine.timeline.Key> needs { Page } fails { Thrown } {
+/// What a key says to add to what was found: `add`, number by number. A place for `at` that comes with a fourth
+/// number says which way the thing it is fastened to faces (degrees), and `add` is counted in its frame.
+fn added(move numbers: Vec<f64>, place: bleed_engine.data.Value, channel: str) -> Vec<f64> {
+    let add: [f64; 3] = [0.0, 0.0, 0.0]
+    let said = place.find("add")
+    if (channel == "at" || channel == "lookAt") && numbers.len() == 4 {
+        if said is .Some(a) { for n in 0..3u64 { if n < a.items.len() { add[n] = a.items[n].x } } }
+        let at = bleed_engine.timeline.fastened([numbers[0], numbers[1], numbers[2]], add, numbers[3])
+        return [at[0], at[1], at[2]]
+    }
+    if said is .Some(a) { for n in 0..numbers.len() { if n < a.items.len() { numbers[n] += a.items[n].x } } }
+    numbers
+}
+
+/// What the stage answers for a place of the thing of this name, `part` of it when one is named; empty when it does not
+/// say.
+fn Vm.asked_place(mut vm: Vm, name: str, part: str, target: str) -> Vec<f64> needs { Page } fails { Thrown } {
+    let record = bleed_engine.data.record().with("of", bleed_engine.data.text(name.clone()))
+    if part.len() > 0 { record = record.with("part", bleed_engine.data.text(part.clone())) }
+    let place = vm.object_of(record)?
+    let kind = vm.text("actor")
+    let target = vm.text(target.clone())
+    let channel = vm.text("at")
+    let found = vm.on_stage("place", [place, kind, target, channel])?
+    if !is_obj(found) { return [] }
+    vm.numbers_of(found)?
+}
+
+/// The angle of a key `{toward, add}` for a thing that stands at `own` (empty: ask the stage): the point written out,
+/// given by `points` or named to the stage; seen from the thing's head when the stage knows one. Nothing when the point
+/// or the thing's place is not known.
+fn Vm.aim_of(mut vm: Vm, place: bleed_engine.data.Value, target: str, channel: str, own: Vec<f64>, points: u64) -> Option<f64> needs { Page } fails { Thrown } {
+    let .Some(toward) = place.find("toward") else { return .None }
+    let to: Vec<f64> = []
+    if toward.kind == bleed_engine.data.Kind.List {
+        for n in 0..toward.items.len() { to.push(toward.items[n].x) }
+    } else {
+        let found = UNDEF
+        if is_obj(points) { found = vm.field(points, toward.s)? }
+        if vm.callable(found) { found = vm.call(found, UNDEF, [])? }
+        to = if is_obj(found) { vm.numbers_of(found)? } else { vm.asked_place(toward.s, place.text_or("part", ""), target)? }
+    }
+    if to.len() < 3 { return .None }
+    if place.find("add") is .Some(add) { for n in 0..3u64 { if n < add.items.len() { to[n] += add.items[n].x } } }
+    let present = vm.asked_place(target, "", target)?
+    let head = vm.asked_place(target, "head", target)?
+    let from = if own.len() >= 3 { [own[0], own[1], own[2]] } else if present.len() >= 3 { [present[0], present[1], present[2]] } else { return .None }
+    if head.len() >= 3 { from[1] = head[1] } else if present.len() >= 3 { from[1] = present[1] }
+    bleed_engine.timeline.bearing(from, [to[0], to[1], to[2]], bleed_engine.timeline.counts_as_eyes(target), channel)
+}
+
+/// The keys of a channel with the places the script knows put in; `add` of a place is added to them. `time` is the
+/// moment they are wanted for.
+fn Vm.keys_at(mut vm: Vm, i: u64, t: u64, c: u64, time: f64, points: u64) -> Vec<bleed_engine.timeline.Key> needs { Page } fails { Thrown } {
     let keys: Vec<bleed_engine.timeline.Key> = [key.clone() for key in vm.shelf.posed[i].sequence.tracks[t].channels[c].keys]
     for k in 0..keys.len() {
         if keys[k].place.kind != bleed_engine.data.Kind.Record { continue }
-        let found = vm.field(points, keys[k].place.text_or("of", ""))?
-        if !is_num(found) && !is_obj(found) { continue }
-        let numbers = vm.numbers_of(found)?
-        if keys[k].place.find("add") is .Some(add) {
-            for n in 0..numbers.len() { if n < add.items.len() { numbers[n] += add.items[n].x } }
+        if bleed_engine.timeline.looks_toward(keys[k].place) {
+            let target = vm.shelf.posed[i].sequence.tracks[t].target.clone()
+            // Where the track itself has the thing at this moment, its places given.
+            let own: Vec<f64> = []
+            for u in 0..vm.shelf.posed[i].sequence.tracks.len() {
+                if vm.shelf.posed[i].sequence.tracks[u].target != target || own.len() > 0 { continue }
+                for d in 0..vm.shelf.posed[i].sequence.tracks[u].channels.len() {
+                    if vm.shelf.posed[i].sequence.tracks[u].channels[d].name != "at" { continue }
+                    let way = vm.keys_at(i, u, d, time, points)?
+                    if bleed_engine.timeline.value_at(way, time, false) is .Some(sample) { own = [x for x in sample.numbers] }
+                }
+            }
+            let channel = vm.shelf.posed[i].sequence.tracks[t].channels[c].name.clone()
+            let place = keys[k].place.clone()
+            if vm.aim_of(place, target, channel, own, points)? is .Some(angle) {
+                keys[k].value = bleed_engine.timeline.Sample { numbers: [angle] }
+            }
+            continue
         }
+        let found = vm.field(points, keys[k].place.text_or("of", ""))?
+        // A point may be a function that says where it is now, as for a sequence that plays.
+        if vm.callable(found) { found = vm.call(found, UNDEF, [])? }
+        if !is_num(found) && !is_obj(found) { continue }
+        let said = vm.numbers_of(found)?
+        // What gives no numbers leaves the key as the file shows it.
+        if said.len() == 0 { continue }
+        let numbers = added(move said, keys[k].place, vm.shelf.posed[i].sequence.tracks[t].channels[c].name)
         keys[k].value = bleed_engine.timeline.Sample { numbers: move numbers }
     }
     keys
@@ -251,7 +352,7 @@ fn Vm.pose_of(mut vm: Vm, name_value: u64, time_value: u64, options: u64) -> u64
         if count == 0 || !bleed_engine.timeline.track_plays(vm.shelf.posed[i].sequence, t) { continue }
         if vm.shelf.posed[i].sequence.tracks[t].kind == "camera" {
             let track = vm.shelf.posed[i].sequence.tracks[t].clone()
-            for c in 0..count { track.channels[c].keys = vm.keys_at(i, t, c, points)? }
+            for c in 0..count { track.channels[c].keys = vm.keys_at(i, t, c, time, points)? }
             let .Some(view) = bleed_engine.timeline.camera_at(track, time) else { continue }
             let seen = vm.view_value(view)
             vm.give(result, "camera", seen)
@@ -262,7 +363,7 @@ fn Vm.pose_of(mut vm: Vm, name_value: u64, time_value: u64, options: u64) -> u64
         vm.put_own(result, target, obj_value(o))
         for c in 0..count {
             let name = vm.shelf.posed[i].sequence.tracks[t].channels[c].name.clone()
-            let keys = vm.keys_at(i, t, c, points)?
+            let keys = vm.keys_at(i, t, c, time, points)?
             let angle = bleed_engine.timeline.is_angle(name)
             let .Some(sample) = bleed_engine.timeline.value_at(keys, time, angle) else { continue }
             if angle { for n in 0..sample.numbers.len() { sample.numbers[n] *= bleed_engine.timeline.RADIANS } }
@@ -276,6 +377,28 @@ fn Vm.pose_of(mut vm: Vm, name_value: u64, time_value: u64, options: u64) -> u64
         for d in due { vm.call_out(0, d.0, d.1, false)? }
     }
     obj_value(result)
+}
+
+/// `Sequence.blocked(name, time, points, target)`
+fn Vm.blocked(mut vm: Vm, name_value: u64, time_value: u64, points: u64, target_value: u64) -> bool needs { Page } fails { Thrown } {
+    let i = vm.posed(vm.name_of(name_value))?
+    let passed = vm.number_of(time_value)?
+    let time = bleed_engine.timeline.gone_round(vm.shelf.posed[i].sequence, passed)
+    let target = vm.name_of(target_value)
+    if !is_obj(points) { return false }
+    let count_value = vm.field(points, "length")?
+    let count = vm.number_of(count_value)?.to_u64()
+    for t in 0..vm.shelf.posed[i].sequence.tracks.len() {
+        if vm.shelf.posed[i].sequence.tracks[t].target != target { continue }
+        let .Some(y) = vm.shelf.posed[i].sequence.tracks[t].yields.clone() else { continue }
+        let .Some(heading) = bleed_engine.timeline.heading_at(vm.shelf.posed[i].sequence.tracks[t], time) else { continue }
+        for n in 0..count {
+            let point = vm.get_index(points, int(n))?
+            let numbers = vm.numbers_of(point)?
+            if numbers.len() == 3 && bleed_engine.timeline.in_way(heading, numbers[0], numbers[2], y) { return true }
+        }
+    }
+    false
 }
 
 fn Vm.cue_place(vm: Vm, name: str) -> Option<u64> {
@@ -296,13 +419,21 @@ fn Vm.play_cue(mut vm: Vm, name_value: u64, options: u64) -> u64 needs { Page } 
     let .Some(i) = vm.cue_place(name) else { fail vm.error("There is no sound cue named “$name”") }
     let seed = (vm.random() * 4_000_000_000_000.0).to_u64()
     let last = std.mem.replace(mut vm.shelf.cues[i].last, [])
-    let voices = bleed_engine.timeline.cast(vm.shelf.cues[i].sequence, mut seed, mut last)
+    let times = vm.field(options, "times")?
+    let long = vm.field(options, "length")?
+    let voices = if is_num(times) || is_num(long) {
+        let given = vm.shelf.cues[i].sequence.clone()
+        if is_num(times) { given = bleed_engine.timeline.with_times(given, as_num(times)) }
+        if is_num(long) { given = bleed_engine.timeline.with_length(given, as_num(long)) }
+        bleed_engine.timeline.cast(given, mut seed, mut last)
+    } else { bleed_engine.timeline.cast(vm.shelf.cues[i].sequence, mut seed, mut last) }
     vm.shelf.cues[i].last = move last
     let told = vm.shelf.cues[i].sequence.told
     let clock = bleed_engine.timeline.CueClock {}
     for k in 0..voices.len() {
         let start = clock.start(voices[k])
-        let lasting = vm.voice_out(voices[k], start, options)?
+        // A mark around the rounds of a clip of clips is for the clock alone.
+        let lasting = if voices[k].mark == bleed_engine.timeline.Around.Sound { vm.voice_out(voices[k], start, options)? } else { 0.0 }
         clock.heard(voices[k], start, lasting)
     }
     num(if told > 0.0 { told } else { clock.end })
@@ -313,8 +444,19 @@ fn Vm.voice_out(mut vm: Vm, voice: bleed_engine.timeline.Voice, delay: f64, opti
     let name = vm.text(voice.name)
     vm.give(o, "name", name)
     vm.give(o, "delay", num(delay))
-    vm.give(o, "volume", num(voice.volume))
+    // A rhythm shapes a voice of known length as a line; one that is as long as its recording takes the loudness of
+    // the moment it starts.
+    let volume = voice.volume
+    if voice.rhythm.len() > 0 {
+        if voice.length is .Some(length) {
+            let shaped = vm.rhythmed([(0.0, volume), (length, volume)], voice.rhythm, voice.by, voice.number, delay)?
+            vm.give_line(o, "envelope", shaped, 1.0)
+        } else { volume *= vm.rhythm_value(voice.rhythm, voice.by, voice.number, delay)? }
+    }
+    vm.give(o, "volume", num(volume))
     vm.give(o, "speed", num(voice.speed))
+    vm.give_place(o, voice.at, voice.near)
+    if voice.range > 0.0 { vm.give(o, "range", num(voice.range)) }
     vm.give(o, "side", num(voice.side))
     if voice.from is .Some(from) { vm.give(o, "offset", num(from)) }
     if voice.length is .Some(length) { vm.give(o, "length", num(length)) }
@@ -322,12 +464,20 @@ fn Vm.voice_out(mut vm: Vm, voice: bleed_engine.timeline.Voice, delay: f64, opti
     if voice.fade_out > 0.0 { vm.give(o, "fadeOut", num(voice.fade_out)) }
     if voice.variant is .Some(variant) { vm.give(o, "variant", num(variant)) }
     if voice.looped { vm.give(o, "loop", TRUE) }
+    if voice.wave.len() > 0 {
+        let wave = vm.text(voice.wave)
+        vm.give(o, "wave", wave)
+        vm.give(o, "frequency", num(voice.hz))
+        vm.give_struck(o, voice.to, voice.filter, voice.q, voice.decay)
+    }
+    vm.give_line(o, "speeds", voice.speeds, 1.0)
+    vm.give_line(o, "lowpass", voice.lowpass, 1.0)
     let lasting = vm.on_stage("voice", [obj_value(o), options])?
     if is_num(lasting) { as_num(lasting) } else { 0.0 }
 }
 
-fn Vm.playing_under(vm: Vm, name: str) -> Option<u64> {
-    for i in 0..vm.shelf.playing.len() { if vm.shelf.playing[i].name == name { return .Some(vm.shelf.playing[i].handle) } }
+fn Vm.playing_under(vm: Vm, key: str) -> Option<u64> {
+    for i in 0..vm.shelf.playing.len() { if vm.shelf.playing[i].key == key { return .Some(vm.shelf.playing[i].handle) } }
     .None
 }
 
@@ -352,8 +502,27 @@ fn Vm.settled(mut vm: Vm, value: u64) -> u64 needs { Page } fails { Thrown } {
 fn Vm.start_playback(mut vm: Vm, name_value: u64, options: u64) -> u64 needs { Page } fails { Thrown } {
     let name = vm.name_of(name_value)
     let sequence = vm.read_file(name)?
-    if vm.playing_under(name) is .Some(handle) { return vm.promise_of(handle)? }
+    // `on`: { a name in the sequence: the thing to play it on }, so that one sequence goes on several sets at once.
+    let others: Vec<(str, str)> = []
+    let on = vm.field(options, "on")?
+    if is_obj(on) {
+        let data = vm.data_of(on)?
+        for n in 0..data.items.len() { others.push((data.names[n].clone(), data.items[n].s.clone())) }
+    }
+    let known = vm.field(options, "as")?
+    let key = if is_str(known) { vm.string_text(known) } else {
+        let key = name.clone()
+        for pair in others { key = "$key ${pair.0}=${pair.1}" }
+        key
+    }
+    if vm.playing_under(key) is .Some(handle) { return vm.promise_of(handle)? }
+    let on_said: Vec<(str, str)> = [(pair.0.clone(), pair.1.clone()) for pair in others]
+    if others.len() > 0 { sequence = bleed_engine.timeline.retargeted(move sequence, others) }
+    // Walks along points that are given now.
+    let ways = vm.ways_of(sequence, options)?
+    sequence = bleed_engine.timeline.walked(move sequence, ways)
     let camera = bleed_engine.timeline.has_camera(sequence)
+    let moves_player = bleed_engine.timeline.moves_player(sequence)
     if camera && vm.camera_taken() { return vm.settled(FALSE)? }
     if sequence.once {
         let seen = vm.on_stage("wasPlayed", [name_value])?
@@ -375,18 +544,48 @@ fn Vm.start_playback(mut vm: Vm, name_value: u64, options: u64) -> u64 needs { P
     let running = bleed_engine.timeline.Running.new(move sequence, from)
     running.take = handle
     let entry = Playback {
-        handle, name: name.clone(), running: move running, skipped: false,
-        camera, skippable: skippable == UNDEF || vm.truthy(skippable), clock, paused: false, volume
+        handle, name: name.clone(), key: key.clone(), on: move on_said, running: move running, skipped: false,
+        camera, moves_player, skippable: skippable == UNDEF || vm.truthy(skippable), clock, paused: false, volume
     }
     let can_skip = entry.skippable
     vm.shelf.playing.push(move entry)
     let about = vm.plain()
     vm.give(about, "camera", boolean(camera))
     vm.give(about, "skippable", boolean(can_skip))
+    if moves_player { vm.give(about, "player", TRUE) }
+    // What the script gave this playing, kept with its handle while it plays.
+    let given = vm.field(options, "given")?
+    let givens = vm.kept("givens")?
+    vm.set_index(givens, int(handle), given)?
+    let before = vm.shelf.current
+    vm.shelf.current = handle
     let _ = vm.on_stage("began", [name_value, obj_value(about)])?
+    vm.shelf.current = before
     // The first step at once: spoken lines and sounds at the start do not wait for the next frame.
     vm.step_playback(handle, 0.0)?
     obj_value(promise)
+}
+
+/// The ways a sequence goes along, from `points` of the options or of `given`; a function says its way now. The other
+/// points may be anything (people, things), so they are not read here.
+fn Vm.ways_of(mut vm: Vm, sequence: bleed_engine.timeline.Sequence, options: u64) -> bleed_engine.data.Value needs { Page } fails { Thrown } {
+    let found = bleed_engine.data.record()
+    let names = bleed_engine.timeline.named_ways(sequence)
+    if names.len() == 0 { return found }
+    let given = vm.field(options, "given")?
+    let sources: Vec<u64> = [vm.field(options, "points")?]
+    if is_obj(given) { sources.push(vm.field(given, "points")?) }
+    for name in names {
+        for source in sources {
+            if !is_obj(source) { continue }
+            let way = vm.field(source, name)?
+            if vm.callable(way) { way = vm.call(way, UNDEF, [])? }
+            if !is_obj(way) { continue }
+            let _ = found.put(name, vm.data_of(way)?)
+            break
+        }
+    }
+    found
 }
 
 fn Vm.camera_taken(vm: Vm) -> bool {
@@ -434,8 +633,24 @@ fn Vm.duck_music(mut vm: Vm) needs { Page } fails { Thrown } {
     let _ = vm.on_stage("duck", [num(level)])?
 }
 
+/// `Sequence.given()`
+fn Vm.given_now(mut vm: Vm) -> u64 needs { Page } fails { Thrown } {
+    if vm.shelf.current == 0 { return UNDEF }
+    let givens = vm.kept("givens")?
+    vm.get_index(givens, int(vm.shelf.current))?
+}
+
 /// Moves one playback on and passes to the stage what that brings; ends it at its end.
 fn Vm.step_playback(mut vm: Vm, handle: u64, passed: f64) needs { Page } fails { Thrown } {
+    let before = vm.shelf.current
+    vm.shelf.current = handle
+    vm.move_on(handle, passed)?
+    vm.shelf.current = before
+}
+
+fn Vm.move_on(mut vm: Vm, handle: u64, passed: f64) needs { Page } fails { Thrown } {
+    let .Some(i) = vm.place_of(handle) else { return }
+    let passed = vm.held_back(i, passed)?
     let .Some(i) = vm.place_of(handle) else { return }
     let to = vm.shelf.playing[i].running.position + passed
     if vm.shelf.playing[i].running.gate >= 0.0 && passed > 0.0 {
@@ -449,7 +664,7 @@ fn Vm.step_playback(mut vm: Vm, handle: u64, passed: f64) needs { Page } fails {
     let due = vm.shelf.playing[i].running.advance(to)
     vm.run_calls(i, handle, due)?
     let .Some(i) = vm.place_of(handle) else { return }
-    vm.resolve_places(i, vm.shelf.playing[i].running.position)?
+    vm.resolve_places(i, vm.shelf.playing[i].running.position, passed)?
     let step = vm.gather(i, handle, move due)
     let finished = step.due.finished
     vm.perform(step)?
@@ -459,10 +674,78 @@ fn Vm.step_playback(mut vm: Vm, handle: u64, passed: f64) needs { Page } fails {
     }
 }
 
+/// What of `passed` goes by for a playback whose tracks may yield. The stage says where others stand (`others(target)`:
+/// points [x, y, z]) and whether the one moved is busy talking or looking (`engaged(target)`).
+fn Vm.held_back(mut vm: Vm, i: u64, passed: f64) -> f64 needs { Page } fails { Thrown } {
+    let any = false
+    for t in 0..vm.shelf.playing[i].running.sequence.tracks.len() { if vm.shelf.playing[i].running.sequence.tracks[t].yields is .Some(_) { any = true } }
+    if !any || passed <= 0.0 || vm.shelf.playing[i].running.gate >= 0.0 { return passed }
+    let handle = vm.shelf.playing[i].handle
+    let held: Vec<bool> = []
+    for t in 0..vm.shelf.playing[i].running.sequence.tracks.len() {
+        let .Some(k) = vm.place_of(handle) else { return passed }
+        let .Some(y) = vm.shelf.playing[k].running.sequence.tracks[t].yields.clone() else { held.push(false); continue }
+        let lag = if t < vm.shelf.playing[k].running.lags.len() { vm.shelf.playing[k].running.lags[t] } else { 0.0 }
+        let heading = bleed_engine.timeline.heading_at(vm.shelf.playing[k].running.sequence.tracks[t], vm.shelf.playing[k].running.position - lag)
+        let target = vm.shelf.playing[k].running.sequence.tracks[t].target.clone()
+        let stop = false
+        if y.when.len() > 0 {
+            let condition = vm.text(y.when.clone())
+            let name = vm.text(target.clone())
+            let holds = vm.on_stage("held", [condition, name])?
+            stop = vm.truthy(holds)
+        }
+        if !stop && y.near.len() > 0 {
+            if vm.place_of(handle) is .Some(at) {
+                let here = bleed_engine.timeline.ground_at(vm.shelf.playing[at].running.sequence.tracks[t], vm.shelf.playing[at].running.position - lag)
+                // A movement of the body says nothing of where it is: the thing itself is asked.
+                if here is .None {
+                    let own = vm.place_now(target.clone(), target.clone())?
+                    if own.len() == 3 { here = .Some((own[0], own[2])) }
+                }
+                let spot = vm.place_now(y.near, target)?
+                if here is .Some(stands) && spot.len() == 3 { stop = bleed_engine.timeline.is_near(heading, stands, spot[0], spot[2], y) }
+            }
+        }
+        if !stop && y.talking {
+            let name = vm.text(target.clone())
+            let busy = vm.on_stage("engaged", [name])?
+            stop = vm.truthy(busy)
+        }
+        if !stop && y.way && heading is .Some(h) {
+            let name = vm.text(target)
+            let others = vm.on_stage("others", [name])?
+            if is_obj(others) {
+                let count_value = vm.field(others, "length")?
+                let count = vm.number_of(count_value)?
+                for n in 0..count.to_u64() {
+                    let point = vm.get_index(others, int(n))?
+                    let numbers = vm.numbers_of(point)?
+                    if numbers.len() == 3 && bleed_engine.timeline.in_way(h, numbers[0], numbers[2], y) { stop = true }
+                }
+            }
+        }
+        held.push(stop)
+    }
+    let .Some(k) = vm.place_of(handle) else { return passed }
+    vm.shelf.playing[k].running.hold(held, passed)
+}
+
+/// Where the thing of this name is now, as the stage answers for a key {of: name}; empty when it does not say.
+fn Vm.place_now(mut vm: Vm, name: str, target: str) -> Vec<f64> needs { Page } fails { Thrown } {
+    let place = vm.object_of(bleed_engine.data.record().with("of", bleed_engine.data.text(name.clone())))?
+    let kind = vm.text("actor")
+    let target = vm.text(target.clone())
+    let channel = vm.text("at")
+    let found = vm.on_stage("place", [place, kind, target, channel])?
+    if !is_obj(found) { return [] }
+    vm.numbers_of(found)?
+}
+
 /// Turns the places of the game into numbers, for the keys that are about to be used: a key that is moved to as soon
 /// as the move towards it starts, a jump when its moment comes. "held" repeats the key before, so that a move starts
 /// wherever the one before it ended. A live place (something that moves) is asked again every time.
-fn Vm.resolve_places(mut vm: Vm, i: u64, position: f64) needs { Page } fails { Thrown } {
+fn Vm.resolve_places(mut vm: Vm, i: u64, position: f64, passed: f64) needs { Page } fails { Thrown } {
     for t in 0..vm.shelf.playing[i].running.sequence.tracks.len() {
         for c in 0..vm.shelf.playing[i].running.sequence.tracks[t].channels.len() {
             for k in 0..vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys.len() {
@@ -470,6 +753,21 @@ fn Vm.resolve_places(mut vm: Vm, i: u64, position: f64) needs { Page } fails { T
                 if key.place.kind != bleed_engine.data.Kind.Record { continue }
                 let from = if key.cut || k == 0 { key.time } else { vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k - 1].time }
                 if k > 0 && from > position + 0.000001 { continue }
+                if bleed_engine.timeline.looks_toward(key.place) {
+                    // Looked at from where the thing is at this moment, so asked anew every time.
+                    let target = vm.shelf.playing[i].running.sequence.tracks[t].target.clone()
+                    let channel = vm.shelf.playing[i].running.sequence.tracks[t].channels[c].name.clone()
+                    let own: Vec<f64> = []
+                    if bleed_engine.timeline.stands_at(vm.shelf.playing[i].running.sequence, target, position) is .Some(at) {
+                        own = [at[0], at[1], at[2]]
+                    }
+                    let given = vm.given_now()?
+                    let points = if is_obj(given) { vm.field(given, "points")? } else { UNDEF }
+                    if vm.aim_of(key.place, target, channel, own, points)? is .Some(angle) {
+                        vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k].value = bleed_engine.timeline.Sample { numbers: [angle] }
+                    }
+                    continue
+                }
                 if key.place.text_or("of", "") == "held" {
                     if k == 0 { continue }
                     let before = vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k - 1].value.clone()
@@ -493,6 +791,28 @@ fn Vm.resolve_places(mut vm: Vm, i: u64, position: f64) needs { Page } fails { T
                 for n in 0..count.to_u64() {
                     let item = vm.get_index(found, int(n))?
                     numbers.push(vm.number_of(item)?)
+                }
+                // Four numbers for a place: what it is fastened to and which way that faces; `add` turns with it.
+                if numbers.len() == 4 {
+                    let name = vm.shelf.playing[i].running.sequence.tracks[t].channels[c].name.clone()
+                    if name == "at" || name == "lookAt" { numbers = added(move numbers, key.place, name) }
+                }
+                // With `lag` a followed place is caught up with over that many seconds, not at once.
+                let lag = key.place.number_or("lag", 0.0)
+                if lag > 0.0 && key.place.truth_or("live", false) {
+                    if key.place.truth_or("seen", false) && key.value.numbers.len() == numbers.len() {
+                        let share = bleed_engine.timeline.caught_up(lag, passed)
+                        let angle = bleed_engine.timeline.is_angle(vm.shelf.playing[i].running.sequence.tracks[t].channels[c].name)
+                        for n in 0..numbers.len() {
+                            let way = numbers[n] - key.value.numbers[n]
+                            if angle { way = way - 360.0 * std.f64.floor((way + 180.0) / 360.0) }
+                            numbers[n] = key.value.numbers[n] + way * share
+                        }
+                    } else {
+                        let seen = key.place.clone()
+                        let _ = seen.put("seen", bleed_engine.data.truth(true))
+                        vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k].place = move seen
+                    }
                 }
                 vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k].value = bleed_engine.timeline.Sample { numbers: move numbers }
                 if !key.place.truth_or("live", false) {
@@ -520,16 +840,32 @@ fn Vm.gather(vm: Vm, i: u64, handle: u64, move due: bleed_engine.timeline.Due) -
             })
         }
     }
+    let shown = bleed_engine.timeline.shown_behind(vm.shelf.playing[i].running.sequence, position, vm.shelf.playing[i].running.lags)
+    for t in 0..vm.shelf.playing[i].running.sequence.tracks.len() {
+        let .Some(y) = vm.shelf.playing[i].running.sequence.tracks[t].yields.clone() else { continue }
+        if y.pose.len() == 0 || t >= vm.shelf.playing[i].running.paces.len() || vm.shelf.playing[i].running.paces[t] > 0.0 { continue }
+        let target = vm.shelf.playing[i].running.sequence.tracks[t].target.clone()
+        for k in 0..shown.len() {
+            if shown[k].target != target || shown[k].kind != vm.shelf.playing[i].running.sequence.tracks[t].kind { continue }
+            shown[k].names.push("pose")
+            shown[k].values.push(bleed_engine.timeline.Sample { word: y.pose.clone() })
+            break
+        }
+    }
     SequenceStep {
         handle, view: bleed_engine.timeline.view_at(vm.shelf.playing[i].running.sequence, position),
-        shown: bleed_engine.timeline.shown_at(vm.shelf.playing[i].running.sequence, position), lines: move lines, talks: move talks,
+        shown: move shown, lines: move lines, talks: move talks,
         volume: vm.shelf.playing[i].volume, due: move due
     }
 }
 
 fn Vm.perform(mut vm: Vm, step: SequenceStep) needs { Page } fails { Thrown } {
     for k in 0..step.due.sounds.len() { vm.sound_out(step.handle, step.due.sounds[k], step.volume)? }
-    for k in 0..step.shown.len() { vm.show_out(step.shown[k])? }
+    for k in 0..step.shown.len() {
+        if step.shown[k].kind == "lamp" && (step.shown[k].target.starts_with("rhythm:") || step.shown[k].target.starts_with("group:")) {
+            vm.gain(step.handle, step.shown[k])
+        } else { vm.show_out(step.shown[k])? }
+    }
     if step.view is .Some(v) { vm.camera_out(v)? }
     for k in 0..step.lines.len() {
         let who = vm.text(step.lines[k].who)
@@ -557,7 +893,15 @@ fn Vm.run_calls(mut vm: Vm, i: u64, handle: u64, due: bleed_engine.timeline.Due)
 fn Vm.call_out(mut vm: Vm, handle: u64, name: str, arguments: str, wait: bool) needs { Page } fails { Thrown } {
     let called = vm.text(name)
     let given = if arguments == "null" { UNDEF } else { vm.json_bytes(std.bytes.of_str(arguments))? }
-    let _ = vm.on_stage("call", [called, given, num(handle.to_f64()), boolean(wait)])?
+    // Which set it is played on, when it was started with `on`: the same object `on` was.
+    let set = UNDEF
+    if vm.place_of(handle) is .Some(i) && vm.shelf.playing[i].on.len() > 0 {
+        let pairs: Vec<(str, str)> = [(pair.0.clone(), pair.1.clone()) for pair in vm.shelf.playing[i].on]
+        let o = vm.plain()
+        for pair in pairs { let to = vm.text(pair.1); vm.give(o, pair.0, to) }
+        set = obj_value(o)
+    }
+    let _ = vm.on_stage("call", [called, given, num(handle.to_f64()), boolean(wait), set])?
 }
 
 fn Vm.sound_out(mut vm: Vm, handle: u64, sound: bleed_engine.timeline.Audible, volume: f64) needs { Page } fails { Thrown } {
@@ -572,14 +916,89 @@ fn Vm.sound_out(mut vm: Vm, handle: u64, sound: bleed_engine.timeline.Audible, v
     vm.give(o, "speed", num(sound.speed))
     vm.give(o, "side", num(sound.side))
     vm.give(o, "loop", boolean(sound.looped))
-    let points: Vec<u64> = []
-    for p in sound.envelope {
-        let (time, gain) = p
-        points.push(vm.blist([time, gain * volume]))
+    vm.give_place(o, sound.at, sound.near)
+    if sound.range > 0.0 { vm.give(o, "range", num(sound.range)) }
+    if sound.wave.len() > 0 {
+        let wave = vm.text(sound.wave)
+        vm.give(o, "wave", wave)
+        vm.give(o, "frequency", num(sound.hz))
+        vm.give_struck(o, sound.to, sound.filter, sound.q, sound.decay)
+        if sound.decay {
+            // The fall is the speaker's: it gets the loudness and the rise, not only the line.
+            vm.give(o, "volume", num(sound.volume * volume))
+            if sound.fade_in > 0.0 { vm.give(o, "fadeIn", num(sound.fade_in)) }
+        }
     }
-    let envelope = vm.array(move points)
-    vm.give(o, "envelope", envelope)
+    if sound.rhythm.len() > 0 {
+        let points: Vec<(f64, f64)> = [(p.0, p.1) for p in sound.envelope]
+        let shaped = vm.rhythmed(points, sound.rhythm, sound.by, sound.number, sound.since)?
+        vm.give_line(o, "envelope", shaped, volume)
+    } else { vm.give_line(o, "envelope", sound.envelope, volume) }
+    vm.give_line(o, "speeds", sound.speeds, 1.0)
+    vm.give_line(o, "lowpass", sound.lowpass, 1.0)
     let _ = vm.on_stage("sound", [num(handle.to_f64()), obj_value(o)])?
+}
+
+/// What a made sound says beyond its wave and frequency: the slide, the filter of noise, and whether it is struck.
+fn Vm.give_struck(mut vm: Vm, o: u32, to: f64, filter: str, q: f64, decay: bool) {
+    if to > 0.0 { vm.give(o, "to", num(to)) }
+    if filter.len() > 0 {
+        let name = vm.text(filter.clone())
+        vm.give(o, "filter", name)
+    }
+    if q != 1.0 { vm.give(o, "q", num(q)) }
+    if decay { vm.give(o, "decay", TRUE) }
+}
+
+/// `at`: the place a sound is heard from; `near`: what it stays with. The stage turns them into side and loudness.
+fn Vm.give_place(mut vm: Vm, o: u32, at: Vec<f64>, near: str) {
+    if at.len() == 3 {
+        let place = vm.blist([at[0], at[1], at[2]])
+        vm.give(o, "at", place)
+    }
+    if near.len() > 0 {
+        let name = vm.text(near.clone())
+        vm.give(o, "near", name)
+    }
+}
+
+/// How bright a lamp of the rhythm is at a moment: a sound as loud.
+fn Vm.rhythm_value(mut vm: Vm, rhythm: str, by: f64, number: f64, moment: f64) -> f64 fails { Thrown } {
+    let .Some(k) = vm.rhythm_numbers.get_cloned(rhythm) else { fail vm.error("Unknown flicker “${rhythm}” on a sound") }
+    vm.rhythms[k].at(moment, number, by).max(0.0)
+}
+
+/// A line of loudness gone by a rhythm, sampled twenty times a second; `since` is the moment of its first point.
+fn Vm.rhythmed(mut vm: Vm, line: Vec<(f64, f64)>, rhythm: str, by: f64, number: f64, since: f64) -> Vec<(f64, f64)> fails { Thrown } {
+    let out: Vec<(f64, f64)> = []
+    if line.len() == 0 { return out }
+    let end = line[line.len() - 1].0
+    let time = line[0].0
+    let k: u64 = 1
+    while true {
+        while k < line.len() && line[k].0 < time { k += 1 }
+        let value = if k >= line.len() { line[line.len() - 1].1 } else {
+            let (t0, a) = line[k - 1]
+            let (t1, b) = line[k]
+            if t1 > t0 { a + (b - a) * ((time - t0) / (t1 - t0)).max(0.0).min(1.0) } else { b }
+        }
+        out.push((time, value * vm.rhythm_value(rhythm, by, number, since + time)?))
+        if time >= end { break }
+        time = (time + 0.05).min(end)
+    }
+    out
+}
+
+/// A line of a sound for the stage, a list of [seconds, value]; none without points.
+fn Vm.give_line(mut vm: Vm, o: u32, name: str, line: Vec<(f64, f64)>, factor: f64) {
+    if line.len() == 0 { return }
+    let points: Vec<u64> = []
+    for p in line {
+        let (time, value) = p
+        points.push(vm.blist([time, value * factor]))
+    }
+    let list = vm.array(move points)
+    vm.give(o, name, list)
 }
 
 fn Vm.sample_value(mut vm: Vm, sample: bleed_engine.timeline.Sample) -> u64 {
@@ -604,6 +1023,30 @@ fn Vm.show_out(mut vm: Vm, shown: bleed_engine.timeline.Shown) needs { Page } fa
     let kind = vm.text(shown.kind)
     let target = vm.text(shown.target)
     let _ = vm.on_stage("apply", [kind, target, obj_value(o)])?
+}
+
+fn Vm.gain(mut vm: Vm, handle: u64, shown: bleed_engine.timeline.Shown) {
+    for n in 0..shown.names.len() {
+        if shown.names[n] != "power" || shown.values[n].numbers.len() == 0 { continue }
+        let by = shown.values[n].numbers[0]
+        for i in 0..vm.shelf.gains.len() {
+            if vm.shelf.gains[i].handle == handle && vm.shelf.gains[i].target == shown.target { vm.shelf.gains[i].by = by; return }
+        }
+        vm.shelf.gains.push(Gain { handle, target: shown.target.clone(), by })
+    }
+}
+
+/// What the lamps of a rhythm and a group are multiplied by now.
+fn Vm.gained(mut vm: Vm, lamp: u64) -> f64 needs { Page } fails { Thrown } {
+    let rhythm = vm.field(lamp, "rhythm")?
+    let group = vm.field(lamp, "group")?
+    let by_rhythm = "rhythm:${vm.name_of(rhythm)}"
+    let by_group = "group:${vm.name_of(group)}"
+    let by: f64 = 1.0
+    for i in 0..vm.shelf.gains.len() {
+        if vm.shelf.gains[i].target == by_rhythm || vm.shelf.gains[i].target == by_group { by *= vm.shelf.gains[i].by }
+    }
+    by
 }
 
 /// The camera goes to the stage, kept out of the player's face when the stage says where that is.
@@ -640,15 +1083,24 @@ fn Vm.end_playback(mut vm: Vm, handle: u64, skipped: bool, forgotten: bool = fal
     let .Some(i) = vm.place_of(handle) else { return }
     let name = vm.shelf.playing[i].name.clone()
     let camera = vm.shelf.playing[i].camera
+    let moves_player = vm.shelf.playing[i].moves_player
     let _ = try vm.shelf.playing.remove(i)
+    let others = [Gain { handle: g.handle, target: g.target.clone(), by: g.by } for g in vm.shelf.gains if g.handle != handle]
+    vm.shelf.gains = move others
     let promise = vm.promise_of(handle)?
     let promises = vm.kept("promises")?
     vm.set_index(promises, int(handle), UNDEF)?
     let about = vm.plain()
     vm.give(about, "camera", boolean(camera))
     vm.give(about, "skipped", boolean(skipped))
+    if moves_player { vm.give(about, "player", TRUE) }
     let name_value = vm.text(name)
+    let before = vm.shelf.current
+    vm.shelf.current = handle
     let _ = vm.on_stage("ended", [name_value, obj_value(about)])?
+    vm.shelf.current = before
+    let givens = vm.kept("givens")?
+    vm.set_index(givens, int(handle), UNDEF)?
     if !forgotten && vm.kind_of(promise) == Kind.Promise { vm.settle(id_of(promise), true, boolean(!skipped)) }
     if vm.shelf.playing.len() == 0 { let _ = vm.on_stage("duck", [num(1.0)])? }
 }
@@ -666,6 +1118,13 @@ fn Vm.skip_playbacks(mut vm: Vm) needs { Page } fails { Thrown } {
 
 /// A skipped playback goes to its next talk or waiting call, or else to its end.
 fn Vm.jump(mut vm: Vm, handle: u64) needs { Page } fails { Thrown } {
+    let before = vm.shelf.current
+    vm.shelf.current = handle
+    vm.jump_on(handle)?
+    vm.shelf.current = before
+}
+
+fn Vm.jump_on(mut vm: Vm, handle: u64) needs { Page } fails { Thrown } {
     let .Some(i) = vm.place_of(handle) else { return }
     if vm.shelf.playing[i].running.gate >= 0.0 { return }
     let calls = vm.shelf.playing[i].running.skip()
@@ -673,7 +1132,7 @@ fn Vm.jump(mut vm: Vm, handle: u64) needs { Page } fails { Thrown } {
     let due = bleed_engine.timeline.Due { sounds: [], happenings: move calls, finished }
     vm.run_calls(i, handle, due)?
     let .Some(i) = vm.place_of(handle) else { return }
-    vm.resolve_places(i, vm.shelf.playing[i].running.position)?
+    vm.resolve_places(i, vm.shelf.playing[i].running.position, 1.0e9)?
     let step = vm.gather(i, handle, move due)
     vm.perform(step)?
     if finished { vm.end_playback(handle, true)? } else { vm.step_playback(handle, 0.0)? }
@@ -684,7 +1143,7 @@ fn Vm.stop_playbacks(mut vm: Vm, name_value: u64) needs { Page } fails { Thrown 
     let name = vm.name_of(name_value)
     for handle in vm.handles() {
         let .Some(i) = vm.place_of(handle) else { continue }
-        if !everything && vm.shelf.playing[i].name != name { continue }
+        if !everything && vm.shelf.playing[i].name != name && vm.shelf.playing[i].key != name { continue }
         let _ = vm.on_stage("silence", [num(handle.to_f64()), num(0.1)])?
         vm.end_playback(handle, true, everything)?
     }

@@ -49,7 +49,10 @@ pub fn strip_head(s: App, mut v: ui.View<Msg>, node: u64, width: f32) {
         v.stack("of", ui.Box { w: ui.Sizing.Fixed { pt: 14.0 }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v => words(mut v, "of", 0.0, 3.0, 14.0, 12.0, rgb(DIM), .Left, false) }
         let length = plain_number(54.0)
         length.unit = " s"
-        v.row("length", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => number_field(s, mut v, "field", "@line/length", (s.line_number("@line/length") * 100.0).round() / 100.0, length) }
+        if s.line.strip.placed is .Some(_) {
+            let all = "${bleed_engine.moves.short_number((s.placed_length() * 100.0).round() / 100.0)} s"
+            v.stack("whole", ui.Box { w: ui.Sizing.Fixed { pt: 44.0 }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v => words(mut v, all, 0.0, 3.0, 44.0, 12.0, rgb(INK), .Left, false) }
+        } else { v.row("length", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => number_field(s, mut v, "field", "@line/length", (s.line_number("@line/length") * 100.0).round() / 100.0, length) } }
         strip_button(mut v, "fit", "Fit", 30.0, 0x454545, 0x555555, Msg.Line(LineMsg.ShowWhole))
         header_button(mut v, "more", Icon.Lines, "More: other movements, keys, markers, playing", s.menu == Menu.StripMore && s.menu_area == node, 34.0, node, 7u32)
         grip(s, mut v, "grip-b", node)
@@ -121,12 +124,13 @@ pub fn strip_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
         let over: Vec<Pen> = []
         // In one stack only what is painted before the first child shows: pictures and lines get layers of their own.
         let tiles: Vec<(u32, f32)> = []
-        // Where the camera's pictures lie: left, top, width, height.
-        let shots: Vec<[f32; 4]> = []
+        // Where the camera's pictures lie: left, top, width, height, and which picture.
+        let shots: Vec<[f32; 5]> = []
         let faces: Vec<(u64, f32)> = []
         v.stack("rows", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: high } }) { mut v =>
             paint_strip_grid(s, mut v, width.to_f64(), high.to_f64())
             for i in 0..s.line.strip.rows.len() { paint_strip_row(s, mut v, mut pens, mut over, mut tiles, mut shots, mut faces, i, width.to_f64(), high.to_f64()) }
+            paint_placed(s, mut v, mut tiles, width.to_f64(), high.to_f64())
             for i in 0..s.line.strip.curves.len() { paint_lane(s, mut v, mut pens, i, width.to_f64(), high.to_f64()) }
             s.paint_drop(mut v)
         }
@@ -148,6 +152,12 @@ pub fn strip_panel(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
 }
 
 fn paint_strip_grid(s: App, mut v: ui.View<Msg>, w: f64, h: f64) {
+    // The room of a wait is a paler column: no time of the movement goes by in it.
+    for (at, room) in s.line.strip.elastic.gates {
+        let left = s.strip_x(at)
+        let from = left.max(STRIP_NAMES)
+        strip_paint(mut v, from, STRIP_RULER, (left + room * s.line.span.zoom).min(w) - from, h - STRIP_RULER, 0x232936, 0.0)
+    }
     let step = bleed_engine.timeline.ruler_step(s.line.span.zoom)
     let tick = std.f64.floor(s.line.span.from / step) * step
     while s.strip_x(tick) < w {
@@ -159,6 +169,13 @@ fn paint_strip_grid(s: App, mut v: ui.View<Msg>, w: f64, h: f64) {
 fn paint_strip_ruler(s: App, mut v: ui.View<Msg>, mut over: Vec<Pen>, w: f64, h: f64) {
     strip_paint(mut v, 0.0, 0.0, w, STRIP_RULER - 1.0, 0x20242A, 0.0)
     say(mut v, "What moves and what is heard", 12.0, 5.0, STRIP_NAMES - 16.0, 12.0, DIM, false)
+    for (at, room) in s.line.strip.elastic.gates {
+        let left = s.strip_x(at)
+        let from = left.max(STRIP_NAMES)
+        let wide = (left + room * s.line.span.zoom).min(w) - from
+        strip_paint(mut v, from + 1.0, STRIP_RULER - 5.0, wide - 2.0, 2.0, 0x8A79B8, 0.0)
+        if wide > 44.0 { say(mut v, "waits", from + wide / 2.0 - 16.0, 4.0, 40.0, 10.5, 0x8A79B8, false) }
+    }
     let step = bleed_engine.timeline.ruler_step(s.line.span.zoom)
     let head = s.strip_x(s.line.position)
     let tick = std.f64.floor(s.line.span.from / step) * step
@@ -168,7 +185,7 @@ fn paint_strip_ruler(s: App, mut v: ui.View<Msg>, mut over: Vec<Pen>, w: f64, h:
         tick += step
     }
     // What lies after the end is darker.
-    let end = s.strip_x(s.line.strip.length).max(STRIP_NAMES)
+    let end = s.strip_x(s.placed_length()).max(STRIP_NAMES)
     if end < w {
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(end.to_f32(), STRIP_RULER.to_f32(), (w - end).to_f32(), (h - STRIP_RULER).to_f32()), fill: ui.Color.from_rgb(0x000000, 0.3), radius: 0.0 })
     }
@@ -185,7 +202,7 @@ fn marker_time(time: f64) -> str {
     "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10}"
 }
 
-fn paint_strip_row(s: App, mut v: ui.View<Msg>, mut pens: Vec<Pen>, mut over: Vec<Pen>, mut tiles: Vec<(u32, f32)>, mut shots: Vec<[f32; 4]>, mut faces: Vec<(u64, f32)>, i: u64, w: f64, h: f64) {
+fn paint_strip_row(s: App, mut v: ui.View<Msg>, mut pens: Vec<Pen>, mut over: Vec<Pen>, mut tiles: Vec<(u32, f32)>, mut shots: Vec<[f32; 5]>, mut faces: Vec<(u64, f32)>, i: u64, w: f64, h: f64) {
     let top = s.line.strip.rows[i].top - s.line.scroll
     let high = s.line.strip.rows[i].high
     if top > h || top + high < STRIP_RULER { return }
@@ -194,11 +211,11 @@ fn paint_strip_row(s: App, mut v: ui.View<Msg>, mut pens: Vec<Pen>, mut over: Ve
     // The row is lit when one of its moments is chosen.
     let chosen = false
     for time in s.line.strip.rows[i].row.moments {
-        if s.moment_picked(s.line.strip.rows[i].row.track, s.line.strip.rows[i].row.channel, time) { chosen = true }
+        if s.dot_picked(i, time) { chosen = true }
     }
-    for b in 0..s.line.strip.rows[i].row.blocks.len() { paint_block(s, mut v, mut over, i, b, top, high, body, shape, w) }
+    for b in 0..s.line.strip.rows[i].row.blocks.len() { paint_block(s, mut v, mut over, mut shots, i, b, top, high, body, shape, w) }
     paint_figures(s, mut v, mut pens, i, top, high, w)
-    if s.line.strip.rows[i].of_row.len() > 0 { s.paint_pieces(mut v, mut over, i, top, high, w) }
+    if s.pieces_on() && s.line.strip.rows[i].of_row.len() > 0 { s.paint_pieces(mut v, mut over, i, top, high, w) }
     if look == bleed_engine.timeline.StripLook.Camera { paint_stays(s, mut v, mut shots, i, top, high, w) }
     // A lone moment has no block: its dot stands alone.
     let lone = s.line.strip.rows[i].row.moments.len() == 1
@@ -210,7 +227,7 @@ fn paint_strip_row(s: App, mut v: ui.View<Msg>, mut pens: Vec<Pen>, mut over: Ve
     for time in s.line.strip.rows[i].row.moments {
         let x = s.strip_x(time)
         if x < STRIP_NAMES - 2.0 || x > w { continue }
-        let picked = s.moment_picked(s.line.strip.rows[i].row.track, s.line.strip.rows[i].row.channel, time)
+        let picked = s.dot_picked(i, time)
         pen_dot(mut over, x, top + high / 2.0, 6.5, 0x15181C)
         pen_dot(mut over, x, top + high / 2.0, 4.8, if picked { HEAD_LINE } else { 0xFFFFFF })
     }
@@ -226,17 +243,18 @@ fn paint_strip_row(s: App, mut v: ui.View<Msg>, mut pens: Vec<Pen>, mut over: Ve
     say(mut v, s.line.strip.rows[i].sentence, 48.0, top + 23.0, STRIP_NAMES - 60.0, 11.0, if gone { 0xFFC9C9 } else { DIM }, false)
 }
 
-fn paint_block(s: App, mut v: ui.View<Msg>, mut over: Vec<Pen>, i: u64, b: u64, top: f64, high: f64, body: u32, shape: u32, w: f64) {
+fn paint_block(s: App, mut v: ui.View<Msg>, mut over: Vec<Pen>, mut shots: Vec<[f32; 5]>, i: u64, b: u64, top: f64, high: f64, body: u32, shape: u32, w: f64) {
     let look = s.line.strip.rows[i].row.look
     let from = s.line.strip.rows[i].row.blocks[b].from
     let to = s.line.strip.rows[i].row.blocks[b].to
     let left = s.strip_x(from)
-    let right = s.strip_x(to)
+    let right = s.block_right(i, b)
     // A step of a script takes a moment only; its block is as wide as its words ask, up to the next step.
     if look == bleed_engine.timeline.StripLook.Steps {
         let room = text_wide(s.line.strip.rows[i].row.blocks[b].said, 11.5, false).to_f64() + 26.0
         let next = if b + 1 < s.line.strip.rows[i].row.blocks.len() { s.strip_x(s.line.strip.rows[i].row.blocks[b + 1].from) } else { w }
-        right = left + room.min(next - left - 3.0).max(14.0)
+        let asked = left + room.min(next - left - 3.0).max(14.0)
+        right = if s.line.strip.rows[i].row.blocks[b].gate < 0.0 { asked } else { right.max(asked) }
     }
     if right < STRIP_NAMES || left > w { return }
     let seen = left.max(STRIP_NAMES)
@@ -246,10 +264,16 @@ fn paint_block(s: App, mut v: ui.View<Msg>, mut over: Vec<Pen>, i: u64, b: u64, 
     let sound = look == bleed_engine.timeline.StripLook.Sound || look == bleed_engine.timeline.StripLook.Music
     let clip = sound || look == bleed_engine.timeline.StripLook.Words
     let call = look == bleed_engine.timeline.StripLook.Steps
-    if (clip && bleed_engine.timeline.holds(s.line.picks, bleed_engine.timeline.pick(track, "clips", item))) || (call && bleed_engine.timeline.holds(s.line.picks, bleed_engine.timeline.pick(track, "events", item))) {
+    if (clip && bleed_engine.timeline.holds(s.line.picks, bleed_engine.timeline.pick(track, s.clips_list(i), item))) || (call && bleed_engine.timeline.holds(s.line.picks, bleed_engine.timeline.pick(track, "events", item))) {
         strip_paint(mut v, seen - 1.0, top + 5.0, wide + 2.0, high - 10.0, HEAD_LINE, 7.0)
     }
-    strip_paint(mut v, seen + 0.5, top + 6.0, wide - 1.0, high - 12.0, body, 6.0)
+    // Still pieces between jumps stand apart.
+    let gap = if s.line.strip.rows[i].row.blocks[b].apart { 2.5 } else { 0.5 }
+    strip_paint(mut v, seen + gap, top + 6.0, wide - gap * 2.0, high - 12.0, body, 6.0)
+    // Dots at the end of what the clock waits for: its width is not a length of time.
+    if s.line.strip.rows[i].row.blocks[b].gate >= 0.0 && right <= w && wide > 20.0 {
+        for k in 0..3 { strip_paint(mut v, right - 7.0 - k.to_f64() * 4.0, top + high - 12.0, 2.0, 2.0, 0xFFFFFF, 1.0) }
+    }
     if s.line.strip.rows[i].row.blocks[b].moving { paint_shape(mut v, s.line.strip.rows[i].row.blocks[b], seen, right.min(w), left, right, top, high, shape) }
     if sound {
         if b < s.line.strip.rows[i].waves.len() {
@@ -274,11 +298,30 @@ fn paint_block(s: App, mut v: ui.View<Msg>, mut over: Vec<Pen>, i: u64, b: u64, 
     }
     // A block too narrow for its words stays bare: the row's sentence says it.
     let said = s.line.strip.rows[i].row.blocks[b].said
-    if wide >= 56.0 || said.len() <= 4 || look == bleed_engine.timeline.StripLook.Steps { say(mut v, said, seen + 10.0, top + high / 2.0 - 8.0, wide - 14.0, 11.5, 0xFFFFFF, false) }
+    let taken = if look == bleed_engine.timeline.StripLook.Camera && s.line.strip.rows[i].row.blocks[b].apart { piece_shot(s, mut shots, i, from, seen + 6.0, top, high, wide - 12.0) } else { 0.0 }
+    if wide - taken >= 56.0 || said.len() <= 4 || look == bleed_engine.timeline.StripLook.Steps { say(mut v, said, seen + 10.0 + taken, top + high / 2.0 - 8.0, wide - 14.0 - taken, 11.5, 0xFFFFFF, false) }
+}
+
+/// A picture stands in a row only when nothing lies over the window.
+fn App.shots_may_show(s: App, top: f64) -> bool { !(s.covered() || s.line.menu.len() > 0 || s.pie.open is .Some(_) || top + 8.0 < STRIP_RULER) }
+
+/// The picture of a still piece of the camera, at its start; the width it takes.
+fn piece_shot(s: App, mut shots: Vec<[f32; 5]>, i: u64, time: f64, left: f64, top: f64, high: f64, room: f64) -> f64 {
+    let deep = high - 16.0
+    let across = deep * 16.0 / 9.0
+    if across > room || left < STRIP_NAMES || !s.shots_may_show(top) { return 0.0 }
+    let times = shot_times(s.line.strip.rows[i].row)
+    for k in 0..times.len() {
+        if k >= s.shots_ready() { break }
+        if (times[k] - time).abs() > 0.001 { continue }
+        shots.push([left.to_f32(), (top + 8.0).to_f32(), across.to_f32(), deep.to_f32(), k.to_f32()])
+        return across + 3.0
+    }
+    0.0
 }
 
 /// After its last moment the camera stays where it got to.
-fn paint_stays(s: App, mut v: ui.View<Msg>, mut shots: Vec<[f32; 4]>, i: u64, top: f64, high: f64, w: f64) {
+fn paint_stays(s: App, mut v: ui.View<Msg>, mut shots: Vec<[f32; 5]>, i: u64, top: f64, high: f64, w: f64) {
     let moments = s.line.strip.rows[i].row.moments.len()
     if moments < 2 { return }
     let last = s.line.strip.rows[i].row.moments[moments - 1]
@@ -286,31 +329,34 @@ fn paint_stays(s: App, mut v: ui.View<Msg>, mut shots: Vec<[f32; 4]>, i: u64, to
     let wide = s.strip_x(s.line.strip.length).min(w) - left
     if s.line.strip.length - last < 0.5 || wide <= 0.0 { return }
     strip_paint(mut v, left + 0.5, top + 6.0, wide - 1.0, high - 12.0, 0x2A4F4D, 6.0)
-    let taken = camera_shots(s, mut shots, left + 8.0, top, high, wide - 16.0)
+    // Still pieces have each their picture, so only the last one is left for here.
+    let pieces = false
+    for b in s.line.strip.rows[i].row.blocks { if b.apart { pieces = true } }
+    let taken = if pieces { piece_shot(s, mut shots, i, last, left + 8.0, top, high, wide - 16.0) } else { camera_shots(s, mut shots, left + 8.0, top, high, wide - 16.0) }
     say(mut v, "stays there until the end", left + 12.0 + taken, top + high / 2.0 - 8.0, wide - 16.0 - taken, 11.5, 0xCFE8E4, false)
 }
 
 /// The pictures of the camera's moments, as far as they are drawn and fit; the width they take.
-fn camera_shots(s: App, mut shots: Vec<[f32; 4]>, left: f64, top: f64, high: f64, room: f64) -> f64 {
+fn camera_shots(s: App, mut shots: Vec<[f32; 5]>, left: f64, top: f64, high: f64, room: f64) -> f64 {
     let deep = high - 16.0
     let across = deep * 16.0 / 9.0
     let at = left
     // A picture lies over the window, so none is shown under a list.
-    if s.covered() || s.line.menu.len() > 0 || s.pie.open is .Some(_) || top + 8.0 < STRIP_RULER { return 0.0 }
+    if !s.shots_may_show(top) { return 0.0 }
     for k in 0..s.shots_ready() {
         if at + across > left + room || at < STRIP_NAMES { break }
-        shots.push([at.to_f32(), (top + 8.0).to_f32(), across.to_f32(), deep.to_f32()])
+        shots.push([at.to_f32(), (top + 8.0).to_f32(), across.to_f32(), deep.to_f32(), k.to_f32()])
         at += across + 3.0
     }
     at - left
 }
 
-fn shot_layer(mut v: ui.View<Msg>, shots: Vec<[f32; 4]>, width: f32, height: f32) {
+fn shot_layer(mut v: ui.View<Msg>, shots: Vec<[f32; 5]>, width: f32, height: f32) {
     v.stack("shots", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
         for k in 0..shots.len() {
             let at = shots[k]
             v.col_at("shot", k, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: at[0], top: at[1], right: 0.0, bottom: 0.0 } }) { mut v =>
-                v.surface("portrait", (SHOT_SLOT + k).to_u32(), ui.Sizing.Fixed { pt: at[2] }, ui.Sizing.Fixed { pt: at[3] })
+                v.surface("portrait", (SHOT_SLOT + at[4].to_u64()).to_u32(), ui.Sizing.Fixed { pt: at[2] }, ui.Sizing.Fixed { pt: at[3] })
             }
         }
     }
@@ -422,13 +468,15 @@ fn strip_bar(s: App, mut v: ui.View<Msg>, width: f32) {
         let crowd = s.line.strip.crowd.len() > 0 && s.line.strip.mode != StripMode.Curves
         let room = (width - 320.0).max(0.0)
         // The hint about crowded moments takes the place of the list of what can be added.
+        let listed = if s.line.strip.placed is .Some(_) { 290.0f32.min((width - 100.0) * 0.4) } else { room }
         if !crowd {
-            v.stack("what", ui.Box { w: ui.Sizing.Fixed { pt: room }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v =>
-                words(mut v, fitted_to("movement, sound, line, lamp, camera, script step", room, 12.0), 4.0, 3.0, room, 12.0, rgb(DIM), .Left, false)
+            v.stack("what", ui.Box { w: ui.Sizing.Fixed { pt: listed }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v =>
+                words(mut v, fitted_to("movement, sound, line, lamp, camera, script step", listed, 12.0), 4.0, 3.0, listed, 12.0, rgb(DIM), .Left, false)
             }
         }
         v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
         if crowd { crowd_hint(s, mut v, room) }
+        if s.line.strip.placed is .Some(_) && s.line.strip.mode == StripMode.Blocks { closing_words(s, mut v, width - 110.0 - listed); return }
         let people = s.line.strip.rows.len() > 0 && s.line.strip.rows[0].figures.len() > 0
         for (n, mode, name) in [(0u64, StripMode.Blocks, if people { "Poses" } else { "Blocks" }), (1u64, StripMode.Moments, "Moments"), (2u64, StripMode.Curves, "Curves")] {
             let on = s.line.strip.mode == mode
@@ -444,7 +492,9 @@ fn crowd_hint(s: App, mut v: ui.View<Msg>, room: f32) {
     let times = s.line.strip.crowd.clone()
     let action = if times[times.len() - 1] <= 1.0 { "spread the first second" } else { "spread them" }
     let wide = text_wide(action, 12.0, false) + 28.0
-    let said = fitted_to("${bleed_engine.timeline.crowded_said(times)} ·", (room - wide - 8.0).max(0.0), 12.0)
+    // The hint names the times of the movement, not where they are drawn.
+    let told: Vec<f64> = [s.line.strip.elastic.real(t) for t in s.line.strip.crowd]
+    let said = fitted_to("${bleed_engine.timeline.crowded_said(told)} ·", (room - wide - 8.0).max(0.0), 12.0)
     let said_wide = text_wide(said, 12.0, false) + 6.0
     v.stack("crowd", ui.Box { w: ui.Sizing.Fixed { pt: said_wide }, h: ui.Sizing.Fixed { pt: 20.0 } }) { mut v =>
         words(mut v, said, 0.0, 3.0, said_wide, 12.0, rgb(DIM), .Left, false)
@@ -464,7 +514,8 @@ fn strip_input(s: App, mut v: ui.View<Msg>) {
         match ev.kind {
             .Down { button, clicks } => {
                 let b: u32 = match button { .Left => 0u32, .Middle => 1u32, .Right => 2u32 }
-                .Send(Msg.Line(LineMsg.Strip(StripMsg.Down(b, ev.x, ev.y, ev.mods.shift, ctrl))))
+                if b == 0u32 && clicks >= 2 { .Send(Msg.Line(LineMsg.Strip(StripMsg.Open(ev.x, ev.y)))) }
+                else { .Send(Msg.Line(LineMsg.Strip(StripMsg.Down(b, ev.x, ev.y, ev.mods.shift, ctrl)))) }
             }
             .Move => if held { .Send(Msg.Line(LineMsg.Strip(StripMsg.Move(ev.x, ev.y)))) } else if !over { .Send(Msg.Line(LineMsg.Over)) } else { .Pass }
             .Up { button } => .Send(Msg.Line(LineMsg.Strip(StripMsg.Up)))

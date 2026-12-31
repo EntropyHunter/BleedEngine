@@ -1,0 +1,396 @@
+namespace desk
+
+// The middle of the Talks screen: the bar, the strip of the person's versions and the talk itself.
+
+pub const TALK_BACK: u32 = 0x25272B
+pub const TALK_CHOSEN: u32 = 0x34557F
+pub const TALK_WHO: u32 = 0xF0A04B
+pub const TALK_ME: u32 = 0x8FB7EA
+const NARRATION: u32 = 0xBDB79E
+pub const TALK_BAR: f32 = 36.0
+
+pub fn talk_text(mut v: ui.View<Msg>, key: str, what: str, w: f32, h: f32, size: f32, bold: bool, colour: u32) {
+    let style = v.style(ui.Style { color: .Some(rgb(colour)), font: face(size, bold), clip_children: true })
+    v.text_box(key, what, ui.Sizing.Fixed { pt: w.max(1.0) }, ui.Sizing.Fixed { pt: h }, style)
+}
+
+/// A box of one colour with rounded corners, and a border when `edge` is not the same as none.
+pub fn talk_card(mut v: ui.View<Msg>, bg: u32, radius: f32, edge: u32) -> ui.StyleId {
+    if edge == 0u32 { v.style(ui.Style { bg: .Some(rgb(bg)), radius, clip_children: true }) }
+    else { v.style(ui.Style { bg: .Some(rgb(bg)), radius, border_w: 1.0, border: .Some(rgb(edge)), clip_children: true }) }
+}
+
+/// Puts a box at a place of the panel it stands in.
+pub fn at_place(mut v: ui.View<Msg>, ix: u64, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col_at("at", ix, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+        v.spacer("down", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: y.max(0.0) })
+        v.row("across", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+            v.spacer("along", ui.Sizing.Fixed { pt: x.max(0.0) }, ui.Sizing.Fixed { pt: 1.0 })
+            v.stack("here", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h } }) { mut v => body(mut v) }
+        }
+    }
+}
+
+/// The mark of a speaker, the same everywhere: their initials in a circle of their own colour.
+pub fn talk_face(s: App, mut v: ui.View<Msg>, who: str, side: f32) {
+    let said = s.initials(who)
+    let style = talk_card(mut v, s.mark_colour(who), side / 2.0, 0u32)
+    let size = side * if said.len() > 1 { 0.36 } else { 0.42 }
+    let letters = v.style(ui.Style { color: .Some(rgb(0xF2F2F2)), font: face(size, true), text_align: .Some(.Center) })
+    v.col("face", ui.Box { style, w: ui.Sizing.Fixed { pt: side }, h: ui.Sizing.Fixed { pt: side }, pad: ui.Insets { left: 0.0, top: (side - size * 1.35) / 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.text_box("letter", said, ui.Sizing.Fixed { pt: side }, ui.Sizing.Fixed { pt: size * 1.35 }, letters)
+    }
+}
+
+const FACE_COLOURS: [u32; 8] = [0x7A4B2B, 0x3F6B4F, 0x6B4A7E, 0x7E3F4B, 0x2F6670, 0x6E6A2F, 0x4F567F, 0x7D5A2E]
+
+/// Always the same colour for the same name; the player has their own.
+pub fn App.mark_colour(s: App, who: str) -> u32 {
+    if who == s.talks.player { return 0x33507A }
+    let n: u64 = 7
+    for i in 0..who.len() { n = (n * 31 + who.byte(i).to_u64()) % 90001 }
+    FACE_COLOURS[n % 8]
+}
+
+/// The first letter of the name; two letters when somebody else begins the same way.
+pub fn App.initials(s: App, who: str) -> str {
+    let first = first_letter(who)
+    let shared = false
+    for p in s.talks.people { if p.name != who && first_letter(p.name) == first { shared = true; break } }
+    if !shared { return first }
+    let words = who.split(" ")
+    if words.len() > 1 { return "$first${first_letter(words[words.len() - 1])}" }
+    let rest = if first.len() < who.len() { who[first.len()..who.len()].clone() } else { "" }
+    "$first${first_letter(rest).lower()}"
+}
+
+/// The first letter of a text as a capital; a letter may be more than one byte.
+fn first_letter(text: str) -> str {
+    if text.len() == 0 { return "·" }
+    let lead = text.byte(0)
+    let long: u64 = if lead >= 224 { 3 } else if lead >= 192 { 2 } else { 1 }
+    text[0..long].upper()
+}
+
+fn middle_bar(s: App, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(HEAD)) })
+    v.row("bar", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TALK_BAR }, align: ui.Align.Center, pad: ui.Insets.xy(10.0, 0.0), gap: 6.0 }) { mut v =>
+        button(mut v, "script", "Script", 56.0, !s.talks.blocks, Msg.Talks(TalkMsg.Look(false)))
+        button(mut v, "blocks", "Blocks", 56.0, s.talks.blocks, Msg.Talks(TalkMsg.Look(true)))
+        v.spacer("gap", ui.Sizing.Fixed { pt: 8.0 }, ui.Sizing.Fixed { pt: 1.0 })
+        let who = if s.talks.trying { "Trying: ${s.talks.who}" } else { s.talks.who.clone() }
+        let room = v.measure_text(who, face(13.0, true)) + 8.0
+        talk_text(mut v, "who", who, room, 18.0, 13.0, true, 0xFFFFFF)
+        if s.talk_version() is .Some(version) {
+            let said = "${version.name.lower()} · ${s.talk_counts()}"
+            talk_text(mut v, "what", said, (width - room - 420.0).max(40.0), 18.0, 13.0, false, DIM)
+        }
+        v.spacer("grow", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 })
+        if s.talks.trying {
+            small(mut v, "again", "From the start", false, Msg.Talks(TalkMsg.TryAgain(true)))
+            small(mut v, "stop", "■ Stop", false, Msg.Talks(TalkMsg.TryStop))
+        } else if s.talk_who() is .Some(_) {
+            let go = v.style(ui.Style { bg: .Some(rgb(0x3D7A58)), radius: 5.0, font: face(12.5, false), color: .Some(rgb(0xFFFFFF)), text_align: .Some(.Center), pad: ui.Insets.xy(2.0, 3.0) })
+            v.button_box("try", "▶ Try it", ui.Sizing.Fixed { pt: 74.0 }, ui.Sizing.Fixed { pt: 23.0 }, go, Msg.Talks(TalkMsg.Try))
+        }
+    }
+}
+
+fn App.talk_counts(s: App) -> str {
+    let all: Vec<bleed_engine.talks.Block> = []
+    bleed_engine.talks.all_blocks(s.talk_blocks(), mut all)
+    let lines = 0u64
+    let questions = 0u64
+    let answers = 0u64
+    for b in all {
+        if b.shape == bleed_engine.talks.Shape.Line { lines += 1 }
+        if b.shape == bleed_engine.talks.Shape.Question { questions += 1; answers += b.ways.len() }
+    }
+    if questions > 0 { "$questions question${if questions > 1 { "s" } else { "" }}, $answers answers" } else { "$lines line${if lines == 1 { "" } else { "s" }}" }
+}
+
+/// Where the talk itself stands in a middle of this width, and every piece of it.
+pub fn App.talk_pieces(s: App, width: f32) -> Vec<TalkPiece> {
+    let out = s.full_pieces(width)
+    if !s.talks.blocks { return out }
+    // The board is zoomed about the middle of the screen's middle and moved as it was dragged.
+    let z = s.talks.zoom
+    for i in 0..out.len() {
+        out[i].x = width / 2.0 + (out[i].x - width / 2.0) * z + s.talks.pan
+        out[i].y = out[i].y * z
+        out[i].w = out[i].w * z
+        out[i].h = out[i].h * z
+    }
+    out
+}
+
+/// The pieces at full size.
+pub fn App.full_pieces(s: App, width: f32) -> Vec<TalkPiece> {
+    let .Some(version) = s.talk_version() else { return [] }
+    let w = (width - 40.0).min(TALK_WIDE)
+    let x = (width - w) / 2.0
+    let out: Vec<TalkPiece> = []
+    let asking = if s.talks.trying && s.trial.play.len() > 0 && s.trial.play[0].is_asking() { s.last_line() } else { "" }
+    let l = Lay { stages: [n.clone() for n in s.talks.stages], facts: s.catalog.rules.facts.clone(), blocks_look: s.talks.blocks, called: s.flags_called(), tried: if s.talks.trying { s.talks.began.clone() } else { bleed_engine.data.nothing() }, asking, wide: width - 40.0 }
+    let y: f32 = 16.0
+    let blocks = s.talk_blocks()
+    if s.talks.blocks {
+        let _ = lay_board(l, "${version.name}, at ${s.talks.who}", blocks, width / 2.0, y, mut out)
+        return out
+    }
+    let parted = blocks.len() > 0 && blocks[blocks.len() - 1].shape == bleed_engine.talks.Shape.Question
+    let end = lay_list(l, blocks, version.list, x, y, w, mut out)
+    // While it is tried there is nothing to write under it: it says that it ends here.
+    if s.talks.trying {
+        let said = if parted { "then together again · here the talk ends" } else { "here the talk ends" }
+        out.push(TalkPiece { part: TalkPart.Note, x: (width - wide(said)) / 2.0, y: end - 24.0, w: wide(said) + 8.0, h: 18.0, path: "", who: "", lines: [said], n: 0, ends: false, dim: false })
+    }
+    out
+}
+
+/// How much the board is zoomed; the script look never is.
+pub fn App.zoom(s: App) -> f32 { if s.talks.blocks { s.talks.zoom } else { 1.0 } }
+
+pub fn talk_middle(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(rgb(TALK_BACK)), radius: 6.0, clip_children: true })
+    v.col("middle", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        middle_bar(s, mut v, width)
+        talk_strip(s, mut v, width)
+        let dropped = s.takes.dropped.len()
+        let files: f32 = if dropped == 0 { 0.0 } else { (90.0 + dropped.to_f32() * (DROPPED_ROW + 7.0)).min(height * 0.5) }
+        let high = (height - TALK_BAR - s.bars_high() - files - 1.0).max(40.0)
+        talk_page(s, mut v, width, high)
+        if dropped > 0 { takes_files(s, mut v, width) }
+    }
+}
+
+fn talk_page(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let pieces = s.talk_pieces(width)
+    let board = s.talks.blocks
+    let panning = s.talks.panning is .Some(_)
+    let ground = if board { talk_card(mut v, BOARD_BACK, 0.0, 0u32) } else { ui.StyleId.none() }
+    v.stack("page", ui.Box { style: ground, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height } }) { mut v =>
+        if board { board_dots(mut v, width, height) }
+        if s.talks.people.len() == 0 {
+            at_place(mut v, 0, 40.0, 40.0, width - 80.0, 20.0) { mut v => talk_text(mut v, "none", if s.talks.stamp.len() == 0 { "Reading the talks…" } else { "No talks yet: choose + Talk on a person or a thing in Layout, or “+ New talk” here." }, width - 80.0, 20.0, 13.0, false, DIM) }
+        }
+        for i in 0..pieces.len() {
+            let p = pieces[i].clone()
+            let y = p.y - s.talks.scroll
+            if y > height || y + p.h < 0.0 { continue }
+            // A box that began above is cut; words that began above are not shown.
+            let background = p.part == TalkPart.Branch || p.part == TalkPart.Frame || p.part == TalkPart.Wire
+            // The board is moved freely: a block stays while any of it shows.
+            let gone = if board { y + p.h < 1.0 || p.x + p.w < 1.0 || p.x > width } else { y < -1.0 && !background }
+            if gone { continue }
+            let h = if y < 0.0 { p.h + y } else { p.h }
+            at_place(mut v, i + 1, p.x, y, p.w.max(2.0), h) { mut v => draw_piece(s, mut v, p, h) }
+        }
+    }
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Wheel { dx, dy, precise } => .Send(Msg.Talks(if board { TalkMsg.Zoom(dy, ev.x, ev.y) } else { TalkMsg.Wheel(dy) }))
+            // The bare board is dragged along.
+            .Down { button, clicks } if board => .Send(Msg.Talks(TalkMsg.PanStart(ev.rect.x + ev.x, ev.rect.y + ev.y)))
+            .Move if panning => .Send(Msg.Talks(TalkMsg.PanMove(ev.rect.x + ev.x, ev.rect.y + ev.y)))
+            .Up { button } if panning => .Send(Msg.Talks(TalkMsg.PanEnd))
+            _ => .Pass
+        }
+    })
+}
+
+fn draw_piece(s: App, mut v: ui.View<Msg>, p: TalkPiece, h: f32) {
+    match p.part {
+        .Line | .Narration => draw_said(s, mut v, p)
+        .Mark => draw_mark(s, mut v, p)
+        .Frame => draw_frame(mut v, p, h)
+        .Note => {
+            let z = s.zoom()
+            v.col("note", ui.Box { w: ui.Sizing.Fixed { pt: p.w }, h: ui.Sizing.Fixed { pt: h } }) { mut v =>
+                for i in 0..p.lines.len() { v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => talk_text(mut v, "said", p.lines[i], p.w, 17.0 * z, 12.0 * z, false, if p.n == 1 { GREEN } else { 0xA8ADB6 }) } }
+            }
+        }
+        .Cond => draw_block(s, mut v, p, "only when", 0x8A6A1F, s.talks.chosen == p.path)
+        .Ask => { draw_block(s, mut v, p, p.who, 0x2F6CB3, s.talks.chosen == p.path); pressed(mut v, p.path) }
+        .Pill => draw_pill(s, mut v, p)
+        .Label => talk_text(mut v, "label", p.lines[0], p.w, h, 12.0 * s.zoom(), false, if p.lines[0] == "yes" { 0xFFDC8A } else { 0xB5BAC3 })
+        .Across => draw_straight(mut v, p)
+        .Elbow => draw_bent(s, mut v, p)
+        .Head => draw_head(s, mut v, p)
+        .Branch => if h > 0.0 {
+            let on = s.talks.chosen.starts_with("${p.path}/")
+            let style = talk_card(mut v, 0x2B2E33, 9.0, if on { 0x4B78B4 } else { 0x3F444C })
+            v.col("branch", ui.Box { style, w: ui.Sizing.Fixed { pt: p.w }, h: ui.Sizing.Fixed { pt: h } }) { mut v => () }
+        }
+        .Wire => if s.talks.blocks { draw_straight(mut v, p) } else { draw_wire(s, mut v, p) }
+        .Next => {
+            let adding = s.talks.slot == p.path && s.talks.slot_at == p.n
+            v.row("next", ui.Box { w: ui.Sizing.Fixed { pt: p.w }, h: ui.Sizing.Fixed { pt: h }, align: ui.Align.Center, pad: ui.Insets { left: if p.w < 560.0 { 52.0 } else { 66.0 }, top: 0.0, right: 0.0, bottom: 0.0 }, gap: 10.0 }) { mut v =>
+                if !s.talks.trying {
+                    talk_text(mut v, "write", "Write the next line…", 150.0, 18.0, 14.0, false, if adding { INK } else { 0x8D929B })
+                    v.on_click(Msg.Talks(TalkMsg.Next(p.path.clone(), p.n)))
+                }
+            }
+            if !s.talks.trying && p.w > 560.0 {
+                at_place(mut v, 0, 232.0, 5.0, 40.0, 20.0) { mut v => small(mut v, "slash", "/", adding, Msg.Talks(TalkMsg.Slot(p.path.clone(), p.n))) }
+                at_place(mut v, 1, 266.0, 8.0, 250.0, 16.0) { mut v => talk_text(mut v, "hint", "for a question, a sound, a memory", 250.0, 16.0, 12.0, false, DIM) }
+            }
+        }
+        .More => {
+            let z = s.zoom()
+            let style = talk_card(mut v, 0x8B2F2F, 18.0 * z, 0u32)
+            v.row("head", ui.Box { style, w: ui.Sizing.Fixed { pt: p.w }, h: ui.Sizing.Fixed { pt: h }, justify: ui.Justify.Center, align: ui.Align.Center }) { mut v =>
+                let said = fitted(mut v, p.lines[0], p.w / z - 20.0)
+                talk_text(mut v, "name", said, v.measure_text(said, face(13.0 * z, false)) + 4.0, 18.0 * z, 13.0 * z, false, 0xFFFFFF)
+            }
+        }
+    }
+}
+
+fn draw_frame(mut v: ui.View<Msg>, p: TalkPiece, h: f32) {
+    let style = talk_card(mut v, TALK_BACK, 8.0, if p.dim { 0x383C43 } else { 0x4B5058 })
+    v.col("frame", ui.Box { style, w: ui.Sizing.Fixed { pt: p.w }, h: ui.Sizing.Fixed { pt: h }, pad: ui.Insets.xy(12.0, 7.0) }) { mut v =>
+        v.row("chip", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: 8.0, align: ui.Align.Center }) { mut v =>
+            let chip = talk_card(mut v, if p.dim { 0x3A3424 } else { 0x5A4A22 }, 9.0, 0u32)
+            let w: f32 = 0.0
+            for line in p.lines { w = w.max(v.measure_text(line, face(12.0, false)) + 18.0) }
+            v.col("when", ui.Box { style: chip, w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Hug, pad: ui.Insets.xy(8.0, 1.0) }) { mut v =>
+                for i in 0..p.lines.len() { v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => talk_text(mut v, "words", p.lines[i], w - 12.0, 17.0, 12.0, false, if p.dim { 0x9A8A60 } else { 0xFFDC8A }) } }
+            }
+            if p.who.len() > 0 { talk_text(mut v, "ends", p.who, 160.0, 17.0, 12.0, false, DIM) }
+        }
+    }
+}
+
+/// Makes the box just closed choose its place when pressed, and lets it be dragged elsewhere.
+fn pressed(mut v: ui.View<Msg>, path: str) {
+    let hold = path.clone()
+    v.on_input({ move ev =>
+        match ev.kind {
+            .Down { button, clicks } => .Send(Msg.Talks(TalkMsg.Hold(hold.clone())))
+            .Up { button } => .Send(Msg.Talks(TalkMsg.Drop(ev.rect.x + ev.x, ev.rect.y + ev.y)))
+            _ => .Pass
+        }
+    })
+}
+
+fn draw_said(s: App, mut v: ui.View<Msg>, p: TalkPiece) {
+    let narration = p.part == TalkPart.Narration
+    let text = if p.lines.len() > 0 { p.lines[0].clone() } else { "" }
+    let now = s.talks.trying && s.trial.play.len() > 0 && s.heard_now(p)
+    let on = if s.talks.trying { now } else { s.talks.chosen == p.path }
+    let seen = s.talks.trying && s.heard_before(p)
+    if s.talks.blocks {
+        draw_block(s, mut v, p, if narration { "narration" } else { p.who.clone() }, if narration { 0x6B6850 } else { 0x6A4A96 }, on)
+        pressed(mut v, p.path)
+        return
+    }
+    let style = talk_card(mut v, if on { TALK_CHOSEN } else { TALK_BACK }, 7.0, if s.take_over_piece(p) { 0x5BB98B } else { 0u32 })
+    let narrow = p.w < 560.0
+    let left: f32 = if narrow { 52.0 } else { 66.0 }
+    v.stack("said", ui.Box { style: if on || s.take_over_piece(p) { style } else { ui.StyleId.none() }, w: ui.Sizing.Fixed { pt: p.w }, h: ui.Sizing.Fixed { pt: p.h } }) { mut v =>
+        if narration {
+            at_place(mut v, 0, left - 42.0, 7.0, 24.0, 20.0) { mut v => talk_text(mut v, "sign", "≡", 24.0, 20.0, 17.0, false, NARRATION) }
+        } else {
+            let side: f32 = if narrow { 28.0 } else { 32.0 }
+            at_place(mut v, 0, 14.0, 7.0, side, side) { mut v => talk_face(s, mut v, p.who, side) }
+            at_place(mut v, 1, left, 6.0, p.w - left - 90.0, 15.0) { mut v => talk_text(mut v, "who", p.who, p.w - left - 90.0, 15.0, 12.0, false, if p.dim { 0x8A6B48 } else if p.who == s.talks.player { TALK_ME } else { TALK_WHO }) }
+        }
+        let top: f32 = if narration { 7.0 } else { 21.0 }
+        // The chosen line is written in the field that lies over it.
+        let shown = if on && !s.talks.trying { 0 } else { p.lines.len() }
+        for i in 0..shown {
+            at_place(mut v, 2 + i, left, top + i.to_f32() * SAY_HIGH, p.w - left - 8.0, SAY_HIGH) { mut v =>
+                talk_text(mut v, "line", p.lines[i], p.w - left - 8.0, SAY_HIGH, SAY, false, if p.dim { 0x80858E } else if narration { NARRATION } else { 0xF1F1F1 })
+            }
+        }
+        if !narration && p.who.len() > 0 {
+            let said = s.whole_said(p)
+            let length = if s.voice_is_silent(p.who) { "text only" } else if s.line_seconds(p.who, said) is .Some(t) { "▶ ${one_place(t)} s" } else { "" }
+            let mark = if seen && !now { "✓ seen" } else { length }
+            at_place(mut v, 90, p.w - 76.0, 13.0, 68.0, 18.0) { mut v =>
+                talk_text(mut v, "length", mark, 68.0, 18.0, 12.0, false, if seen { GREEN } else { 0xA9ADB5 })
+                if length.starts_with("▶") { v.on_click(Msg.Takes(TakesMsg.Play(p.who.clone(), said.clone()))) }
+            }
+        }
+    }
+    pressed(mut v, p.path)
+}
+
+fn one_place(t: f64) -> str {
+    let tenths = (t * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// The whole words of a piece, as they are in the file.
+pub fn App.whole_said(s: App, p: TalkPiece) -> str {
+    let all: Vec<bleed_engine.talks.Block> = []
+    bleed_engine.talks.all_blocks(s.talk_blocks(), mut all)
+    for b in all { if b.path == p.path { return b.text.clone() } }
+    ""
+}
+
+fn App.take_over_piece(s: App, p: TalkPiece) -> bool { p.part == TalkPart.Line && s.take_over(p.who, s.whole_said(p)) }
+
+fn draw_mark(s: App, mut v: ui.View<Msg>, p: TalkPiece) {
+    let on = s.talks.chosen == p.path
+    if s.talks.blocks {
+        draw_block(s, mut v, p, p.who, if p.n == 0 { 0x3D7A58 } else { 0x5A4F8A }, on)
+        pressed(mut v, p.path)
+        return
+    }
+    let (bg, edge, ink_) = if p.n == 0 { (0x2C3A33u32, 0x3F5A4Au32, 0xBFD8C4u32) } else { (0x33304Au32, 0x554C7Au32, 0xD6CCF0u32) }
+    let said: Vec<str> = [if i == 0 { "${if p.n == 0 { "⚑" } else { "◆" }}  ${p.lines[0]}" } else { p.lines[i].clone() } for i in 0..p.lines.len()]
+    let left: f32 = if p.w < 560.0 { 52.0 } else { 66.0 }
+    v.row("mark", ui.Box { w: ui.Sizing.Fixed { pt: p.w }, h: ui.Sizing.Fixed { pt: p.h }, pad: ui.Insets { left, top: 3.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let style = talk_card(mut v, bg, 12.0, if on { 0x6EA3FF } else { edge })
+        let w: f32 = 0.0
+        for line in said { w = w.max(v.measure_text(line, face(12.5, false)) + 24.0) }
+        v.col("chip", ui.Box { style, w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: p.h - 6.0 }, pad: ui.Insets.xy(11.0, 3.0) }) { mut v =>
+            for i in 0..said.len() { v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => talk_text(mut v, "words", said[i], w - 20.0, 17.0, 12.5, false, ink_) } }
+        }
+        pressed(mut v, p.path)
+    }
+}
+
+fn draw_head(s: App, mut v: ui.View<Msg>, p: TalkPiece) {
+    let on = s.talks.chosen == p.path || s.talks.chosen.starts_with("${bleed_engine.data.parent_path(p.path)}/steps/")
+    let z = s.zoom()
+    let style = talk_card(mut v, if on || s.talks.blocks { TALK_CHOSEN } else { 0x3A3F48 }, 8.0 * z, 0u32)
+    let top = if s.talks.blocks { (p.h - p.lines.len().to_f32() * SAY_HIGH * z) / 2.0 } else { 9.0 }
+    v.row("answer", ui.Box { style, w: ui.Sizing.Fixed { pt: p.w }, h: ui.Sizing.Fixed { pt: p.h }, pad: ui.Insets.xy(12.0 * z, top), gap: 9.0 * z }) { mut v =>
+        let key = talk_card(mut v, 0xE8E0C8, 4.0 * z, 0u32)
+        v.row("key", ui.Box { style: key, w: ui.Sizing.Fixed { pt: 19.0 * z }, h: ui.Sizing.Fixed { pt: 19.0 * z }, pad: ui.Insets.xy(6.0 * z, 1.0 * z) }) { mut v => talk_text(mut v, "n", "${p.n}", 10.0 * z, 16.0 * z, 12.0 * z, true, 0x222222) }
+        v.col("words", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+            for i in 0..p.lines.len() {
+                v.row_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v => talk_text(mut v, "line", p.lines[i], p.w - 54.0 * z, SAY_HIGH * z, SAY * z, false, 0xFFFFFF) }
+            }
+        }
+        if s.talks.trying && s.talks.seen.contains(s.talk_data().find(p.path).unwrap_or(bleed_engine.data.nothing()).s) { talk_text(mut v, "taken", "✓", 16.0, SAY_HIGH, SAY, true, GREEN) }
+        v.on_click(if s.talks.trying { Msg.Talks(TalkMsg.TryAnswer(p.n - 1)) } else { Msg.Talks(TalkMsg.Choose(p.path.clone())) })
+    }
+}
+
+/// The bracket that parts into the ways of a question, or joins them again (`path` "up").
+fn draw_wire(s: App, mut v: ui.View<Msg>, p: TalkPiece) {
+    let (w, h, across, up) = (p.w, p.h, p.n, p.path == "up")
+    if across == 0 {
+        let line = talk_card(mut v, 0x5B626D, 0.0, 0u32)
+        v.col("down", ui.Box { style: line, w: ui.Sizing.Fixed { pt: 2.0 }, h: ui.Sizing.Fixed { pt: h } }) { mut v => () }
+        return
+    }
+    v.canvas("bracket", ui.Size.new(w.max(2.0), h)) { mut c, t =>
+        let pen = ui.canvas.StrokeStyle { width: 1.5, ink: rgb(0x5B626D) }
+        let mid = if up { 6.0 } else { h - 10.0 }
+        c.line(pt(0.75, mid), pt((w - 0.75).max(0.75), mid), pen)
+        let from: f32 = if up { 0.0 } else { mid }
+        let to: f32 = if up { mid } else { h }
+        for i in 0..across {
+            let x = if across == 1 { 0.75 } else { (w - 1.5) * i.to_f32() / (across - 1).to_f32() + 0.75 }
+            c.line(pt(x, from), pt(x, to), pen)
+        }
+        let a: f32 = if up { mid } else { 0.0 }
+        let b: f32 = if up { h } else { mid }
+        c.line(pt(w / 2.0, a), pt(w / 2.0, b), pen)
+    }
+}

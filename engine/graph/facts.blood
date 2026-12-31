@@ -1,0 +1,180 @@
+namespace bleed_engine.graph
+
+// What conditions can ask about, as the project describes it in `data/facts.json`. The game's scripts give the same
+// file to `Conditions.describe`, so there is one truth.
+//
+//     { "money": { "asks": "compare", "of": "zlotys", "title": "Money", "words": "money {}", "each": 500 },
+//       "stage": { "asks": "compare", "of": "stage", "title": "Stage", "words": "in the stage {}",
+//                  "names": { "file": "story.json", "list": "stages", "value": "stage", "title": "title" } },
+//       "was": { "asks": "every", "of": "flags" } }
+//
+// `asks` and `of` are the engine's: "compare" a value of the state, "ask" a value a function of the scripts gives,
+// "every" / "none" names that must all / none be in a record of the state, "each" a pattern for each name of it.
+// `word` is what is typed in a condition line (the name of the field by default), `each` one step of the −/+ buttons,
+// `names` where the names of the values come from. Without the file only any, all, not and check are known.
+
+@derive(Copy, Eq)
+pub enum Question { Compare, Ask, Every, None, Each }
+
+/// Where the names of the values of a fact stand: a list of records in a data file.
+pub struct ValueNames { pub file: str, pub list: str, pub value: str, pub title: str }
+
+/// One field a condition can have.
+pub struct Fact {
+    pub name: str,
+    pub asks: Question,
+    /// The field of the state it looks at.
+    pub of: str,
+    pub word: str,
+    pub title: str,
+    /// Plain words with `{}` for the value or the name.
+    pub words: str,
+    pub step: f64,
+    pub names: ValueNames
+}
+
+pub struct Facts { pub all: Vec<Fact> }
+
+pub fn Facts.new() -> Facts { Facts { all: [] } }
+
+/// Reads `data/facts.json`.
+pub fn Facts.with(file: bleed_engine.data.Value) -> Facts {
+    let all: Vec<Fact> = []
+    for i in 0..file.names.len() { if fact_of(file.names[i], file.items[i]) is .Some(f) { all.push(f.duplicate()) } }
+    Facts { all }
+}
+
+fn fact_of(name: str, v: bleed_engine.data.Value) -> Option<Fact> {
+    let asks: Question = match v.text_or("asks", "") {
+        "compare" => .Compare
+        "ask" => .Ask
+        "every" => .Every
+        "none" => .None
+        "each" => .Each
+        _ => return .None
+    }
+    let of = v.text_or("of", name)
+    let names = v.find("names") ?? bleed_engine.data.record()
+    .Some(Fact {
+        name: name.clone(), asks, of: of.clone(), word: v.text_or("word", name), title: v.text_or("title", name), words: v.text_or("words", ""),
+        step: v.number_or("each", 1.0),
+        names: ValueNames { file: names.text_or("file", ""), list: names.text_or("list", ""), value: names.text_or("value", of), title: names.text_or("title", "title") }
+    })
+}
+
+fn Fact.duplicate(f: Fact) -> Fact {
+    Fact {
+        name: f.name.clone(), asks: f.asks, of: f.of.clone(), word: f.word.clone(), title: f.title.clone(), words: f.words.clone(), step: f.step,
+        names: ValueNames { file: f.names.file.clone(), list: f.names.list.clone(), value: f.names.value.clone(), title: f.names.title.clone() }
+    }
+}
+
+/// Whether the fact looks at a record of names (flags, things), not at one value.
+pub fn Fact.is_record(f: Fact) -> bool { f.asks == Question.Every || f.asks == Question.None || f.asks == Question.Each }
+
+pub fn Facts.place(all: Facts, name: str) -> Option<u64> {
+    for i in 0..all.all.len() { if all.all[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The first fact that looks at this field of the state: its title and step are the field's.
+pub fn Facts.about(all: Facts, of: str) -> Option<u64> {
+    for i in 0..all.all.len() { if all.all[i].of == of { return .Some(i) } }
+    .None
+}
+
+/// The fact the story goes by, when the project has stages: a compared one whose values have names.
+pub fn Facts.stages(all: Facts) -> Option<u64> {
+    for i in 0..all.all.len() { if all.all[i].asks == Question.Compare && all.all[i].names.file.len() > 0 { return .Some(i) } }
+    .None
+}
+
+/// The fields of the state the facts look at, each once: values (compared) and records (of names).
+pub fn Facts.fields(all: Facts, records: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in all.all { if f.is_record() == records && f.asks != Question.Ask && !out.contains(f.of) { out.push(f.of.clone()) } }
+    out
+}
+
+/// A value of a fact and its name, as `names` says: the stages of the story.
+pub struct NamedValue { pub value: f64, pub title: str }
+
+/// The named values in the value of the data file `f.names.file`.
+pub fn Fact.values_in(f: Fact, file: bleed_engine.data.Value) -> Vec<NamedValue> {
+    let out: Vec<NamedValue> = []
+    for x in (file.find(f.names.list) ?? bleed_engine.data.nothing()).items { out.push(NamedValue { value: x.number_or(f.names.value, 0.0), title: x.text_or(f.names.title, "") }) }
+    out
+}
+
+/// A new condition to start from: the first compared fact, or else a `check` of the scripts.
+pub fn Facts.usual_condition(all: Facts) -> bleed_engine.data.Value {
+    for f in all.all { if f.asks == Question.Compare { return bleed_engine.data.record().with(f.name, bleed_engine.data.text(">=1")) } }
+    bleed_engine.data.record().with("check", bleed_engine.data.text(""))
+}
+
+/// Whether the condition lets the fact `of` have this value, whatever else it asks: the stages a talk belongs to.
+pub fn Facts.lets(all: Facts, condition: bleed_engine.data.Value, of: str, value: f64) -> bool {
+    let s = Situation.new()
+    s.put(of, bleed_engine.data.number(value))
+    for i in 0..condition.names.len() {
+        let x = condition.items[i].clone()
+        let ok = match condition.names[i] {
+            "all" => { let every = true; for y in x.items { if !all.lets(y, of, value) { every = false } }; every }
+            "any" => { let some = x.items.len() == 0; for y in x.items { if all.lets(y, of, value) { some = true } }; some }
+            // "not" counts only when it asks about nothing but this fact.
+            "not" => !all.asks_only(x, of) || !s.meets(all, x)
+            _ => {
+                if all.place(condition.names[i]) is .Some(k) && all.all[k].asks == Question.Compare && all.all[k].of == of { fits_pattern(bleed_engine.data.number(value), x) } else { true }
+            }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+fn Facts.asks_only(all: Facts, condition: bleed_engine.data.Value, of: str) -> bool {
+    for name in condition.names { if all.place(name) is .Some(k) { if all.all[k].of != of { return false } } else { return false } }
+    true
+}
+
+// ---- plain words ----
+
+/// A condition in words for people: "in the stage Telegram, not metMum". `names` are the named values of the stages.
+pub fn Facts.told(all: Facts, condition: bleed_engine.data.Value, names: [NamedValue]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..condition.names.len() {
+        let x = condition.items[i].clone()
+        match condition.names[i] {
+            "any" => { let some: Vec<str> = []; for y in x.items { some.push(all.told(y, names)) }; parts.push(joined(some, " or ")) }
+            "all" => { for y in x.items { parts.push(all.told(y, names)) } }
+            "not" => parts.push("not (${all.told(x, names)})")
+            "check" => parts.push(x.s.clone())
+            "checkNot" => parts.push("not ${x.s}")
+            _ => if all.place(condition.names[i]) is .Some(k) { all.tell_one(k, x, names, mut parts) } else { parts.push(condition.names[i].clone()) }
+        }
+    }
+    joined(parts, ", ")
+}
+
+fn Facts.tell_one(all: Facts, k: u64, x: bleed_engine.data.Value, names: [NamedValue], mut parts: Vec<str>) {
+    let words = if all.all[k].words.len() > 0 { all.all[k].words.clone() } else { match all.all[k].asks {
+        .Every => "{}"
+        .None => "not {}"
+        .Each => "{}"
+        _ => "${all.all[k].name} {}"
+    } }
+    match all.all[k].asks {
+        .Every | .None => for one in x.items { parts.push(words.replace("{}", one.s)) }
+        .Each => for i in 0..x.names.len() { parts.push(words.replace("{}", "${x.names[i]} ${say_number(x.items[i])}")) }
+        _ => parts.push(words.replace("{}", value_words(x, names)))
+    }
+}
+
+/// `2` → the name of stage 2, `">=2"` → "from Name", `"<=2"` → "up to Name".
+fn value_words(x: bleed_engine.data.Value, names: [NamedValue]) -> str {
+    let (sign, rest) = if x.kind == bleed_engine.data.Kind.Text { sign_of(x.s) } else { ("==", bleed_engine.data.number_text(x.x)) }
+    let name = rest.clone()
+    for i in 0..names.len() { if bleed_engine.data.number_text(names[i].value) == rest { name = names[i].title.clone() } }
+    let before = match sign { ">=" => "from ", "<=" => "up to ", ">" => "after ", "<" => "before ", "!=" => "not ", _ => "" }
+    "$before$name"
+}

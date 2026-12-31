@@ -8,10 +8,13 @@ const LARGE = 800000;
 const TALL = [7000000, 7004001];
 /** Slots from here hold the camera's pictures of the strip (desk/strip_shots.blood). */
 const SHOTS = 8000000;
+/** The place over the running game that takes the mouse for the performance overlay (desk/perf_panel.blood). */
+const PERF = 9999999;
 const SQUARES = 'repeating-conic-gradient(#2a2d31 0 25%,#1d2023 0 50%) 0 0/16px 16px';
 
 export class Places {
-  constructor(files, view3d, game, thumbs, long) {
+  constructor(files, view3d, game, thumbs, long, perfHit) {
+    this.perfHit = perfHit;
     /** The field for long texts. */
     this.long = long;
     this.files = files;
@@ -23,6 +26,8 @@ export class Places {
     this.pictures = new Map();
     /** Small pictures of models, drawn once. */
     this.portraits = new Map();
+    /** What is written over a camera's picture: a box of a talk, by the slot of the picture. */
+    this.captions = new Map();
     /** Sharpness of the 3D picture: 1, or less for big points as in the game. */
     this.sharp = 1;
     /** Less than 1 while a slow graphics card moves the picture. */
@@ -69,10 +74,14 @@ export class Places {
     let view = false;
     let game = false;
     let long = false;
+    let hit = false;
     const painting = new Set();
     for (const s of surfaces) {
       if (!s.visible) continue;
-      if (s.slotId >= VIEWS) {
+      if (s.slotId === PERF) {
+        hit = true;
+        this.box(this.perfHit, s);
+      } else if (s.slotId >= VIEWS) {
         this.otherView(s);
         seen.add(s.slotId);
       } else if (s.slotId === 1) {
@@ -101,6 +110,7 @@ export class Places {
     this.view3d.style.display = view ? 'block' : 'none';
     this.game.style.display = game ? 'block' : 'none';
     this.long.style.display = long ? 'block' : 'none';
+    this.perfHit.style.display = hit ? 'block' : 'none';
     for (const canvas of [this.big, this.tiled]) canvas.style.display = painting.has(canvas) ? 'block' : 'none';
     for (const [id, canvas] of this.views) {
       if (seen.has(id)) continue;
@@ -187,8 +197,7 @@ export class Places {
       picture.getContext('2d').drawImage(from, 0, from.height - 108, 192, 108, 0, 0, 192, 108);
       this.portraits.set(slot, picture);
       const shown = this.pictures.get(slot);
-      if (shown) [shown.width, shown.height] = [192, 108];
-      shown?.getContext('2d').drawImage(picture, 0, 0);
+      if (shown) this.shot(shown, slot);
       return true;
     }
     const tall = slot >= TALL[0] && slot < TALL[1];
@@ -199,8 +208,33 @@ export class Places {
     picture.getContext('2d').drawImage(from, (from.width - wide) / 2, (from.height - high) / 2, wide, high, 0, 0, picture.width, picture.height);
     this.portraits.set(slot, picture);
     const shown = this.pictures.get(slot);
-    if (shown) [shown.width, shown.height] = [picture.width, picture.height];
-    shown?.getContext('2d').drawImage(picture, 0, 0);
+    if (shown) {
+      [shown.width, shown.height] = [picture.width, picture.height];
+      shown.getContext('2d').drawImage(picture, 0, 0);
+    }
+  }
+
+  /** Keeps the box to be written over a picture and writes it on what is shown. */
+  caption(slot, box) {
+    this.captions.set(slot, box);
+    const shown = this.pictures.get(slot);
+    if (shown && this.portraits.has(slot)) this.shot(shown, slot);
+  }
+
+  /** A camera's picture on its canvas: as it was taken, or sharp enough for the words written over it. A place of
+   * another shape than the picture shows its middle. */
+  shot(canvas, slot) {
+    const picture = this.portraits.get(slot);
+    if (!picture) return;
+    const box = this.captions.get(slot);
+    const wide = box ? Math.round(canvas.clientWidth * devicePixelRatio) || 768 : 192;
+    const high = box ? Math.round(canvas.clientHeight * devicePixelRatio) || 432 : 108;
+    [canvas.width, canvas.height] = [wide, high];
+    const ink = canvas.getContext('2d');
+    ink.imageSmoothingEnabled = false;
+    const fill = Math.max(wide / picture.width, high / picture.height);
+    ink.drawImage(picture, (wide - picture.width * fill) / 2, (high - picture.height * fill) / 2, picture.width * fill, picture.height * fill);
+    if (box) talkBox(ink, box, wide / 320, (high * 320) / wide);
   }
 
   thumbnail(s) {
@@ -225,6 +259,9 @@ export class Places {
       this.pictures.set(s.slotId, canvas);
     }
     this.box(canvas, s);
+    // A written-over picture is made again when its size changes.
+    const [, , across, down] = s.rect;
+    if (this.captions.has(s.slotId) && (canvas.width !== Math.round(across * devicePixelRatio) || canvas.height !== Math.round(down * devicePixelRatio))) this.shot(canvas, s.slotId);
     // Cut to what is seen of the row that holds it.
     const [x, y, w, h] = s.rect;
     const [cx, cy, cw, ch] = s.clip;
@@ -234,6 +271,65 @@ export class Places {
     canvas.style.zIndex = s.overlay ? '2' : '';
     this.thumbs.style.zIndex = [...this.pictures.values()].some((c) => c.style.zIndex) ? '5' : '';
   }
+}
+
+const hex = (colour) => `#${colour.toString(16).padStart(6, '0')}`;
+
+/** The words cut into rows no wider than `room`. */
+function rows(ink, text, room) {
+  const out = [];
+  for (const word of text.split(' ')) {
+    const longer = out.length ? `${out[out.length - 1]} ${word}` : word;
+    if (out.length && ink.measureText(longer).width <= room) out[out.length - 1] = longer;
+    else out.push(word);
+  }
+  return out;
+}
+
+/** The box of a talk at the foot of a picture 320 wide and `tall`, `scale` times enlarged: mark, name, line and answers. */
+function talkBox(ink, { mark, colour, who, line, answers }, scale, tall) {
+  ink.save();
+  ink.scale(scale, scale);
+  const left = 30;
+  const width = 260;
+  const text = left + (mark ? 30 : 8);
+  ink.font = '9px sans-serif';
+  const said = rows(ink, line, left + width - 8 - text).slice(0, 3);
+  const high = 12 + (who ? 11 : 0) + said.length * 11 + answers.length * 13;
+  const top = tall - 8 - high;
+  ink.fillStyle = 'rgba(16, 16, 18, 0.88)';
+  ink.strokeStyle = '#e8e2c8';
+  ink.fillRect(left, top, width, high);
+  ink.strokeRect(left, top, width, high);
+  if (mark) {
+    ink.fillStyle = hex(colour);
+    ink.beginPath();
+    ink.arc(left + 16, top + 16, 10, 0, 7);
+    ink.fill();
+    ink.fillStyle = '#f2f2f2';
+    ink.textAlign = 'center';
+    ink.fillText(mark, left + 16, top + 19);
+    ink.textAlign = 'left';
+  }
+  let y = top + 14;
+  if (who) {
+    ink.fillStyle = '#f0a04b';
+    ink.fillText(who, text, y);
+    y += 11;
+  }
+  ink.fillStyle = '#f2f2f2';
+  for (const one of said) {
+    ink.fillText(one, text, y);
+    y += 11;
+  }
+  answers.forEach((answer, k) => {
+    ink.fillStyle = '#e8e2c8';
+    ink.fillRect(text, y - 6, left + width - 6 - text, 11);
+    ink.fillStyle = '#16161a';
+    ink.fillText(`${k + 1}  ${answer}`, text + 4, y + 2, left + width - 14 - text);
+    y += 13;
+  });
+  ink.restore();
 }
 
 function pictureCanvas(parent) {

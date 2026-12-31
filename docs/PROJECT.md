@@ -8,10 +8,12 @@ my-game/
   page/            index.html and what it needs (styles, fonts); copied as it is
   scripts.json     which scripts run and in what order
   scripts/         .bleed files; start.bleed runs first
-  data/            JSON: scenes/, models/, sequences/ and whatever your scripts read
+  data/            JSON: scenes/, models/, sequences/ and whatever your scripts read. talks/, facts.json and
+                   steps.json describe talks and conditions (SCENES.md); the editor reads them
   textures/        square PNG files; those of another size than most are fitted to it
   sounds/          mp3, ogg or wav files
   graphs/          where nodes lie on their boards (made by the editor, optional)
+  first.json       files the game starts with; the others can come later (optional)
   packs/           textures and sounds that are already in containers (optional)
   dist/            what packing makes; not for version control
 ```
@@ -19,6 +21,19 @@ my-game/
 A file `x.info.json` beside a file `x` holds what the containers should know about `x`. For a texture that is
 `{"layer": 7}`, its number on the graphics card; a texture without a number gets the lowest free one. Fix the numbers
 only when scripts depend on them.
+
+## Recordings of lines
+
+A game that plays recorded lines keeps one file a line, `sounds/voices/<folder>/<key>.mp3` (or ogg, wav). The key is
+`voice_key(who, words)`: a 32-bit FNV-1a hash of `who|words`, counted by UTF-16 units and written in base 36. Beside
+each, `x.info.json` says `{"who": …, "key": …}`, and `"pitch"` when the game plays the voice faster. The folder is the
+speaker's; the editor starts one named after a new speaker.
+
+Other takes of a line lie in `sounds/takes/<folder>/<key>~<number>.<ending>` with `"of"` (the key) in place of `"key"`,
+`"take"`, and `"before"` / `"by"` when they were said with other words or by another. A game does not read them; they
+are packed into containers of their own.
+
+`data/recordings.json` is optional: `{"silent": ["Name", …]}` names speakers whose words are only shown.
 
 ## scripts.json
 
@@ -42,6 +57,25 @@ Your scripts may keep more lists there. The cellar keeps the names of its scenes
 
 When the game asks for `scripts.json`, the page adds every file in `data/models/` to its `models` list. A model made or
 imported in the editor therefore needs no entry by hand.
+
+## first.json
+
+A list of files, `["textures/wall.png", "sounds/steps/one.mp3"]`. Packing puts them in containers of their own, marked
+`first` in `packs.json`, so that the game can start before the rest has come. The script makes room for all textures and
+lets them come one by one:
+
+```
+Draw.textures(NAMES.length, 128)
+let coming = wait for bringTextures(NAMES, Draw.putTexture, showProgress)
+showMenu()
+coming.finish(() => numbersSomebodyWaitsFor)
+```
+
+`bringTextures` waits only for textures marked as first and gives `{ late, finish }`: the numbers of the missing ones, and
+the function that brings them; those that somebody waits for come first. A scene can be shown when none of
+`Draw.wornTextures()` (the textures on all meshes made so far) is missing. What looks at a texture itself, such as light
+that shines through its holes, must wait for that one. Without `first.json` nothing is late. The page keeps no canvases
+this way; `Draw.readTexture(number, canvas)` copies a texture back when a script needs its picture.
 
 ## What the editor should know: data/editor.json
 

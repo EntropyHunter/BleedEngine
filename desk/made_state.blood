@@ -27,6 +27,14 @@ pub enum MadeMsg {
     Back(bool),
     Label(str),
     Keep,
+    /// A folded part of the card opened or shut.
+    Fold(str),
+    /// Whether the twins do the same as the first thing.
+    Alike(bool),
+    /// Whether dials change the same movement elsewhere too.
+    Everywhere(bool),
+    /// The strip shows the sounds of going back.
+    Closing(bool),
     /// The keys stop being ready-made: the dials go.
     Plain,
     /// Keys changed by hand give way to the dials again.
@@ -203,6 +211,19 @@ pub fn App.made_update(mut s: App, msg: MadeMsg) needs { bleed_engine.gl.Gl } {
         .Scroll(by, most) => s.made.scroll = (s.made.scroll + by).max(0.0).min(most)
         .Card(on) => s.made.card = on
         .Record => s.record_start()
+        .Fold(part) => {
+            let open: Vec<str> = [one.clone() for one in s.line.strip.open_parts if one != part]
+            if open.len() == s.line.strip.open_parts.len() { open.push(part.clone()) }
+            s.line.strip.open_parts = move open
+        }
+        .Alike(same) => if s.made_now() is .Some(now) {
+            let made = now
+            made.set_alike(same)
+            s.made_changed(move made)
+            s.dial_end()
+        }
+        .Everywhere(on) => s.line.strip.everywhere = on
+        .Closing(on) => { s.line.strip.closing = on; s.line.strip.stamp = "" }
         .StopRecord => s.record_stop()
         .RecordOption(n) => s.record_option(n)
         .SoundPick => s.made_sound_pick()
@@ -401,10 +422,20 @@ pub fn App.made_card_shown(s: App) -> bool {
     o.file == s.line.file && (o.made is .Some(_) || o.listed is .Some(_) || s.made.card)
 }
 
+/// A dial of a twin with its own dials is named "1:angle".
+fn dial_name(name: str) -> (u64, str) {
+    let parts = name.split(":")
+    if parts.len() < 2 { return (0, name.clone()) }
+    let part: u64 = if parts[0] == "2" { 2 } else if parts[0] == "3" { 3 } else { 1 }
+    (part, parts[1].clone())
+}
+
 fn App.dial_to(mut s: App, name: str, share: f64) {
     let .Some(made) = s.made_now() else { return }
-    for d in bleed_engine.timeline.dials_of(made.kind, made.shape) {
-        if d.name != name { continue }
+    let (part, word) = dial_name(name)
+    let one = made.part(part)
+    for d in bleed_engine.timeline.dials_of(one.kind, one.shape) {
+        if d.name != word { continue }
         let raw = d.low + (d.high - d.low) * share.max(0.0).min(1.0)
         s.dial_set(name, (raw / d.step).round() * d.step)
     }
@@ -413,9 +444,11 @@ fn App.dial_to(mut s: App, name: str, share: f64) {
 /// A dial or a dot changed the movement.
 pub fn App.dial_set(mut s: App, name: str, value: f64) {
     let .Some(made) = s.made_now() else { return }
-    if (made.get(name) - value).abs() < 0.00001 { return }
-    made.set(name, value)
+    let (part, word) = dial_name(name)
+    if (made.part(part).get(word) - value).abs() < 0.00001 { return }
+    made.set_part(part, word, value)
     s.made_changed(move made)
+    s.placed_everywhere(part, word, value)
 }
 
 /// Writes a changed movement where it lives: into the try, or into the open file as part of one step.
@@ -449,6 +482,7 @@ pub fn App.scene_record(s: App, who: str) -> Option<str> { bleed_engine.editor.p
 fn App.dial_end(mut s: App) {
     s.made.held = ""
     if !s.made_open() && s.line.file.len() > 0 { s.studio.end_step(s.line.file) }
+    s.placed_done()
 }
 
 fn App.made_plain(mut s: App) {

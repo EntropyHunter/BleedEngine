@@ -89,6 +89,7 @@ function numberTextures(groups) {
 /**
  * Writes containers into `out` and packs.json; gives the manifest. Each group is { name, entries, data, packed }: the
  * entries [{ name, size, …extra }] in the order they are to lie in, the bytes of one of them, and whether to gzip.
+ * `first` marks a group that the page needs before it shows anything.
  */
 async function writePacks(groups, out) {
   const desk = await engine();
@@ -96,7 +97,7 @@ async function writePacks(groups, out) {
   for (const file of fs.readdirSync(out)) if (file.endsWith('.pak')) fs.rmSync(path.join(out, file));
   const manifest = { packs: [] };
   numberTextures(groups);
-  for (const { name, packed, ...given } of groups) {
+  for (const { name, packed, first, ...given } of groups) {
     const { entries, data } = compacted(desk, given.entries, given.data);
     desk.split(entries).forEach((numbers, i) => {
       const part = numbers.map((k) => entries[k]);
@@ -106,7 +107,7 @@ async function writePacks(groups, out) {
       const pack = packed ? zlib.gzipSync(plain, { level: 9 }) : plain;
       fs.writeFileSync(path.join(out, file), pack);
       // the sum changes whenever anything inside does: the page then lays the person's changes on the new version
-      manifest.packs.push({ ...PackDesk.manifestLine(file, pack.length, part), sum: sumOf(pack) });
+      manifest.packs.push({ ...PackDesk.manifestLine(file, pack.length, part), ...(first && { first }), sum: sumOf(pack) });
     });
   }
   fs.writeFileSync(path.join(out, 'packs.json'), JSON.stringify(manifest));

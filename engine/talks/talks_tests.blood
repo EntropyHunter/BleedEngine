@@ -1,0 +1,106 @@
+namespace bleed_engine.talks
+
+const FILE: str = r#"{ "keeper": { "variants": [
+  { "when": { "wasNot": ["met"] }, "steps": [{ "who": "Keeper", "text": "Hello." }, { "who": "You", "text": "Hi." }, { "remember": { "met": 1 } }] },
+  { "steps": [
+    { "when": { "was": ["bye"] }, "who": "Keeper", "text": "Go." }, { "when": { "was": ["bye"] }, "end": true },
+    { "who": "Keeper", "question": "Well?", "answers": [{ "text": "Yes", "steps": [{ "remember": { "bye": 1 } }] }, { "text": "No" }] }
+  ] }
+] } }"#
+
+const FACTS: str = r#"{ "wasNot": { "asks": "none", "of": "flags" }, "was": { "asks": "every", "of": "flags" }, "stage": { "asks": "compare", "of": "stage", "names": { "file": "story.json", "list": "stages", "value": "stage", "title": "title" } } }"#
+
+fn parsed(s: str) -> bleed_engine.data.Value { match (try bleed_engine.data.parse(std.bytes.of_str(s))) { .Ok(v) => v, .Err(_) => bleed_engine.data.nothing() } }
+
+fn facts() -> bleed_engine.graph.Facts { bleed_engine.graph.Facts.with(parsed(FACTS)) }
+
+fn kinds() -> bleed_engine.graph.StepKinds { bleed_engine.graph.StepKinds.new() }
+
+fn file() -> bleed_engine.data.Value { parsed(FILE) }
+
+test "versions are named from their conditions" {
+    let all = versions(file(), "talks/a.json", "keeper/variants", 0, facts(), [], bleed_engine.data.record())
+    assert all.len() == 2
+    assert all[0].name == "The first time"
+    assert all[1].name == "Every other time"
+    assert all[0].list == "keeper/variants/0/steps"
+}
+
+test "a talk without a name is told by its first words" {
+    assert quoted(parsed(r#"[{ "who": "Keeper", "text": "Come in and close the door behind you." }]"#)) == "“Come in and close the…”"
+}
+
+test "a talk becomes frames, questions and ways" {
+    let blocks = blocks_of(file(), "keeper/variants/1/steps", kinds())
+    assert blocks.len() == 2
+    assert blocks[0].shape == Shape.Frame && blocks[0].ends
+    assert blocks[1].shape == Shape.Question && blocks[1].ways.len() == 2
+    assert blocks[1].ways[0].blocks[0].shape == Shape.Mark
+    assert blocks[1].ways[0].blocks[0].path == "keeper/variants/1/steps/2/answers/0/steps/0"
+    assert blocks[1].ways[1].blocks.len() == 0
+    assert main_speaker(blocks, "You", "") == "Keeper"
+}
+
+test "edits change one place" {
+    let data = file()
+    let list = "keeper/variants/0/steps"
+    let added = add_step_at(mut data, list, 1, new_line("You", "Who?"))
+    assert added == "$list/1"
+    set_words(mut data, blocks_of(data, list, kinds())[1], "Who is it?")
+    assert data.find("$list/1").unwrap_or(bleed_engine.data.nothing()).text_or("text", "") == "Who is it?"
+    set_speaker(mut data, added, "")
+    assert data.find("$list/1").unwrap_or(bleed_engine.data.nothing()).has("narration")
+    assert move_step(mut data, added, list, 0) is .Some(_)
+    assert blocks_of(data, list, kinds())[0].text == "Who is it?"
+    assert remove(mut data, "$list/0") && blocks_of(data, list, kinds()).len() == 3
+    assert add_step_at(mut data, "keeper/variants/1/steps/2/answers/1/steps", 0, new_line("Keeper", "Fine.")).ends_with("/steps/0")
+}
+
+test "stages a condition allows" {
+    let when = bleed_engine.data.record().with("stage", bleed_engine.data.text(">=2"))
+    let stages: Vec<bleed_engine.graph.NamedValue> = [bleed_engine.graph.NamedValue { value: i.to_f64(), title: "s" } for i in 0u64..5]
+    assert stages_of(when, facts(), stages) == (2, 4)
+}
+
+test "a flag is called by the project's words, else by its name written apart" {
+    assert apart("saidByeToMietek") == "said bye to mietek"
+    assert apart("isSTAFirst") == "is STA first"
+    let none = bleed_engine.data.record()
+    assert flag_words("poznal", none) == "poznal"
+    assert flag_words("met", none.with("met", bleed_engine.data.text("they have met"))) == "they have met"
+}
+
+test "who stands where is told by what is beside them" {
+    let scene = parsed(r#"{ "persons": { "a": { "firstName": "Ann", "x": 0, "z": 0, "posture": "sits" }, "b": { "firstName": "Ben", "x": 9, "z": 0 }, "c": { "firstName": "Cat", "x": 9, "z": 1 } },
+        "places": { "c": { "label": "a crow", "x": 0, "z": 0 } },
+        "actors": [{ "name": "yard", "parts": [{ "name": "parkBench", "model": "bench", "at": [0.5, 0, 0] }, { "name": "cart", "model": "bench", "at": [9, 0, 0], "moving": true }] }] }"#)
+    assert near_of(scene, "Ann", { model => model == "bench" }) == "on the park bench"
+    assert near_of(scene, "Ben", { model => model == "bench" }) == "with Cat"
+    assert near_of(scene, "Dan", { model => model == "bench" }) == ""
+}
+
+fn four_stages() -> Vec<bleed_engine.graph.NamedValue> {
+    [bleed_engine.graph.NamedValue { value: 0.0, title: "Dawn" }, bleed_engine.graph.NamedValue { value: 1.0, title: "Noon" },
+        bleed_engine.graph.NamedValue { value: 2.0, title: "Dusk" }, bleed_engine.graph.NamedValue { value: 3.0, title: "Night" }]
+}
+
+test "a condition on the stage is said with the names of the stages" {
+    let all = four_stages()
+    assert stages_said(parsed(r#"{"stage":"<2"}"#), facts(), all) == "Before “Dusk”"
+    assert stages_said(parsed(r#"{"stage":">=2"}"#), facts(), all) == "From “Dusk”"
+    assert stages_said(parsed(r#"{"stage":1}"#), facts(), all) == "In “Noon”"
+    assert stages_said(parsed(r#"{"all":[{"stage":">=1"},{"stage":"<3"}]}"#), facts(), all) == "From “Noon” to “Dusk”"
+    assert stages_said(parsed(r#"{"stage":"!=1"}"#), facts(), all) == ""
+    assert stages_said(parsed(r#"{"stage":"<2","was":["met"]}"#), facts(), all) == ""
+}
+
+test "a pick of stages makes the condition that says it back" {
+    let all = four_stages()
+    for low in 0..4u64 {
+        for high in low..4u64 {
+            let when = stages_condition(facts(), all, low, high)
+            if low == 0 && high == 3 { assert when.kind == bleed_engine.data.Kind.Nothing }
+            else { assert stage_span(when, facts(), all) == .Some((low, high)) }
+        }
+    }
+}

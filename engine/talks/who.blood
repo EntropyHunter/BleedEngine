@@ -1,0 +1,192 @@
+namespace bleed_engine.talks
+
+// Whose a talk is, and what its versions are.
+
+/// Somebody or something a script or a scene names together with a talk: `ref` is the talk as written, `yard.mum`.
+/// `when` is the condition under which the scene has them.
+pub struct Ref { pub ref: str, pub name: str, pub scene: str, pub when: bleed_engine.data.Value }
+
+/// The one the references give the talk to, matched by the whole name of the talk or by the start of it.
+pub fn referred(id: str, refs: Vec<Ref>) -> Option<(str, str)> {
+    for r in refs {
+        if r.ref == id || id.starts_with("${r.ref}.") || r.ref.starts_with("$id.") { return .Some((r.name.clone(), r.scene.clone())) }
+    }
+    .None
+}
+
+/// The condition of the scene record that starts this talk; nothing when something starts it without one.
+pub fn placed_when(id: str, refs: Vec<Ref>) -> bleed_engine.data.Value {
+    let out = bleed_engine.data.nothing()
+    for r in refs {
+        if r.ref != id && !id.starts_with("${r.ref}.") && !r.ref.starts_with("$id.") { continue }
+        if r.when.kind == bleed_engine.data.Kind.Nothing { return bleed_engine.data.nothing() }
+        out = r.when.clone()
+    }
+    out
+}
+
+/// Who the blocks are a talk with: of those who speak and are not the player, the one it is started at when the
+/// scripts say, else the one with the most lines; "" when nobody but the player speaks.
+pub fn main_speaker(blocks: Vec<Block>, player: str, started_at: str) -> str {
+    let all: Vec<Block> = []
+    all_blocks(blocks, mut all)
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    for b in all {
+        if b.who.len() == 0 || b.who == player { continue }
+        let found = false
+        for i in 0..names.len() { if names[i] == b.who { counts[i] = counts[i] + 1; found = true } }
+        if !found { names.push(b.who.clone()); counts.push(1) }
+    }
+    let at = started_at.lower()
+    for n in names { if at.len() > 0 && n.lower().contains(at) { return n.clone() } }
+    let best = ""
+    let most: u64 = 0
+    for i in 0..names.len() { if counts[i] > most { most = counts[i]; best = names[i].clone() } }
+    best
+}
+
+/// One version of what somebody says: a talk, or one way of a talk that chooses by condition.
+pub struct Version {
+    pub file: str,
+    /// The talk in the file, and its number among the talks of the file.
+    pub talk: str,
+    pub number: u64,
+    /// The list of steps shown.
+    pub list: str,
+    pub name: str,
+    /// Where its condition and its name stand; "" for a whole talk.
+    pub way: str,
+    pub when: bleed_engine.data.Value,
+    /// The condition that says in which stages it is said: its own, else that of the place it is started in.
+    pub stages_when: bleed_engine.data.Value,
+    /// Stages an earlier way of the same talk answers by their number alone, so that this one never gets them.
+    pub claimed: Vec<u64>,
+    /// How many takes turns, 0 when none.
+    pub in_turn: u64
+}
+
+/// The versions of the talk at `talk`; `stages` are the named stages of the story.
+pub fn versions(data: bleed_engine.data.Value, file: str, talk: str, number: u64, facts: bleed_engine.graph.Facts, stages: [bleed_engine.graph.NamedValue], called: bleed_engine.data.Value) -> Vec<Version> {
+    let at = data.find(talk) ?? bleed_engine.data.nothing()
+    let title = at.text_or("title", "")
+    let out: Vec<Version> = []
+    if bleed_engine.data.last_step(talk) != "variants" {
+        let in_turn = if bleed_engine.data.last_step(talk) == "descriptions" { at.items.len() } else { 0 }
+        let name = if title.len() > 0 { title.clone() } else { quoted(at) }
+        out.push(Version { file: file.clone(), talk: talk.clone(), number, list: talk.clone(), name, way: "", when: bleed_engine.data.nothing(), stages_when: bleed_engine.data.nothing(), claimed: [], in_turn })
+        return out
+    }
+    let remembered: Vec<str> = []
+    remembers(at, mut remembered)
+    let claimed: Vec<u64> = []
+    for k in 0..at.items.len() {
+        let x = at.items[k].clone()
+        let way = "$talk/$k"
+        let list = if x.has("steps") { "$way/steps" } else { way.clone() }
+        let when = x.find("when") ?? bleed_engine.data.nothing()
+        let in_turn = if x.has("descriptions") { x.find("descriptions").unwrap_or(bleed_engine.data.nothing()).items.len() } else { 0 }
+        let name = x.text_or("label", "")
+        if name.len() == 0 {
+            name = if when.kind == bleed_engine.data.Kind.Nothing {
+                if at.items.len() == 1 || k + 1 < at.items.len() { quoted(x) } else if k > 0 && asks_not_yet(at.items[k - 1].find("when") ?? bleed_engine.data.nothing(), facts, remembered) { "Every other time" } else { "Otherwise" }
+            } else if asks_not_yet(when, facts, remembered) { "The first time" } else { capital(one_stage(when, facts, stages).unwrap_or(plainly(facts, when, stages, called))) }
+        }
+        out.push(Version { file: file.clone(), talk: talk.clone(), number, list, name, way, stages_when: when.clone(), claimed: [i for i in claimed], when: when.clone(), in_turn })
+        if only_stages(when, facts) { for i in 0..stages.len() { if lets_stage(when, facts, stages[i].value) { claimed.push(i) } } }
+    }
+    out
+}
+
+/// Whether the condition asks about the stage.
+pub fn asks_stage(when: bleed_engine.data.Value, facts: bleed_engine.graph.Facts) -> bool {
+    let .Some(f) = facts.stages() else { return false }
+    for i in 0..when.names.len() { if when.names[i] == "all" { for one in when.items[i].items { if asks_stage(one, facts) { return true } } } }
+    when.names.contains(facts.all[f].name)
+}
+
+fn lets_stage(when: bleed_engine.data.Value, facts: bleed_engine.graph.Facts, value: f64) -> bool {
+    let .Some(f) = facts.stages() else { return false }
+    facts.lets(when, facts.all[f].of, value)
+}
+
+fn only_stages(when: bleed_engine.data.Value, facts: bleed_engine.graph.Facts) -> bool { when.names.len() == 1 && asks_stage(when, facts) }
+
+/// The first and the last stage in which a version can be heard.
+pub fn stage_range(version: Version, facts: bleed_engine.graph.Facts, stages: [bleed_engine.graph.NamedValue]) -> (u64, u64) {
+    let (low, high) = stages_of(version.stages_when, facts, stages)
+    if asks_stage(version.when, facts) { return (low, high) }
+    let (a, b) = (low, high)
+    while a < b && version.claimed.contains(a) { a += 1 }
+    while b > a && version.claimed.contains(b) { b -= 1 }
+    (a, b)
+}
+
+/// The first words said in it, in quotes: what tells a talk with no name and no condition from the others.
+pub fn quoted(v: bleed_engine.data.Value) -> str {
+    let said = first_said(v)
+    if said.len() == 0 { return "No words yet" }
+    let words = said.split(" ")
+    let out = words[0].clone()
+    let k: u64 = 1
+    while k < words.len() && out.len() + words[k].len() < 22 { out = "$out ${words[k]}"; k += 1 }
+    if k < words.len() { "“$out…”" } else { "“$out”" }
+}
+
+/// The first words anybody says or reads in the steps.
+fn first_said(v: bleed_engine.data.Value) -> str {
+    for i in 0..v.items.len() {
+        let key = if i < v.names.len() { v.names[i].clone() } else { "" }
+        if key == "when" || key == "remember" { continue }
+        let x = v.items[i].clone()
+        if (key == "text" || key == "question" || key == "narration") && x.kind == bleed_engine.data.Kind.Text { return x.s.clone() }
+        let inside = first_said(x)
+        if inside.len() > 0 { return inside }
+    }
+    ""
+}
+
+/// The names the steps of a talk make the game remember.
+fn remembers(v: bleed_engine.data.Value, mut out: Vec<str>) {
+    for i in 0..v.items.len() {
+        if i < v.names.len() && v.names[i] == "remember" { for n in v.items[i].names { out.push(n.clone()) } }
+        remembers(v.items[i], mut out)
+    }
+}
+
+/// The condition asks only for something not to have happened yet that the talk itself remembers.
+fn asks_not_yet(when: bleed_engine.data.Value, facts: bleed_engine.graph.Facts, remembered: Vec<str>) -> bool {
+    if when.names.len() != 1 { return false }
+    let .Some(k) = facts.place(when.names[0]) else { return false }
+    if facts.all[k].asks != bleed_engine.graph.Question.None { return false }
+    for one in when.items[0].items { if !remembered.contains(one.s) { return false } }
+    true
+}
+
+/// The title of the stage, when the condition asks for one stage and nothing else.
+fn one_stage(when: bleed_engine.data.Value, facts: bleed_engine.graph.Facts, stages: [bleed_engine.graph.NamedValue]) -> Option<str> {
+    let .Some(f) = facts.stages() else { return .None }
+    if when.names.len() != 1 || facts.all[f].asks != bleed_engine.graph.Question.Compare { return .None }
+    if facts.place(when.names[0]) != .Some(f) || when.items[0].kind != bleed_engine.data.Kind.Number { return .None }
+    let (low, high) = stages_of(when, facts, stages)
+    if low == high && low < stages.len() { .Some(stages[low].title.clone()) } else { .None }
+}
+
+pub fn capital(s: str) -> str {
+    if s.len() == 0 || s.byte(0) >= 128 { return s.clone() }
+    "${s[0..1].upper()}${s[1..s.len()]}"
+}
+
+/// The first and the last of the stages the condition allows; all of them when it says nothing about them.
+pub fn stages_of(when: bleed_engine.data.Value, facts: bleed_engine.graph.Facts, stages: [bleed_engine.graph.NamedValue]) -> (u64, u64) {
+    let last = if stages.len() == 0 { 0 } else { stages.len() - 1 }
+    let .Some(f) = facts.stages() else { return (0, last) }
+    let low = last
+    let high: u64 = 0
+    for i in 0..stages.len() {
+        if !facts.lets(when, facts.all[f].of, stages[i].value) { continue }
+        if i < low { low = i }
+        high = i
+    }
+    if low > high { (0, last) } else { (low, high) }
+}

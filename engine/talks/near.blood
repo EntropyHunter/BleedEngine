@@ -1,0 +1,88 @@
+namespace bleed_engine.talks
+
+// Where somebody stands, told by what is beside them in the scene file.
+
+/// How far away something still counts as beside.
+const BESIDE: f64 = 2.0
+/// How near the thing somebody sits on stands to them.
+const UNDER: f64 = 0.9
+
+/// The condition under which the scene has this person; nothing when they are always there or not in it.
+pub fn person_when(scene: bleed_engine.data.Value, name: str) -> bleed_engine.data.Value {
+    for x in (scene.find("persons") ?? bleed_engine.data.nothing()).items {
+        if x.text_or("firstName", x.text_or("label", "")) == name { return x.find("when") ?? bleed_engine.data.nothing() }
+    }
+    bleed_engine.data.nothing()
+}
+
+struct Spot { name: str, x: f64, z: f64 }
+
+/// Where somebody is, in the words that tell it best: "on the bench" (what a seated one sits on), "in the …" (a room),
+/// "by the …" (a solid thing that stays), "with Aneta"; "" when nothing named does. `solid` says whether a model stops
+/// the player. What moves or is there only sometimes never counts.
+pub fn near_of(scene: bleed_engine.data.Value, name: str, solid: |str| -> bool) -> str {
+    let people = persons_of(scene)
+    let at: Option<(f64, f64, bool)> = .None
+    for x in (scene.find("persons") ?? bleed_engine.data.nothing()).items {
+        if x.text_or("firstName", x.text_or("label", "")) != name { continue }
+        if place_of_record(x) is .Some((px, pz)) { at = .Some((px, pz, x.text_or("posture", "").starts_with("sit"))) }
+    }
+    let .Some((px, pz, sits)) = at else { return "" }
+    let things: Vec<Spot> = []
+    solids(scene.find("actors") ?? bleed_engine.data.nothing(), 0.0, 0.0, solid, mut things)
+    if sits && nearest(things, px, pz, UNDER, name) is .Some(found) { return "on the ${readable(found)}" }
+    let rooms: Vec<Spot> = []
+    for r in (scene.find("rooms") ?? bleed_engine.data.nothing()).items {
+        if r.text_or("name", "").len() > 0 && place_of_record(r) is .Some((x, z)) { rooms.push(Spot { name: r.text_or("name", ""), x, z }) }
+    }
+    if nearest(rooms, px, pz, BESIDE, name) is .Some(found) { return "in the ${readable(found)}" }
+    if nearest(things, px, pz, BESIDE, name) is .Some(found) { return "by the ${readable(found)}" }
+    if nearest(people, px, pz, BESIDE, name) is .Some(found) { return "with $found" }
+    ""
+}
+
+fn readable(name: str) -> str { bleed_engine.things.readable(name).lower() }
+
+fn nearest(all: Vec<Spot>, px: f64, pz: f64, within: f64, not: str) -> Option<str> {
+    let best: Option<str> = .None
+    let least = within * within
+    for i in 0..all.len() {
+        let (dx, dz) = (all[i].x - px, all[i].z - pz)
+        if all[i].name == not || dx * dx + dz * dz > least { continue }
+        least = dx * dx + dz * dz
+        best = .Some(all[i].name.clone())
+    }
+    best
+}
+
+/// The people who are always there.
+fn persons_of(scene: bleed_engine.data.Value) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for x in (scene.find("persons") ?? bleed_engine.data.nothing()).items {
+        let name = x.text_or("firstName", x.text_or("label", ""))
+        if name.len() == 0 || x.has("when") { continue }
+        if place_of_record(x) is .Some((px, pz)) { out.push(Spot { name, x: px, z: pz }) }
+    }
+    out
+}
+
+/// The named things of the scene that stop the player and stay where they are, at their places on the ground.
+fn solids(v: bleed_engine.data.Value, x: f64, z: f64, solid: |str| -> bool, mut out: Vec<Spot>) {
+    for one in v.items {
+        if one.has("moving") || one.has("when") { continue }
+        let (ax, az) = (x, z)
+        if one.find("at") is .Some(list) { if list.items.len() == 3 { ax += list.items[0].x; az += list.items[2].x } }
+        let name = one.text_or("name", "")
+        let model = one.text_or("model", "")
+        if name.len() > 0 && model.len() > 0 && solid(model) { out.push(Spot { name, x: ax, z: az }) }
+        if one.find("parts") is .Some(parts) { solids(parts, ax, az, solid, mut out) }
+    }
+}
+
+fn place_of_record(v: bleed_engine.data.Value) -> Option<(f64, f64)> {
+    if v.has("x") && v.has("z") { return .Some((v.number_or("x", 0.0), v.number_or("z", 0.0))) }
+    for key in ["at", "position"] {
+        if v.find(key) is .Some(list) { if list.items.len() == 3 { return .Some((list.items[0].x, list.items[2].x)) } }
+    }
+    .None
+}

@@ -7,7 +7,7 @@ cd "$here/engine"
 export PATH="$HOME/.blood/bin:$PATH"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-for part in "${@:-space data gl draw geo people motion physics particles world weather ride shade sound pack editor picture graph project steps suggest textedit timeline importing things pie rooms moves ways}"; do
+for part in "${@:-space data gl draw geo people motion physics particles world weather ride shade sound pack editor picture graph project steps suggest textedit timeline importing things pie rooms moves ways talks perf}"; do
   for folder in $part; do
     [ -d "$folder" ] && cp -r "$folder" "$out/"
     # A recipe for a sound is data.
@@ -18,9 +18,11 @@ for part in "${@:-space data gl draw geo people motion physics particles world w
     [ "$folder" = ways ] && cp -r field data space "$out/"
     # Things are read from a scene file.
     [ "$folder" = things ] && cp -r data space moves graph project steps suggest "$out/"
+    # Talks are read with the nodes of graphs and the names of things.
+    [ "$folder" = talks ] && cp -r space data moves graph project steps suggest things "$out/"
     # The nodes need only the part of the language that reads scripts.
     if [ "$folder" = project ] || [ "$folder" = steps ] || [ "$folder" = suggest ] || [ "$folder" = moves ]; then cp -r space data graph project steps suggest "$out/"; fi
-    if [ "$folder" = graph ] || [ "$folder" = project ] || [ "$folder" = steps ] || [ "$folder" = suggest ] || [ "$folder" = moves ] || [ "$folder" = things ]; then
+    if [ "$folder" = graph ] || [ "$folder" = project ] || [ "$folder" = steps ] || [ "$folder" = suggest ] || [ "$folder" = moves ] || [ "$folder" = things ] || [ "$folder" = talks ]; then
       mkdir -p "$out/vm"
       for file in ast lexer parser strings shapes value check; do cp "vm/$file.blood" "$out/vm/"; done
     fi

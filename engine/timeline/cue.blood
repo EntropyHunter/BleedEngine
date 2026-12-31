@@ -40,6 +40,18 @@ pub enum Link {
     Then(f64)
 }
 
+/// What a voice is: a sound, or a mark around the sounds of a clip of clips, which the speaker does not hear of.
+@derive(Copy, Eq)
+pub enum Around {
+    Sound,
+    /// The first round of the clips begins.
+    Opens,
+    /// A further round begins.
+    Turns,
+    /// The last round is over.
+    Closes
+}
+
 /// One sound of a cue with everything left to chance settled.
 pub struct Voice {
     pub name: str,
@@ -56,7 +68,37 @@ pub struct Voice {
     pub fade_in: f64,
     pub fade_out: f64,
     pub variant: Option<f64>,
-    pub looped: bool
+    pub looped: bool,
+    /// A wave the speaker makes instead of a recording, and its frequency at speed 1.
+    pub wave: str = "",
+    pub hz: f64 = 0.0,
+    /// A struck or made sound (see `Synth`).
+    pub range: f64 = 0.0,
+    pub to: f64 = 0.0,
+    pub filter: str = "",
+    pub q: f64 = 1.0,
+    pub decay: bool = false,
+    /// What the speed is multiplied by, and the cutoff of a low-pass filter in hertz, as points (seconds, value).
+    pub speeds: Vec<(f64, f64)> = [],
+    pub lowpass: Vec<(f64, f64)> = [],
+    /// A note of a tune: it starts this long after the tune does, the sound before stays the one before the tune
+    /// (`inner`), and the whole tune is over `holds` seconds after its start.
+    pub offset: f64 = 0.0,
+    pub inner: bool = false,
+    pub holds: Option<f64> = .None,
+    pub mark: Around = Around.Sound,
+    pub rhythm: str = "",
+    pub by: f64 = -1.0,
+    pub number: f64 = 0.0,
+    pub at: Vec<f64> = [],
+    pub near: str = ""
+}
+
+fn mark_voice(mark: Around, link: Link, every: Option<f64>, rest: f64) -> Voice {
+    Voice {
+        name: "", link, every, rest, over: 1.0, volume: 0.0, speed: 1.0, side: 0.0, from: .None, length: .None, fade_in: 0.0,
+        fade_out: 0.0, variant: .None, looped: false, mark
+    }
 }
 
 /// Settles everything left to chance, drawing from `seed`, which moves on: the same seed gives the same result.
@@ -72,10 +114,54 @@ pub fn cast(s: Sequence, mut seed: u64, mut last: Vec<u64>) -> Vec<Voice> {
         if s.tracks[t].pick_one { last[t] = chosen + 1 }
         for i in 0..s.tracks[t].clips.len() {
             if s.tracks[t].pick_one && clip_group(s.tracks[t], i) != chosen { continue }
+            let before = out.len()
             cast_clip(s.tracks[t].clips[i], mut seed, mut out)
+            // A clip that says no place has its track's.
+            for k in before..out.len() {
+                if out[k].at.len() > 0 || out[k].near.len() > 0 { continue }
+                out[k].at = [x for x in s.tracks[t].at]
+                out[k].near = s.tracks[t].near.clone()
+            }
+            for k in before..out.len() { if out[k].range <= 0.0 { out[k].range = s.tracks[t].range } }
         }
     }
     out
+}
+
+/// The cue with the number its start gives: every clip whose `repeat` or `syllables` is "times" plays that many.
+pub fn with_times(s: Sequence, times: f64) -> Sequence {
+    let out = s.clone()
+    let count = Range { low: times, high: times }
+    for t in 0..out.tracks.len() {
+        for i in 0..out.tracks[t].clips.len() {
+            count_clip(mut out.tracks[t].clips[i], count)
+        }
+    }
+    out
+}
+
+fn count_clip(mut c: Clip, count: Range) {
+    for i in 0..c.clips.len() { count_clip(mut c.clips[i], count) }
+    if !c.cueing.counted { return }
+    if c.chatter is .Some(talk) {
+        c.chatter = .Some(Chatter { syllables: count, sentence: talk.sentence, pause: talk.pause, over: talk.over, fall: talk.fall })
+    } else { c.cueing.repeat = count }
+}
+
+/// The cue with the length its start gives: every clip whose `length` is "given" lasts that long.
+pub fn with_length(s: Sequence, seconds: f64) -> Sequence {
+    let out = s.clone()
+    for t in 0..out.tracks.len() {
+        for i in 0..out.tracks[t].clips.len() { stretch_clip(mut out.tracks[t].clips[i], seconds) }
+    }
+    out
+}
+
+fn stretch_clip(mut c: Clip, seconds: f64) {
+    for i in 0..c.clips.len() { stretch_clip(mut c.clips[i], seconds) }
+    if !c.stretched { return }
+    c.length = seconds
+    c.length_high = seconds
 }
 
 /// The number of the group a clip belongs to: the first clip with its group name, or itself without one.
@@ -104,30 +190,129 @@ fn pick_group(t: Track, mut seed: u64, last: u64) -> u64 {
 }
 
 fn cast_clip(c: Clip, mut seed: u64, mut out: Vec<Voice>) {
-    if c.sounds.len() == 0 { return }
+    let before = out.len()
+    if c.clips.len() > 0 { cast_group(c, mut seed, mut out) } else { cast_single(c, mut seed, mut out) }
+    // What a clip says of itself counts for the sounds it is made of, unless they say their own.
+    for k in before..out.len() { if out[k].range <= 0.0 { out[k].range = c.range } }
+    for k in before..out.len() {
+        if out[k].at.len() > 0 || out[k].near.len() > 0 { continue }
+        out[k].at = [x for x in c.at]
+        out[k].near = c.near.clone()
+    }
+    if c.rhythm.len() == 0 { return }
+    for k in before..out.len() {
+        if out[k].rhythm.len() > 0 { continue }
+        out[k].rhythm = c.rhythm.clone()
+        out[k].by = c.by
+        out[k].number = c.number
+    }
+}
+
+/// How the first round of a clip is counted.
+fn first_link(c: Clip, mut seed: u64) -> Link {
+    if c.cueing.then is .Some(r) { Link.Then(draw(mut seed, r)) }
+    else if c.cueing.after is .Some(r) { Link.After(draw(mut seed, r)) }
+    else { Link.At(draw(mut seed, Range { low: c.start, high: c.cueing.start_high })) }
+}
+
+/// The rounds of a clip of clips, between marks the clock goes by.
+fn cast_group(c: Clip, mut seed: u64, mut out: Vec<Voice>) {
+    if c.cueing.chance < 1.0 && next_share(mut seed) >= c.cueing.chance { return }
+    let count = draw_whole(mut seed, c.cueing.repeat).max(0.0).to_u64()
+    if count == 0 { return }
+    out.push(mark_voice(Around.Opens, first_link(c, mut seed), .None, 0.0))
+    for n in 0..count {
+        let from = out.len()
+        for i in 0..c.clips.len() { cast_clip(c.clips[i], mut seed, mut out) }
+        if c.drift is .Some(d) {
+            let loud = drifted(d.volume_from, d.volume_to, n, count)
+            let fast = drifted(d.speed_from, d.speed_to, n, count)
+            for k in from..out.len() {
+                if out[k].mark != Around.Sound { continue }
+                out[k].volume *= loud
+                out[k].speed *= fast
+            }
+        }
+        let every = draw_if(mut seed, c.cueing.every)
+        let rest = draw_if(mut seed, c.cueing.rest)
+        let mark = if n + 1 < count { Around.Turns } else { Around.Closes }
+        out.push(mark_voice(mark, Link.Then(0.0), every, rest.unwrap_or(0.0)))
+    }
+}
+
+fn cast_single(c: Clip, mut seed: u64, mut out: Vec<Voice>) {
+    let wave = if c.tune is .Some(t) { t.wave.len() > 0 } else { false }
+    if c.sounds.len() == 0 && !wave && c.synth.wave.len() == 0 { return }
     if c.cueing.chance < 1.0 && next_share(mut seed) >= c.cueing.chance { return }
     let count = draw_whole(mut seed, c.cueing.repeat).max(0.0).to_u64()
     for n in 0..count {
-        let link = if n > 0 { Link.Then(0.0) }
-            else if c.cueing.then is .Some(r) { Link.Then(draw(mut seed, r)) }
-            else if c.cueing.after is .Some(r) { Link.After(draw(mut seed, r)) }
-            else { Link.At(draw(mut seed, Range { low: c.start, high: c.cueing.start_high })) }
+        let link = if n > 0 { Link.Then(0.0) } else { first_link(c, mut seed) }
+        // Over the repeats of one clip its volume and speed drift, as over the rounds of a clip of clips.
+        let loud = if c.drift is .Some(d) { drifted(d.volume_from, d.volume_to, n, count) } else { 1.0 }
+        let fast = if c.drift is .Some(d) { drifted(d.speed_from, d.speed_to, n, count) } else { 1.0 }
+        if c.tune is .Some(tune) { cast_tune(c, tune, link, mut seed, mut out); continue }
+        if c.chatter is .Some(talk) { cast_chatter(c, talk, link, mut seed, mut out); continue }
         let from = draw_if(mut seed, c.cueing.from)
         let every = draw_if(mut seed, c.cueing.every)
         let rest = draw_if(mut seed, c.cueing.rest)
+        let length = if c.length_high > c.length { draw(mut seed, Range { low: c.length, high: c.length_high }) } else { c.length }
+        // A sound given its length is over when it has lasted it, so that what comes "then" follows its end.
+        if c.stretched && every is .None { every = .Some(length) }
         let variant: Option<f64> = .None
         if c.cueing.variant is .Some(r) { variant = .Some(draw_variant(mut seed, r)) }
         out.push(Voice {
-            name: c.sounds[if c.sounds.len() > 1 { pick_number(mut seed, c.sounds.len()) } else { 0 }].clone(),
+            name: if c.sounds.len() == 0 { "" } else { c.sounds[if c.sounds.len() > 1 { pick_number(mut seed, c.sounds.len()) } else { 0 }].clone() },
+            wave: c.synth.wave.clone(), hz: c.synth.hz, to: c.synth.to, filter: c.synth.filter.clone(), q: c.synth.q, decay: c.synth.decay,
             link, every, rest: rest.unwrap_or(0.0), over: c.cueing.over,
-            volume: draw(mut seed, Range { low: c.volume_low, high: c.volume_high }),
-            speed: draw(mut seed, Range { low: c.speed_low, high: c.speed_high }),
+            volume: loud * draw(mut seed, Range { low: c.volume_low, high: c.volume_high }),
+            speed: fast * draw(mut seed, Range { low: c.speed_low, high: c.speed_high }),
             side: draw(mut seed, Range { low: c.side, high: c.cueing.side_high }),
-            from, length: if c.cueing.whole { .None } else { .Some(c.length) }, fade_in: c.fade_in, fade_out: c.fade_out,
-            variant, looped: c.looped
+            from, length: if c.cueing.whole || (c.stretched && length <= 0.0) { .None } else { .Some(length) }, fade_in: c.fade_in, fade_out: c.fade_out,
+            variant, looped: c.looped, speeds: line_of(c.speed_keys, 0.0, c.length), lowpass: line_of(c.lowpass_keys, 0.0, c.length)
         })
     }
 }
+
+/// The notes of a tune, started together: the first begins it by `link`, the others count from that start.
+fn cast_tune(c: Clip, tune: Tune, link: Link, mut seed: u64, mut out: Vec<Voice>) {
+    let total = tune.seconds()
+    if draw_if(mut seed, c.cueing.every) is .Some(every) { total = every }
+    else if draw_if(mut seed, c.cueing.rest) is .Some(rest) { total += rest }
+    let drawn = next_seed(mut seed)
+    let notes = notes_of(c, tune, mut drawn)
+    notes.sort_by_key { p => p.at }
+    let first = true
+    for p in notes {
+        out.push(Voice {
+            name: p.name.clone(), link: if first { link } else { Link.After(0.0) }, every: .None, rest: 0.0, over: 1.0,
+            volume: p.volume, speed: p.speed, side: p.side, from: .None, length: .Some(p.length),
+            fade_in: if p.attack > 0.0 { p.attack } else { c.fade_in }, fade_out: if p.release > 0.0 { p.release } else { c.fade_out }, variant: .None, looped: c.looped, wave: p.wave.clone(), hz: p.hz,
+            speeds: [(point.0, point.1) for point in p.speeds], lowpass: line_of(c.lowpass_keys, p.at, p.at + p.length),
+            offset: p.at, inner: !first, holds: .Some(total), to: p.to, decay: c.synth.decay
+        })
+        first = false
+    }
+}
+
+/// The syllables of chatter, each after a share of the recording of the one before.
+fn cast_chatter(c: Clip, talk: Chatter, link: Link, mut seed: u64, mut out: Vec<Voice>) {
+    let every = draw_if(mut seed, c.cueing.every)
+    let rest = draw_if(mut seed, c.cueing.rest)
+    let drawn = next_seed(mut seed)
+    let syllables = chattered(c, talk, mut drawn)
+    for i in 0..syllables.len() {
+        let last = i + 1 == syllables.len()
+        let pause = if last { rest.unwrap_or(0.0) } else { syllables[i + 1].pause }
+        out.push(Voice {
+            name: syllables[i].name.clone(), link: if i == 0 { link } else { Link.Then(0.0) },
+            every: if every is .Some(gap) { .Some(gap + pause) } else { Option.None }, rest: pause, over: syllables[i].over,
+            volume: syllables[i].volume, speed: syllables[i].speed, side: syllables[i].side, from: .None, length: .None,
+            fade_in: c.fade_in, fade_out: c.fade_out, variant: .None, looped: false
+        })
+    }
+}
+
+fn next_seed(mut seed: u64) -> u64 { (next_share(mut seed) * 4_000_000_000_000.0).trunc().to_u64() + 1 }
 
 /// Every whole number of the range comes equally often.
 fn draw_variant(mut seed: u64, r: Range) -> f64 {
@@ -135,26 +320,62 @@ fn draw_variant(mut seed: u64, r: Range) -> f64 {
 }
 
 /// Lays the sounds of a cue in time, one after another.
-@derive(Copy)
 pub struct CueClock {
     previous: f64 = 0.0,
     free: f64 = 0.0,
+    /// The rounds of the clips of clips that are open, the innermost last.
+    open: Vec<Round> = [],
     /// The moment the latest of the sounds so far is over.
     pub end: f64 = 0.0
 }
 
+/// Where the first and the present round of a clip of clips began, and when the latest sound of it is over.
+@derive(Copy)
+struct Round { first: f64, base: f64, latest: f64 }
+
 /// When the next sound starts.
 pub fn CueClock.start(c: CueClock, v: Voice) -> f64 {
-    match v.link {
-        .At(time) => time
+    v.offset + match v.link {
+        .At(time) => time + (if c.open.len() > 0 { c.open[c.open.len() - 1].base } else { 0.0 })
         .After(gap) => c.previous + gap
         .Then(gap) => c.free + gap
     }
 }
 
-/// Takes note of a sound that starts at `start` and whose recording lasts `lasting` seconds.
+/// Takes note of a sound that starts at `start` and whose recording lasts `lasting` seconds; marks are noted too.
 pub fn CueClock.heard(mut c: CueClock, v: Voice, start: f64, lasting: f64) {
-    c.previous = start
-    c.free = if v.every is .Some(gap) { start + gap } else { start + lasting * v.over + v.rest }
+    if v.mark == Around.Opens {
+        c.open.push(Round { first: start, base: start, latest: start })
+        c.previous = start
+        c.free = start
+        return
+    }
+    if v.mark != Around.Sound {
+        if c.open.len() == 0 { return }
+        let last = c.open.len() - 1
+        let round = c.open[last]
+        let over = if v.every is .Some(gap) { round.base + gap } else { round.latest + v.rest }
+        c.end = c.end.max(over)
+        c.free = over
+        if v.mark == Around.Turns {
+            c.open[last] = Round { first: round.first, base: over, latest: over }
+            c.previous = over
+            return
+        }
+        let _ = (try c.open.pop()).ok()
+        // What follows "after" the clip counts from the start of its first round.
+        c.previous = round.first
+        if c.open.len() > 0 {
+            let outer = c.open[c.open.len() - 1]
+            c.open[c.open.len() - 1] = Round { first: outer.first, base: outer.base, latest: outer.latest.max(over) }
+        }
+        return
+    }
+    if !v.inner { c.previous = start - v.offset }
+    c.free = if v.holds is .Some(whole) { c.previous + whole } else if v.every is .Some(gap) { start + gap } else { start + lasting * v.over + v.rest }
     c.end = c.end.max(c.free)
+    if c.open.len() > 0 {
+        let round = c.open[c.open.len() - 1]
+        c.open[c.open.len() - 1] = Round { first: round.first, base: round.base, latest: round.latest.max(c.free) }
+    }
 }

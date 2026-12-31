@@ -134,8 +134,12 @@ fn App.card_happens(s: App, node: bleed_engine.data.Value, path: str, i: u64, mu
     let from = out.len()
     for k in bleed_engine.things.belonging(s.studio.things, i, bleed_engine.things.ThingKind.Text) { s.texts_card(s.studio.things.all[k].path, mut out) }
     if kind == bleed_engine.things.ThingKind.Spot && node.has("descriptions") { s.texts_card(path, mut out) }
-    for k in bleed_engine.things.belonging(s.studio.things, i, bleed_engine.things.ThingKind.Spot) { s.answer_cards(s.studio.things.all[k].path, "spot", mut out) }
-    if kind == bleed_engine.things.ThingKind.Person { s.answer_cards(path, "person", mut out) }
+    for k in bleed_engine.things.belonging(s.studio.things, i, bleed_engine.things.ThingKind.Spot) { s.answer_cards(s.studio.things.all[k].path, "spot", false, mut out) }
+    if kind == bleed_engine.things.ThingKind.Person {
+        // Their talks stand as the Talks screen names them; the scripts that only do something come after.
+        let listed = s.person_talks(s.studio.things.all[i].name, mut out)
+        s.answer_cards(path, "person", listed, mut out)
+    }
     if node.text_or("appears", "") == bleed_engine.things.BY_ITSELF {
         for (field, what) in [("talk", "Talk"), ("script", "Script")] {
             let given = node.text_or(field, "")
@@ -289,14 +293,16 @@ fn condition_words(when: bleed_engine.data.Value) -> str {
 }
 
 /// The calls of the scripts that answer to this record.
-fn App.answer_cards(s: App, record: str, method: str, mut out: Vec<PropRow>) {
+fn App.answer_cards(s: App, record: str, method: str, talks_shown: bool, mut out: Vec<PropRow>) {
     let key = bleed_engine.data.last_step(record)
     for c in s.list.calls {
         if c.name != key || !s.of_this_scene(c) || !(c.method == method || method == "person" && c.method == "addCharacter") { continue }
+        if talks_shown && c.full.len() > 0 { continue }
         let file = c.file.clone()
         let card = out.len()
         title(2.0, if c.talk.len() > 0 { "Talk “${c.talk}”" } else { "Script" }, "${short_name(file)}, ${row_words_of(c.line)}", mut out)
-        buttons([(if c.talk.len() > 0 { "Open talk" } else { "Open steps" }, "open:${c.line}:$file")], mut out)
+        if c.full.len() > 0 { s.talk_line_rows(c.full, mut out); buttons([("Open talk ▸", "talkopen:${c.full}")], mut out) }
+        else { buttons([("Open steps", "open:${c.line}:$file")], mut out) }
         end_card(mut out, card)
     }
 }
@@ -316,6 +322,8 @@ fn App.card_settings(s: App, node: bleed_engine.data.Value, path: str, i: u64, m
     if bleed_engine.things.can_appear(path) {
         let row = card_row(PropKind.Toggle, "appears:$path", "In the scene", "")
         row.n[0] = if brought { 1.0 } else { 0.0 }
+        // Somebody the data gives their stages of the story is there by them.
+        row.text = if bleed_engine.talks.asks_stage(node.find("when") ?? bleed_engine.data.nothing(), s.catalog.rules.facts) { "by stage" } else { "when a script asks" }
         out.push(move row)
     }
     let shown: Vec<bleed_engine.things.Setting> = []
@@ -323,6 +331,16 @@ fn App.card_settings(s: App, node: bleed_engine.data.Value, path: str, i: u64, m
     if brought { for one in bleed_engine.things.brought_settings() { shown.push(one.clone()) } }
     for one in shown {
         let own = "$path/${one.field}"
+        // A condition that the stages can say is picked from them.
+        if one.kind == bleed_engine.things.SettingKind.Condition {
+            if s.condition_in_stages(node.find(one.field) ?? bleed_engine.data.nothing()) is .Some(said) {
+                let picked = card_row(PropKind.Unset, own, one.label, said)
+                picked.n[0] = STAGES_ROW
+                picked.n[1] = if node.has(one.field) { 1.0 } else { 0.0 }
+                out.push(move picked)
+                continue
+            }
+        }
         // What a setting does is said above it.
         for part in wrap_to(one.note, s.panel_wide(), 12.0, false) { if part.len() > 0 { note(part, mut out) } }
         if node.find(one.field) is .Some(v) {
@@ -359,6 +377,9 @@ fn App.card_settings(s: App, node: bleed_engine.data.Value, path: str, i: u64, m
     if path.starts_with("persons/") { s.adapts_row(path, mut out) }
     end_panel(mut out, from)
 }
+
+/// The kind of an `Unset` row whose value is picked from the stages of the story.
+pub const STAGES_ROW: f64 = 10.0
 
 /// The switch of inverse kinematics among a person's settings.
 fn App.adapts_row(s: App, path: str, mut out: Vec<PropRow>) {
@@ -547,6 +568,8 @@ pub fn App.card_act(mut s: App, what: str) needs { bleed_engine.gl.Gl } {
         "texts" => { s.list.editing = if s.list.editing == rest { "" } else { rest.clone() } }
         "more" => s.add_text(rest)
         "open" => s.open_call(rest)
+        "talkopen" => s.talks_open_full(rest)
+        "talkver" => s.talks_open_version(rest)
         "try" => s.try_here(rest)
         "put" => s.put_and_do(rest)
         "talk" => s.give_talk(rest)

@@ -1,0 +1,182 @@
+namespace bleed_engine.perf
+
+// What a performance overlay counts: the last frames, how fast they come and the longest of them, a value followed
+// through the last minute, and the words for milliseconds, bytes and counts. Times are in milliseconds.
+
+/// How many frames are kept, and into how many parts the work of one can be split.
+pub const KEPT: u64 = 120
+pub const PARTS: u64 = 5
+/// The time at the top of a chart of frames. It stays, so that pictures of the chart compare by eye.
+pub const TOP: f64 = 50.0
+/// The times of 60 and 30 frames a second.
+pub const SMOOTH: f64 = 16.7
+pub const HALF: f64 = 33.3
+/// A screen that keeps up is a little off its beat in every frame: so much over a limit is not late.
+const SLACK: f64 = 1.0
+/// So long without a frame and the picture stands still, unless its frames are slower than that.
+const STILL: f64 = 500.0
+/// A frame wanted so long after the last one was done comes after a rest. A hand that moves asks again much sooner, and
+/// so does a slow machine: what it waits for is the work, not the asking.
+const REST: f64 = 100.0
+/// The longest frame is kept for so many whole seconds.
+const SECONDS: u64 = 5
+
+/// The last frames, in places filled over and over: nothing is made for a new frame.
+pub struct Frames {
+    at: Vec<f64>,
+    gap: Vec<f64>,
+    work: Vec<f64>,
+    parts: Vec<f64>,
+    next: u64,
+    count: u64,
+    /// The longest frame of each of the last seconds, and which second it was.
+    worst: Vec<f64>,
+    second: Vec<u64>
+}
+
+pub fn Frames.new() -> Frames {
+    Frames {
+        at: Vec.filled(KEPT, 0.0), gap: Vec.filled(KEPT, 0.0), work: Vec.filled(KEPT, 0.0), parts: Vec.filled(KEPT * PARTS, 0.0),
+        next: 0, count: 0, worst: Vec.filled(SECONDS, 0.0), second: Vec.filled(SECONDS, 0u64)
+    }
+}
+
+pub fn Frames.clear(mut f: Frames) {
+    f.next = 0
+    f.count = 0
+    for i in 0..SECONDS { f.worst[i] = 0.0; f.second[i] = 0u64 }
+}
+
+/// For a picture drawn only when something changes: the gap of a frame shown `at` that was wanted `idle` after the
+/// last one was done. 0 for the first one and after a rest, which is no slow frame.
+pub fn Frames.since(f: Frames, at: f64, idle: f64) -> f64 {
+    if f.count == 0 || idle >= REST { return 0.0 }
+    at - f.at[f.slot(f.count - 1)]
+}
+
+/// A frame shown `at`: `gap` from the one before (0 when the picture stood still between them), `work` spent on it and
+/// the parts of that work.
+pub fn Frames.push(mut f: Frames, at: f64, gap: f64, work: f64, parts: [f64; 5]) {
+    let i = f.next
+    f.at[i] = at
+    f.gap[i] = gap
+    f.work[i] = work
+    for k in 0..PARTS { f.parts[i * PARTS + k] = parts[k] }
+    f.next = (i + 1) % KEPT
+    if f.count < KEPT { f.count += 1 }
+    let second = (at / 1000.0).floor().to_u64()
+    let k = second % SECONDS
+    if f.second[k] != second { f.second[k] = second; f.worst[k] = 0.0 }
+    f.worst[k] = f.worst[k].max(gap.max(work))
+}
+
+pub fn Frames.len(f: Frames) -> u64 { f.count }
+
+/// The place of the frame `i`, counted from the oldest kept.
+fn Frames.slot(f: Frames, i: u64) -> u64 { (f.next + KEPT - f.count + i) % KEPT }
+
+pub fn Frames.gap_of(f: Frames, i: u64) -> f64 { f.gap[f.slot(i)] }
+pub fn Frames.work_of(f: Frames, i: u64) -> f64 { f.work[f.slot(i)] }
+pub fn Frames.part_of(f: Frames, i: u64, k: u64) -> f64 { f.parts[f.slot(i) * PARTS + k] }
+
+/// How tall the bar of a frame is: the time from the frame before, or the work when that took longer.
+pub fn Frames.tall(f: Frames, i: u64) -> f64 { f.gap_of(i).max(f.work_of(i)) }
+
+/// Whether no frame is coming now.
+pub fn Frames.still(f: Frames, now: f64) -> bool {
+    if f.count == 0 { return true }
+    let last = f.slot(f.count - 1)
+    now - f.at[last] > STILL.max(f.gap[last] * 1.5)
+}
+
+/// Frames a second while they come, from those of the last second; 0 when the picture stands still.
+pub fn Frames.fps(f: Frames, now: f64) -> f64 {
+    if f.still(now) { return 0.0 }
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    for k in 0..f.count {
+        let i = f.slot(f.count - 1 - k)
+        // The newest one counts however old: a frame may take longer than a second.
+        if k > 0 && now - f.at[i] > 1000.0 { break }
+        if f.gap[i] > 0.0 { sum += f.gap[i]; n += 1 }
+    }
+    if n == 0 { 0.0 } else { n.to_f64() * 1000.0 / sum }
+}
+
+/// The work of one of the last frames, on the whole.
+pub fn Frames.work_now(f: Frames) -> f64 {
+    let n = if f.count < 30 { f.count } else { 30u64 }
+    if n == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for k in 0..n { sum += f.work[f.slot(f.count - 1 - k)] }
+    sum / n.to_f64()
+}
+
+/// The longest frame of the last five seconds; 0 when there was none.
+pub fn Frames.longest(f: Frames, now: f64) -> f64 {
+    let second = (now / 1000.0).floor().to_u64()
+    let most: f64 = 0.0
+    for k in 0..SECONDS { if f.second[k] + SECONDS > second { most = most.max(f.worst[k]) } }
+    most
+}
+
+/// How late a frame of `ms` is: 0 in time for 60 a second, 1 later than that, 2 later than 30 a second.
+pub fn heat(ms: f64) -> u32 { if ms > HALF + SLACK { 2u32 } else if ms > SMOOTH + SLACK { 1u32 } else { 0u32 } }
+
+/// The height of `ms` on a chart `high` high.
+pub fn tall_on(ms: f64, high: f64) -> f64 { ms.max(0.0).min(TOP) / TOP * high }
+
+// ---- a value through time ----
+
+/// A value once a second, the last minute of it.
+pub struct Trend { all: Vec<f64>, next: u64, count: u64, second: u64 }
+
+const MINUTE: u64 = 60
+
+pub fn Trend.new() -> Trend { Trend { all: Vec.filled(MINUTE, 0.0), next: 0, count: 0, second: 0u64 } }
+
+pub fn Trend.clear(mut t: Trend) { t.next = 0; t.count = 0 }
+
+/// What the value is `at`; within one second the last one said holds.
+pub fn Trend.note(mut t: Trend, at: f64, value: f64) {
+    let second = (at / 1000.0).floor().to_u64()
+    if t.count > 0 && second == t.second { t.all[(t.next + MINUTE - 1) % MINUTE] = value; return }
+    t.second = second
+    t.all[t.next] = value
+    t.next = (t.next + 1) % MINUTE
+    if t.count < MINUTE { t.count += 1 }
+}
+
+pub fn Trend.len(t: Trend) -> u64 { t.count }
+
+/// The value `i`, counted from the oldest kept.
+pub fn Trend.of(t: Trend, i: u64) -> f64 { t.all[(t.next + MINUTE - t.count + i) % MINUTE] }
+
+// ---- words ----
+
+/// A time: with a tenth under ten milliseconds, whole above.
+pub fn ms_words(ms: f64) -> str {
+    let tenths = (ms.max(0.0) * 10.0).round().to_u64()
+    if tenths < 100u64 { "${tenths / 10u64}.${tenths % 10u64}" } else { "${ms.round().to_u64()}" }
+}
+
+const MEGA: f64 = 1048576.0
+
+/// Megabytes without their unit, for numbers that stand beside each other.
+pub fn megabytes(bytes: f64) -> str { "${(bytes.max(0.0) / MEGA).round().to_u64()}" }
+
+pub fn bytes_words(bytes: f64) -> str {
+    if bytes < MEGA { return "${(bytes.max(0.0) / 1024.0).round().to_u64()} kB" }
+    if bytes < 1000.0 * MEGA { return "${megabytes(bytes)} MB" }
+    let tenths = (bytes / (MEGA * 1024.0) * 10.0).round().to_u64()
+    "${tenths / 10u64}.${tenths % 10u64} GB"
+}
+
+/// A count, short: 312, 12.4 k, 188 k, 1.2 M.
+pub fn count_words(n: f64) -> str {
+    if n < 10000.0 { return "${n.max(0.0).round().to_u64()}" }
+    if n < 99950.0 { let t = (n / 100.0).round().to_u64(); return "${t / 10u64}.${t % 10u64} k" }
+    if n < 999500.0 { return "${(n / 1000.0).round().to_u64()} k" }
+    let t = (n / 100000.0).round().to_u64()
+    "${t / 10u64}.${t % 10u64} M"
+}

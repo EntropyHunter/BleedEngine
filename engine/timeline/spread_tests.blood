@@ -1,0 +1,102 @@
+namespace bleed_engine.timeline
+
+fn sounds_of(source: str) -> Sequence {
+    read_sequence(bleed_engine.data.parse(std.bytes.of_str(source)) ?? bleed_engine.data.nothing())
+}
+
+fn close_to(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-6 }
+
+const TUNE: str = r#"{"tracks":[{"kind":"sound","clips":[{"start":1,"sound":["low","high"],"pitches":[48,72],"tempo":120,"notes":[[50,1],[null,1],[70,2]],"volume":0.5}]}]}"#
+
+test "a tune takes the nearest recording and retunes it" {
+    let s = sounds_of(TUNE)
+    assert close_to(s.length, 3.0)
+    let r = Running.new(s, 0.0)
+    let due = r.advance(0.9)
+    assert due.sounds.len() == 2
+    assert due.sounds[0].name == "low" && due.sounds[1].name == "high"
+    assert close_to(due.sounds[0].speed, std.f64.pow(2.0, 2.0 / 12.0))
+    assert close_to(due.sounds[0].delay, 0.1) && close_to(due.sounds[1].delay, 1.1)
+    assert close_to(due.sounds[1].length, 1.0) && close_to(due.sounds[1].envelope[0].1, 0.5)
+}
+
+test "a note that is over is left out, one that goes on starts where it is" {
+    let r = Running.new(sounds_of(TUNE), 2.5)
+    let due = r.advance(2.5)
+    assert due.sounds.len() == 1 && close_to(due.sounds[0].length, 0.5) && close_to(due.sounds[0].delay, 0.0)
+}
+
+test "a wave has a frequency, degrees of a scale, a slide and several voices" {
+    let s = sounds_of(r#"{"tracks":[{"kind":"sound","clips":[{"start":0,"wave":"sine","key":57,"scale":[0,2,3,5,7,8,10],"voices":[0,12],"notes":[[7,1,9]]}]}]}"#)
+    let r = Running.new(s, 0.0)
+    let due = r.advance(0.0)
+    assert due.sounds.len() == 2 && due.sounds[0].wave == "sine"
+    assert close_to(due.sounds[0].hz, 440.0) && close_to(due.sounds[1].hz, 880.0)
+    assert close_to(due.sounds[0].speeds[1].1, std.f64.pow(2.0, 3.0 / 12.0))
+}
+
+test "every note of a tune can come out wrong" {
+    let s = sounds_of(r#"{"tracks":[{"kind":"sound","clips":[{"start":0,"wave":"sine","wrong":1,"notes":[[69,1],[69,1],[69,1]]}]}]}"#)
+    let r = Running.new(s, 0.0)
+    let due = r.advance(0.0)
+    assert due.sounds.len() == 3
+    for i in 0..3 { assert close_to((std.f64.log2(due.sounds[i].hz / 440.0) * 12.0).abs(), 1.0) }
+}
+
+test "a cue starts the notes of a tune together and goes on after the whole of it" {
+    let s = sounds_of(r#"{"tracks":[{"kind":"sound","clips":[
+        {"start":0.5,"wave":"square","notes":[[60,1],[62,1]],"repeat":2,"rest":1},
+        {"sound":"cough","then":0}]}]}"#)
+    let last: Vec<u64> = []
+    let seed: u64 = 5
+    let voices = cast(s, mut seed, mut last)
+    assert voices.len() == 5
+    let clock = CueClock {}
+    let starts: Vec<f64> = []
+    for v in voices {
+        let at = clock.start(v)
+        clock.heard(v, at, 0.3)
+        starts.push(at)
+    }
+    assert close_to(starts[0], 0.5) && close_to(starts[1], 1.0) && close_to(starts[2], 2.5) && close_to(starts[3], 3.0)
+    assert close_to(starts[4], 4.5)
+}
+
+test "chatter goes by the recordings, with a pause between sentences" {
+    let s = sounds_of(r#"{"tracks":[{"kind":"sound","clips":[{"start":0,"sound":"syl","syllables":4,"sentence":2,"pause":0.5,"over":0.5,"fall":0.2}]}]}"#)
+    let last: Vec<u64> = []
+    let seed: u64 = 9
+    let voices = cast(s, mut seed, mut last)
+    assert voices.len() == 4
+    assert close_to(voices[0].speed, 1.0) && close_to(voices[1].speed, 0.9) && close_to(voices[2].speed, 1.0)
+    let clock = CueClock {}
+    let starts: Vec<f64> = []
+    for v in voices {
+        let at = clock.start(v)
+        clock.heard(v, at, 0.2)
+        starts.push(at)
+    }
+    assert close_to(starts[1], 0.1) && close_to(starts[2], 0.7) && close_to(starts[3], 0.8)
+    // On a sound track of a sequence they come one "every" after another.
+    let r = Running.new(s, 0.0)
+    let due = r.advance(0.0)
+    assert due.sounds.len() == 4 && close_to(due.sounds[1].delay, 0.16) && close_to(due.sounds[2].delay, 0.82)
+}
+
+test "speed and low-pass keys go with the clip" {
+    let s = sounds_of(r#"{"tracks":[{"kind":"sound","clips":[{"start":0,"length":2,"sound":"a","speedKeys":[{"time":0,"value":1},{"time":2,"value":2}],"lowpassKeys":[{"time":0,"value":400},{"time":2,"value":4000}]}]}]}"#)
+    let r = Running.new(s, 1.0)
+    let due = r.advance(1.0)
+    let a = due.sounds[0].speeds
+    assert close_to(a[0].1, 1.5) && close_to(a[a.len() - 1].0, 1.0) && close_to(a[a.len() - 1].1, 2.0)
+    assert close_to(due.sounds[0].offset, 1.25)
+    assert close_to(due.sounds[0].lowpass[0].1, 2200.0)
+}
+
+test "the start of a cue can say how often" {
+    let s = sounds_of(r#"{"tracks":[{"kind":"sound","clips":[{"start":0,"sound":"a","repeat":"times"},{"sound":"syl","syllables":"times","then":0}]}]}"#)
+    let last: Vec<u64> = []
+    let seed: u64 = 3
+    assert cast(s, mut seed, mut last).len() == 9
+    assert cast(with_times(s, 3.0), mut seed, mut last).len() == 6
+}

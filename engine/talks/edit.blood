@@ -1,0 +1,92 @@
+namespace bleed_engine.talks
+
+// Changes of a talk. Each takes the data of the whole file and changes one place of it.
+
+fn text(s: str) -> bleed_engine.data.Value { bleed_engine.data.text(s.clone()) }
+
+pub fn new_line(who: str, said: str) -> bleed_engine.data.Value {
+    if who.len() == 0 { return bleed_engine.data.record().with("narration", text(said)) }
+    bleed_engine.data.record().with("who", text(who)).with("text", text(said))
+}
+
+/// The words of a block are typed. A line in turn is a bare text.
+pub fn set_words(mut data: bleed_engine.data.Value, b: Block, said: str) {
+    let at = if b.field.len() == 0 { b.path.clone() } else { "${b.path}/${b.field}" }
+    let _ = data.put(at, text(said))
+}
+
+/// Who says the step; nobody makes a line narration and a speaker makes narration a line.
+pub fn set_speaker(mut data: bleed_engine.data.Value, path: str, who: str) {
+    let .Some(step) = data.find(path) else { return }
+    if step.has("question") || step.has("text") && who.len() > 0 { let _ = data.put("$path/who", text(who)); return }
+    let said = step.text_or("narration", step.text_or("text", ""))
+    let next = new_line(who, said)
+    for i in 0..step.items.len() {
+        let name = step.names[i].clone()
+        if name != "who" && name != "text" && name != "narration" { next = next.with(name, step.items[i].clone()) }
+    }
+    let _ = data.put(path, next)
+}
+
+/// The list a step stands in and its number there.
+pub fn place_of(path: str) -> Option<(str, u64)> {
+    let n = bleed_engine.data.index_of(bleed_engine.data.last_step(path))?
+    .Some((bleed_engine.data.parent_path(path), n))
+}
+
+/// Puts a step into the list at `list` before number `at`, making the list when the way has none. Gives its path.
+pub fn add_step_at(mut data: bleed_engine.data.Value, list: str, at: u64, move step: bleed_engine.data.Value) -> str {
+    if data.find(list) is .None { let _ = data.put(list, bleed_engine.data.list([])) }
+    let size = (data.find(list) ?? bleed_engine.data.nothing()).items.len()
+    let n = if at < size { at } else { size }
+    let path = bleed_engine.data.join(list, "$n")
+    let _ = data.insert(path, step, .None)
+    path
+}
+
+/// Takes a step, an answer or a way away. A talk keeps at least one step.
+pub fn remove(mut data: bleed_engine.data.Value, path: str) -> bool {
+    let .Some((list, _)) = place_of(path) else { return data.take(path) is .Some(_) }
+    if (data.find(list) ?? bleed_engine.data.nothing()).items.len() <= 1 && !list.ends_with("/steps") { return false }
+    data.take(path) is .Some(_)
+}
+
+/// Moves a step before number `at` of another list; gives its new path.
+pub fn move_step(mut data: bleed_engine.data.Value, from: str, list: str, at: u64) -> Option<str> {
+    let (was, n) = place_of(from)?
+    let step = data.find(from)?
+    // Not into itself.
+    if list.starts_with("$from/") { return .None }
+    let to = if was == list && n < at { at - 1 } else { at }
+    if was == list && to == n { return .Some(from.clone()) }
+    // The list may move when the step before it goes.
+    let target = shifted(list, was, n)
+    let _ = data.take(from)
+    .Some(add_step_at(mut data, target, to, step))
+}
+
+/// `path` after item `n` of `list` was taken away.
+fn shifted(path: str, list: str, n: u64) -> str {
+    if !path.starts_with("$list/") { return path.clone() }
+    let rest = path[list.len() + 1..path.len()].clone()
+    let way = bleed_engine.data.steps(rest)
+    let .Some(k) = bleed_engine.data.index_of(way[0]) else { return path.clone() }
+    if k <= n { return path.clone() }
+    "$list/${k - 1}${rest[way[0].len()..rest.len()]}"
+}
+
+pub fn add_answer(mut data: bleed_engine.data.Value, question: str, said: str) -> str {
+    add_step_at(mut data, "$question/answers", 1000000, bleed_engine.data.record().with("text", text(said)))
+}
+
+/// A question with two answers to write.
+pub fn new_question(who: str) -> bleed_engine.data.Value {
+    bleed_engine.data.record().with("who", text(who)).with("question", text("…")).with("answers", bleed_engine.data.list([answer_of("…"), answer_of("…")]))
+}
+
+fn answer_of(said: str) -> bleed_engine.data.Value { bleed_engine.data.record().with("text", text(said)) }
+
+/// Puts the condition of a step, or takes it off.
+pub fn set_when(mut data: bleed_engine.data.Value, path: str, when: bleed_engine.data.Value) {
+    if when.kind == bleed_engine.data.Kind.Nothing { let _ = data.take("$path/when") } else { let _ = data.put("$path/when", when.clone()) }
+}

@@ -8,7 +8,9 @@ namespace bleed_engine.timeline
 pub enum Ease {
     Hold, Line, Smooth, In, Out, InOut, Curve,
     /// Like InOut; between two places a camera looks at, it is the gaze that turns evenly, not the place that moves.
-    Turn
+    Turn,
+    /// A word is written letter by letter until the next key, whose word it is.
+    Write
 }
 
 /// A value at a moment: one number or several (a place), or a word (a pose).
@@ -66,11 +68,36 @@ pub struct Cueing {
     /// Which variant of a sound of the game: one number of the range.
     pub variant: Option<Range> = .None,
     /// No length is given: the whole recording plays.
-    pub whole: bool = false
+    pub whole: bool = false,
+    /// `"repeat"` or `"syllables"` is `"times"`: whoever starts the cue says how many.
+    pub counted: bool = false
 }
 
 /// A piece of a recording, or a subtitle, on the timeline. The recording itself is never changed.
+/// A clip whose sound the speaker makes itself, without notes: a wave at a frequency, or filtered noise.
+pub struct Synth {
+    /// "sine", "square", "sawtooth", "triangle" or "noise"; empty for a clip that plays recordings.
+    pub wave: str = "",
+    /// Hertz at speed 1: of the wave, or of the filter of the noise.
+    pub hz: f64 = 440.0,
+    /// Where the frequency slides to by the end, exponentially; 0 for no slide.
+    pub to: f64 = 0.0,
+    /// The filter of noise ("bandpass", "highpass", "lowpass") and its quality.
+    pub filter: str = "",
+    pub q: f64 = 1.0,
+    /// It is struck: a short straight rise (`fadeIn`) and then an exponential fall to silence over its length.
+    pub decay: bool = false,
+    /// The waves one sound of an instrument is made of; empty for the plain wave.
+    pub partials: Vec<Partial> = []
+}
+
+/// One wave of an instrument: its frequency as a multiple of the note's, its share of the loudness, the seconds it
+/// takes to rise and to die away (0: the clip's `fadeIn` and `fadeOut`; on a struck wave `release` is how long it rings).
+@derive(Copy)
+pub struct Partial { pub ratio: f64, pub level: f64, pub attack: f64, pub release: f64 }
+
 pub struct Clip {
+    pub synth: Synth = Synth {},
     pub start: f64,
     pub length: f64,
     /// Names of sounds of the game or of pack entries: one is picked when there are more.
@@ -88,13 +115,50 @@ pub struct Clip {
     /// -1 is left, 1 is right.
     pub side: f64 = 0.0,
     pub looped: bool = false,
+    /// What the speed is multiplied by over the clip, and the cutoff of a low-pass filter in hertz.
+    pub speed_keys: Vec<Key> = [],
+    pub lowpass_keys: Vec<Key> = [],
     /// The volume line: keys counted from the start of the clip.
     pub volume_keys: Vec<Key> = [],
     pub who: str = "",
     pub text: str = "",
     /// The id of a talk of the game: the whole talk plays, and time after the clip waits for its end.
     pub talk: str = "",
-    pub cueing: Cueing = Cueing {}
+    pub cueing: Cueing = Cueing {},
+    /// `notes`: a tune on an instrument; `syllables`: wordless chatter (see spread.blood).
+    pub tune: Option<Tune> = .None,
+    pub chatter: Option<Chatter> = .None,
+    /// A clip of clips: they are repeated as one, their `start` counted from the start of each round.
+    pub clips: Vec<Clip> = [],
+    pub drift: Option<Drift> = .None,
+    /// The loudness goes by this rhythm of lamps; `by` is how much it wavers (-1: as the rhythm says) and `number`
+    /// which one of many it is.
+    pub rhythm: str = "",
+    pub by: f64 = -1.0,
+    pub number: f64 = 0.0,
+    /// Where it is heard from: a place [x, y, z] (empty for none), or what it stays with.
+    pub at: Vec<f64> = [],
+    pub near: str = "",
+    /// How far it carries from there, in metres; 0 leaves that to the stage.
+    pub range: f64 = 0.0,
+    /// `"length": "given"`: whoever starts the cue says how long; and the high end of a length left to chance.
+    pub stretched: bool = false,
+    pub length_high: f64 = 0.0
+}
+
+/// What volume and speed are multiplied by, going evenly from the first round of a repeat to the last.
+@derive(Copy)
+pub struct Drift {
+    pub volume_from: f64 = 1.0,
+    pub volume_to: f64 = 1.0,
+    pub speed_from: f64 = 1.0,
+    pub speed_to: f64 = 1.0
+}
+
+/// The share of the way from one end of a drift to the other in round `n` of `count`.
+fn drifted(from: f64, to: f64, n: u64, count: u64) -> f64 {
+    if count < 2 { return from }
+    from + (to - from) * n.to_f64() / (count - 1).to_f64()
 }
 
 /// A call of a script function at a moment.
@@ -124,7 +188,13 @@ pub struct Track {
     pub clips: Vec<Clip>,
     pub events: Vec<Event>,
     /// Whom a "body" track looks at from each key of its head on: "player", an id, or "" for nobody.
-    pub looks: Vec<(f64, str)> = []
+    pub looks: Vec<(f64, str)> = [],
+    /// Where the clips of a sound track are heard from, unless a clip says.
+    pub at: Vec<f64> = [],
+    pub near: str = "",
+    pub range: f64 = 0.0,
+    /// An "actor" or "person" track that waits for whatever stands in its way (see yields.blood).
+    pub yields: Option<Yields> = .None
 }
 
 pub struct Marker { pub time: f64, pub name: str }
@@ -141,6 +211,8 @@ pub struct Sequence {
     /// The loop range; none when both are equal.
     pub loop_from: f64 = 0.0,
     pub loop_to: f64 = 0.0,
+    /// A pause before every further round, drawn from these seconds.
+    pub rest: Option<Range> = .None,
     /// A movement of a body: how long it takes to come in and go out, and whether it ends when the body has something
     /// else to do.
     pub fade: f64 = 0.35,
@@ -164,6 +236,7 @@ pub fn ease_of(name: str) -> Ease {
     else if name == "inOut" { Ease.InOut }
     else if name == "curve" { Ease.Curve }
     else if name == "turn" { Ease.Turn }
+    else if name == "write" { Ease.Write }
     else { Ease.Line }
 }
 
@@ -177,5 +250,6 @@ pub fn ease_name(ease: Ease) -> str {
         .InOut => "inOut"
         .Curve => "curve"
         .Turn => "turn"
+        .Write => "write"
     }
 }

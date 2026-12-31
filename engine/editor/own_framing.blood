@@ -1,19 +1,133 @@
 namespace bleed_engine.editor
 
-/// Turns the camera to who or what has just been given an animation, when it is out of the picture: a person from the
-/// feet to the head, a thing by its own size.
+// What the camera does for an animation: a person it is made for or put on is shown whole and from the front, a thing
+// it has been put on is brought into view.
+
+/// Turns the camera to a thing that has just been given an animation, when it is out of the picture.
 pub fn Studio.bring_into_view(mut s: Studio, path: str) {
-    let b = s.body_of(path)
+    let b = s.thing_bounds(path)
     if b.is_nothing() { return }
     if s.seen_at(b.middle()) is .Some(at) && at[0] > 0.1 && at[0] < 0.9 && at[1] > 0.1 && at[1] < 0.9 { return }
     s.viewer.show(b)
     s.look_around_walls(b)
 }
 
-fn Studio.body_of(s: Studio, path: str) -> bleed_engine.space.Bounds {
-    if !path.starts_with("persons/") { return s.thing_bounds(path) }
-    let one = s.value_at(s.scene, path)
-    let feet = bleed_engine.space.Vec3.new(one.number_or("x", 0.0), one.number_or("y", 0.0), one.number_or("z", 0.0))
-    let half = bleed_engine.space.Vec3.new(0.4, 0.0, 0.4)
-    bleed_engine.space.Bounds { low: feet.minus(half), high: feet.plus(half).plus(bleed_engine.space.Vec3.new(0.0, 1.75, 0.0)) }
+/// The head, the chest, the hips, the knees, the hands and the feet of a person who stands, counted from between the feet, for a person of height 1.
+const BODY_ENDS: [[f64; 3]; 9] = [[0.0, 1.62, 0.0], [0.0, 1.1, 0.12], [0.0, 0.85, 0.12], [-0.12, 0.45, 0.08], [0.12, 0.45, 0.08], [-0.3, 0.8, 0.05], [0.3, 0.8, 0.05], [-0.12, 0.06, 0.05], [0.12, 0.06, 0.05]]
+
+/// Ways round the person that still show their front, as steps of a sixteenth of a turn: straight on first.
+const ROUND: [f64; 5] = [0.0, 1.0, -1.0, 2.0, -2.0]
+
+/// How far before the middle of a person the view starts, for a person of height 1: what stands nearer to the camera
+/// is not drawn.
+const STAGE_ROOM: f64 = 0.45
+
+/// Shows the whole person from the front. Whatever stands well before them (a wall the camera is behind) is left out of
+/// the view, not of the scene, until `leave_stage`. Of five ways round and two distances the first is taken from which
+/// the head, the body, the hands and the feet are then all seen; when there is none, they are shown straight on and
+/// what stands in between is left out of the view too.
+pub fn Studio.show_person(mut s: Studio, path: str) {
+    s.stage_clear = []
+    let record = s.value_at(s.scene, path)
+    let at: [f64; 3] = [record.number_or("x", 0.0), record.number_or("y", 0.0), record.number_or("z", 0.0)]
+    let stance = s.stance_of(record.text_or("character", ""), at, record.number_or("rotation", 0.0))
+    let ends: Vec<bleed_engine.space.Vec3> = []
+    for p in BODY_ENDS { let q = stance.point(p[0], p[1], p[2]); ends.push(bleed_engine.space.Vec3.new(q[0], q[1], q[2])) }
+    let feet = stance.point(0.0, 0.0, 0.0)
+    let ahead = stance.point(0.0, 0.0, 1.0)
+    let top = stance.point(0.0, 1.8, 0.0)
+    let height = top[1] - feet[1]
+    let half = bleed_engine.space.Vec3.new(height * 0.25, 0.0, height * 0.25)
+    let foot = bleed_engine.space.Vec3.new(feet[0], feet[1], feet[2])
+    let around = bleed_engine.space.Bounds { low: foot.minus(half), high: foot.plus(half).plus(bleed_engine.space.Vec3.new(0.0, height, 0.0)) }
+    let front = std.f64.atan2(-(ahead[0] - feet[0]), ahead[2] - feet[2])
+    s.viewer.camera.turn = front
+    s.viewer.camera.tilt = -0.12
+    s.viewer.show(around)
+    let kept = s.viewer.camera
+    let room = height * STAGE_ROOM
+    for step in ROUND {
+        for near in [1.0f64, 0.7f64] {
+            s.viewer.camera.turn = front + step * 0.39269908169872414
+            s.viewer.camera.tilt = -0.12
+            s.viewer.show(around)
+            s.viewer.camera.at = s.viewer.middle.plus(s.viewer.camera.at.minus(s.viewer.middle).times(near))
+            let from = s.viewer.camera.at.minus(s.viewer.middle).length() - room
+            let free = true
+            for end in ends { if s.in_the_way(end, from).len() > 0 { free = false; break } }
+            if free {
+                s.stage = .Some((s.viewer.middle, room))
+                return
+            }
+        }
+    }
+    s.viewer.camera = kept
+    s.stage = .Some((s.viewer.middle, height * STAGE_ROOM))
+    // From straight on, everything that hides a part of them is left out, a thing with all its parts.
+    let near = s.viewer.camera.at.minus(s.viewer.middle).length() - height * STAGE_ROOM
+    for end in ends {
+        for piece in s.in_the_way(end, near) {
+            let whole = if s.things.of(piece) is .Some(t) { s.things.all[t].path.clone() } else { piece.clone() }
+            if !s.stage_clear.contains(whole) { s.stage_clear.push(whole) }
+        }
+    }
+}
+
+pub fn Studio.leave_stage(mut s: Studio) {
+    s.stage = .None
+    s.stage_clear = []
+}
+
+/// Where in the mesh the things left out of the view are, in order.
+fn Studio.cleared_ranges(s: Studio) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if s.stage_clear.len() == 0 { return out }
+    for i in 0..s.built.pieces.len() {
+        let piece = s.built.pieces[i].path.clone()
+        if s.built.pieces[i].to <= s.built.pieces[i].from { continue }
+        for p in s.stage_clear {
+            if piece == p || piece.starts_with("$p/") { out.push((s.built.pieces[i].from.to_u32(), s.built.pieces[i].to.to_u32())); break }
+        }
+    }
+    out.sort_by_key { r => r.0 }
+    out
+}
+
+/// A stretch of the mesh without what is left out of the view.
+fn Studio.draw_left(mut s: Studio, mesh: bleed_engine.draw.Drawable, start: u32, end: u32, moved: bleed_engine.space.Matrix, gone: Vec<(u32, u32)>, white: [f64; 3]) needs { bleed_engine.gl.Gl } {
+    let from = start
+    for r in gone {
+        if r.1 <= from || r.0 >= end { continue }
+        if r.0 > from { s.renderer.draw_part(mesh, from, r.0, moved, white, s.lamps()) }
+        from = r.1
+    }
+    if end > from { s.renderer.draw_part(mesh, from, end, moved, white, s.lamps()) }
+}
+
+/// The camera the view is drawn with: on a stage it sees only from just before the person.
+fn Studio.stage_lens(s: Studio) -> bleed_engine.draw.Camera {
+    let lens = s.viewer.lens()
+    if s.stage is .Some(stage) && !s.viewer.flat { lens.near = (lens.at.minus(stage.0).length() - stage.1).max(lens.near) }
+    lens
+}
+
+/// The solid pieces between the camera and a point, farther from the camera than `from`.
+fn Studio.in_the_way(s: Studio, to: bleed_engine.space.Vec3, from: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let eye = s.viewer.camera.at
+    let line = to.minus(eye)
+    let far = line.length()
+    if far < 0.05 { return out }
+    let way = line.times(1.0 / far)
+    let start = eye.plus(way.times(from.max(0.0)))
+    let rest = far - from.max(0.0) - 0.1
+    let parents = s.parent_pieces()
+    for i in 0..s.built.pieces.len() {
+        let piece_from = s.built.pieces[i].from
+        let piece_to = s.built.pieces[i].to
+        if parents[i] || piece_to <= piece_from { continue }
+        if ray_to_box(start, way, s.built.pieces[i].bounds) is .Some(near) && near < rest
+            && s.hit_vertices(piece_from, piece_to, start, way) is .Some(d) && d < rest { out.push(s.built.pieces[i].path.clone()) }
+    }
+    out
 }

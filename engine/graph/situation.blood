@@ -2,31 +2,46 @@ namespace bleed_engine.graph
 
 // How far the story is: what conditions ask about. The rehearsal of a talk and the play mode share it.
 
+/// The state by the names the project's facts look at (`of`), and the answers of scripts to `check`.
 pub struct Situation {
-    pub stage: f64,
-    pub chapter: f64,
-    pub money: f64,
-    pub scene: str,
-    /// Values of flags and answers of scripts to `check`; things in the player's pockets have 1.
-    pub flags: bleed_engine.data.Value,
-    pub things: bleed_engine.data.Value,
+    pub state: bleed_engine.data.Value,
     pub answers: bleed_engine.data.Value
 }
 
-pub fn Situation.new() -> Situation {
-    Situation { stage: 0.0, chapter: 0.0, money: 0.0, scene: "", flags: bleed_engine.data.record(), things: bleed_engine.data.record(), answers: bleed_engine.data.record() }
-}
+pub fn Situation.new() -> Situation { Situation { state: bleed_engine.data.record(), answers: bleed_engine.data.record() } }
 
-pub fn Situation.as_value(s: Situation) -> bleed_engine.data.Value {
-    bleed_engine.data.record().with("stage", bleed_engine.data.number(s.stage)).with("chapter", bleed_engine.data.number(s.chapter)).with("money", bleed_engine.data.number(s.money))
-        .with("scene", bleed_engine.data.text(s.scene.clone())).with("flags", s.flags.clone()).with("things", s.things.clone()).with("answers", s.answers.clone())
-}
+pub fn Situation.as_value(s: Situation) -> bleed_engine.data.Value { s.state.clone().with("answers", s.answers.clone()) }
 
 pub fn Situation.of_value(v: bleed_engine.data.Value) -> Situation {
-    let part = v.clone()
-    Situation {
-        stage: v.number_or("stage", 0.0), chapter: v.number_or("chapter", 0.0), money: v.number_or("money", 0.0), scene: v.text_or("scene", ""),
-        flags: part.find("flags") ?? bleed_engine.data.record(), things: part.find("things") ?? bleed_engine.data.record(), answers: part.find("answers") ?? bleed_engine.data.record()
+    let state = v.clone()
+    let answers = state.take("answers") ?? bleed_engine.data.record()
+    Situation { state: move state, answers: move answers }
+}
+
+/// A field of the state as a number; 0 when there is none.
+pub fn Situation.number(s: Situation, of: str) -> f64 { s.state.number_or(of, 0.0) }
+
+pub fn Situation.put(mut s: Situation, of: str, move v: bleed_engine.data.Value) { let _ = s.state.put(of, move v) }
+
+/// What stands under a name in a record of the state: a flag, a thing.
+pub fn Situation.named(s: Situation, of: str, name: str) -> bleed_engine.data.Value { s.state.find("$of/$name") ?? bleed_engine.data.nothing() }
+
+pub fn Situation.put_named(mut s: Situation, of: str, name: str, move v: bleed_engine.data.Value) {
+    if !s.state.has(of) { let _ = s.state.put(of, bleed_engine.data.record()) }
+    let _ = s.state.put("$of/$name", move v)
+}
+
+/// What a step of this kind changes, as the kind says.
+pub fn Situation.change(mut s: Situation, k: StepKind, step: bleed_engine.data.Value) {
+    let v = step.find(k.key) ?? bleed_engine.data.nothing()
+    for c in k.changes {
+        match c.how {
+            "add" => s.put(c.of, bleed_engine.data.number(s.number(c.of) + v.x))
+            "put" => s.put_named(c.of, v.s, bleed_engine.data.number(1.0))
+            "take" => s.put_named(c.of, v.s, bleed_engine.data.number(0.0))
+            "go" => s.put(c.of, bleed_engine.data.text(v.text_or("scene", "")))
+            _ => if v.kind == bleed_engine.data.Kind.Record { for i in 0..v.names.len() { s.put_named(c.of, v.names[i], v.items[i].clone()) } } else { s.put(c.of, v.clone()) }
+        }
     }
 }
 
@@ -52,84 +67,128 @@ fn fits_pattern(value: bleed_engine.data.Value, pattern: bleed_engine.data.Value
 }
 
 /// Whether the condition of the data is met. No condition means always.
-pub fn Situation.meets(s: Situation, condition: bleed_engine.data.Value) -> bool {
+pub fn Situation.meets(s: Situation, facts: Facts, condition: bleed_engine.data.Value) -> bool {
     for i in 0..condition.names.len() {
         let x = condition.items[i].clone()
         let met = match condition.names[i] {
-            "stage" => fits_pattern(bleed_engine.data.number(s.stage), x),
-            "money" => fits_pattern(bleed_engine.data.number(s.money), x),
-            "scene" => s.scene == x.s,
-            "has" => s.all_there(s.things, x, true),
-            "lacks" => s.all_there(s.things, x, false),
-            "was" => s.all_there(s.flags, x, true),
-            "wasNot" => s.all_there(s.flags, x, false),
-            "flags" => s.flags_fit(x),
-            "any" => s.any_met(x),
-            "all" => s.all_met(x),
-            "not" => !s.meets(x),
+            "any" => s.any_met(facts, x),
+            "all" => s.all_met(facts, x),
+            "not" => !s.meets(facts, x),
             "check" => is_yes(s.answers.find(x.s)),
             "checkNot" => !is_yes(s.answers.find(x.s)),
-            _ => true
+            _ => if facts.place(condition.names[i]) is .Some(k) { s.fact_met(facts, k, x) } else { true }
         }
         if !met { return false }
     }
     true
 }
 
-fn Situation.all_there(s: Situation, where: bleed_engine.data.Value, names: bleed_engine.data.Value, yes: bool) -> bool {
-    for n in names.items { if is_yes(where.find(n.s)) != yes { return false } }
+/// Sets what the condition asks for, as far as it says it in values: a number, a flag, a thing, a script's answer.
+/// What it only rules out is left as it is.
+pub fn Situation.satisfy(mut s: Situation, facts: Facts, condition: bleed_engine.data.Value) {
+    for i in 0..condition.names.len() {
+        let x = condition.items[i].clone()
+        match condition.names[i] {
+            "all" => for y in x.items { s.satisfy(facts, y) },
+            "any" => if x.items.len() > 0 { s.satisfy(facts, x.items[0].clone()) },
+            "check" => { let _ = s.answers.put(x.s, bleed_engine.data.number(1.0)) }
+            _ => if facts.place(condition.names[i]) is .Some(k) { s.satisfy_fact(facts, k, x) }
+        }
+    }
+}
+
+fn Situation.satisfy_fact(mut s: Situation, facts: Facts, k: u64, x: bleed_engine.data.Value) {
+    let of = facts.all[k].of.clone()
+    match facts.all[k].asks {
+        .Every => for n in x.items { s.put_named(of, n.s, bleed_engine.data.number(1.0)) },
+        .Each => for i in 0..x.names.len() { if fitting(x.items[i], facts.all[k].step) is .Some(v) { s.put_named(of, x.names[i], v) } },
+        .Compare => if fitting(x, facts.all[k].step) is .Some(v) { s.put(of, v) },
+        _ => {}
+    }
+}
+
+/// A value that fits the pattern: the value itself, or for ">=3", "<1" one at or just past the bound.
+fn fitting(pattern: bleed_engine.data.Value, step: f64) -> Option<bleed_engine.data.Value> {
+    if pattern.kind != bleed_engine.data.Kind.Text { return .Some(pattern.clone()) }
+    let p = pattern.s.clone()
+    if p.starts_with("!=") { return .None }
+    for sign in [">=", "<=", ">", "<"] {
+        if !p.starts_with(sign) { continue }
+        // Past the bound by one step when the bound itself is left out.
+        let off: f64 = if sign == ">" { 1.0 } else if sign == "<" { -1.0 } else { 0.0 }
+        let rest = p[sign.len()..p.len()].clone()
+        let .Ok(n) = try bleed_engine.data.parse(std.bytes.of_str(rest)) else { return .None }
+        return .Some(bleed_engine.data.number(n.x + off * (if step > 0.0 { step } else { 1.0 })))
+    }
+    .Some(pattern.clone())
+}
+
+fn Situation.fact_met(s: Situation, facts: Facts, k: u64, x: bleed_engine.data.Value) -> bool {
+    let of = facts.all[k].of.clone()
+    match facts.all[k].asks {
+        .Every => s.all_there(of, x, true)
+        .None => s.all_there(of, x, false)
+        .Each => {
+            for i in 0..x.names.len() { if !fits_pattern(s.named(of, x.names[i]), x.items[i]) { return false } }
+            true
+        }
+        // A number that was never set counts as 0.
+        _ => fits_pattern(s.state.find(of) ?? (if is_number_pattern(x) { bleed_engine.data.number(0.0) } else { bleed_engine.data.text("") }), x)
+    }
+}
+
+fn Situation.all_there(s: Situation, of: str, names: bleed_engine.data.Value, yes: bool) -> bool {
+    for n in names.items { if is_yes(.Some(s.named(of, n.s))) != yes { return false } }
     true
 }
 
-fn Situation.flags_fit(s: Situation, patterns: bleed_engine.data.Value) -> bool {
-    for i in 0..patterns.names.len() { if !fits_pattern(s.flags.find(patterns.names[i]) ?? bleed_engine.data.nothing(), patterns.items[i]) { return false } }
-    true
-}
-
-fn Situation.any_met(s: Situation, list: bleed_engine.data.Value) -> bool {
-    for x in list.items { if s.meets(x) { return true } }
+fn Situation.any_met(s: Situation, facts: Facts, list: bleed_engine.data.Value) -> bool {
+    for x in list.items { if s.meets(facts, x) { return true } }
     false
 }
 
-fn Situation.all_met(s: Situation, list: bleed_engine.data.Value) -> bool {
-    for x in list.items { if !s.meets(x) { return false } }
+fn Situation.all_met(s: Situation, facts: Facts, list: bleed_engine.data.Value) -> bool {
+    for x in list.items { if !s.meets(facts, x) { return false } }
     true
 }
 
-/// Something a condition asks about: what the panel has to let the person set.
-pub struct Asked { pub kind: str, pub name: str }
+/// Something a condition asks about: a field of the state (`name` in it, when it is a record), or an answer of a
+/// script to `check`.
+pub struct Asked { pub of: str, pub name: str, pub answer: bool }
 
 /// Everything the conditions of these nodes ask about, each once.
-pub fn asked_in(g: Graph) -> Vec<Asked> {
+pub fn asked_in(g: Graph, facts: Facts) -> Vec<Asked> {
     let out: Vec<Asked> = []
-    for n in g.nodes { if n.fields.find("step") is .Some(x) { ask_step(x, mut out) } }
+    for n in g.nodes { if n.fields.find("step") is .Some(x) { ask_step(facts, x, mut out) } }
     out
 }
 
-fn ask_step(x: bleed_engine.data.Value, mut out: Vec<Asked>) {
-    if x.find("when") is .Some(c) { ask_condition(c, mut out) }
-    for list in ["variants", "texts"] { for v in (x.find(list) ?? bleed_engine.data.nothing()).items { ask_step(v, mut out) } }
+fn ask_step(facts: Facts, x: bleed_engine.data.Value, mut out: Vec<Asked>) {
+    if x.find("when") is .Some(c) { ask_condition(facts, c, mut out) }
+    for list in ["variants", "texts"] { for v in (x.find(list) ?? bleed_engine.data.nothing()).items { ask_step(facts, v, mut out) } }
 }
 
-fn ask(mut out: Vec<Asked>, kind: str, name: str) {
-    for a in out { if a.kind == kind && a.name == name { return } }
-    out.push(Asked { kind: kind.clone(), name: name.clone() })
+fn ask(mut out: Vec<Asked>, of: str, name: str, answer: bool) {
+    for a in out { if a.of == of && a.name == name && a.answer == answer { return } }
+    out.push(Asked { of: of.clone(), name: name.clone(), answer })
 }
 
-fn ask_condition(c: bleed_engine.data.Value, mut out: Vec<Asked>) {
+/// Everything one condition asks about.
+pub fn ask_condition(facts: Facts, c: bleed_engine.data.Value, mut out: Vec<Asked>) {
     for i in 0..c.names.len() {
         let x = c.items[i].clone()
         match c.names[i] {
-            "stage" => ask(mut out, "stage", ""),
-            "money" => ask(mut out, "money", ""),
-            "scene" => ask(mut out, "scene", ""),
-            "has" | "lacks" => for n in x.items { ask(mut out, "thing", n.s) },
-            "was" | "wasNot" => for n in x.items { ask(mut out, "flag", n.s) },
-            "flags" => for n in x.names { ask(mut out, "flag", n) },
-            "any" | "all" => for y in x.items { ask_condition(y, mut out) },
-            "not" => ask_condition(x, mut out),
-            "check" | "checkNot" => ask(mut out, "answer", x.s),
-            _ => {}
+            "any" | "all" => for y in x.items { ask_condition(facts, y, mut out) },
+            "not" => ask_condition(facts, x, mut out),
+            "check" | "checkNot" => ask(mut out, "", x.s, true),
+            _ => {
+                let .Some(k) = facts.place(c.names[i]) else { continue }
+                match facts.all[k].asks {
+                    .Every | .None => for n in x.items { ask(mut out, facts.all[k].of, n.s, false) },
+                    .Each => for n in x.names { ask(mut out, facts.all[k].of, n, false) },
+                    _ => ask(mut out, facts.all[k].of, "", false)
+                }
+            }
         }
     }
 }

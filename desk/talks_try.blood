@@ -1,0 +1,187 @@
+namespace desk
+
+// Trying the talk on the screen: the engine plays it, the talk stays in the middle and this takes the right side.
+
+/// Starts the talk from its beginning; what was set of the past stays.
+pub fn App.talks_try(mut s: App, ready: Option<bleed_engine.graph.Situation>) needs { bleed_engine.gl.Gl } {
+    let .Some(version) = s.talk_version() else { return }
+    let talk = bleed_engine.graph.Talk { path: version.list.clone(), title: version.name.clone(), note: "" }
+    let graph = bleed_engine.graph.graph_of_talk(talk, s.talk_data().find(version.list).unwrap_or(bleed_engine.data.nothing()))
+    let situation = if ready is .Some(x) { copy_of(x) } else if s.trial.play.len() > 0 && s.talks.trying { copy_of(s.trial.play[0].situation) } else { s.talk_start(version) }
+    s.talks.began = copy_of(situation).as_value()
+    s.trial.asked = bleed_engine.graph.asked_in(graph, s.catalog.rules.facts)
+    s.trial.play = [bleed_engine.graph.Rehearsal.new(graph, s.catalog.rules, situation)]
+    if !s.talks.trying { let _ = s.build.drawn.remove(TALK_SHOT) }
+    s.talks.trying = true
+    s.talks.seen = []
+    s.talks.answered = []
+    s.talks.chosen = ""
+    s.talks_try_next()
+}
+
+/// Where a talk is first tried from: in its own stage, with what its condition asks for.
+fn App.talk_start(s: App, version: bleed_engine.talks.Version) -> bleed_engine.graph.Situation {
+    let out = bleed_engine.graph.Situation.new()
+    let facts = s.catalog.rules.facts
+    if facts.stages() is .Some(f) && s.talks.stages.len() > 0 {
+        let (low, _) = bleed_engine.talks.stage_range(version.clone(), facts, s.talks.stages)
+        out.put(facts.all[f].of, bleed_engine.data.number(s.talks.stages[low].value))
+    }
+    out.satisfy(facts, version.when)
+    out
+}
+
+/// Tries the talk and goes on until the chosen line is heard, answering as leads to it.
+pub fn App.talks_try_here(mut s: App) needs { bleed_engine.gl.Gl } {
+    let chosen = s.talks.chosen.clone()
+    let said = if s.talk_block() is .Some(b) { b.text.clone() } else { "" }
+    s.talks_end_typing()
+    s.talks_try(.None)
+    let guard = 0u64
+    while said.len() > 0 && s.talks.trying && s.last_line() != said && guard < 200 {
+        guard += 1
+        if s.trial.play[0].is_asking() { s.talks_try_answer(answer_towards(chosen)) }
+        else if s.last_heard() == .Some(bleed_engine.graph.Spoken.End) { break }
+        else { s.talks_try_next() }
+    }
+}
+
+/// The number of the answer a place lies under, else the first.
+fn answer_towards(path: str) -> u64 {
+    let parts = path.split("/")
+    for i in 0..parts.len() { if parts[i] == "answers" && i + 1 < parts.len() { return (try std.num.parse_u64(parts[i + 1])).ok() ?? 0 } }
+    0
+}
+
+fn App.last_heard(s: App) -> Option<bleed_engine.graph.Spoken> {
+    if s.trial.play.len() == 0 || s.trial.play[0].heard.len() == 0 { return .None }
+    .Some(s.trial.play[0].heard[s.trial.play[0].heard.len() - 1].kind)
+}
+
+/// The words last said or read.
+pub fn App.last_line(s: App) -> str {
+    if s.trial.play.len() == 0 { return "" }
+    let n = s.trial.play[0].heard.len()
+    if n == 0 { return "" }
+    let at = n - 1
+    while at > 0 && s.trial.play[0].heard[at].kind == bleed_engine.graph.Spoken.End { at -= 1 }
+    s.trial.play[0].heard[at].text.clone()
+}
+
+pub fn App.talks_try_next(mut s: App) needs { bleed_engine.gl.Gl } {
+    if s.trial.play.len() == 0 || !s.talks.trying { return }
+    if s.trial.play[0].is_asking() { return }
+    s.trial.play[0].go_on()
+    s.talks_heard()
+}
+
+pub fn App.talks_try_answer(mut s: App, k: u64) needs { bleed_engine.gl.Gl } {
+    if s.trial.play.len() == 0 || k >= s.trial.play[0].answers().len() { return }
+    s.talks.answered.push(k)
+    s.talks.seen.push(s.trial.play[0].answers()[k].clone())
+    s.trial.play[0].answer(k)
+    s.talks_heard()
+    s.talks_try_next()
+}
+
+/// Keeps what was just said and plays its recording.
+fn App.talks_heard(mut s: App) needs { bleed_engine.gl.Gl } {
+    let n = s.trial.play[0].heard.len()
+    if n == 0 { return }
+    let line = s.trial.play[0].heard[n - 1].clone()
+    if line.kind == bleed_engine.graph.Spoken.End || line.kind == bleed_engine.graph.Spoken.Deed { return }
+    s.talks.seen.push(line.text.clone())
+    s.talk_caption()
+    if line.who.len() > 0 && !s.voice_is_silent(line.who) && !s.talks.quiet && s.line_seconds(line.who, line.text) is .Some(_) { s.takes_update(TakesMsg.Play(line.who.clone(), line.text.clone())) }
+}
+
+/// One line back: the talk is played again up to the one before.
+pub fn App.talks_try_back(mut s: App) needs { bleed_engine.gl.Gl } {
+    let said = s.talks.seen.len() - s.talks.answered.len()
+    if said < 2 { s.talks_try(.None); return }
+    let until = said - 1
+    let answered = s.talks.answered.clone()
+    s.talks_try(.None)
+    let k: u64 = 0
+    let guard: u64 = 0
+    while s.talks.seen.len() - s.talks.answered.len() < until && guard < 500 {
+        guard += 1
+        if s.trial.play[0].is_asking() {
+            if k >= answered.len() { break }
+            s.talks_try_answer(answered[k])
+            k += 1
+        } else { s.talks_try_next() }
+    }
+}
+
+pub fn App.heard_now(s: App, p: TalkPiece) -> bool {
+    let n = s.trial.play[0].heard.len()
+    if n == 0 { return false }
+    let at = n - 1
+    // After the end the last line stays lit.
+    while at > 0 && s.trial.play[0].heard[at].kind == bleed_engine.graph.Spoken.End { at -= 1 }
+    s.trial.play[0].heard[at].text == s.whole_said(p)
+}
+
+pub fn App.heard_before(s: App, p: TalkPiece) -> bool { s.talks.seen.contains(s.whole_said(p)) }
+
+pub fn talk_try(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let style = talk_card(mut v, PANEL, 6.0, 0u32)
+    v.scroll("try", ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: height }, pad: ui.Insets.xy(8.0, 8.0), gap: 6.0 }) { mut v =>
+        if s.trial.play.len() == 0 { return }
+        let w = width - 16.0
+        game_picture(s, mut v, w)
+        past_card(s, mut v, w)
+        remembered_card(s, mut v, w)
+        while_card(s, mut v, w)
+        let n = s.trial.play[0].heard.len()
+        let over = n > 0 && s.trial.play[0].heard[n - 1].kind == bleed_engine.graph.Spoken.End
+        // While an answer is waited for, the talk says so under the question.
+        if !s.trial.play[0].is_asking() || s.talks.blocks { talk_text(mut v, "hint", if over { "Here the talk ends." } else if s.trial.play[0].is_asking() { "Your turn: click an answer or press its number." } else { "Space for the next line." }, w, 18.0, 12.5, false, GREEN) }
+        v.row("buttons", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: 23.0 }, gap: 4.0 }) { mut v =>
+            small(mut v, "back", "← Back", false, Msg.Talks(TalkMsg.TryBack))
+            button_if(mut v, "next", "Next", 56.0, !over && !s.trial.play[0].is_asking(), Msg.Talks(TalkMsg.TryNext))
+        }
+    }
+}
+
+fn try_box(mut v: ui.View<Msg>, key: str, title: str, note: str, width: f32, body: |mut ui.View<Msg>| -> ()) {
+    let style = talk_card(mut v, BODY, 5.0, 0u32)
+    v.col(key, ui.Box { style, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Hug, pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 8.0 }, gap: 5.0 }) { mut v =>
+        v.row("head", ui.Box { w: ui.Sizing.Fixed { pt: width - 20.0 }, h: ui.Sizing.Fixed { pt: 18.0 } }) { mut v =>
+            talk_text(mut v, "title", "▾ $title", width - 24.0 - wide(note), 18.0, 13.0, false, 0xF2F2F2)
+            talk_text(mut v, "note", note, wide(note) + 4.0, 16.0, 12.0, false, DIM)
+        }
+        body(mut v)
+    }
+}
+
+/// The open scene as one before the person sees it; nothing when the person does not stand in it.
+fn game_picture(s: App, mut v: ui.View<Msg>, w: f32) {
+    if !s.build.drawn.contains(TALK_SHOT) || s.covered() { return }
+    let wide_ = if s.talks.large { w * 2.0 } else { w }
+    let high = wide_ * 9.0 / 16.0
+    v.row("head", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: 23.0 }, align: ui.Align.Center }) { mut v =>
+        talk_text(mut v, "title", "The place", w - 90.0, 17.0, 12.0, false, DIM)
+        small(mut v, "large", if s.talks.large { "Smaller" } else { "Bigger ⤢" }, false, Msg.Talks(TalkMsg.Large))
+    }
+    v.col("picture", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: if s.talks.large { w } else { high } }, style: clipping(mut v) }) { mut v =>
+        v.surface("portrait", TALK_SHOT.to_u32(), ui.Sizing.Fixed { pt: wide_.min(w) }, ui.Sizing.Fixed { pt: if s.talks.large { w } else { high } })
+    }
+}
+
+fn clipping(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { clip_children: true, radius: 5.0 }) }
+
+fn while_card(s: App, mut v: ui.View<Msg>, w: f32) {
+    let open = s.talks.open.contains("while")
+    let style = talk_card(mut v, BODY, 5.0, 0u32)
+    v.col("while", ui.Box { style, w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Hug, pad: ui.Insets.xy(10.0, 6.0), gap: 4.0 }) { mut v =>
+        v.col("head", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+            talk_text(mut v, "title", "${if open { "▾" } else { "▸" }} While trying", w - 20.0, 18.0, 13.0, false, 0xF2F2F2)
+            v.on_click(Msg.Talks(TalkMsg.Toggle("while")))
+        }
+        if open { check_box(mut v, "voices", "Say the recorded voices", !s.talks.quiet, w - 20.0, Msg.Talks(TalkMsg.Quiet)) }
+    }
+}
+
+fn copy_of(x: bleed_engine.graph.Situation) -> bleed_engine.graph.Situation { bleed_engine.graph.Situation { state: x.state.clone(), answers: x.answers.clone() } }

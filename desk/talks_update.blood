@@ -1,0 +1,323 @@
+namespace desk
+
+// What presses and typing on the Talks screen do. Every change goes into the talk file as one step of Undo.
+
+pub fn App.talks_update(mut s: App, move what: TalkMsg) needs { bleed_engine.gl.Gl } {
+    match what {
+        .CardRow(key, k, said, room) => s.talks_card_row(key, k, said, room)
+        .OverStage(stage, name, x, y) => { s.talks.over = .Some(stage); s.tip = name.clone(); s.tip_x = x; s.tip_y = y }
+        .OffStage => { s.talks.over = .None; s.tip = "" }
+        .Row(k, said) => s.talks_row(k, said)
+        .Name(flag, said) => s.talks_name(flag, said)
+        .Large => s.talks.large = !s.talks.large
+        .Quiet => s.talks.quiet = !s.talks.quiet
+        .SideRow(k, said) => s.talks_side_row(k, said)
+        .Person(name) => { s.talks_end_typing(); s.talks_person(name) }
+        .Version(k) => { s.talks_end_typing(); s.talks_show(k) }
+        .Tab(places) => { s.talks.places = places; s.talks.first = 0 }
+        .Chip(k) => { s.talks.chip = k; s.talks.first = 0 }
+        .Search(words) => { s.talks.words = words; s.talks.first = 0 }
+        .ListWheel(up) => s.talks_list_wheel(up)
+        .Wheel(dy) => s.talks_scroll(dy)
+        .Look(blocks) => { s.talks.blocks = blocks; s.talks.scroll = 0.0; s.talks.pan = 0.0; s.talks.zoom = 1.0; s.talks.trying = false }
+        .Zoom(dy, x, y) => s.board_zoom(if dy > 0.0 { 1.0 / 1.1 } else { 1.1 }, x, y)
+        .Fit => s.board_fit()
+        .PanStart(x, y) => s.talks.panning = .Some((x, y))
+        .PanMove(x, y) => if s.talks.panning is .Some((was_x, was_y)) {
+            s.talks.pan += x - was_x
+            s.talks.scroll -= y - was_y
+            s.talks.panning = .Some((x, y))
+        }
+        .PanEnd => s.talks.panning = .None
+        .TryHere => s.talks_try_here()
+        .AllBars => s.talks.all_bars = !s.talks.all_bars
+        .AddVersion(stage) => { s.tip = ""; s.talks_add_version(stage) }
+        .Choose(path) => s.talks_choose(path)
+        .Type(said) => s.talks_type(said)
+        .Head(path, said) => s.talks_setting(path, said)
+        .Who(name) => s.talks_speaker(name)
+        .Naming => s.talks.naming = !s.talks.naming
+        .Next(list, at) => s.talks_new_line(list, at)
+        .After => s.talks_after_chosen()
+        .Remove => s.talks_remove()
+        .Kind => s.talks_narration()
+        .Slot(list, at) => s.talks_open_slot(list, at)
+        .SlotWords(words) => s.talks.slot_words = words
+        .SlotPick(key) => s.talks_add(key)
+        .SlotClose => s.talks.slot = ""
+        .SlotMore => s.talks.slot_more = true
+        .Answer(question) => s.talks_add_answer(question)
+        .Toggle(name) => { s.tip = ""; s.talks_toggle(name) }
+        .When(line) => s.talks_setting("${s.talks.chosen}/when", line)
+        .Important => s.talks_important()
+        .Shot(name) => s.talks_shot(name)
+        .Hold(path) => { s.talks.held = path; s.talks.held_at = s.pointer_y }
+        .Drop(x, y) => s.talks_drop(x, y)
+        .NewTalk => s.talks_new()
+        .Uses(name) => s.show_uses(name, bleed_engine.project.Sort.Flag)
+        .Try => { s.talks_end_typing(); s.talks_try(.None) }
+        .TryStop => { s.talks.trying = false; s.trial.play = [] }
+        .TryNext => s.talks_try_next()
+        .StageAt(i) => s.talks_stage(i)
+        .TryAnswer(k) => s.talks_try_answer(k)
+        .TryBack => s.talks_try_back()
+        .TryAgain(fresh) => { if fresh { s.talks.trying = false; s.trial.play = [] }; s.talks_try(.None) }
+        .Ready(i) => if i < s.play.situations.len() {
+            let state = s.play.situations[i].find("state") ?? bleed_engine.data.record()
+            s.talks_try(.Some(bleed_engine.graph.Situation.of_value(state)))
+        }
+        .Open(how, i) => if i < s.trial.asked.len() {
+            let (of, name, answer) = (s.trial.asked[i].of.clone(), s.trial.asked[i].name.clone(), s.trial.asked[i].answer)
+            s.trial_set(of, name, answer, if how == "less" { -1.0 } else { 1.0 })
+        }
+    }
+}
+
+fn App.talks_end_typing(mut s: App) {
+    let file = s.talk_file()
+    if file.len() > 0 { s.studio.end_step(file) }
+    s.talks.naming = false
+}
+
+fn App.talks_choose(mut s: App, path: str) {
+    s.talks_end_typing()
+    s.talks.chosen = path.clone()
+    s.talks.slot = ""
+    s.talks.focus = true
+    s.cut_field()
+}
+
+/// Writes the whole file, one step of Undo.
+fn App.talks_write(mut s: App, move data: bleed_engine.data.Value, title: str) {
+    let file = s.talk_file()
+    if file.len() == 0 { return }
+    s.studio.end_step(file)
+    let _ = s.studio.put(file, "", data, title, false)
+}
+
+/// A new, empty version at the head of the talk on the screen, said in one stage of the story.
+fn App.talks_add_version(mut s: App, stage: u64) {
+    let .Some(version) = s.talk_version() else { return }
+    let .Some(f) = s.catalog.rules.facts.stages() else { return }
+    let .Some(p) = s.talk_who() else { return }
+    if version.way.len() == 0 || stage >= s.talks.stages.len() { return }
+    let when = bleed_engine.data.record().with(s.catalog.rules.facts.all[f].name, bleed_engine.data.number(s.talks.stages[stage].value))
+    let data = s.talk_data()
+    let _ = bleed_engine.talks.add_step_at(mut data, version.talk, 0, bleed_engine.data.record().with("when", when).with("steps", bleed_engine.data.list([])))
+    // It stands where the first version of that talk stood.
+    let first = s.talks.version
+    for k in 0..s.talks.people[p].versions.len() {
+        if s.talks.people[p].versions[k].file == version.file && s.talks.people[p].versions[k].talk == version.talk { first = k; break }
+    }
+    s.talks_write(move data, "New version")
+    s.talks_show(first)
+}
+
+pub fn App.talks_type(mut s: App, said: str) {
+    let .Some(b) = s.talk_block() else { return }
+    // A slash in an empty line asks for something else than a line.
+    if said == "/" && b.text.len() == 0 {
+        if bleed_engine.talks.place_of(b.path) is .Some((list, n)) { s.talks_remove(); s.talks_open_slot(list, n) }
+        return
+    }
+    let at = if b.field.len() == 0 { b.path.clone() } else { "${b.path}/${b.field}" }
+    let _ = s.studio.put(s.talk_file(), at, bleed_engine.data.text(said.clone()), "Write a line", true)
+    if b.who.len() > 0 { s.line_reworded(b.who, b.text, b.who, said) }
+}
+
+/// A field other than the words of a line: an answer, a condition, a setting of a step.
+fn App.talks_setting(mut s: App, path: str, said: str) {
+    let file = s.talk_file()
+    if path.ends_with("/when") {
+        if said.trim().len() == 0 {
+            if s.talk_data().find(path) is .Some(_) { let _ = s.studio.take(file, [path.clone()]) }
+            return
+        }
+        match (try bleed_engine.graph.condition_of(said, s.catalog.rules.facts)) {
+            .Ok(c) => { let _ = s.studio.put(file, path, c, "Condition", true); s.say("", false) }
+            .Err(e) => s.say(e.message.clone(), true)
+        }
+        return
+    }
+    let was = s.talk_data().find(path).unwrap_or(bleed_engine.data.nothing())
+    let value = if was.kind == bleed_engine.data.Kind.Text || was.kind == bleed_engine.data.Kind.Nothing { bleed_engine.data.text(said.clone()) }
+        else {
+            match (try bleed_engine.data.parse(std.bytes.of_str(said))) { .Ok(v) => v, .Err(_) => return }
+        }
+    let _ = s.studio.put(file, path, value, "Change the talk", true)
+}
+
+fn App.talks_speaker(mut s: App, name: str) {
+    let .Some(b) = s.talk_block() else { return }
+    let data = s.talk_data()
+    bleed_engine.talks.set_speaker(mut data, b.path, name)
+    s.talks_write(data, "Speaker")
+    s.line_reworded(b.who, b.text, name, b.text)
+}
+
+/// Narration and a line change into each other.
+fn App.talks_narration(mut s: App) {
+    let .Some(b) = s.talk_block() else { return }
+    s.talks_speaker(if b.who.len() > 0 && b.shape != bleed_engine.talks.Shape.Narration { "" } else { s.talks.who.clone() })
+    s.talks.focus = true
+}
+
+/// The one who answers: the player after the person, the person after anybody else.
+fn App.talks_new_line(mut s: App, list: str, at: u64) {
+    s.talks_end_typing()
+    let who = s.talks.who.clone()
+    if at > 0 {
+        let before = s.talk_data().find(bleed_engine.data.join(list, "${at - 1}")).unwrap_or(bleed_engine.data.nothing()).text_or("who", "")
+        if before == s.talks.who && s.talks.player.len() > 0 { who = s.talks.player.clone() }
+    }
+    s.talks_insert(list, at, bleed_engine.talks.new_line(who, ""), "New line")
+}
+
+fn App.talks_insert(mut s: App, list: str, at: u64, move step: bleed_engine.data.Value, title: str) {
+    let data = s.talk_data()
+    let path = bleed_engine.talks.add_step_at(mut data, list, at, step)
+    s.talks_write(data, title)
+    s.talks.chosen = path
+    s.talks.slot = ""
+    s.talks.focus = true
+}
+
+fn App.talks_after_chosen(mut s: App) {
+    if bleed_engine.talks.place_of(s.talks.chosen) is .Some((list, n)) { s.talks_new_line(list, n + 1) }
+}
+
+fn App.talks_remove(mut s: App) {
+    let path = s.talks.chosen.clone()
+    if path.len() == 0 { return }
+    let data = s.talk_data()
+    // An answer is chosen by its words: the whole answer goes.
+    let gone = if path.ends_with("/text") && path.contains("/answers/") && data.find(bleed_engine.data.parent_path(path)).unwrap_or(bleed_engine.data.nothing()).has("steps") || path.contains("/answers/") && path.ends_with("/text") && !data.find(bleed_engine.data.parent_path(path)).unwrap_or(bleed_engine.data.nothing()).has("who") { bleed_engine.data.parent_path(path) } else { path.clone() }
+    if !bleed_engine.talks.remove(mut data, gone) { s.say("A talk keeps at least one step.", false); return }
+    s.talks_write(data, "Delete")
+    s.talks.chosen = ""
+    if bleed_engine.talks.place_of(gone) is .Some((list, n)) { if n > 0 { s.talks.chosen = bleed_engine.data.join(list, "${n - 1}"); s.talks.focus = true } }
+}
+
+fn App.talks_open_slot(mut s: App, list: str, at: u64) {
+    s.talks_end_typing()
+    s.talks.slot = list.clone()
+    s.talks.slot_at = at
+    s.talks.slot_words = ""
+    s.talks.slot_more = false
+}
+
+/// Adds what was picked in the list of steps.
+fn App.talks_add(mut s: App, key: str) {
+    let list = s.talks.slot.clone()
+    let at = s.talks.slot_at
+    if list.len() == 0 { return }
+    let who = s.talks.who.clone()
+    let step = match key {
+        "question" => bleed_engine.talks.new_question(who)
+        "line" => bleed_engine.talks.new_line(who, "")
+        "narration" => bleed_engine.talks.new_line("", "")
+        "when" => bleed_engine.talks.new_line(who, "").with("when", s.catalog.rules.facts.usual_condition())
+        _ => {
+            let found: Option<bleed_engine.data.Value> = .None
+            for k in s.catalog.rules.steps.all { if k.key == key { found = .Some(k.fresh.clone()) } }
+            let .Some(fresh) = found else { return }
+            s.catalog.rules.fresh_step(fresh)
+        }
+    }
+    s.talks_insert(list, at, step, "Add a step")
+}
+
+fn App.talks_add_answer(mut s: App, question: str) {
+    let data = s.talk_data()
+    let path = bleed_engine.talks.add_answer(mut data, question, "…")
+    s.talks_write(data, "Add an answer")
+    s.talks.chosen = "$path/text"
+}
+
+fn App.talks_toggle(mut s: App, name: str) {
+    for i in 0..s.talks.open.len() {
+        if s.talks.open[i] == name { let _ = (try s.talks.open.remove(i)).ok(); return }
+    }
+    s.talks.open.push(name.clone())
+}
+
+fn App.talks_important(mut s: App) {
+    let .Some(b) = s.talk_block() else { return }
+    let data = s.talk_data()
+    let at = "${b.path}/important"
+    if data.find(at) is .Some(_) { let _ = data.take(at) } else { let _ = data.put(at, bleed_engine.data.truth(true)) }
+    s.talks_write(data, "Important")
+}
+
+fn App.talks_shot(mut s: App, name: str) {
+    let .Some(b) = s.talk_block() else { return }
+    let at = "${b.path}/shot"
+    if name.len() == 0 { if s.talk_data().find(at) is .Some(_) { let _ = s.studio.take(s.talk_file(), [at.clone()]) }; return }
+    let _ = s.studio.put(s.talk_file(), at, bleed_engine.data.text(name.clone()), "Camera", true)
+}
+
+/// A press let go where it began chooses; one pulled elsewhere moves the step there.
+fn App.talks_drop(mut s: App, x: f32, y: f32) {
+    let held = s.talks.held.clone()
+    s.talks.held = ""
+    if held.len() == 0 { return }
+    let target: Option<TalkPiece> = if (y - s.talks.held_at).abs() > 12.0 { s.talk_hit(x, y) } else { Option<TalkPiece>.None }
+    let .Some(p) = target else { s.talks_choose(held); return }
+    let list = p.path.clone()
+    let at = p.n
+    if p.part != TalkPart.Next {
+        let .Some((of, n)) = bleed_engine.talks.place_of(p.path) else { return }
+        list = of.clone()
+        // Below the middle of a line is after it.
+        at = if y > s.talk_page_top() + p.y - s.talks.scroll + p.h / 2.0 { n + 1 } else { n }
+    }
+    let data = s.talk_data()
+    let .Some(to) = bleed_engine.talks.move_step(mut data, held, list, at) else { return }
+    if to == held { s.talks_choose(held); return }
+    s.talks_write(data, "Move")
+    s.talks.chosen = to
+}
+
+fn App.talks_scroll(mut s: App, dy: f32) {
+    let (_, middle, _) = talk_widths(s.width)
+    let low: f32 = 0.0
+    for p in s.talk_pieces(middle) { low = low.max(p.y + p.h) }
+    s.talks.scroll = (s.talks.scroll + dy).min(low - 200.0).max(0.0)
+}
+
+/// A new talk of the person on the screen, in the file their talk is in.
+fn App.talks_new(mut s: App) needs { bleed_engine.gl.Gl } {
+    let scene = bleed_engine.project.base_name(s.studio.scene)
+    let file = if s.talk_file().len() > 0 { s.talk_file() } else { "talks/$scene.json" }
+    let exists = s.studio.has(file)
+    let data = if exists { s.studio.value_at(file, "") } else { bleed_engine.data.record() }
+    let who = if s.talks.who.len() > 0 { s.talks.who.clone() } else { "Someone" }
+    let key = bleed_engine.things.new_talk_key(data, who)
+    let talk = bleed_engine.things.empty_talk(who)
+    if exists { let _ = s.studio.put(file, key.clone(), talk, "New talk", false) }
+    else {
+        s.studio.create(file.clone(), bleed_engine.data.record().with(key, talk))
+        s.files.push(File { name: file.clone(), size: 0, loaded: true })
+    }
+    s.talks_goto(file, key)
+    s.talks_choose("$key/0")
+}
+
+pub fn App.talks_undo(mut s: App, forward: bool) {
+    let file = s.talk_file()
+    if file.len() == 0 { return }
+    s.studio.end_step(file)
+    let done = if forward { s.studio.redo(file) } else { s.studio.undo(file) }
+    if !done { s.nothing_to_undo() }
+}
+
+/// Keeps the screen with the files after every message.
+pub fn App.talks_after(mut s: App) {
+    s.talks_read()
+}
+
+fn App.talks_list_wheel(mut s: App, up: bool) {
+    let n = s.talk_rows_list().len()
+    let first = s.talks.first
+    s.talks.first = if up { if first > 2 { first - 3 } else { 0 } } else if first + 6 < n { first + 3 } else { first }
+}

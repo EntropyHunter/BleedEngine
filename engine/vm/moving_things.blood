@@ -14,6 +14,8 @@ struct MovingThing {
     varies: bool = false
     /// For each motion how far a spin of changing strength has turned, and when that was counted.
     spun: Vec<f64>
+    /// The motions that go by a rhythm of lamps: which motion, which rhythm and which one of many.
+    beats: Vec<(u64, u64, f64)> = []
     counted: f64 = 0.0
     /// Where the thing stands when it doesn't move.
     home: [f64; 10]
@@ -46,6 +48,9 @@ struct MovingNames {
     electric: u32 = 0
     around_tint: u32 = 0
     packed: u32 = 0
+    with_thing: u32 = 0
+    goes_from: u32 = 0
+    goes_to: u32 = 0
     places: [u32; 10] = [0; 10]
 }
 
@@ -55,6 +60,7 @@ fn Vm.make_moving(mut vm: Vm) {
         by: vm.st.word("by"), speed: vm.st.word("speed"), phase: vm.st.word("phase"), calm_speed: vm.st.word("calmSpeed"),
         above: vm.st.word("above"), every: vm.st.word("every"), lasts: vm.st.word("lasts"), strength: vm.st.word("strength"), rhythm: vm.st.word("rhythm"), follows: vm.st.word("follows"), base: vm.st.word("base"), tint: vm.st.word("tint"), power: vm.st.word("power"),
         which: vm.st.word("number"), electric: vm.st.word("mainsPowered"), around_tint: vm.st.word("surroundTint"), packed: vm.st.word("lampBrightnesses"),
+        with_thing: vm.st.word("with"), goes_from: vm.st.word("from"), goes_to: vm.st.word("to"),
     }
     let names = ["x", "y", "z", "rx", "ry", "rz", "scaling", "sx", "sy", "transparency"]
     for k in 0..bleed_engine.world.FIELDS { n.places[k] = vm.st.word(names[k]) }
@@ -73,6 +79,11 @@ fn Vm.move_thing(mut vm: Vm, thing: u64, moment: u64) needs { Page } fails { Thr
         for i in 0..vm.moving[number].strengths.len() { strengths.push(vm.strength_of(thing, vm.moving[number].strengths[i])?) }
     }
     let now_seconds = vm.number_of(moment)?
+    for b in 0..vm.moving[number].beats.len() {
+        let (i, k, which) = vm.moving[number].beats[b]
+        while strengths.len() < vm.moving[number].motions.len() { strengths.push(1.0) }
+        strengths[i] *= vm.rhythms[k].at(now_seconds, which, -1.0) - 1.0
+    }
     let turns = vm.moving[number].turn(mut strengths, now_seconds)
     let by = bleed_engine.world.moved(vm.moving[number].motions, strengths, now_seconds)
     for k in 0..bleed_engine.world.FIELDS { by[k] += turns[k] }
@@ -133,6 +144,10 @@ fn Vm.learn_motions(mut vm: Vm, thing: u64, list: u64, moment: u64) -> u64 needs
         made.strengths.push(if vm.truthy(strength) { vm.st.word(vm.name_of(strength)) } else { NO_FIELD })
         made.moves[field.place()] = true
         made.spun.push(0.0)
+        if kind is .Rhythm {
+            let rhythm = vm.rhythm_number(vm.bf(one, n.rhythm)?)?
+            made.beats.push((made.motions.len() - 1, rhythm, vm.bor(one, vm.st.word("number"), 0.0)?))
+        }
     }
     made.counted = vm.number_of(moment)?
     for k in 0..bleed_engine.world.FIELDS {
@@ -155,7 +170,9 @@ fn Vm.motion_kind(mut vm: Vm, v: u64) -> bleed_engine.world.Kind needs { Page } 
         "spin" => bleed_engine.world.Kind.Spin
         "repeat" => bleed_engine.world.Kind.Repeat
         "burst" => bleed_engine.world.Kind.Burst
-        _ => fail vm.error("Unknown motion “${name}”. Known: sway, nod, twitch, spin, repeat, burst")
+        "jump" => bleed_engine.world.Kind.Jump
+        "rhythm" => bleed_engine.world.Kind.Rhythm
+        _ => fail vm.error("Unknown motion “${name}”. Known: sway, nod, twitch, spin, repeat, burst, jump, rhythm")
     }
 }
 
@@ -184,7 +201,8 @@ fn Vm.followed_brightness(mut vm: Vm, follower: u64, follows: u64, moment: u64) 
     if vm.kind_of(follows) == Kind.Array {
         for i in 0..vm.list_length(follows)? { sum += vm.lamp_brightness(vm.bat(follows, i)?, moment)? }
     } else { sum = vm.lamp_brightness(follows, moment)? }
-    sum * vm.bor(follower, vm.moving_names.power, 1.0)?
+    let power = vm.bf(follower, vm.moving_names.power)?
+    sum * vm.strength_now(power, follower, moment)?
 }
 
 /// The light a thing itself gives, from its field `glowing`: a colour, a function, or `{ base, tint, power }`, also with
@@ -210,19 +228,44 @@ fn Vm.lamp_brightness(mut vm: Vm, lamp: u64, moment: u64) -> f64 needs { Page } 
     let rhythm = vm.bf(lamp, n.rhythm)?
     let power = vm.bf(lamp, n.power)?
     let has_rhythm = vm.truthy(rhythm)
-    let strength = if is_nullish(power) { 1.0 } else if vm.callable(power) {
-        vm.number_of(vm.call(power, lamp, [moment])?)?
-    } else { vm.number_of(power)? }
+    let strength = vm.strength_now(power, lamp, moment)?
+    // A sequence that plays may turn a whole rhythm or group up or down.
+    if vm.shelf.gains.len() > 0 { strength *= vm.gained(lamp)? }
     if !has_rhythm { return strength }
     let number = vm.bor(lamp, n.which, 0.0)?
     let k = vm.rhythm_number(rhythm)?
     let wavering = vm.bor(lamp, n.by, -1.0)?
     let now = vm.number_of(moment)?
-    strength * vm.rhythms[k].at(now, number, wavering)
+    let value = vm.rhythms[k].at(now, number, wavering)
+    let other = if vm.rhythms[k].dimmed_by() is .Some(name) {
+        let j = vm.rhythm_named(name)?
+        // the dimming one keeps within its own bounds too
+        vm.rhythms[j].limited(vm.rhythms[j].at(now, 0.0, -1.0), 0.0, 0.0)
+    } else { 0.0 }
+    strength * vm.rhythms[k].limited(value, other, number)
+}
+
+/// How strongly something shines by its `power`: a number, a function of the moment, or `{ with, field, from, to }` for one
+/// that grows as a field of another thing goes from one value to the other (a glow behind a door that opens).
+fn Vm.strength_now(mut vm: Vm, power: u64, owner: u64, moment: u64) -> f64 needs { Page } fails { Thrown } {
+    if is_nullish(power) { return 1.0 }
+    if vm.callable(power) { return vm.number_of(vm.call(power, owner, [moment])?)? }
+    if !is_obj(power) { return vm.number_of(power)? }
+    let n = vm.moving_names
+    let other = vm.bf(power, n.with_thing)?
+    if is_nullish(other) { return 1.0 }
+    let field = vm.name_of(vm.bf(power, n.field)?)
+    let value = vm.bor(other, vm.st.word(field), 0.0)?
+    let from = vm.bor(power, n.goes_from, 0.0)?
+    bleed_engine.world.share_between(value, from, vm.bor(power, n.goes_to, 1.0)?)
 }
 
 fn Vm.rhythm_number(mut vm: Vm, rhythm: u64) -> u64 needs { Page } fails { Thrown } {
     let name = vm.name_of(rhythm)
+    vm.rhythm_named(name)?
+}
+
+fn Vm.rhythm_named(mut vm: Vm, name: str) -> u64 needs { Page } fails { Thrown } {
     if vm.rhythm_numbers.get_cloned(name) is .Some(k) { return k }
     let known: str = ""
     for entry in vm.rhythm_numbers.keys() { known = if known.len() == 0 { entry.clone() } else { "$known, $entry" } }
@@ -252,12 +295,37 @@ fn Vm.blink_lamps(mut vm: Vm, scene: u64, surroundings: u64, moment: u64) needs 
     let lamps = vm.bf(scene, vm.bind.flickering_lamps)?
     if !vm.truthy(lamps) { return }
     let packed = vm.bf(surroundings, n.packed)?
+    let dimmers = vm.dimmers_of(scene)?
     for i in 0..vm.list_length(lamps)? {
         let lamp = vm.bat(lamps, i)?
         let brightness = vm.lamp_brightness(lamp, moment)?
+        if dimmers.len() > 0 { brightness *= bleed_engine.world.dimmed(vm.coords(lamp)?, dimmers) }
         vm.bset(lamp, vm.bind.brightness, brightness)?
         let tint = vm.triple(vm.bf(surroundings, if vm.bt(lamp, n.electric)? { vm.looped.lamps_tint } else { n.around_tint })?)?
         let colour = vm.triple(vm.bf(lamp, vm.bind.color)?)?
         for k in 0..3 { vm.set_index(packed, int(i * 3 + 3 + k), num(colour[k] * brightness * tint[k]))? }
     }
+}
+
+/// The things of `scene.dimmers` that are there now and weaken the glows and blinking lamps near them: those whose
+/// `condition` holds and whose `visible` isn't 0.
+fn Vm.dimmers_of(mut vm: Vm, scene: u64) -> Vec<bleed_engine.world.Dimmer> needs { Page } fails { Thrown } {
+    let out: Vec<bleed_engine.world.Dimmer> = []
+    let word = vm.st.word("dimmers")
+    let list = vm.bf(scene, word)?
+    if !vm.truthy(list) { return out }
+    for i in 0..vm.list_length(list)? {
+        let thing = vm.bat(list, i)?
+        if !vm.allows(thing)? { continue }
+        let visible = vm.st.word("visible")
+        let seen = vm.bf(thing, visible)?
+        if !is_nullish(seen) && !vm.truthy(seen) { continue }
+        let near = vm.st.word("dimsNear")
+        let far = vm.st.word("dimsFar")
+        let to = vm.st.word("dimsTo")
+        out.push(bleed_engine.world.Dimmer {
+            at: vm.coords(thing)?, near: vm.bor(thing, near, 0.0)?, far: vm.bor(thing, far, 0.0)?, to: vm.bor(thing, to, 0.0)?,
+        })
+    }
+    out
 }

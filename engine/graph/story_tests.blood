@@ -12,11 +12,31 @@ const TALKS: str = r#"{
   "door": { "variants": [{ "when": { "stage": "<1", "wasNot": ["metMum"] }, "steps": [{ "pause": 1 }] }, { "descriptions": ["A door.", "Still a door.", [{ "sound": "knock", "volume": 0.5 }]] }] }
 }"#
 
+const FACTS: str = r#"{
+  "stage": { "asks": "compare", "of": "stage", "title": "Stage", "words": "in the stage {}", "names": { "file": "story.json", "list": "stages", "value": "stage" } },
+  "money": { "asks": "compare", "of": "zlotys", "title": "Money", "each": 500 },
+  "scene": { "asks": "ask", "of": "scene" },
+  "has": { "asks": "every", "of": "stuff", "words": "has {}" },
+  "lacks": { "asks": "none", "of": "stuff", "words": "no {}" },
+  "was": { "asks": "every", "of": "flags" },
+  "wasNot": { "asks": "none", "of": "flags", "word": "not was" },
+  "flags": { "asks": "each", "of": "flags", "word": "flag" }
+}"#
+
+const STEPS: str = r#"{
+  "give": { "title": "give", "colour": "green", "new": { "give": "key", "badge": "Key" }, "may": { "quiet": true }, "changes": { "put": "stuff" } },
+  "money": { "title": "money", "colour": "green", "new": { "money": -500 }, "changes": { "add": "zlotys" }, "says": "Money {}" },
+  "stage": { "title": "stage of the story", "colour": "red", "new": { "stage": 1 }, "changes": { "set": "stage" } }
+}"#
+
+fn test_rules() -> TalkRules { TalkRules { steps: StepKinds.with(parsed(STEPS)), facts: Facts.with(parsed(FACTS)) } }
+
 fn talk_board(title: str) -> (Board, Catalog) {
     let c = Catalog.new()
+    c.rules = test_rules()
     let v = parsed(TALKS)
     let k: u64 = 0
-    let all = talks_in(v)
+    let all = talks_in(v, c.rules.steps)
     for i in 0..all.len() { if all[i].title == title { k = i } }
     (Board.open_talk("telegram.json", v, k, bleed_engine.data.record(), c) catch { _ => nothing_open() }, c)
 }
@@ -25,11 +45,12 @@ fn parsed(s: str) -> bleed_engine.data.Value { match (try bleed_engine.data.pars
 
 test "talks of a file come back the same from nodes" {
     let v = parsed(TALKS)
-    let all = talks_in(v)
+    let rules = test_rules()
+    let all = talks_in(v, rules.steps)
     assert all.len() == 2
     for t in all {
         let was = v.find(t.path) ?? bleed_engine.data.nothing()
-        let (back, problems) = talk_of_graph(graph_of_talk(t, was), t.path)
+        let (back, problems) = talk_of_graph(graph_of_talk(t, was), t.path, rules)
         assert problems.len() == 0
         assert same_value(back, was)
     }
@@ -70,7 +91,7 @@ test "a condition typed as a line" {
     let _ = b.write()
     let when = b.data.find("door/variants/0/when") ?? bleed_engine.data.nothing()
     assert same_value(when, parsed(r#"{"stage":">=3","has":["key"],"wasNot":["metMum"],"any":[{"money":">5"},{"scene":"yard"}]}"#))
-    assert condition_text(when) == "stage >= 3 and has key and not was metMum and (money > 5 or scene yard)"
+    assert condition_text(when, c.rules.facts) == "stage >= 3 and has key and not was metMum and (money > 5 or scene yard)"
     b.type_in(v, "step/variants/0/when", "stage 3", c)
     let _ = b.write()
     assert b.problems.len() == 1
@@ -99,4 +120,31 @@ test "a new way comes before the one for everything else" {
     let _ = b.write()
     assert (b.data.find("door/variants/1/descriptions") ?? bleed_engine.data.nothing()).items.len() == 4
     assert (b.data.find("door/variants/1/descriptions/0") ?? bleed_engine.data.nothing()).s == "A door."
+}
+
+test "without the project's files only the general steps and words are known" {
+    let rules = TalkRules.new()
+    assert talks_in(parsed(TALKS), rules.steps).len() == 2
+    assert talks_in(parsed(r#"{"pay": [{ "money": -5 }]}"#), rules.steps).len() == 0
+    assert (try condition_of("stage >= 1", rules.facts)) is .Err(_)
+    assert condition_text(parsed(r#"{"any":[{"check":"a"},{"checkNot":"b"}]}"#), rules.facts) == "(check a or not check b)"
+}
+
+test "a step of the project changes what its file says and tells it in its words" {
+    let rules = test_rules()
+    let s = Situation.new()
+    let pay = parsed(r#"{"money": -500}"#)
+    s.put("zlotys", bleed_engine.data.number(2000.0))
+    for k in rules.steps.all { if pay.has(k.key) { s.change(k, pay) } }
+    assert s.meets(rules.facts, parsed(r#"{"money": 1500}"#))
+    assert rules.steps.told(pay) == "Money -500"
+    assert rules.facts.told(parsed(r#"{"stage": ">=2", "lacks": ["key"]}"#), [NamedValue { value: 2.0, title: "Telegram" }]) == "in the stage from Telegram, no key"
+    assert rules.facts.lets(parsed(r#"{"stage": ">=2", "was": ["x"]}"#), "stage", 3.0)
+    assert !rules.facts.lets(parsed(r#"{"all": [{"stage": "<2"}]}"#), "stage", 3.0)
+}
+
+test "conditions of one line with not before a thing" {
+    let rules = test_rules()
+    let v = (try condition_of("not has key and scene yard and flag bottles >= 2", rules.facts)).ok() ?? bleed_engine.data.nothing()
+    assert same_value(v, parsed(r#"{"lacks":["key"],"scene":"yard","flags":{"bottles":">=2"}}"#))
 }

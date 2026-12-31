@@ -1,0 +1,78 @@
+namespace bleed_engine.timeline
+
+fn read_from(json: str) -> Sequence { read_sequence(tree(json) ?? bleed_engine.data.nothing()) }
+
+fn heard_of(s: Sequence, from: u64) -> Vec<(str, f64, f64, f64)> {
+    let seed = from
+    let last: Vec<u64> = []
+    let voices = cast(s, mut seed, mut last)
+    let clock = CueClock {}
+    let out: Vec<(str, f64, f64, f64)> = []
+    for k in 0..voices.len() {
+        let start = clock.start(voices[k])
+        let sounds = voices[k].mark == Around.Sound
+        clock.heard(voices[k], start, if sounds { 1.0 } else { 0.0 })
+        if sounds { out.push((voices[k].name.clone(), start, voices[k].volume, voices[k].speed)) }
+    }
+    out
+}
+
+test "clips repeated as one drift over the rounds and rest between them" {
+    // An excavator: scrape, then the load falls; three times, ever quicker and louder, with 2 s between.
+    let s = read_from("{\"tracks\": [{\"kind\": \"sound\", \"clips\": [{\"start\": 1, \"repeat\": 3, \"rest\": 2, \"drift\": {\"speed\": [1, 2], \"volume\": [0.5, 1]}, \"clips\": [{\"start\": 0, \"sound\": \"scrape\"}, {\"then\": 0.5, \"sound\": \"fall\"}]}, {\"then\": 0, \"sound\": \"horn\"}]}]}")
+    let heard = heard_of(s, 5)
+    assert heard.len() == 7
+    assert heard[0].1 == 1.0 && heard[1].1 == 2.5
+    // The next round: 2 s after the last sound of this one is over.
+    assert heard[2].1 == 5.5 && heard[4].1 == 10.0
+    assert heard[0].2 == 0.5 && heard[2].2 == 0.75 && heard[4].2 == 1.0
+    assert heard[0].3 == 1.0 && heard[5].3 == 2.0
+    // What comes "then" waits for the last round and its rest, as after a single clip that repeats.
+    assert heard[6].0 == "horn" && heard[6].1 == 14.5
+}
+
+test "rounds come every so often, and as often as the start says" {
+    let s = read_from("{\"tracks\": [{\"kind\": \"sound\", \"clips\": [{\"start\": 0, \"repeat\": \"times\", \"every\": 0.25, \"clips\": [{\"start\": 0, \"sound\": \"click\", \"repeat\": 2, \"every\": 0.1}]}]}]}")
+    let heard = heard_of(with_times(s, 4.0), 3)
+    assert heard.len() == 8
+    assert (heard[2].1 - 0.25).abs() < 1.0e-9 && (heard[7].1 - 0.85).abs() < 1.0e-9
+}
+
+test "a group of a sequence plays each of its clips in each round" {
+    let s = read_from("{\"tracks\": [{\"kind\": \"sound\", \"clips\": [{\"start\": 1, \"repeat\": 3, \"rest\": [1, 1], \"drift\": {\"volume\": [1, 0.5]}, \"clips\": [{\"start\": 0, \"length\": 0.5, \"sound\": \"knock\"}, {\"start\": 1, \"length\": 1, \"sound\": \"creak\"}]}]}]}")
+    assert s.tracks[0].clips[0].length == 8.0
+    let r = Running.new(s, 0.0)
+    let due = r.advance(1.0)
+    assert due.sounds.len() == 6
+    assert due.sounds[0].delay == 0.0 && due.sounds[1].delay == 1.0
+    assert due.sounds[2].delay == 3.0 && due.sounds[5].delay == 7.0
+    assert due.sounds[0].envelope[0].1 == 1.0 && due.sounds[4].envelope[0].1 == 0.5
+    assert due.sounds[5].index == 0 && due.sounds[5].track == 0
+}
+
+test "a rhythm on a clip goes with its sounds" {
+    let s = read_from("{\"tracks\": [{\"kind\": \"sound\", \"clips\": [{\"start\": 2, \"length\": 4, \"sound\": \"hum\", \"loop\": true, \"rhythm\": \"pulse\", \"number\": 3}]}]}")
+    let r = Running.new(s, 0.0)
+    let due = r.advance(2.0)
+    assert due.sounds[0].rhythm == "pulse" && due.sounds[0].number == 3.0 && due.sounds[0].since == 2.0
+}
+
+test "a sequence that goes round rests between rounds, each pause in its range" {
+    let s = read_from("{\"length\": 2, \"loop\": [1, 2], \"rest\": [0.5, 1.5], \"tracks\": []}")
+    assert gone_round(s, 1.5) == 1.5
+    // Measured over many rounds: how long it stands at the end each time.
+    let standing: f64 = 0.0
+    let pauses: u64 = 0
+    for k in 0..2000 {
+        let t = 2.0 + k.to_f64() * 0.01
+        if gone_round(s, t) == 2.0 { standing += 0.01 } else if standing > 0.0 {
+            assert standing > 0.47 && standing < 1.53
+            pauses += 1
+            standing = 0.0
+        }
+    }
+    assert pauses > 6
+    // Without `rest` nothing has changed.
+    let plain = read_from("{\"length\": 2, \"loop\": [1, 2], \"tracks\": []}")
+    assert gone_round(plain, 2.25) == 1.25
+}

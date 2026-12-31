@@ -1,0 +1,170 @@
+namespace desk
+
+// A talk inside "What happens here": its lines, written in place, and the way to the Talks screen.
+
+const LINES_SHOWN: u64 = 5
+
+/// Rows for the talk the scripts call by this whole name (`file.talk`).
+pub fn App.talk_line_rows(s: App, full: str, mut out: Vec<PropRow>) {
+    let parts = full.split(".")
+    if parts.len() < 2 { return }
+    let file = "talks/${parts[0]}.json"
+    if !s.studio.has(file) { return }
+    let data = s.studio.value_at(file, "")
+    let key = full[parts[0].len() + 1..full.len()].clone().replace(".", "/")
+    let lines: Vec<(str, str, str)> = []
+    for t in bleed_engine.graph.talks_in(data, s.catalog.rules.steps) {
+        if t.path != key && !t.path.starts_with("$key/") { continue }
+        let all: Vec<bleed_engine.talks.Block> = []
+        bleed_engine.talks.all_blocks(bleed_engine.talks.blocks_of(data, t.path, s.catalog.rules.steps), mut all)
+        said_lines(all, mut lines)
+    }
+    shown_lines(file, lines, mut out)
+}
+
+/// The lines, questions and narration among these blocks: (speaker, words, place in the file).
+fn said_lines(all: Vec<bleed_engine.talks.Block>, mut lines: Vec<(str, str, str)>) {
+    for b in all {
+        if b.shape != bleed_engine.talks.Shape.Line && b.shape != bleed_engine.talks.Shape.Question && b.shape != bleed_engine.talks.Shape.Narration { continue }
+        let at = if b.field.len() == 0 { b.path.clone() } else { "${b.path}/${b.field}" }
+        lines.push((b.who.clone(), b.text.clone(), at))
+    }
+}
+
+fn shown_lines(file: str, lines: Vec<(str, str, str)>, mut out: Vec<PropRow>) {
+    for i in 0..lines.len() {
+        if i >= LINES_SHOWN { break }
+        out.push(card_row(PropKind.TalkLine, "$file\t${lines[i].2}", lines[i].0, lines[i].1))
+    }
+    if lines.len() > LINES_SHOWN { note("and ${lines.len() - LINES_SHOWN} more lines", mut out) }
+}
+
+/// A line of a talk in a thing's panel: as many rows as its words take, each written where it stands.
+pub fn talk_line_cells(s: App, mut v: ui.View<Msg>, i: u64, width: f32) {
+    let who = s.props[i].label.clone()
+    let dim = v.style(ui.Style { color: .Some(rgb(TALK_WHO)), font: face(12.0, false), clip_children: true })
+    v.text_box("who", who, ui.Sizing.Fixed { pt: 68.0 }, ui.Sizing.Hug, dim)
+    let key = s.props[i].path.clone()
+    let wide = (width - 74.0).max(60.0)
+    let room = wide - 20.0
+    let rows = s.panel_line_rows(key, s.props[i].text, room)
+    v.col("said", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+        for k in 0..rows.len() {
+            v.col("r$k", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug }) { mut v =>
+                v.field("line", "talk line", rows[k], ui.FieldSpec { w: ui.Sizing.Fixed { pt: wide }, h: ui.Sizing.Fixed { pt: FIELD_ROW }, font: .Some(face(12.5, false)) }, { move t => Msg.Talks(TalkMsg.CardRow(key.clone(), k, t.clone(), room)) })
+            }
+        }
+    }
+}
+
+/// The rows of a line in a panel: those being typed while they still say what the file says.
+fn App.panel_line_rows(s: App, key: str, said: str, room: f32) -> Vec<str> {
+    if s.talks.card_of == key && joined_rows(s.talks.card) == said { return [r.clone() for r in s.talks.card] }
+    cut_rows(said, room, 12.5)
+}
+
+/// One row of a line was typed into; `key` is the file and the place in it.
+pub fn App.talks_card_row(mut s: App, key: str, k: u64, said: str, room: f32) {
+    let parts = key.split("\t")
+    if parts.len() != 2 || !s.studio.has(parts[0]) { return }
+    let now = s.studio.value_at(parts[0], "").find(parts[1]).unwrap_or(bleed_engine.data.nothing()).s.clone()
+    let rows = s.panel_line_rows(key, now, room)
+    if k >= rows.len() { return }
+    rows[k] = said.clone()
+    let whole = joined_rows(rows)
+    s.talks.card = move rows
+    s.talks.card_of = key.clone()
+    s.talks_line(key, whole)
+}
+
+/// Writes a line from outside the Talks screen; `key` is the file and the place in it.
+pub fn App.talks_line(mut s: App, key: str, said: str) {
+    let parts = key.split("\t")
+    if parts.len() != 2 || !s.studio.has(parts[0]) { return }
+    let was = s.studio.value_at(parts[0], "").find(parts[1]).unwrap_or(bleed_engine.data.nothing()).s.clone()
+    let step = s.studio.value_at(parts[0], "").find(bleed_engine.data.parent_path(parts[1])).unwrap_or(bleed_engine.data.nothing())
+    let _ = s.studio.put(parts[0], parts[1], bleed_engine.data.text(said.clone()), "Write a line", true)
+    let who = step.text_or("who", "")
+    if who.len() > 0 { s.line_reworded(who, was, who, said) }
+}
+
+/// Shows one talk of a file on the Talks screen.
+pub fn App.talks_goto(mut s: App, file: str, key: str) needs { bleed_engine.gl.Gl } {
+    for i in 0..s.spaces.len() { if s.spaces[i].name == "Talks" { s.go_space(i); break } }
+    s.talks.stamp = ""
+    s.talks_read()
+    for i in 0..s.talks.people.len() {
+        for k in 0..s.talks.people[i].versions.len() {
+            let list = s.talks.people[i].versions[k].list.clone()
+            if s.talks.people[i].versions[k].file != file || list != key && !list.starts_with("$key/") { continue }
+            s.talks.who = s.talks.people[i].name.clone()
+            s.talks_show(k)
+            return
+        }
+    }
+}
+
+pub fn App.talks_open_full(mut s: App, full: str) needs { bleed_engine.gl.Gl } {
+    let parts = full.split(".")
+    if parts.len() < 2 { return }
+    s.talks_goto("talks/${parts[0]}.json", full[parts[0].len() + 1..full.len()].clone().replace(".", "/"))
+}
+
+/// How many of a person's talks a thing's panel shows.
+const TALKS_SHOWN: u64 = 4
+
+/// The talks of the one who stands here as the Talks screen names them, in the order of the stages, the first of
+/// them with its lines. False when they have none.
+pub fn App.person_talks(s: App, name: str, mut out: Vec<PropRow>) -> bool {
+    for i in 0..s.talks.people.len() {
+        if s.talks.people[i].name != name { continue }
+        // In the order of the story; those of no stage in particular after the others.
+        let order = s.in_stage_order(i, true)
+        for k in s.in_stage_order(i, false) { order.push(k) }
+        let n = order.len()
+        for at in 0..n {
+            if at >= TALKS_SHOWN { note("and ${n - TALKS_SHOWN} more talks", mut out); break }
+            let k = order[at]
+            let version = s.talks.people[i].versions[k].clone()
+            let card = out.len()
+            title(2.0, version.name.clone(), "", mut out)
+            if at == 0 && s.studio.has(version.file) {
+                let all: Vec<bleed_engine.talks.Block> = []
+                bleed_engine.talks.all_blocks(bleed_engine.talks.blocks_of(s.studio.value_at(version.file, ""), version.list, s.catalog.rules.steps), mut all)
+                let lines: Vec<(str, str, str)> = []
+                said_lines(all, mut lines)
+                shown_lines(version.file, lines, mut out)
+            }
+            buttons([("Open talk ▸", "talkver:$k:$name")], mut out)
+            end_card(mut out, card)
+        }
+        return n > 0
+    }
+    false
+}
+
+/// The numbers of a person's versions: those said in the open scene, then the others.
+pub fn App.talks_here_first(s: App, person: u64) -> Vec<u64> {
+    let scene = short_name(s.studio.scene)
+    let here: Vec<u64> = []
+    let away: Vec<u64> = []
+    for k in 0..s.talks.people[person].versions.len() {
+        let version = s.talks.people[person].versions[k].clone()
+        let parts = version.talk.split("/")
+        let of = s.studio.value_at(version.file, "").find("${parts[0]}/scene") ?? bleed_engine.data.nothing()
+        if of.s == scene { here.push(k) } else { away.push(k) }
+    }
+    for k in away { here.push(k) }
+    here
+}
+
+pub fn App.talks_open_version(mut s: App, rest: str) needs { bleed_engine.gl.Gl } {
+    let parts = rest.split(":")
+    if parts.len() < 2 { return }
+    let k = (try std.num.parse_u64(parts[0])).ok() ?? 0
+    let name = rest[parts[0].len() + 1..rest.len()].clone()
+    for i in 0..s.spaces.len() { if s.spaces[i].name == "Talks" { s.go_space(i); break } }
+    s.talks_read()
+    s.talks.who = name
+    s.talks_show(k)
+}

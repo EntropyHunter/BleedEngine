@@ -72,10 +72,10 @@ class PackDesk {
     return Math.ceil((12 + length) / 16) * 16;
   }
 
-  /** The index of a whole container: [{ name, start, size, …extra }]. */
-  index(pack, call = 'bleed_engine_pack_index') {
+  /** The index of a container: [{ name, start, size, …extra }]. Its beginning is enough when `size` tells the whole. */
+  index(pack, call = 'bleed_engine_pack_index', size = pack.length) {
     const head = pack.length < 12 ? pack : pack.subarray(0, Math.min(pack.length, PackDesk.dataStart(pack)));
-    const answer = this.call(call, head, pack.length);
+    const answer = this.call(call, head, size);
     return JSON.parse(new TextDecoder().decode(answer));
   }
 
@@ -131,9 +131,93 @@ function plainEntry(entry) {
  * changes is stored plain.
  */
 async function unpacked(buffer) {
+  return isZipped(buffer) ? unzipped(new Blob([buffer])) : buffer;
+}
+
+function isZipped(buffer) {
   const [first, second] = new Uint8Array(buffer, 0, Math.min(2, buffer.byteLength));
-  if (first !== 0x1f || second !== 0x8b) return buffer;
-  return new Response(new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  return first === 0x1f && second === 0x8b;
+}
+
+function unzipped(blob) {
+  return new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+}
+
+/**
+ * A container that stays where the browser keeps it (its store on the disk, or its memory when there is no store). The
+ * page holds only the pieces it has read lately; a zipped container is one piece.
+ */
+class OpenPack {
+  static PIECE = 1 << 18;
+  /** A piece nobody has asked for this long (ms) is let go. */
+  static UNUSED = 15000;
+  /** The containers that hold pieces now. */
+  static holding = new Set();
+  static timer = null;
+
+  /** `places`: name → [start, size]. */
+  static async of(blob, desk) {
+    const pack = new OpenPack();
+    pack.blob = blob;
+    pack.pieces = new Map();
+    pack.zipped = isZipped(await blob.slice(0, 2).arrayBuffer());
+    pack.size = pack.zipped ? (await pack.piece(0)).byteLength : blob.size;
+    let head = new Uint8Array(await pack.bytes(0, Math.min(12, pack.size)));
+    if (head.length === 12) head = new Uint8Array(await pack.bytes(0, Math.min(PackDesk.dataStart(head), pack.size)));
+    pack.places = new Map(desk.index(head, undefined, pack.size).map((entry) => [entry.name, [entry.start, entry.size]]));
+    return pack;
+  }
+
+  piece(number) {
+    let held = this.pieces.get(number);
+    if (!held) {
+      const at = number * OpenPack.PIECE;
+      held = { bytes: this.zipped ? unzipped(this.blob) : this.blob.slice(at, at + OpenPack.PIECE).arrayBuffer() };
+      held.bytes.catch(() => this.pieces.delete(number));
+      this.pieces.set(number, held);
+      OpenPack.holding.add(this);
+      OpenPack.timer ??= setInterval(OpenPack.letGo, OpenPack.UNUSED / 3);
+      OpenPack.timer.unref?.();
+    }
+    held.used = performance.now();
+    return held.bytes;
+  }
+
+  static letGo() {
+    const now = performance.now();
+    for (const pack of OpenPack.holding) {
+      for (const [number, held] of pack.pieces) if (now - held.used > OpenPack.UNUSED) pack.pieces.delete(number);
+      if (!pack.pieces.size) OpenPack.holding.delete(pack);
+    }
+    if (OpenPack.holding.size) return;
+    clearInterval(OpenPack.timer);
+    OpenPack.timer = null;
+  }
+
+  /** A fresh copy of the bytes from `start` to `end`. */
+  async bytes(start, end) {
+    if (this.zipped) return (await this.piece(0)).slice(start, end);
+    if (end - start >= OpenPack.PIECE) return this.blob.slice(start, end).arrayBuffer();
+    const first = Math.floor(start / OpenPack.PIECE);
+    const from = start - first * OpenPack.PIECE;
+    if (from + end - start <= OpenPack.PIECE) return (await this.piece(first)).slice(from, from + end - start);
+    const [one, two] = await Promise.all([this.piece(first), this.piece(first + 1)]);
+    const both = new Uint8Array(end - start);
+    both.set(new Uint8Array(one, from));
+    both.set(new Uint8Array(two, 0, both.length - (one.byteLength - from)), one.byteLength - from);
+    return both.buffer;
+  }
+
+  /** A fresh copy of one file. */
+  file(name) {
+    const [start, size] = this.places.get(name);
+    return this.bytes(start, start + size);
+  }
+
+  /** The whole container, unzipped; nothing of it is held. */
+  whole() {
+    return this.zipped ? this.bytes(0, this.size) : this.blob.arrayBuffer();
+  }
 }
 
 /** A folder as a prefix of names: "a/b" and "a/b/" are the same, "" is everything. */
@@ -192,7 +276,7 @@ const Packs = (() => {
   let entries = new Map();
   /** name → { bytes, entry } for a file that was put, or null for a removed one; not saved yet. */
   let changes = new Map();
-  /** file → promise of { buffer, places: name → [start, size] }. */
+  /** file → promise of its OpenPack. */
   let loaded = new Map();
   /** Containers changed on this computer: file → Blob. */
   let local = new Map();
@@ -274,7 +358,7 @@ const Packs = (() => {
   /** The file as it was last saved. */
   async function committed(name) {
     const known = entries.get(name);
-    return known ? cut((await pack(known.file)).buffer, known.entry) : null;
+    return known ? version(known.entry, textOf(await (await pack(known.file)).file(name))) : null;
   }
 
   /** The file as the game on the server has it. */
@@ -428,12 +512,10 @@ const Packs = (() => {
 
   async function fetchPack(file) {
     const saved = local.get(file);
-    const answer = saved ? new Response(saved) : await fetch(base + file);
+    if (saved) return OpenPack.of(saved, desk);
+    const answer = await fetch(base + file);
     if (!answer.ok) throw new Error(`There is no container ${file} (${answer.status})`);
-    const buffer = await unpacked(await answer.arrayBuffer());
-    const places = new Map();
-    for (const entry of desk.index(new Uint8Array(buffer))) places.set(entry.name, [entry.start, entry.size]);
-    return { buffer, places };
+    return OpenPack.of(await answer.blob(), desk);
   }
 
   /** Loads one container once; a failed load can be tried again. */
@@ -453,6 +535,13 @@ const Packs = (() => {
     if (change !== undefined) return change ? { ...change.entry } : undefined;
     const known = entries.get(name);
     return known ? { ...known.entry } : undefined;
+  }
+
+  /** Whether a file lies in a container that is to be there before the page shows anything (`first` in packs.json). */
+  function isFirst(name) {
+    if (changes.get(name)) return true;
+    const file = entries.get(name)?.file;
+    return Boolean(manifest.packs.find((line) => line.file === file)?.first);
   }
 
   /** Names of all files in a folder and the folders inside it, in the order of the packs. */
@@ -485,9 +574,7 @@ const Packs = (() => {
     if (change) return change.bytes.slice(0);
     const known = change === undefined && entries.get(name);
     if (!known) throw new Error(`The packs have no file “${name}”`);
-    const { buffer, places } = await pack(known.file);
-    const [start, size] = places.get(name);
-    return buffer.slice(start, start + size);
+    return (await pack(known.file)).file(name);
   }
 
   /** A picture with exactly the pixels of the file. */
@@ -547,11 +634,12 @@ const Packs = (() => {
   /** Writes one changed container anew; it may become several, when it grew too large. */
   async function rewrite(file, edits, taken) {
     const line = manifest.packs.find((other) => other.file === file);
-    const old = line ? await pack(file) : { buffer: new ArrayBuffer(0), places: new Map() };
+    const old = line && (await pack(file));
+    const bytes = await old?.whole();
     const sources = [];
     const start = (line?.entries ?? []).map((entry) => {
       const [at, size] = old.places.get(entry.name);
-      return { ...entry, size, from: sources.push(new Uint8Array(old.buffer, at, size)) - 1 };
+      return { ...entry, size, from: sources.push(new Uint8Array(bytes, at, size)) - 1 };
     });
     const steps = edits.map(([name, change]) =>
       change ? ['put', { ...change.entry, from: sources.push(new Uint8Array(change.bytes)) - 1 }] : ['remove', name],
@@ -563,7 +651,8 @@ const Packs = (() => {
       const name = i ? freeName(file, taken) : file;
       taken.add(name);
       const blob = new Blob(desk.build(part.map(plainEntry), (_, k) => sources[part[k].from]));
-      return { file: name, blob, line: PackDesk.manifestLine(name, blob.size, part) };
+      const { first } = manifest.packs.find((line) => line.file === file) ?? {};
+      return { file: name, blob, line: { ...PackDesk.manifestLine(name, blob.size, part), ...(first && { first }) } };
     });
   }
 
@@ -632,7 +721,7 @@ const Packs = (() => {
 
   /** A whole container as a file. */
   async function blob(file) {
-    return local.get(file) ?? new Blob([(await pack(file)).buffer]);
+    return local.get(file) ?? new Blob([await (await pack(file)).whole()]);
   }
 
   /** Forgets all changes made on this computer. With conflicts unresolved a copy of them stays. */
@@ -860,6 +949,7 @@ const Packs = (() => {
   return {
     open,
     info,
+    isFirst,
     list,
     load,
     bytes,

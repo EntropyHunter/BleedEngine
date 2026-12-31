@@ -28,9 +28,9 @@ pub fn App.trial_shown(s: App) -> bool {
 /// Starts the talk of the board; what was set before stays.
 pub fn App.start_trial(mut s: App) {
     if s.boards.len() == 0 || !s.boards[0].is_talk() { return }
-    let situation = if s.trial.play.len() > 0 { s.trial.play[0].situation.clone() } else { bleed_engine.graph.Situation.new() }
-    s.trial.play = [bleed_engine.graph.Rehearsal.new(s.boards[0].graph, situation)]
-    s.trial.asked = bleed_engine.graph.asked_in(s.boards[0].graph)
+    let situation = if s.trial.play.len() > 0 { copied(s.trial.play[0].situation) } else { bleed_engine.graph.Situation.new() }
+    s.trial.play = [bleed_engine.graph.Rehearsal.new(s.boards[0].graph, s.catalog.rules, situation)]
+    s.trial.asked = bleed_engine.graph.asked_in(s.boards[0].graph, s.catalog.rules.facts)
     s.trial.file = s.boards[0].file.clone()
     s.trial.piece = s.boards[0].piece
     s.trial.version = s.boards[0].version
@@ -104,40 +104,59 @@ fn number_of(v: Option<bleed_engine.data.Value>) -> f64 {
     match x.kind { .Number => x.x, .Truth => x.x, .Text => if x.s.len() > 0 { 1.0 } else { 0.0 }, _ => 0.0 }
 }
 
-/// What is set for one of the things the talk asks about.
-pub fn App.trial_value(s: App, kind: str, name: str) -> str {
-    let at = s.trial.play[0].situation.clone()
-    match kind {
-        "stage" => "${at.stage}"
-        "money" => "${at.money}"
-        "scene" => if at.scene.len() > 0 { at.scene.clone() } else { "–" }
-        "thing" => if number_of(at.things.find(name)) != 0.0 { "have" } else { "don't have" }
-        "answer" => if number_of(at.answers.find(name)) != 0.0 { "yes" } else { "no" }
-        _ => {
-            let n = number_of(at.flags.find(name))
-            if n == 0.0 { "no" } else if n == 1.0 { "yes" } else { "$n" }
+fn copied(s: bleed_engine.graph.Situation) -> bleed_engine.graph.Situation { bleed_engine.graph.Situation { state: s.state.clone(), answers: s.answers.clone() } }
+
+/// How one of the things the talk asks about is set: a value of the state, a name in one of its records, or an answer
+/// of a script.
+pub enum TrialKind { Number, Scene, Flag, Thing, Answer }
+
+pub fn App.held(s: App, a: bleed_engine.graph.Asked) -> TrialKind {
+    if a.answer { return .Answer }
+    if a.name.len() > 0 { return if a.of == "flags" { .Flag } else { .Thing } }
+    let asked = if s.catalog.rules.facts.about(a.of) is .Some(k) { s.catalog.rules.facts.all[k].asks } else { bleed_engine.graph.Question.Compare }
+    if asked == bleed_engine.graph.Question.Ask { .Scene } else { .Number }
+}
+
+/// What is set for one of them, in words.
+pub fn App.trial_value(s: App, a: bleed_engine.graph.Asked) -> str {
+    let at = copied(s.trial.play[0].situation)
+    match s.held(a) {
+        .Number => bleed_engine.data.number_text(at.number(a.of))
+        .Scene => { let scene = at.state.text_or(a.of, ""); if scene.len() > 0 { scene } else { "–" } }
+        .Thing => if number_of(.Some(at.named(a.of, a.name))) != 0.0 { "have" } else { "don't have" }
+        .Answer => if number_of(at.answers.find(a.name)) != 0.0 { "yes" } else { "no" }
+        .Flag => {
+            let n = number_of(.Some(at.named(a.of, a.name)))
+            if n == 0.0 { "no" } else if n == 1.0 { "yes" } else { bleed_engine.data.number_text(n) }
         }
     }
 }
 
 /// Changes one of them by a step up or down.
-pub fn App.trial_set(mut s: App, kind: str, name: str, by: f64) {
+pub fn App.trial_set(mut s: App, of: str, name: str, answer: bool, by: f64) {
     if s.trial.play.len() == 0 { return }
-    let at = s.trial.play[0].situation.clone()
-    match kind {
-        "stage" => s.trial.play[0].situation.stage = (at.stage + by).max(0.0)
-        "money" => s.trial.play[0].situation.money = (at.money + by * 100.0).max(0.0)
-        "scene" => {
-            let scenes: Vec<str> = []
-            for f in s.files { if f.name.starts_with("scenes/") { scenes.push(short_name(f.name)) } }
-            if scenes.len() == 0 { return }
-            let k: u64 = 0
-            for i in 0..scenes.len() { if scenes[i] == at.scene { k = i } }
-            let n = scenes.len()
-            s.trial.play[0].situation.scene = scenes[(k + if by > 0.0 { 1 } else { n - 1 }) % n].clone()
+    let a = bleed_engine.graph.Asked { of: of.clone(), name: name.clone(), answer }
+    let at = copied(s.trial.play[0].situation)
+    let step = if s.catalog.rules.facts.about(of) is .Some(k) { s.catalog.rules.facts.all[k].step } else { 1.0 }
+    match s.held(a) {
+        .Number => s.trial.play[0].situation.put(of, bleed_engine.data.number((at.number(of) + by * step).max(0.0)))
+        .Scene => {
+            let next = s.scene_beside(at.state.text_or(of, ""), by > 0.0)
+            if next.len() > 0 { s.trial.play[0].situation.put(of, bleed_engine.data.text(next)) }
         }
-        "thing" => { let v = if number_of(at.things.find(name)) != 0.0 { 0.0 } else { 1.0 }; let _ = s.trial.play[0].situation.things.put(name, bleed_engine.data.number(v)) }
-        "answer" => { let v = if number_of(at.answers.find(name)) != 0.0 { 0.0 } else { 1.0 }; let _ = s.trial.play[0].situation.answers.put(name, bleed_engine.data.number(v)) }
-        _ => { let v = (number_of(at.flags.find(name)) + by).max(0.0); let _ = s.trial.play[0].situation.flags.put(name, bleed_engine.data.number(v)) }
+        .Thing => { let v = if number_of(.Some(at.named(of, name))) != 0.0 { 0.0 } else { 1.0 }; s.trial.play[0].situation.put_named(of, name, bleed_engine.data.number(v)) }
+        .Answer => { let v = if number_of(at.answers.find(name)) != 0.0 { 0.0 } else { 1.0 }; let _ = s.trial.play[0].situation.answers.put(name, bleed_engine.data.number(v)) }
+        .Flag => { let v = (number_of(.Some(at.named(of, name))) + by).max(0.0); s.trial.play[0].situation.put_named(of, name, bleed_engine.data.number(v)) }
     }
+}
+
+/// The scene of the project after or before this one.
+fn App.scene_beside(s: App, scene: str, later: bool) -> str {
+    let scenes: Vec<str> = []
+    for f in s.files { if f.name.starts_with("scenes/") { scenes.push(short_name(f.name)) } }
+    if scenes.len() == 0 { return "" }
+    let k: u64 = 0
+    for i in 0..scenes.len() { if scenes[i] == scene { k = i } }
+    let n = scenes.len()
+    scenes[(k + if later { 1 } else { n - 1 }) % n].clone()
 }

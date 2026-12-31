@@ -1,0 +1,137 @@
+namespace bleed_engine.steps
+
+// What a script does when a movement of the scene has happened: the call that names its sequence, the lines that call
+// hands over and what the called function does with them. For the card and the strip of the Animation tab.
+
+pub struct Reaction {
+    /// The line of the call, from 1.
+    pub line: u64,
+    pub function: str,
+    /// The texts the call hands over, as their places in the data: "decor.flat.cupboard".
+    pub texts: Vec<str> = [],
+    /// How many lines a list written into the call holds; 0 when the call names one text or list.
+    pub listed: u64 = 0
+}
+
+/// What the called function does: how long it waits first and whether it has someone say something.
+pub struct Called {
+    pub wait: f64 = 0.0,
+    pub says: bool = false
+}
+
+/// The call that names `name` in quotes.
+pub fn reaction_to(script: str, name: str) -> Option<Reaction> {
+    let lines: Vec<str> = []
+    for one in script.split("\n") { lines.push(one.trim()) }
+    let quoted = "\"$name\""
+    for i in 0..lines.len() {
+        if lines[i].starts_with("//") || !lines[i].contains(quoted) { continue }
+        let from = i
+        while from > 0 && i - from < 4 && !lines[from].contains("(") { from -= 1 }
+        let call = ""
+        for k in from..lines.len() {
+            call = if call.len() == 0 { lines[k].clone() } else { "$call ${lines[k]}" }
+            if k >= i && depth_of(call) <= 0 { break }
+        }
+        let function = word_before(call, "(")
+        if function.len() == 0 { continue }
+        let alias = ""
+        let place = ""
+        for k in 0..i {
+            if !lines[k].starts_with("let ") || !lines[k].contains("= Texts.") { continue }
+            let at = lines[k].find("= Texts.") ?? 4
+            alias = lines[k][4..at].trim().clone()
+            place = lines[k][at + 8..lines[k].len()].trim().clone()
+        }
+        let out = Reaction { line: from + 1, function }
+        let at = call.split(quoted)
+        let rest = if at.len() > 1 { at[1].clone() } else { "" }
+        for word in names_in(rest) {
+            if word.starts_with("Texts.") { out.texts.push(word[6..word.len()].clone()) }
+            else if alias.len() > 0 && word.starts_with("$alias.") { out.texts.push("$place.${word[alias.len() + 1..word.len()]}") }
+        }
+        out.listed = listed_in(rest)
+        return .Some(out)
+    }
+    .None
+}
+
+/// Reads `function name(..)` in the script: nothing when it is not there.
+pub fn called(script: str, name: str) -> Option<Called> {
+    let inside = false
+    let depth: i64 = 0
+    let out = Called {}
+    for one in script.split("\n") {
+        let line = one.trim()
+        if line.starts_with("//") { continue }
+        if !inside {
+            if !line.starts_with("function $name(") && !line.starts_with("fn $name(") && !line.starts_with("task $name(") { continue }
+            inside = true
+        }
+        if line.starts_with("wait ") && out.wait == 0.0 {
+            let said = line[5..line.len()].trim()
+            out.wait = match (try std.num.parse_f64(said.clone())) { .Ok(n) => n
+                .Err(_) => 0.0 }
+        }
+        if line.contains("say(") { out.says = true }
+        for i in 0..line.len() {
+            if line.byte(i) == '{' { depth += 1 }
+            if line.byte(i) == '}' { depth -= 1 }
+        }
+        if depth <= 0 && line.contains("}") { return .Some(out) }
+    }
+    if inside { .Some(out) } else { .None }
+}
+
+fn depth_of(text: str) -> i64 {
+    let depth: i64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1 }
+    }
+    depth
+}
+
+fn name_byte(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+
+fn word_before(text: str, mark: str) -> str {
+    let parts = text.split(mark)
+    if parts.len() < 2 { return "" }
+    let head = parts[0].clone()
+    let from = head.len()
+    while from > 0 && name_byte(head.byte(from - 1)) { from -= 1 }
+    head[from..head.len()].clone()
+}
+
+/// The dotted names in a piece of code: "texts.fridge".
+fn names_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let on = false
+    for i in 0..text.len() + 1 {
+        let part = i < text.len() && (name_byte(text.byte(i)) || text.byte(i) == '.')
+        if part && !on { from = i; on = true }
+        if !part && on {
+            on = false
+            let word = text[from..i].clone()
+            if word.contains(".") { out.push(move word) }
+        }
+    }
+    out
+}
+
+/// The number of things in the first list written there.
+fn listed_in(text: str) -> u64 {
+    let depth: i64 = 0
+    let count: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '[' { depth += 1; if depth == 1 { count = 1 } }
+        if c == '(' || c == '{' { if depth > 0 { depth += 1 } }
+        if depth > 0 && (c == ')' || c == '}') { depth -= 1 }
+        if c == ']' && depth > 0 { depth -= 1; if depth == 0 { return count } }
+        if c == ',' && depth == 1 { count += 1 }
+    }
+    0
+}

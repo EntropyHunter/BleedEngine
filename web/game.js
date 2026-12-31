@@ -5,6 +5,9 @@
  */
 'use strict';
 
+/** How many milliseconds at a time go into textures that come after the start. */
+const LATE_WORK = 4;
+
 /**
  * A data file of the packs as `fetch` answers it. The engine takes `arrayBuffer()` as it is stored (JSON or the
  * compact form); `text()` and `json()` give the same as for a served file.
@@ -87,19 +90,31 @@ const Game = {
     });
   },
 
-  /** A canvas with a texture from the packs, or a loud one when the packs have no such texture. */
-  async textureCanvas(entry) {
+  /** An empty canvas that scripts may read often. */
+  emptyCanvas(side = 128) {
     const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = 128;
-    const pen = canvas.getContext('2d', { willReadFrequently: true });
-    if (!entry) {
+    canvas.width = canvas.height = side;
+    canvas.getContext('2d', { willReadFrequently: true });
+    return canvas;
+  },
+
+  /** The picture of a texture; none when the packs have no such texture. */
+  async textureOf(entry) {
+    return entry && (Game.keptPictures?.get(entry.name) ?? (await Packs.image(entry.name)));
+  },
+
+  /** Puts the picture of a texture into a canvas, or a loud colour when there is none. */
+  paintTexture(canvas, entry, picture) {
+    const pen = canvas.getContext('2d');
+    if (!picture) {
       pen.fillStyle = '#f0f';
-      pen.fillRect(0, 0, 128, 128);
+      pen.fillRect(0, 0, canvas.width, canvas.height);
       return canvas;
     }
-    const picture = Game.keptPictures?.get(entry.name) ?? (await Packs.image(entry.name));
-    canvas.width = picture.width;
-    canvas.height = picture.height;
+    if (canvas.width !== picture.width || canvas.height !== picture.height) {
+      canvas.width = picture.width;
+      canvas.height = picture.height;
+    }
     pen.drawImage(picture, 0, 0);
     if (Game.keptPictures) Game.keptPictures.set(entry.name, picture);
     else picture.close();
@@ -107,11 +122,10 @@ const Game = {
   },
 
   /**
-   * The textures with these names, as canvases in the same order. A name that stands in the list twice takes the
-   * textures of that name in the order of their layers. `progress` gets the part that is done, 0 to 1.
+   * The entries of the textures with these names. A name that stands in the list twice takes the textures of that
+   * name in the order of their layers.
    */
-  async loadTextures(names, progress) {
-    await Packs.load('textures');
+  textureEntries(names) {
     const byName = new Map();
     const entries = Packs.list('textures').map(Packs.info);
     for (const entry of entries.sort((a, b) => a.layer - b.layer)) {
@@ -119,17 +133,73 @@ const Game = {
       if (!byName.has(name)) byName.set(name, []);
       byName.get(name).push(entry);
     }
-    const chosen = names.map((name) => {
+    return names.map((name) => {
       const entry = byName.get(name)?.shift();
       if (!entry) console.warn(`The packs have no texture “${name}”`);
       return entry;
     });
+  },
+
+  /** The textures with these names, as canvases in the same order. `progress` gets the part that is done, 0 to 1. */
+  async loadTextures(names, progress) {
+    await Packs.load('textures');
     const canvases = [];
-    for (let at = 0; at < chosen.length; at += 100) {
-      canvases.push(...(await Promise.all(chosen.slice(at, at + 100).map(Game.textureCanvas))));
-      progress?.(canvases.length / chosen.length);
-    }
+    await Game.eachTexture(Game.textureEntries(names), Game.emptyCanvas, (_, canvas) => canvases.push(canvas), progress);
     return canvases;
+  },
+
+  /** Paints textures in turn, each on the canvas that `canvasFor` gives, and hands it to `put(k, canvas)`. */
+  async eachTexture(chosen, canvasFor, put, progress) {
+    for (let at = 0; at < chosen.length; at += 100) {
+      const some = chosen.slice(at, at + 100);
+      const pictures = await Promise.all(some.map(Game.textureOf));
+      some.forEach((entry, k) => put(at + k, Game.paintTexture(canvasFor(), entry, pictures[k])));
+      progress?.((at + some.length) / chosen.length);
+    }
+  },
+
+  /**
+   * Brings textures one by one: `put(i, canvas)` gets each as soon as it is here, and the canvas is used again for the
+   * next one, so the page keeps none. Only textures in packs marked `first` are waited for. Gives { late, finish }:
+   * the numbers of the missing ones, and `finish(awaited)`, which brings those. `awaited()` gives the numbers somebody
+   * waits for: they come first and at once; without any it works a few milliseconds at a time. When the network fails,
+   * call it again and it goes on where it stopped.
+   */
+  async bringTextures(names, put, progress) {
+    const chosen = Game.textureEntries(names);
+    const isLate = (entry) => entry !== undefined && !Packs.isFirst(entry.name);
+    const all = chosen.map((_, i) => i);
+    // When nothing is marked as first, everything is.
+    const late = chosen.some((entry) => entry && !isLate(entry)) ? all.filter((i) => isLate(chosen[i])) : [];
+    const waits = new Set(late);
+    const here = all.filter((i) => !waits.has(i));
+    const canvas = Game.emptyCanvas();
+    // A smaller or clear picture must not show the one before.
+    const clean = () => {
+      canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+      return canvas;
+    };
+    await Game.eachTexture(here.map((i) => chosen[i]), clean, (k) => put(here[k], canvas), progress);
+    const finish = async (awaited = () => []) => {
+      // A script calls this, and the engine answers no questions before that call is over.
+      await null;
+      let began = performance.now();
+      while (waits.size) {
+        const hurry = awaited().filter((i) => waits.has(i));
+        // Decoding happens beside the page, so many are asked for at once.
+        const some = hurry.length ? hurry.slice(0, 100) : [...waits].slice(0, 32);
+        const pictures = await Promise.all(some.map((i) => Game.textureOf(chosen[i])));
+        for (const [k, i] of some.entries()) {
+          if (!hurry.length && performance.now() - began > LATE_WORK) {
+            await new Promise(requestAnimationFrame);
+            began = performance.now();
+          }
+          put(i, Game.paintTexture(clean(), chosen[i], pictures[k]));
+          waits.delete(i);
+        }
+      }
+    };
+    return { late: [...waits], finish };
   },
 
   /** A script of the page that is only fetched when it is needed. */
@@ -163,6 +233,7 @@ const Game = {
     machine.globals.loadPack = (folder) => Packs.load(folder);
     machine.globals.packBytes = edits ? (name) => edits.bytes(name) : (name) => Packs.bytes(name);
     machine.globals.loadTextures = Game.loadTextures;
+    machine.globals.bringTextures = Game.bringTextures;
   },
 
   async start(engine) {

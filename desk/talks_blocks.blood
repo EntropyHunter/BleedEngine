@@ -1,0 +1,195 @@
+namespace desk
+
+// The talk as blocks on a board: one column that goes down, a side branch for what is said only when something holds,
+// and the ways of a question side by side. Places are those at full size; the screen then zooms them.
+
+/// The width of a block of the main column, and the widest column of an answer.
+const BLOCK_WIDE: f32 = 270.0
+const COND_WIDE: f32 = 240.0
+const COLUMN_WIDE: f32 = 320.0
+const WIRE: f32 = 22.0
+/// The room between a condition and its side branch.
+const ASIDE: f32 = 64.0
+
+/// A column of blocks: its middle and width, and whether there is room beside it for a side branch.
+@derive(Copy)
+struct Lane { x: f32, w: f32, main: bool }
+
+fn App.board_piece(part: TalkPart, x: f32, y: f32, w: f32, h: f32, path: str, who: str, move lines: Vec<str>) -> TalkPiece {
+    TalkPiece { part, x, y, w, h, path: path.clone(), who: who.clone(), lines: move lines, n: 0, ends: false, dim: false }
+}
+
+fn board(part: TalkPart, x: f32, y: f32, w: f32, h: f32) -> TalkPiece { App.board_piece(part, x, y, w, h, "", "", []) }
+
+fn wire_down(x: f32, from: f32, to: f32, mut out: Vec<TalkPiece>) { out.push(board(TalkPart.Wire, x - 1.0, from, 2.0, to - from)) }
+
+/// A wire that goes down, over with rounded corners, and down again.
+fn wire_bent(from: f32, y: f32, to: f32, end: f32, mut out: Vec<TalkPiece>) {
+    if (to - from).abs() < 2.0 { wire_down(from, y, end, mut out); return }
+    let bent = board(TalkPart.Elbow, from.min(to) - 1.0, y, (to - from).abs() + 2.0, end - y)
+    bent.n = if to > from { 1 } else { 2 }
+    out.push(bent)
+}
+
+/// The talk from its head at (`x`, `y`) down; gives where it ends.
+pub fn lay_board(l: Lay, head: str, blocks: Vec<bleed_engine.talks.Block>, x: f32, y: f32, mut out: Vec<TalkPiece>) -> f32 {
+    out.push(App.board_piece(TalkPart.More, x - 140.0, y, 280.0, 36.0, "", "", [head.clone()]))
+    wire_down(x, y + 36.0, y + 36.0 + WIRE, mut out)
+    lay_column(l, blocks, Lane { x, w: BLOCK_WIDE, main: true }, y + 36.0 + WIRE, mut out)
+}
+
+fn lay_column(l: Lay, blocks: Vec<bleed_engine.talks.Block>, lane: Lane, y: f32, mut out: Vec<TalkPiece>) -> f32 {
+    let at = y
+    for i in 0..blocks.len() {
+        if i > 0 { wire_down(lane.x, at, at + WIRE, mut out); at += WIRE }
+        at = lay_one(l, blocks[i].clone(), lane, at, i + 1 == blocks.len(), mut out)
+    }
+    at
+}
+
+/// How high a block with a title and these rows of words is.
+fn block_high(rows: u64) -> f32 { 40.0 + rows.to_f32() * SAY_HIGH }
+
+fn lay_one(l: Lay, b: bleed_engine.talks.Block, lane: Lane, y: f32, last: bool, mut out: Vec<TalkPiece>) -> f32 {
+    let x = lane.x - lane.w / 2.0
+    match b.shape {
+        .Line | .Narration => {
+            let lines = lines_in(b.text, lane.w - 24.0, SAY)
+            let h = block_high(lines.len())
+            let part = if b.shape == bleed_engine.talks.Shape.Narration { TalkPart.Narration } else { TalkPart.Line }
+            out.push(App.board_piece(part, x, y, lane.w, h, b.path, b.who, move lines))
+            y + h
+        }
+        .Mark => {
+            if b.field == "end" { return lay_end(lane.x, y, mut out) }
+            let remembers = b.field == "remember"
+            let said = if remembers { remembers_said(b.text, l.called).replace("Remembers: ", "") } else { b.text.clone() }
+            let lines = lines_in(said, lane.w - 24.0, SAY)
+            let h = block_high(lines.len())
+            let mark = App.board_piece(TalkPart.Mark, x, y, lane.w, h, b.path, if remembers { "remembers" } else { "does" }, move lines)
+            mark.n = if remembers { 0 } else { 2 }
+            out.push(mark)
+            y + h
+        }
+        .Frame => {
+            let ways = [w.clone() for w in b.ways]
+            let inside = if ways.len() > 0 { ways[0].blocks.clone() } else { [] }
+            lay_condition(l, b.path, b.when, inside, lane, y, last, mut out)
+        }
+        .Choice => {
+            let at = y
+            for k in 0..b.ways.len() {
+                let way = b.ways[k].clone()
+                if k > 0 { wire_down(lane.x, at, at + WIRE, mut out); at += WIRE }
+                at = if way.when.kind == bleed_engine.data.Kind.Nothing { lay_column(l, way.blocks, lane, at, mut out) }
+                    else { lay_condition(l, b.path, way.when, way.blocks, lane, at, last && k + 1 == b.ways.len(), mut out) }
+            }
+            at
+        }
+        .Question | .Turns => lay_parting(l, b, lane, y, last, mut out)
+    }
+}
+
+fn lay_end(x: f32, y: f32, mut out: Vec<TalkPiece>) -> f32 {
+    out.push(App.board_piece(TalkPart.Pill, x - 40.0, y, 80.0, 24.0, "", "", ["the end"]))
+    y + 24.0
+}
+
+/// An "only when" block; what it lets through stands beside it ("yes") while the column goes on below ("no").
+fn lay_condition(l: Lay, path: str, when: bleed_engine.data.Value, blocks: Vec<bleed_engine.talks.Block>, lane: Lane, y: f32, last: bool, mut out: Vec<TalkPiece>) -> f32 {
+    let skipped = l.tried.kind != bleed_engine.data.Kind.Nothing && !bleed_engine.graph.Situation.of_value(l.tried.clone()).meets(l.facts, when)
+    let words = bleed_engine.talks.plainly(l.facts, when, l.stages, l.called)
+    let said = if skipped { "$words · ${skipped_words(words)}" } else { words }
+    let w = COND_WIDE.min(lane.w)
+    let lines = lines_in(said, w - 24.0, SAY)
+    let h = block_high(lines.len())
+    let inside = [b.clone() for b in blocks]
+    let ends = inside.len() > 0 && inside[inside.len() - 1].field == "end"
+    if ends { let _ = (try inside.pop()).ok() }
+    out.push(App.board_piece(TalkPart.Cond, lane.x - w / 2.0, y, w, h, path, "", move lines))
+    let from = out.len()
+    // Without room beside it the branch goes on below.
+    let beside = lane.main && inside.len() > 0
+    let side = Lane { x: if beside { lane.x + w / 2.0 + ASIDE + BLOCK_WIDE / 2.0 } else { lane.x }, w: if beside { BLOCK_WIDE } else { lane.w }, main: false }
+    let top = if beside { y } else { wire_down(lane.x, y + h, y + h + WIRE, mut out); y + h + WIRE }
+    if beside {
+        out.push(board(TalkPart.Across, lane.x + w / 2.0, y + 33.0, ASIDE, 2.0))
+        out.push(App.board_piece(TalkPart.Label, lane.x + w / 2.0 + 18.0, y + 12.0, 30.0, 16.0, "", "", ["yes"]))
+    }
+    let end = lay_column(l, inside, side, top, mut out)
+    if ends { wire_down(side.x, end, end + 14.0, mut out); end = lay_end(side.x, end + 14.0, mut out) }
+    if skipped { for k in from..out.len() { out[k].dim = true } }
+    if !beside { return end }
+    let low = end.max(y + h)
+    if ends && last { return low }
+    let next = low + if ends { 0.0 } else { 30.0 }
+    wire_down(lane.x, y + h, next.max(y + h + 20.0), mut out)
+    out.push(App.board_piece(TalkPart.Label, lane.x + 8.0, y + h + 2.0, 24.0, 16.0, "", "", ["no"]))
+    if !ends { wire_bent(side.x, end, lane.x, next, mut out) }
+    next.max(y + h + 20.0)
+}
+
+/// "skipped: he has not" for "he has said good-bye"; only "skipped" when the words don't begin so.
+pub fn skipped_words(words: str) -> str {
+    let parts = words.split(" ")
+    if parts.len() > 2 && (parts[1] == "has" || parts[1] == "is") { "skipped: ${parts[0]} ${parts[1]} not" } else { "skipped" }
+}
+
+/// A question, or lines that take turns: one block, a wire to each way, and the ways side by side.
+fn lay_parting(l: Lay, b: bleed_engine.talks.Block, lane: Lane, y: f32, last: bool, mut out: Vec<TalkPiece>) -> f32 {
+    let asks = b.shape == bleed_engine.talks.Shape.Question
+    let count = b.ways.len()
+    let w = BLOCK_WIDE.min(lane.w)
+    let turns: Vec<str> = ["${count} in turn"]
+    let lines = if asks { lines_in(b.text, w - 24.0, SAY) } else { turns }
+    let h = block_high(lines.len()) + if asks { 24.0 } else { 0.0 }
+    let ask = App.board_piece(TalkPart.Ask, lane.x - w / 2.0, y, w, h, b.path, if asks { "${b.who} asks" } else { "takes turns" }, move lines)
+    ask.n = if asks { count } else { 0 }
+    out.push(ask)
+    if asks && l.asking.len() > 0 && l.asking == b.text {
+        let turn: Vec<str> = ["Your turn: click an answer", "or press its number"]
+        let note = App.board_piece(TalkPart.Note, lane.x + w / 2.0 + 12.0, y + h / 2.0 - 17.0, 190.0, 34.0, "", "", move turn)
+        note.n = 1
+        out.push(note)
+    }
+    if count == 0 { return y + h }
+    // Columns stand side by side while each has room, else in rows.
+    let room = if lane.main { l.wide } else { lane.w }
+    let across = count
+    while across > 1 && (room - (across - 1).to_f32() * 30.0) / across.to_f32() < 240.0 { across -= 1 }
+    let gap: f32 = if across == 2 && room >= 2.0 * COLUMN_WIDE + 120.0 { 120.0 } else { 30.0 }
+    let wide_each = COLUMN_WIDE.min((room - (across - 1).to_f32() * gap) / across.to_f32())
+    let ends: Vec<f32> = []
+    let at = y + h
+    let row = 0u64
+    while row < count {
+        let low = at
+        let here = if count - row < across { count - row } else { across }
+        for i in 0..here {
+            let k = row + i
+            let way = b.ways[k].clone()
+            let off = i.to_f32() - (here - 1).to_f32() / 2.0
+            let cx = lane.x + off * (wide_each + gap)
+            let top = at + 46.0
+            if row == 0 { wire_bent(lane.x + off * (w - 50.0) / (here.to_f32() - 1.0).max(1.0), at, cx, top, mut out) }
+            let words = lines_in(if asks { way.head.clone() } else { "Time ${k + 1}" }, wide_each - 54.0, SAY)
+            let high = 30.0 + words.len().to_f32() * SAY_HIGH
+            let head = App.board_piece(TalkPart.Head, cx - wide_each / 2.0, top, wide_each, high, if asks { way.head_path.clone() } else { way.list.clone() }, "", move words)
+            head.n = k + 1
+            out.push(head)
+            wire_down(cx, top + high, top + high + WIRE, mut out)
+            let end = lay_column(l, way.blocks, Lane { x: cx, w: wide_each, main: false }, top + high + WIRE, mut out)
+            ends.push(end)
+            low = low.max(end)
+        }
+        at = low + if row + across < count { 10.0 } else { 0.0 }
+        row += across
+    }
+    if last { return at }
+    let back = at + 36.0
+    for i in 0..ends.len() {
+        let off = i.to_f32() - (ends.len() - 1).to_f32() / 2.0
+        wire_bent(lane.x + off * (wide_each + gap), ends[i], lane.x, back, mut out)
+    }
+    back
+}

@@ -33,7 +33,8 @@ pub fn App.line_takes(mut s: App, msg: Msg) -> bool needs { bleed_engine.gl.Gl }
         .Redo => s.line_act(.Redo)
         // Over the view with nothing chosen here, Delete is for the things of the scene.
         .Take => if s.line.over || s.line.picks.len() > 0 { s.line_act(.Delete) } else { return false }
-        .Escape => if s.line.grabbed { s.end_grab(false) } else { s.line.menu = []; s.line.trimming = false; s.line.picks = []; s.line.focused = false }
+        .Escape => if s.line.strip.opened is .Some(_) { s.line.strip.opened = .None; s.line.strip.stamp = ""; s.line.picks = [] }
+            else if s.line.grabbed { s.end_grab(false) } else { s.line.menu = []; s.line.trimming = false; s.line.picks = []; s.line.focused = false }
         .SelectAll(all) => s.choose_all_keys(all)
         .LookAll => s.show_whole_line()
         .Floor => s.go_to_end(true)
@@ -507,6 +508,7 @@ pub fn App.line_preview(mut s: App) needs { bleed_engine.gl.Gl } {
     if !on {
         s.studio.hide_path()
         s.motion_clear()
+        s.line_lamps_rest()
         s.view_changed = true
         if s.line.previewing { s.studio.preview([]) }
         s.line.previewing = false
@@ -517,7 +519,13 @@ pub fn App.line_preview(mut s: App) needs { bleed_engine.gl.Gl } {
     s.studio.look_through(s.line.through_camera)
     if s.line.through_camera { s.studio.hide_path() } else { s.path_refresh(q.clone()) }
     s.view_changed = true
-    if s.line.through_camera && bleed_engine.timeline.view_at(q, s.line.position) is .Some(v) {
+    // Walks put time into the sequence that the file does not have: the picture is of the walked one, the ruler and
+    // the keys keep the time of the file.
+    let delays = bleed_engine.timeline.walk_delays(q, bleed_engine.data.record())
+    let walked = bleed_engine.timeline.walked(q.clone(), bleed_engine.data.record())
+    let written = s.line.position
+    let moment = if s.line.playing && s.line.running.len() > 0 { bleed_engine.timeline.written_time(walked, s.line.running[0].position) } else { bleed_engine.timeline.played_time(delays, written) }
+    if s.line.through_camera && bleed_engine.timeline.view_at(walked, moment) is .Some(v) {
         s.studio.viewer.camera.at = bleed_engine.space.Vec3.new(v.x, v.y, v.z)
         s.studio.viewer.camera.turn = v.yaw
         s.studio.viewer.camera.tilt = v.pitch
@@ -525,8 +533,13 @@ pub fn App.line_preview(mut s: App) needs { bleed_engine.gl.Gl } {
         if v.fov > 0.0 { s.studio.viewer.camera.angle = v.fov }
         s.view_changed = true
     }
-    s.motion_refresh(q.clone())
+    s.line.motion.delays = move delays
+    s.line_lamps(walked, moment)
+    s.line.position = moment
+    s.motion_refresh(walked)
+    s.line.position = written
     s.motion_look()
+    s.studio.quiet = s.moving_tab() && s.place_shown()
     let changes = s.scene_changes(q)
     if changes.len() > 0 || s.line.previewing {
         s.line.previewing = changes.len() > 0
@@ -558,11 +571,12 @@ fn App.scene_changes(s: App, q: bleed_engine.timeline.Sequence) -> Vec<(str, ble
 pub fn App.line_play(mut s: App) {
     let q = s.sequence()
     if s.line.position >= q.length - 0.001 { s.line.position = 0.0 }
-    // A stretch played several times is written out for the play.
-    let q = bleed_engine.timeline.unrolled(move q)
+    // A stretch played several times is written out for the play, and so is a walk along points of the file.
+    let delays = bleed_engine.timeline.walk_delays(q, bleed_engine.data.record())
+    let q = bleed_engine.timeline.unrolled(bleed_engine.timeline.walked(move q, bleed_engine.data.record()))
     s.line.playing = true
     s.line.running.clear()
-    s.line.running.push(bleed_engine.timeline.Running.new(move q, s.line.position))
+    s.line.running.push(bleed_engine.timeline.Running.new(move q, bleed_engine.timeline.played_time(delays, s.line.position)))
     s.line.playing_version = s.studio.version_of(s.line.file)
     s.line_sounds(0.0)
     s.order(deed("rolling"))
@@ -595,10 +609,34 @@ fn sound_order(a: bleed_engine.timeline.Audible) -> bleed_engine.data.Value {
         let (time, gain) = p
         points.push(bleed_engine.data.list([bleed_engine.data.number(time), bleed_engine.data.number(gain)]))
     }
-    bleed_engine.data.record().with("name", bleed_engine.data.text(a.name.clone())).with("delay", bleed_engine.data.number(a.delay))
+    let order = bleed_engine.data.record().with("name", bleed_engine.data.text(a.name.clone())).with("delay", bleed_engine.data.number(a.delay))
         .with("offset", bleed_engine.data.number(a.offset)).with("length", bleed_engine.data.number(a.length))
         .with("speed", bleed_engine.data.number(a.speed)).with("side", bleed_engine.data.number(a.side))
         .with("loop", bleed_engine.data.truth(a.looped)).with("envelope", bleed_engine.data.list(move points))
+    if a.wave.len() > 0 {
+        let _ = order.put("wave", bleed_engine.data.text(a.wave.clone()))
+        let _ = order.put("frequency", bleed_engine.data.number(a.hz))
+        if a.to > 0.0 { let _ = order.put("to", bleed_engine.data.number(a.to)) }
+        if a.filter.len() > 0 { let _ = order.put("filter", bleed_engine.data.text(a.filter.clone())) }
+        let _ = order.put("q", bleed_engine.data.number(a.q))
+        if a.decay {
+            let _ = order.put("decay", bleed_engine.data.truth(true))
+            let _ = order.put("volume", bleed_engine.data.number(a.volume))
+            let _ = order.put("fadeIn", bleed_engine.data.number(a.fade_in))
+        }
+    }
+    if a.speeds.len() > 0 { let _ = order.put("speeds", line_points(a.speeds)) }
+    if a.lowpass.len() > 0 { let _ = order.put("lowpass", line_points(a.lowpass)) }
+    order
+}
+
+fn line_points(line: Vec<(f64, f64)>) -> bleed_engine.data.Value {
+    let points: Vec<bleed_engine.data.Value> = []
+    for p in line {
+        let (time, value) = p
+        points.push(bleed_engine.data.list([bleed_engine.data.number(time), bleed_engine.data.number(value)]))
+    }
+    bleed_engine.data.list(move points)
 }
 
 /// Moves the playback on and sends the sounds that are due to the page.
@@ -608,7 +646,7 @@ fn App.line_sounds(mut s: App, passed: f64) {
     let due = s.line.running[0].advance(to)
     if due.sounds.len() == 0 { return }
     let list: Vec<bleed_engine.data.Value> = []
-    for i in 0..due.sounds.len() { list.push(sound_order(due.sounds[i])) }
+    for i in 0..due.sounds.len() { list.push(sound_order(s.as_heard(due.sounds[i]))) }
     s.order(deed("mix").with("sounds", bleed_engine.data.list(move list)))
 }
 
@@ -622,14 +660,16 @@ pub fn App.line_frame(mut s: App, passed: f64) -> bool needs { bleed_engine.gl.G
     s.line_sounds(passed)
     s.remember_sequence()
     let written = s.sequence()
-    let q = bleed_engine.timeline.unrolled(written.clone())
+    let delays = bleed_engine.timeline.walk_delays(written, bleed_engine.data.record())
+    let walked = bleed_engine.timeline.walked(written.clone(), bleed_engine.data.record())
+    let q = bleed_engine.timeline.unrolled(walked.clone())
     let time = s.line.running[0].position
     let ranged = q.loop_to > q.loop_from
     let end = if s.line.looping && ranged { q.loop_to } else { q.length }
-    s.line.position = bleed_engine.timeline.written_time(written, time.min(end))
+    s.line.position = bleed_engine.timeline.unwalked_time(delays, bleed_engine.timeline.written_time(walked, time.min(end)))
     if time >= end {
         if s.line.looping {
-            s.line.position = if ranged { q.loop_from } else { 0.0 }
+            s.line.position = if ranged { bleed_engine.timeline.unwalked_time(delays, q.loop_from) } else { 0.0 }
             s.line.playing = false
             s.order(deed("hush"))
             s.line_play()
@@ -652,7 +692,7 @@ pub fn App.line_scrub_sound(mut s: App) {
     let list: Vec<bleed_engine.data.Value> = []
     for i in 0..due.sounds.len() {
         if due.sounds[i].delay > 0.0 { continue }
-        let order = sound_order(due.sounds[i])
+        let order = sound_order(s.as_heard(due.sounds[i]))
         let _ = order.put("length", bleed_engine.data.number(0.09))
         list.push(move order)
     }
@@ -678,6 +718,9 @@ pub fn App.ask_waves(mut s: App) {
     for t in 0..q.tracks.len() {
         for c in 0..q.tracks[t].clips.len() {
             for name in q.tracks[t].clips[c].sounds { s.ask_wave(name) }
+            for k in 0..q.tracks[t].clips[c].clips.len() {
+                for name in q.tracks[t].clips[c].clips[k].sounds { s.ask_wave(name) }
+            }
         }
     }
 }

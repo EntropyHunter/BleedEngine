@@ -10,8 +10,10 @@ import { Places } from './places.js';
 import { TimelineAudio } from './timeline.js';
 import { Tuner } from './tune.js';
 import { Importer } from './importing.js';
+import { Takes } from './takes.js';
 import { Pace } from './pace.js';
 import { Painted } from './painted.js';
+import { Meter } from './meter.js';
 
 const byId = (id) => document.getElementById(id);
 const query = new URLSearchParams(location.search);
@@ -47,7 +49,11 @@ async function start() {
   await SoundEdits.load();
   const ui = await openWindow(editor.surface(), innerWidth, innerHeight, false);
   const [, draw] = await renderer(byId('back'), (error) => console.error(error), overlayBack);
-  const places = new Places(files, view3d, byId('game'), byId('thumbs'), byId('long'));
+  // Over the game's page, for the mouse on the performance overlay; the window draws what is seen there.
+  const perfHit = document.createElement('div');
+  perfHit.style.cssText = 'position:absolute;display:none';
+  byId('game').after(perfHit);
+  const places = new Places(files, view3d, byId('game'), byId('thumbs'), byId('long'), perfHit);
   const long = byId('long');
   long.addEventListener('change', () => hear({ do: 'longtext', key: long.dataset.key, text: long.value }));
   const inks = { baseInk: labels.getContext('2d'), overlayInk: overlayLabels.getContext('2d'), showShapes: true, showLabels: true };
@@ -65,6 +71,7 @@ async function start() {
     look();
   });
   const painted = new Painted();
+  const meter = new Meter(editor, byId('game'), () => step());
   /** When the window was last painted, how long that took, and the wait for a painting that was put off. */
   let paintedAt = 0;
   let painting = 0;
@@ -114,14 +121,17 @@ async function start() {
     obey();
     look();
     pace.worked(performance.now() - from);
+    meter.spent(performance.now() - from);
     return frame;
   }
 
   /** The 3D picture is drawn only when something changed, and while it changes by itself. */
   function look() {
     if (viewing) return;
+    meter.ask();
     viewing = requestAnimationFrame((now) => {
       viewing = 0;
+      meter.start();
       // Pictures of the catalogue are drawn in the same view and copied before the scene is drawn over them.
       let pictured = 0;
       let shot = false;
@@ -139,7 +149,9 @@ async function start() {
         stats.moving.longest = Math.max(stats.moving.longest, took);
       }
       const from = performance.now();
+      meter.begin();
       const state = editor.wasm.desk_frame(editor.handle, passed);
+      meter.end((state & 4) !== 0);
       editor.sendLight();
       if (state & 4) {
         stats.views++;
@@ -149,6 +161,7 @@ async function start() {
       last = state & 1 ? now : 0;
       if (state & 2 || moving === 2 || shot) step();
       if (state & 1 || pictured) look();
+      meter.done(now);
     });
   }
 
@@ -193,14 +206,9 @@ async function start() {
   const tuner = new Tuner(files, editor, (what) => hear(what), () => step());
 
   const importer = new Importer(files, editor, (what) => hear(what));
-  /** Files dropped on the window are imported like those of "File › Import…". */
-  const carriesFiles = (event) => event.dataTransfer?.types.includes('Files');
-  addEventListener('dragover', (event) => carriesFiles(event) && event.preventDefault());
-  addEventListener('drop', (event) => {
-    if (!carriesFiles(event)) return;
-    event.preventDefault();
-    importer.run([...event.dataTransfer.files]);
-  });
+  /** Recordings of lines; files dropped on the window come through here and go on to the importer. */
+  const takes = new Takes(files, importer, (what) => hear(what));
+  takes.listen(window);
 
   /** The order to start, waiting until the game's page is ready for it. */
   let starting = null;
@@ -212,7 +220,10 @@ async function start() {
       starting = null;
       message.files = { ...(await files.forGame()), ...inGame(unsaved) };
       game.contentWindow.postMessage(message, location.origin);
+    } else if (event.data.type === 'perf') {
+      meter.hear(event.data);
     } else {
+      if (event.data.type === 'started') meter.started();
       hear({ do: 'game', message: event.data });
     }
   });
@@ -253,6 +264,8 @@ async function start() {
 
   async function deed(order) {
     const { do: name, file } = order;
+    const taken = takes.obey(order, tell);
+    if (taken) return taken;
     if (name === 'readall') {
       for (const one of order.files) editor.file(one, await files.read(one));
       step();
@@ -300,6 +313,8 @@ async function start() {
       const { width, height, bytes } = await files.points(file);
       editor.file(`points:${width}:${height}:${file}`, bytes);
       step();
+    } else if (name === 'caption') {
+      places.caption(order.slot, order);
     } else if (name === 'picture') {
       places.picture(editor.picture(), order.width, order.height, order.part);
     } else if (name === 'wear') {
@@ -350,13 +365,17 @@ async function start() {
       importer.imported(order);
     } else if (name === 'basic') {
       importer.basic(order.kind, order.name).catch((error) => tell(error.message, true));
+    } else if (name === 'perf') {
+      meter.turn(order.on);
     } else if (name === 'play') {
       starting = order;
+      meter.source(true);
       byId('game').src = `index.html?play&packs=${encodeURIComponent(PACKS)}&start=${Date.now()}`;
     } else if (name === 'tell') {
       byId('game').contentWindow?.postMessage(order.message, location.origin);
     } else if (name === 'stop') {
       starting = null;
+      meter.source(false);
       byId('game').removeAttribute('src');
       surface.focus();
     } else if (name === 'blunt') {
@@ -388,6 +407,8 @@ async function start() {
     else if (kind === EV.scroll) pace.wheel();
     step(kind, mods, a, b);
   };
+  // The mouse left the overlay for the game, whose page says nothing: the window hears where it went.
+  perfHit.addEventListener('pointerleave', (e) => send(EV.move, 0, Math.round(e.clientX * 16), Math.round(e.clientY * 16)));
   syncControls = semantics(access, accessOverlay, send, (id, op, anchor, caret, text, basis) => {
     const done = ui.edit(performance.now(), id, op, anchor, caret, text, basis);
     step();
@@ -417,6 +438,7 @@ async function start() {
   const list = await fetch('scripts.json').then((answer) => answer.json()).catch(() => ({}));
   const extras = list.play ?? {};
   hear({ do: 'start', basics: await importer.loadBasics(), files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? extras.scene ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered(), pins: JSON.parse(localStorage.getItem('bleed-engine-editor-pins') || '[]'), layout: localStorage.getItem('bleed-engine-editor-layout') ?? '', scrolling: localStorage.getItem('bleed-engine-editor-scrolling') ?? '' });
+  takes.tell();
   byId('start').hidden = true;
   await disputes();
   surface.focus();

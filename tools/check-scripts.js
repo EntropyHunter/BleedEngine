@@ -4,13 +4,14 @@
  *   node check-scripts.js <game folder>
  *
  * Also checks that every script on the list in scripts.json is there, that a sequence or cue named literally in a script
- * exists and is on its list, and that no sequence or cue file is left off the lists (such a file is never read, and
- * playing its name does nothing).
+ * exists and is on its list, that no sequence or cue file is left off the lists (such a file is never read, and
+ * playing its name does nothing), and that each scene's file holds the things its build asks for (check-scene-things.js).
  */
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const BleedEngine = require('../web/host.js');
+const { sceneThingsOf } = require('./check-scene-things');
 
 /** The kinds of named files: where they lie, and the script that lists those the game reads. */
 const NAMED = {
@@ -112,7 +113,9 @@ async function problemsOf(game) {
         }
     });
     console.log(`Scripts compiled: ${files.length - refused.length} of ${files.length}, ${listed.length} on the list.`);
-    return [...missing, ...refused, ...nameProblems(game, files, helpers)];
+    const things = fs.existsSync(path.join(game, 'data/scenes')) ? sceneThingsOf(game) : { problems: [], summary: '' };
+    if (things.summary) console.log(things.summary);
+    return [...missing, ...refused, ...nameProblems(game, files, helpers), ...things.problems];
 }
 
 async function main(game) {

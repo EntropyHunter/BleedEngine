@@ -26,6 +26,10 @@ export class TimelineAudio {
     const from = this.context.currentTime;
     const round = this.round;
     for (const what of sounds) {
+      if (what.wave) {
+        this.start(null, what, from + what.delay);
+        continue;
+      }
       this.buffer(what.name).then((buffer) => {
         if (round === this.round) this.start(buffer, what, from + what.delay);
       });
@@ -36,29 +40,89 @@ export class TimelineAudio {
     const context = this.context;
     const late = Math.max(0, context.currentTime - at);
     if (late >= what.length) return;
-    const source = context.createBufferSource();
-    source.buffer = buffer;
-    source.playbackRate.value = what.speed;
-    source.loop = what.loop;
-    if (what.loop) {
-      source.loopStart = what.offset;
-      source.loopEnd = buffer.duration;
+    if (what.decay) return this.struck(what, at + late);
+    // A recording, or a wave of the given frequency; the speed goes with either.
+    const source = what.wave ? context.createOscillator() : context.createBufferSource();
+    let rate;
+    let pace;
+    if (what.wave) {
+      source.type = what.wave;
+      rate = source.frequency;
+      pace = what.frequency * what.speed;
+    } else {
+      source.buffer = buffer;
+      source.loop = what.loop;
+      if (what.loop) {
+        source.loopStart = what.offset;
+        source.loopEnd = buffer.duration;
+      }
+      rate = source.playbackRate;
+      pace = what.speed;
+    }
+    rate.value = pace;
+    this.line(rate, what.speeds, at, late, pace);
+    let out = source;
+    if (what.lowpass) {
+      const filter = context.createBiquadFilter();
+      filter.type = 'lowpass';
+      this.line(filter.frequency, what.lowpass, at, late, 1);
+      out = source.connect(filter);
     }
     const gain = context.createGain();
-    let started = false;
-    for (const [time, level] of what.envelope) {
-      if (time < late) continue;
-      if (!started) gain.gain.setValueAtTime(level, at + late);
-      started = true;
-      gain.gain.linearRampToValueAtTime(level, at + time);
-    }
+    this.line(gain.gain, what.envelope, at, late, 1);
     const panner = context.createStereoPanner();
     panner.pan.value = what.side;
-    source.connect(gain).connect(panner).connect(context.destination);
-    source.start(at + late, what.offset + late * what.speed);
+    out.connect(gain).connect(panner).connect(context.destination);
+    source.start(at + late, what.wave ? undefined : what.offset + late * what.speed);
     source.stop(at + what.length);
     this.sources.add(source);
     source.onended = () => this.sources.delete(source);
+  }
+
+  /** A struck sound: a short straight rise and an exponential fall; a wave, or white noise through a filter. */
+  struck(what, at) {
+    const context = this.context;
+    const long = what.length;
+    const noise = what.wave === 'noise';
+    const source = noise ? context.createBufferSource() : context.createOscillator();
+    let filter = null;
+    if (noise) {
+      this.white ??= context.createBuffer(1, context.sampleRate * 3, context.sampleRate);
+      const samples = this.white.getChannelData(0);
+      if (!samples[1]) for (let i = 0; i < samples.length; i++) samples[i] = Math.random() * 2 - 1;
+      source.buffer = this.white;
+      filter = context.createBiquadFilter();
+      filter.type = what.filter || 'bandpass';
+      filter.Q.value = what.q;
+    } else source.type = what.wave;
+    const frequency = noise ? filter.frequency : source.frequency;
+    frequency.setValueAtTime(what.frequency * what.speed, at);
+    if (what.to) frequency.exponentialRampToValueAtTime(what.to * what.speed, at + long);
+    const gain = context.createGain();
+    gain.gain.setValueAtTime(0, at);
+    gain.gain.linearRampToValueAtTime(what.volume, at + (what.fadeIn || (noise ? Math.min(0.012, long * 0.2) : 0.006)));
+    gain.gain.exponentialRampToValueAtTime(0.0005, at + long);
+    const panner = context.createStereoPanner();
+    panner.pan.value = what.side;
+    if (filter) source.connect(filter).connect(gain);
+    else source.connect(gain);
+    gain.connect(panner).connect(context.destination);
+    if (noise) source.start(at, Math.random() * 2, long + 0.05);
+    else source.start(at);
+    source.stop(at + long + 0.05);
+    this.sources.add(source);
+    source.onended = () => this.sources.delete(source);
+  }
+
+  /** Leads a value along points [seconds, value] counted from `at`; those before `late` are over. */
+  line(param, points, at, late, factor) {
+    let started = false;
+    for (const [time, value] of points ?? []) {
+      if (time < late) continue;
+      if (!started) param.setValueAtTime(value * factor, at + late);
+      started = true;
+      param.linearRampToValueAtTime(value * factor, at + time);
+    }
   }
 
   /** Stops everything, also what is still being decoded. */

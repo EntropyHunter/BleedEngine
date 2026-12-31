@@ -145,7 +145,7 @@ a heap, by the slope of its rings; without the word only a lathe with a texture 
 | `hangs` | the node hangs on purpose: the editor does not list it as a thing in mid-air |
 | `moving` | the node gets a mesh of its own, see [moving things](#moving-things); it needs an `id` |
 | `after` | the node belongs to a layer built later: `Geo.scene(mesh, name, "scripts")` builds the nodes with `"after": "scripts"`, for example things that lie on what a script has put up |
-| `item` | `{"list", "form", "value"}`: puts the node on a list of the mesh that scripts ask about. `"form": "place"` gives `[x, y, z, turn]`, `"ground"` gives `[x, z]`, otherwise `value` is given |
+| `item` | `{"list", "form", "value"}`: puts the node on a list of the mesh that scripts ask about. `"form": "place"` gives `[x, y, z, turn]`, `"ground"` gives `[x, z]`, `"at"` gives the record `value` with `at: [x, y, z]`, otherwise `value` is given. Inside a model it travels with every instance: a candle's glow as `{"at": [0, 0.1, 0], "item": {"list": "glows", "form": "at", "value": {"size": 1.1, "tint": [0.5, 0.1, 0.05]}}}`. Nodes inside `moving` things are not listed |
 | `loose` | the node only places its parts; they stay separate things for the shadows of lamps |
 
 ## Models
@@ -177,6 +177,13 @@ A thing with `transparency` or `"seeThrough": true` is drawn after the solid one
 the game at all, but hides the see-through things behind it: laid on a wall between windows it keeps a silhouette that walks
 behind the panes from coming out onto the wall. Whatever else a game keeps on its things
 goes under `fields` and is handed on as it is: `"fields": {"castsShadow": 1, "shadowHeight": 0.08}`.
+
+### Things that dim lights
+
+A thing with `dimsFar` weakens the glows and the blinking lamps within that many metres of it, while its `condition`
+holds and its `visible` isn't 0: all the way down to `dimsTo` closer than `dimsNear`, evenly between. It needs no
+shapes: an unseen walker that dims candles is such a thing, moved by a sequence. The game lists these things in
+`scene.dimmers`. Lamps whose light is baked into the walls keep it.
 
 ### `movements`
 
@@ -245,6 +252,8 @@ the thing stands.
 | `spin` | round and round |
 | `repeat` | from the start to the end, then at once from the start again |
 | `burst` | a shiver that lasts `lasts` seconds (0.7) of every `every` seconds (6) |
+| `jump` | a new value `speed` times a second, anywhere within `by` to both sides, held until the next |
+| `rhythm` | by the lamp rhythm named in `rhythm` (with `number`): `by` times how far the rhythm is from full, so that a thing swells and shrinks with the lamp of the same rhythm and number |
 
 `field` is one of `x`, `y`, `z`, `turnX`, `turnY`, `turnZ`, `size`, `width`, `height`, `transparency`. `by` is how
 far (metres, radians or parts of the size), `speed` is in radians a second (for `repeat`, times a second), `phase`
@@ -271,6 +280,7 @@ with a lamp) or `rhythm` (flickers like one).
 | `name` | what scripts, halos and other lamps call it |
 | `rhythm` | how it flickers, a name from [`lampRhythms.json`](#lamp-rhythms) or `"script"` |
 | `number` | tells apart lamps with one rhythm, so that they do not flicker together |
+| `group` | a name shared by lamps that a sequence turns up or down together |
 | `by` | how strongly the rhythm makes it waver |
 | `blinksWith` | the name of a lamp it flickers together with |
 | `crackles` | there is a crackle when it dims: `true`, or the place it comes from |
@@ -329,7 +339,17 @@ to the scripts. The cellar uses:
 ```
 
 `follows` makes the halo as bright as that lamp. `Draw.glows` also honours `fadesNear: [goneAt, fullAt]` (the halo
-disappears as the player walks up to it), a condition and `motion` along `x`, `y` and `z`, for smoke or a firefly.
+disappears as the player walks up to it), a condition, `power` and `motion` along `x`, `y` and `z`, for smoke or a firefly.
+
+`power` is how brightly the glow shines, from 0 to 1. It is a number, a function of the moment, or it grows with another
+thing: this glow is out while the door is shut and full when it stands wide open.
+
+```json
+{"at": [10.5, 1.3, -0.5], "size": 2.6, "tint": [0.16, 0.2, 0.32], "power": {"with": "door", "field": "ry", "from": 0, "to": -1}}
+```
+
+The engine wants the thing itself under `with`; a game's scripts put it there in place of its `id`. A lamp and a thing
+that shines take the same `power`.
 
 Shafts of light from windows (`shafts`) are likewise a convention of the scripts. The usual fields are `at`, `width`,
 `height`, `direction`, `tint`, `floor` and `strength`; the editor lists them with the lamps.
@@ -347,26 +367,49 @@ the cubes that give shadows), `above`, `below`, `sun` (`direction`, `color`), an
 The editor's view bakes from these settings. A game's script calls `Geo.fillVoxels` and `Geo.bake` with options of
 its own, which it may or may not take from the file.
 
+A big scene takes much memory while it is made, and the engine's memory never gets smaller again. Three things keep the
+peak low: `Draw.bake(vertices, lamps, light, covers, options, side)` lights the vertices part by part straight into
+meshes of the graphics card, instead of `Draw.squares(Geo.bake(…), side)`; `Draw.part(vertices, ranges)` does the same
+for some ranges; and `Geo.fold(vertices, true)` packs the vertices to about a sixth and empties the list. What it gives
+goes to `Geo.fillVoxels` and `Draw.bake` as it is, and `Geo.unfold` makes the array again, bit for bit.
+
 ## Conditions (`when`)
 
-A condition is data such as `{"stage": ">=2", "has": ["key"]}`. The game tells the engine once what each field asks
-about, with `Conditions.describe`:
+A condition is data such as `{"stage": ">=2", "has": ["key"]}`. What its fields mean the project says in
+`data/facts.json`, one record for each field:
 
-| Description | The field holds when |
+```json
+{
+  "stage": {"asks": "compare", "of": "stage", "title": "Stage", "words": "in the stage {}",
+            "names": {"file": "story.json", "list": "stages", "value": "stage", "title": "title"}},
+  "money": {"asks": "compare", "of": "zlotys", "title": "Money", "words": "money {}", "each": 500},
+  "has":   {"asks": "every", "of": "stuff", "words": "has {}"},
+  "was":   {"asks": "every", "of": "flags"}
+}
+```
+
+| `asks` | The field holds when |
 |---|---|
-| `{compare: "name"}` | the fact `name` fits the value |
-| `{ask: function}` | what the function gives fits the value |
-| `{every: "name"}` | every name in the value is in the fact `name` |
-| `{none: "name"}` | none of them is |
-| `{each: "name"}` | for each key of the value, that entry of the fact fits |
+| `"compare"` | the value `of` of the state fits the value |
+| `"ask"` | what a function of the scripts gives fits the value |
+| `"every"` | every name in the value is in the record `of` of the state |
+| `"none"` | none of them is |
+| `"each"` | for each key of the value, that entry of the record fits |
 
-`any`, `all`, `not`, `check` and `checkNot` are built in. A value fits a pattern when it is the same, or as the
-pattern `">=3"`, `"<1"` or `"!=2"` says. `Conditions.holds(condition, facts, values)` answers; no condition always
-holds.
+`asks` and `of` (the field's own name without it) are what the engine reads. The rest is for the editor: `title`, plain
+`words` with `{}` for the value or name, `word` as typed in a condition line (the field's name without it), `each` one
+step of the − and + buttons, and `names`, the data file that gives names to the values (the stages of a story).
+
+`any`, `all`, `not`, `check` and `checkNot` every project has; without the file the editor knows only those. A value
+fits a pattern when it is the same, or as the pattern `">=3"`, `"<1"` or `"!=2"` says.
+
+The game's scripts give **the same file** to the engine, with `Conditions.describe(facts)`, and add the functions of
+`"ask"` as `ask`: `Conditions.describe({ ..facts, scene: { ..facts.scene, ask: () => sceneId() } })`.
+`Conditions.holds(condition, state, values)` answers; no condition always holds.
 
 A scene file writes `when`. The engine's loops over lamps, halos, things and particle sources ask a function named
 `condition` on the object, so the scripts turn one into the other, for example
-`condition: () => Conditions.holds(when, facts, checks)`.
+`condition: () => Conditions.holds(when, state, checks)`.
 
 ## Triggers
 
@@ -382,6 +425,8 @@ and `fire`.
 | `near` | the name of a thing the area moves with; `x`, `y`, `z` are then relative to it |
 | `on` | `"enter"` (default), `"leave"` or `"inside"` |
 | `every` | for `inside`: seconds between firings |
+| `after` | the feet count as inside only once they have been there this many seconds without a break |
+| `calm` | with `after`: a name the game answers (`around.calm(name, trigger)`); the count starts again while it says no. "No movement", "no talk" or "no key" are the game's to name |
 | `once` | a flag name; when that flag is set the trigger is finished |
 | `evenLocked` | fires while the player is locked too |
 
@@ -409,6 +454,10 @@ People and entrances always stand upright: they have only `rotation`.
 and side for every source. A source may instead stand at the nearest of several points (`near`), differ by where
 the listener is (`areas`), move along with the listener (`follow`), or have a condition. `falloff` says how quickly it
 grows quiet with the distance (usually 1.7).
+
+A source with `carriedBy` (a thing, or the name the scene keeps it under) rides with it, at the offset `carriedAt`
+`[ahead, up, side]`. With `bySpeed` it is as loud as that thing is fast: silent while it stands, all of its `volume`
+from that many metres a second (the wheels of a train).
 
 Sources that would drown each other take turns. The script's `turns` is a list of groups, each `{ name, pause: [from, to] }`
 in seconds, and a source names its `group`: in a group one source speaks at a time, the louder and the longer waiting
@@ -541,6 +590,9 @@ human })` lays what is due once a frame and `Winter.paintTracks` draws it.
   `waves` (`{"by", "of": [[speed, perNumber, phase], …], "abs"}`, products of sines).
 - `when` and `sputter` are `{"waves", "above"}`; a `sputter` replaces the brightness with its `level`, or adds
   `add`, while the product is above the threshold.
+- `less`: `{"of", "by", "byNumber"}` takes `by + byNumber · number` of another rhythm of the file away (the wind over
+  candles); `least` and `most` keep the result within bounds. A wave's fourth number changes its speed with the lamp's
+  number. A script reads a rhythm with `World.brightness({ rhythm: "name" }, Game.time)`.
 - `strength` is how much the rhythm counts when the lamp has no `by`: brightness is `1 − s + s · value`.
   `shiftSecondsByNumber` shifts the waves.
 
@@ -568,9 +620,9 @@ The names of targets, channels, sounds and functions in this example are the gam
 | Level | Fields |
 |---|---|
 | sequence | `scene`, `length` (else to the last thing in it), `once`, `loop` (`[from, to]`), `repeat`, `markers` (`time`, `name`), `fade`, `givesWay`, `tracks` |
-| track | `kind`, `name`, `target`, `mute`, `solo`, `lock`, `pick` (`"one"`: one clip or group plays; `"other"`: never the same twice running), `channels`, `clips`, `events` |
+| track | `kind`, `name`, `target`, `mute`, `solo`, `lock`, `pick` (`"one"`: one clip or group plays; `"other"`: never the same twice running), `channels`, `clips`, `events`, `at`, `near`, `range` (sound tracks: how far, in metres, what has a place is heard; a clip may say its own), `yields` (below) |
 | key of a channel | `time`, `value` (number, list, word, `null`, or a place only the game knows), `ease` (`hold`, `line`, `smooth`, `in`, `out`, `inOut`, `curve`, `turn`), `handles`, `cut` |
-| clip | `start`, `length` (the whole recording if missing), `sound` (a name or a list to pick from), `from`, `volume`, `speed`, `fadeIn`, `fadeOut`, `side`, `loop`, `volumeKeys`, `who`, `text`, `talk` |
+| clip | `start`, `length` (the whole recording if missing), `sound` (a name or a list to pick from), `from`, `volume`, `speed`, `fadeIn`, `fadeOut`, `side`, `loop`, `volumeKeys`, `speedKeys`, `lowpassKeys`, `who`, `text`, `talk`, [notes](#notes-and-chatter), [syllables](#notes-and-chatter) |
 | event | `time`, `call`, `arguments`, `wait` (time waits until the function is done), `seconds` |
 
 Kinds of track: `camera`, `actor`, `person`, `body`, `held`, `touch`, `lamp`, `fade`, `property`, `sound`, `voice`, `music`,
@@ -596,6 +648,40 @@ side, `[left, right]` in radians.
 
 People who stand or walk near the viewer put each foot on the ground right under it: a step (a `floor` with `steps`), a
 slope, a drift. The lower foot carries them and the other leg bends.
+
+An `actor` or `person` track that goes over the floor may give way:
+
+```json
+{"kind": "actor", "target": "truck", "yields": {"within": 3, "width": 2.5, "braking": 1.5, "all": true}, "channels": {…}}
+```
+
+It slows to a halt while somebody stands ahead of it (no further than `within` metres along the way it goes, inside a way
+`width` wide), braking by `braking` metres a second each second (0: at once), and goes on from the same place. With
+`talking` it also waits while its person talks or looks. Only this track falls behind, or with `all` the whole sequence
+waits with it. The stage answers: `others(target)` gives the points `[x, y, z]` of those who can stand in the way, and
+`engaged(target)` whether the one moved is busy. It counts for `Sequence.play`, and for a scene's movement that goes `always` when the script gives `Movements.of` an
+`others` callback (at once, without braking; a movement started by a press or by coming near does not wait).
+`Sequence.pose` itself does not wait.
+
+The same record holds a track for other reasons, so that a walk along points or round a loop can be stood:
+
+| Field | Meaning |
+|---|---|
+| `when` | the name of a condition: it stands while the stage's `held(name, target)` says so |
+| `near` | `{"of": name, "within": metres, "ahead": true}`: it stands while that thing is that near, with `ahead` only in front of it |
+| `atMost` | seconds it stands at most; then it goes on until what held it has let go |
+| `pose` | the pose of the one moved while it stands |
+
+With `when` or `near` alone the way ahead is not looked at; write `within` or `width` as well to have both. Time of
+this track stops while it stands; the rest of the sequence goes on (unless `all`). A `person` or `body` track that
+only moves the body (no `at`) may wait too: `near` then asks where the thing itself is. A movement that goes round
+(`loop`) should say `all`.
+
+A walk (`{"along": points, "speed": n}`) with `"closed": true` comes back to its first point, `times` over.
+
+A `person` track whose target is `"player"` moves the player. Its first key is usually `{"of": "now"}`; the view
+turns only when the track has `turn` (counted as a person's). The stage is told `player: true` at `began` and
+`ended`, to take the controls away meanwhile.
 
 A `touch` track leads the hands of the one who moves to points of a thing and keeps them there, also while the thing
 or the person moves: a handle, the edge of a table, a railing. `target` is a field of the person or a name the stage's
@@ -629,10 +715,190 @@ than a neck reaches. A person or a thing is found by the game: the kit it gives 
 
 A clip of a cue can also leave things to chance. `start`, `volume`, `speed`, `side`, `from` and `variant` may be
 `[low, high]`; `after` and `then` count the start from the start or the end of the clip before; `repeat`, `every`,
-`rest`, `over`, `chance`, `weight` and `group` control repetition and picking.
+`rest`, `over`, `chance`, `weight` and `group` control repetition and picking. `"repeat": "times"` plays as often as
+the start says: `Sequence.cue("bell", { times: 3 })`, once when it says nothing.
+
+`speedKeys` and `lowpassKeys` are lines over the clip like `volumeKeys` (`time` from its start, `value`): the first
+multiplies `speed`, the second is the cutoff of a low-pass filter in hertz. The stage gets them as `speeds` and
+`lowpass`, lists of `[seconds, value]`, beside the `envelope`.
+
+### Fastened and followed
+
+A key of `at`, `turn` or `lookAt` may be a place only the game knows: `{"of": name, "add": [x, y, z], "shown": …}`.
+With `"live": true` it is asked again all the time, so the thing, the camera or the gaze stays with what moves until
+the next key (`ease: "hold"` keeps it there to that moment). `part` names a part of it (a hand, the head, a bucket):
+the stage gets the whole record and says what it knows. With `"turns": true` the offset turns with the anchor: the
+stage answers `at` with four numbers, `[x, y, z, turn]`, the place of the anchor alone and which way it faces
+(degrees), and `add` is counted in its frame (aside, up, ahead). `lag` (seconds) catches up with a followed place softly: a camera that follows is one key.
+
+### Looking toward a point
+
+A key of `turn` or `pitch` may say `{"toward": point, "add": [x, y, z], "shown": degrees}`: the angle at which the
+point is seen from where the thing of the track stands at that moment (its `at` channel, or the thing itself), so the
+eyes stay on it while it walks. `point` is `[x, y, z]`, a name given by `Sequence.play(name, {points: …})` (played: the
+`points` of `given`) or by the script, or a thing the stage knows, with `part` for a part of it; `add` moves the point.
+The height it is seen from is the thing's head when the stage knows one (`part: "head"`). The angle is asked every
+frame and the move to it from the key before eases as any other, the shorter way round. A person or a thing turns from
++z towards +x and a positive pitch lowers its front; the player and the camera turn from -z and a positive pitch looks
+up. A point nobody knows leaves the key at `shown`. In the editor: *Looks at…* on the chosen key.
+
+### Walking along points
+
+A key of `at` whose value is `{"along": points, "speed": 1.2, "stride": 0.7, "sound": "step"}` takes the thing from
+that moment along the points at that speed, faces it the way it goes (`"turns": false` leaves it), and sounds a step
+every `stride` metres, the recordings in turn. The points are `[[x, z] or [x, y, z], …]`, or a name that
+`Sequence.play(name, {points: {that: [...]}})` gives at the start. The walk takes as long as its way asks; everything
+in the sequence that comes after the key comes that much later. A walk whose points nobody gives stays a key at its
+`shown`.
+
+### On several sets at once
+
+`Sequence.play(name, {on: {"curtain": "curtain 2", "man": "man 2"}})` plays the sequence on other things: the names on
+the left, where a track moves them, a sound stays with them, a gaze or a fastened place names them, become the ones on
+the right. Each mapping is a playing of its own. `as` gives it another name to be known by, for `Sequence.stop`. The
+stage's `call(name, args, handle, waits, on)` gets the mapping as `on`, so that a function called by an event knows its
+set.
+
+### Lamps of a rhythm or a group
+
+A `lamp` track whose `target` is `"rhythm:flame"` or `"group:street"` (a lamp's `group` field) multiplies by its
+`power` channel every lamp and glow of that rhythm or group while the sequence plays; the stage is not asked.
+
+```json
+{"kind": "lamp", "target": "rhythm:flame", "channels": {"power": [{"time": 0, "value": 1}, {"time": 1, "value": 1.7}]}}
+```
+
+### Written words
+
+A key of a word channel with `"ease": "write"` writes the word of the next key letter by letter until that key; what
+both words begin with is there from the start.
+
+### Where a sound is heard from
+
+A sound clip, or a whole sound track, may name its place with the words triggers use: `"at": [x, y, z]`, or `"near"`, the
+name of a thing or a person it stays with. The stage gets `at` or `near` with the sound and sets its side and loudness;
+without them the sound is heard as before. A clip's own place counts before its track's. `"range"` (metres, on the clip
+or its track) says how far it carries; the stage gets it with the sound and has its own default.
+
+`Sequence.play(name, {given: …})` keeps `given` with that playing; `Sequence.given()` returns it while the stage is
+being asked about one of its tracks or events, so that two sequences running at once keep their own.
+
+In a cue `length` may be left to chance, `[low, high]`, or be `"given"`: `Sequence.cue("lift", { length: 6 })` then
+lasts that long, and a clip with `then` follows its end (`"then": -0.3` counts back from it).
+
+### Clips repeated as one
+
+A clip with `clips` of its own is a group: they play as one, their `start`, `after` and `then` counted from the start of
+the round. `repeat` says how many rounds, `every` how long from one round to the next, or else `rest` how long after the
+last sound of a round (a number or [low, high], drawn each time). `chance`, `after`, `then`, `weight` and `group` of the
+outer clip are those of the whole.
+
+`"drift": {"volume": [from, to], "speed": [from, to]}` multiplies what every sound of a round has, going evenly from the
+first round to the last. It works the same over the `repeat` of a single clip in a cue.
+
+```json
+{"start": 0, "repeat": 5, "rest": [0.4, 0.9], "drift": {"speed": [1, 1.3], "volume": [0.4, 1]},
+ "clips": [{"start": 0, "sound": "scrape"}, {"then": 0.2, "sound": "rubble"}]}
+```
+
+`"rhythm"` on a clip makes its loudness go by one of the rhythms of lamps (`lampRhythms.json`), with `by` (how much it
+wavers) and `number` (which one of many) as a lamp has them. A sound of a cue with no `length` takes the loudness of the
+moment it starts.
+
+A sequence that goes round (`loop`) may stand between its rounds: `"rest": [low, high]` seconds, at the end of a round.
+
+### Notes and chatter
+
+A clip with `notes` is a tune, on a sound track of a sequence or in a cue:
+
+```json
+{"start": 0, "sound": ["piano_48", "piano_60"], "pitches": [48, 60], "tempo": 100, "key": 60,
+ "notes": [[4, 1], [7, 1], [null, 0.5], [4, 2, 0]], "voices": [0, -12], "wrong": 0.05}
+```
+
+| Field | Meaning |
+|---|---|
+| `notes` | `[pitch, beats]`, one after another; `[null, beats]` is a rest; `[pitch, beats, to]` slides to the pitch `to` |
+| `sound`, `pitches` | the instrument: recordings and the pitch each was made at; the nearest one is retuned |
+| `wave` | instead of recordings: `sine`, `square`, `sawtooth` or `triangle`, made by the stage, which gets `wave` and `frequency` |
+| `tempo` | beats a minute (120) |
+| `key` | added to every pitch (0); pitches are MIDI numbers, 69 is 440 Hz |
+| `scale` | semitones of a scale, such as `[0, 2, 4, 5, 7, 9, 11]`: the notes are then degrees of it, from `key` |
+| `voices` | every note sounds once for each, this many semitones higher (`[0]`) |
+| `wrong` | the share of notes a step off (a degree with a scale, else a semitone) |
+| `hold` | the share of its length a note sounds (1); above 1 it rings into the next |
+| `spread` | each sound starts up to this many seconds late, so that voices do not strike as one |
+
+`volume`, `speed` and `side` given as `[low, high]` are drawn for every note; `fadeIn` and `fadeOut` are those of each
+note; `volumeKeys` and `lowpassKeys` run over the whole tune. Without `length` the clip is as long as its notes. In a
+cue `repeat`, `every`, `rest`, `chance`, `then` and `after` take the tune as one sound.
+
+A clip may also be a sound the speaker makes itself, with no recording and no notes:
+
+```json
+{"start": 0, "wave": "square", "frequency": 660, "to": 330, "length": 0.1, "volume": 0.06, "decay": true}
+{"start": 0.1, "wave": "noise", "filter": "highpass", "frequency": 5200, "q": 0.8, "length": 0.05, "volume": 0.045}
+```
+
+| Field | Meaning |
+|---|---|
+| `wave` | `sine`, `square`, `sawtooth`, `triangle` or `noise` |
+| `frequency` | hertz at speed 1 (440): of the wave, or of the filter of the noise; `speed` multiplies it |
+| `to` | the frequency it slides to by the end, exponentially |
+| `filter`, `q` | the filter of noise (`bandpass`, `highpass`, `lowpass`) and its quality (1) |
+| `partials` | the waves one sound of an instrument is made of, `[ratio, level, attack, release]` each: the frequency times `ratio`, the loudness times `level`, rising in `attack` and dying away in `release` seconds (both may be left out: the clip's `fadeIn` and `fadeOut`); on a struck wave `release` is how long that wave rings. Also for every note of a tune (an organ, a bell) |
+| `decay` | struck: a short straight rise (`fadeIn`, else the speaker's own) and an exponential fall to silence over `length`; also for the notes of a tune, whose slides then go by frequency. Noise always falls so |
+
+A `speed` or `volume` of `[low, high]` is drawn at each playing, on a sound track of a sequence as in a cue. A made
+sound needs a `length`. The stage gets `wave`, `frequency`, `to`, `filter`, `q`, `decay` and, when struck,
+`volume` and `fadeIn`. A cue's `output` option is handed to the stage with every sound, made or recorded.
+
+A clip with `syllables` is speech without words, made of one short recording or several:
+
+```json
+{"sound": "syllable", "syllables": [10, 24], "sentence": [4, 11], "pause": [0.18, 0.55], "speed": [0.95, 1.06]}
+```
+
+`syllables` is how many (a number, `[low, high]`, or `"times"` for what the start of the cue says), `sentence` how many
+make a sentence (`[4, 11]`), `pause` the seconds between sentences (`[0.18, 0.55]`), `over` the share of a syllable's
+recording after which the next one comes (`[0.72, 0.98]`), `fall` how much lower and quieter a sentence ends (0.2).
+`speed` is drawn for every syllable; the voice of one speaker is the `tempo` the start of the cue gives. With `every`
+the syllables come at that beat instead. A sound track of a sequence does not know how long a recording is: there they
+come every `every` seconds (0.16).
 
 ## Talks
 
-Talks are lists of steps (lines, questions, conditions, sounds, camera) kept in data files, which the editor shows
-as nodes. The steps the editor knows are listed in `engine/graph/story.blood`; playing them is the job of the game's
-scripts.
+A file of `data/talks/` is a record of talks by name (who or where, then what). A talk is a list of steps,
+`{"steps": [...]}`, `{"variants": [{"when", "steps"}]}` (the first whose condition holds) or
+`{"nextTalks": [[...], [...]]}` (one more at each visit). A step is known by its field:
+
+| Step | |
+|---|---|
+| `{"who", "text"}`, `{"narration"}` | a line; lines side by side are one talk |
+| `{"who", "texts": [{"when", "text"}]}`, `{"who", "inTurn": [...]}` | a line by condition, or a new one at each visit |
+| `{"who", "question", "answers": [{"text", "steps"}]}` | the player chooses; an answer's steps are its own way |
+| `{"variants": [{"when", "steps"}]}`, `{"descriptions": [...]}` | a way by condition, or the next one each time |
+| `{"remember": {"flag": 1}}` | writes flags |
+| `{"pause"}`, `{"sound"}`, `{"backdrop"}`, `{"effect"}`, `{"fadeOut"}`, `{"fadeIn"}`, `{"camera"}`, `{"shot"}`, `{"dolly"}`, `{"closeUp"}`, `{"hold"}`, `{"player"}`, `{"card"}`, `{"subtitle"}`, `{"badge"}`, `{"go"}`, `{"run"}`, `{"save"}` | what they say; the game does them |
+| `{"end": true}` | ends the talk |
+
+Any step takes `when`. `{name}` in a text is filled from the values the talk is played with.
+
+What only one game has it describes in `data/steps.json`, by the field of the step:
+
+```json
+{
+  "money": {"title": "money", "colour": "green", "note": "Adds or takes away money.",
+            "new": {"money": -500}, "changes": {"add": "zlotys"}, "says": "money {}"},
+  "give":  {"title": "give", "new": {"give": "key"}, "may": {"quiet": true}, "changes": {"put": "stuff"}}
+}
+```
+
+`new` is a fresh step (a number there makes the editor ask for a number), `may` the settings it can take besides
+`when`, each with its usual value, `colour` a name (green, red, amber, violet, blue, teal, grey) or `#RRGGBB`, `says`
+the words on its mark. `changes` says what it does to the state conditions ask about: `set` a field (a record of
+names is written into a record), `add` to a number, `put` a name into a record or `take` it out. The editor reads
+both files; so does its rehearsal of a talk.
+
+`library/scripts/talks.bleed` plays talks. A game gives it its deeds (how a line is said, what a `sound` does) and
+the two files; a step with `changes` needs no deed. See the block's head, and `examples/cellar/scripts/talking.bleed`.

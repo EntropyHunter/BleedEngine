@@ -8,11 +8,13 @@ namespace bleed_engine.world
 // part, plus a `bump` (an arc over the part), plus `random` (a new level each round), plus `waves` (products of waves,
 // with `abs` only their size); a `sputter` then
 // replaces or raises it while a product of quick waves is above its threshold. A wave is a sine of
-// `speed · time + perNumber · number + phase`.
+// `(speed + speedByNumber · number) · time + perNumber · number + phase`.
+//
+// What one rhythm gives, another may dim (`less`: the wind over candles), and `least` and `most` keep the end within bounds.
 
-/// A sine of time and of the lamp's number.
+/// A sine of time and of the lamp's number; the number may change its speed too.
 @derive(Copy)
-struct Wave { speed: f64, per_number: f64 = 0.0, phase: f64 = 0.0 }
+struct Wave { speed: f64, per_number: f64 = 0.0, phase: f64 = 0.0, speed_by_number: f64 = 0.0 }
 
 /// Several waves multiplied and made `by` times as large; with `abs` only the size of the product counts.
 struct Product { by: f64, waves: Vec<Wave>, abs: bool = false }
@@ -65,7 +67,14 @@ pub struct Rhythm {
     /// How strongly the rhythm wavers when the lamp does not say: 1 − s + s · brightness. 1 keeps the brightness as it is.
     strength: f64 = 1.0
     parts: Vec<Part>
+    /// The rhythm that dims this one: `by + byNumber · number` of it is taken away.
+    less: Option<Less>
+    least: f64 = -1.0e30
+    most: f64 = 1.0e30
 }
+
+/// `of` is the name of another rhythm in the same file.
+pub struct Less { pub of: str, by: f64, by_number: f64 = 0.0 }
 
 /// Brightness at a moment of the game, in seconds. `strength` below 0 means the one of the rhythm.
 pub fn Rhythm.at(rhythm: Rhythm, moment: f64, number: f64, strength: f64) -> f64 {
@@ -80,6 +89,17 @@ pub fn Rhythm.at(rhythm: Rhythm, moment: f64, number: f64, strength: f64) -> f64
     }
     let s = if strength < 0.0 { rhythm.strength } else { strength }
     1.0 - s + s * value
+}
+
+/// The brightness once the rhythm that dims it gives `other`, kept between `least` and `most`.
+pub fn Rhythm.limited(rhythm: Rhythm, value: f64, other: f64, number: f64) -> f64 {
+    let left = if rhythm.less is .Some(l) { value - other * (l.by + l.by_number * number) } else { value }
+    if left < rhythm.least { rhythm.least } else if left > rhythm.most { rhythm.most } else { left }
+}
+
+/// The name of the rhythm that dims this one.
+pub fn Rhythm.dimmed_by(rhythm: Rhythm) -> Option<str> {
+    if rhythm.less is .Some(l) { .Some(l.of.clone()) } else { .None }
 }
 
 /// The place in the cycle and the number of the round.
@@ -115,7 +135,7 @@ fn Part.brightness(p: Part, place: f64, round: f64, time: f64, number: f64) -> f
     value
 }
 
-fn Wave.at(w: Wave, time: f64, number: f64) -> f64 { std.f64.sin(time * w.speed + number * w.per_number + w.phase) }
+fn Wave.at(w: Wave, time: f64, number: f64) -> f64 { std.f64.sin(time * (w.speed + number * w.speed_by_number) + number * w.per_number + w.phase) }
 
 fn Threshold.holds(t: Threshold, time: f64, number: f64) -> bool {
     let product: f64 = 1.0
@@ -130,8 +150,15 @@ pub struct BadRhythm { pub message: str }
 
 /// A rhythm as the data file says it; the error names what is wrong.
 pub fn read_rhythm(data: bleed_engine.data.Value) -> Rhythm fails { BadRhythm } {
-    known(data, ["label", "says", "group", "cycle", "shiftSecondsByNumber", "strength", "parts"])?
-    let out = Rhythm { parts: [], seconds_by_number: data.number_or("shiftSecondsByNumber", 0.0), strength: data.number_or("strength", 1.0) }
+    known(data, ["label", "says", "group", "cycle", "shiftSecondsByNumber", "strength", "parts", "less", "least", "most"])?
+    let out = Rhythm { parts: [], seconds_by_number: data.number_or("shiftSecondsByNumber", 0.0), strength: data.number_or("strength", 1.0),
+        less: .None, least: data.number_or("least", -1.0e30), most: data.number_or("most", 1.0e30) }
+    if data.find("less") is .Some(l) {
+        known(l, ["of", "by", "byNumber"])?
+        let of = l.text_or("of", "")
+        if of.len() == 0 { fail BadRhythm { message: "“less” needs “of”: the name of the rhythm that dims this one" } }
+        out.less = .Some(Less { of, by: l.number_or("by", 1.0), by_number: l.number_or("byNumber", 0.0) })
+    }
     if data.find("cycle") is .Some(c) {
         known(c, ["turns", "turnsByNumber", "seconds", "secondsByNumber", "every", "shiftByNumber"])?
         out.cycle = if c.has("seconds") { Cycle.Seconds } else { Cycle.Turns }
@@ -185,10 +212,11 @@ fn read_waves(data: bleed_engine.data.Value) -> Vec<Wave> fails { BadRhythm } {
     let out: Vec<Wave> = []
     for k in 0..data.items.len() {
         let w = data.items[k]
-        if w.items.len() == 0 || w.items.len() > 3 { fail BadRhythm { message: "a wave is [speed, perNumber, phase]" } }
+        if w.items.len() == 0 || w.items.len() > 4 { fail BadRhythm { message: "a wave is [speed, perNumber, phase, speedByNumber]" } }
         let second = if w.items.len() > 1 { w.items[1].x } else { 0.0 }
         let third = if w.items.len() > 2 { w.items[2].x } else { 0.0 }
-        out.push(Wave { speed: w.items[0].x, per_number: second, phase: third })
+        let fourth = if w.items.len() > 3 { w.items[3].x } else { 0.0 }
+        out.push(Wave { speed: w.items[0].x, per_number: second, phase: third, speed_by_number: fourth })
     }
     out
 }
