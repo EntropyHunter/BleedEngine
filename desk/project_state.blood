@@ -42,7 +42,7 @@ pub fn Whole.new() -> Whole {
 /// Bytes the index reads in one frame.
 const WORK_BYTES: u64 = 400000
 
-fn App.version_of_file(s: App, name: str) -> u64 {
+pub fn App.version_of_file(s: App, name: str) -> u64 {
     if name.ends_with(".bleed") {
         // By number: a loop over the scripts themselves would copy each with its text, for every file of the project.
         for i in 0..s.scripts.len() { if s.scripts[i].name == name { return s.scripts[i].version + 1 } }
@@ -51,8 +51,16 @@ fn App.version_of_file(s: App, name: str) -> u64 {
     s.studio.version_of(name)
 }
 
-fn App.text_of_file(mut s: App, name: str) -> str {
+/// Whether the index holds the file as it is now.
+pub fn App.index_is_fresh(s: App, name: str) -> bool {
+    let version = s.version_of_file(name)
+    version != 0 && ((try s.whole.fed.get(name)).ok() ?? 0) == version
+}
+
+fn App.text_of_file(s: App, name: str) -> str {
     for i in 0..s.scripts.len() { if s.scripts[i].name == name { return s.scripts[i].text.clone() } }
+    // The copy the index holds spares writing a large file again.
+    if s.index_is_fresh(name) && s.whole.index.file(name) is .Some(k) { return s.whole.index.files[k].text.clone() }
     s.studio.text_of(name)
 }
 
@@ -62,19 +70,44 @@ pub fn App.feed_index(mut s: App) {
     if s.dragging != Dragging.Nothing || s.looking || s.canvas.grab != Grab.Nothing || s.studio.modal is .Some(_) { return }
     for i in 0..s.files.len() {
         let name = s.files[i].name.clone()
-        if !name.ends_with(".bleed") && !name.ends_with(".json") || name.starts_with("graphs/") { continue }
-        let version = s.version_of_file(name)
-        let heard = (try s.whole.fed.get(name)).ok() ?? 0
-        if version == 0 || heard == version { continue }
-        s.whole.fed.insert(name.clone(), version)
-        let text = s.text_of_file(name)
-        s.remember_start(name, text)
-        let kept = text.clone()
-        if !s.studio.tell_index(name, move kept, mut s.whole.index) { s.whole.index.set_file(name, move text) }
-        s.whole.busy = true
-        s.whole.problems_old = true
-        if name == bleed_engine.graph.FACTS_FILE || name == bleed_engine.graph.STEPS_FILE { s.take_rules() }
+        s.feed_file(name)
     }
+}
+
+fn App.feed_file(mut s: App, name: str) {
+    if !name.ends_with(".bleed") && !name.ends_with(".json") || name.starts_with("graphs/") { return }
+    let version = s.version_of_file(name)
+    let heard = (try s.whole.fed.get(name)).ok() ?? 0
+    if version == 0 || heard == version { return }
+    // Asked before the new version counts as heard: the index still has the old text.
+    let text = s.text_of_file(name)
+    s.whole.fed.insert(name.clone(), version)
+    s.past.seen.before_index(name, version, s.whole.index)
+    s.studio.tell_index(name, move text, mut s.whole.index)
+    s.whole.busy = true
+    s.whole.problems_old = true
+    if name == bleed_engine.graph.FACTS_FILE || name == bleed_engine.graph.STEPS_FILE { s.take_rules() }
+}
+
+/// A scene that arrives while the project is read is told to the index and packed at once: the memory a program has
+/// taken is never given back, so the trees must not all be there at the same time.
+pub fn App.put_away(mut s: App, name: str) {
+    if !s.studio.may_pack(name) { return }
+    s.feed_file(name)
+    s.studio.pack(name)
+}
+
+/// Packs the scenes nobody looks at.
+pub fn App.settle_files(mut s: App) {
+    let wanted: Vec<str> = [s.file.clone()]
+    for i in 0..s.boards.len() { wanted.push(s.boards[i].file.clone()) }
+    s.studio.settle(wanted)
+}
+
+/// After the project is read: its files stand in the index in the order of the list, whichever was told first.
+pub fn App.order_index(mut s: App) {
+    let names: Vec<str> = [f.name.clone() for f in s.files]
+    s.whole.index.put_in_order(names)
 }
 
 /// The steps and facts the project describes, for the talks that are open too.
@@ -85,7 +118,8 @@ fn App.take_rules(mut s: App) {
 
 /// One frame's worth of reading; true when the window has something new to show.
 pub fn App.index_work(mut s: App) -> bool {
-    if !s.whole.busy { return false }
+    // Not while the project arrives: scenes are told one by one, and the problems would be counted again and again.
+    if !s.whole.busy || s.next_scene.len() > 0 { return false }
     s.whole.busy = s.whole.index.work(WORK_BYTES)
     if s.whole.busy { return false }
     s.recount()
@@ -98,7 +132,11 @@ pub fn App.index_work(mut s: App) -> bool {
 pub fn App.recount(mut s: App) {
     if s.whole.busy || !s.whole.problems_old { return }
     s.whole.problems_old = false
-    s.whole.problems = s.whole.index.problems(s.whole.known)
+    let found: Vec<bleed_engine.project.FoundPath> = []
+    s.whole.problems = s.whole.index.problems_with(s.whole.known, mut found) { file, at =>
+        if s.index_is_fresh(file) { s.studio.path_at(file, at) } else { .None }
+    }
+    s.whole.index.keep_paths(move found)
 }
 
 pub fn App.search_for(mut s: App, move words: str) {

@@ -44,7 +44,7 @@ async function start() {
   if (!gl) throw new Error('This browser has no WebGL2.');
   const module = await Editor.load('editor.wasm');
   const editor = await Editor.start(module, gl, files.pictures);
-  await files.open(PACKS, module);
+  await files.open(PACKS);
   await SoundEdits.open(module);
   await SoundEdits.load();
   const ui = await openWindow(editor.surface(), innerWidth, innerHeight, false);
@@ -262,16 +262,24 @@ async function start() {
   };
   setInterval(() => unsaved && hear(moment({ why: 'auto' })), 60000);
 
+  /** Gives the engine a file and lets its bytes go at once: a browser may keep thousands of such buffers for long. */
+  async function give(name) {
+    const content = await files.read(name);
+    editor.file(name, content);
+    content.transfer?.(0);
+  }
+
   async function deed(order) {
     const { do: name, file } = order;
     const taken = takes.obey(order, tell);
     if (taken) return taken;
     if (name === 'readall') {
-      for (const one of order.files) editor.file(one, await files.read(one));
+      for (const one of order.files) await give(one);
       step();
+      // The whole project has been given over: neither the pieces of the packs nor their engine need stay.
+      Packs.rest();
     } else if (name === 'read') {
-      const content = await files.read(file);
-      editor.file(file, content);
+      await give(file);
       step();
     } else if (name === 'write') {
       try {
@@ -320,7 +328,8 @@ async function start() {
     } else if (name === 'wear') {
       const textures = await files.wear(file, order.layer, places.last, order.save);
       places.repainted();
-      hear({ do: 'repaint', textures, side: files.side });
+      hear({ do: 'repaint', textures, side: files.side, layer: order.layer });
+      files.dropPictures();
     } else if (name === 'project') {
       await project(order.what);
     } else if (name === 'resolve') {
@@ -438,6 +447,7 @@ async function start() {
   const list = await fetch('scripts.json').then((answer) => answer.json()).catch(() => ({}));
   const extras = list.play ?? {};
   hear({ do: 'start', basics: await importer.loadBasics(), files: files.list(), textures: await files.readTextures(), side: files.side, scene: query.get('scene') ?? extras.scene ?? '', sequence: query.get('sequence') ?? '', history: await files.recall(), situations: await situations(), marks: remembered(), pins: JSON.parse(localStorage.getItem('bleed-engine-editor-pins') || '[]'), layout: localStorage.getItem('bleed-engine-editor-layout') ?? '', scrolling: localStorage.getItem('bleed-engine-editor-scrolling') ?? '' });
+  files.dropPictures();
   takes.tell();
   byId('start').hidden = true;
   await disputes();

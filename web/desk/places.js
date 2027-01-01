@@ -243,20 +243,23 @@ export class Places {
     if (!canvas) {
       canvas = document.createElement('canvas');
       const portrait = s.slotId >= 2000000;
-      const picture = portrait ? this.portraits.get(s.slotId) : this.files.pictures[layer];
       // The large ones keep the texture's own pixels, enlarged without smoothing; the small ones are drawn smoothly.
       const large = !portrait && s.slotId >= LARGE;
       const shot = s.slotId >= SHOTS;
+      const picture = portrait ? this.portraits.get(s.slotId) : undefined;
       // A copy of the 3D picture keeps the size it was taken in.
-      const own = large || (portrait && !shot);
-      canvas.width = own && picture ? picture.width : shot ? 192 : portrait ? 96 : 64;
-      canvas.height = own && picture ? picture.height : shot ? 108 : portrait ? 96 : 64;
+      const own = large ? this.files.sizes[layer] : shot ? undefined : picture;
+      canvas.width = own ? own.width : shot ? 192 : portrait ? 96 : 64;
+      canvas.height = own ? own.height : shot ? 108 : portrait ? 96 : 64;
       if (large) canvas.style.imageRendering = 'pixelated';
-      // A squared ground shows where a texture is see-through.
+      // A squared ground shows where a texture is see-through, and stands alone until the picture has been decoded.
       if (!portrait) canvas.style.background = SQUARES;
-      if (picture) canvas.getContext('2d').drawImage(picture, 0, 0, canvas.width, canvas.height);
       this.thumbs.append(canvas);
       this.pictures.set(s.slotId, canvas);
+      const draw = (image) => canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+      if (picture) draw(picture);
+      // The canvas is this slot's alone, and the slot names the texture: a picture that comes late cannot be wrong.
+      else if (!portrait) this.files.picture(layer, draw);
     }
     this.box(canvas, s);
     // A written-over picture is made again when its size changes.

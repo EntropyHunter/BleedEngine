@@ -155,7 +155,10 @@ export class Importer {
   async stored(textures, sounds) {
     if (!textures && !sounds.length) return;
     await Packs.save();
-    if (textures) this.hear({ do: 'textures', textures: await this.files.readTextures(), side: this.files.side });
+    if (textures) {
+      this.hear({ do: 'textures', textures: await this.files.readTextures(), side: this.files.side });
+      this.files.dropPictures();
+    }
     if (sounds.length) this.hear({ do: 'added', files: sounds });
   }
 

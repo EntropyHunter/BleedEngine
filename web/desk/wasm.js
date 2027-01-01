@@ -1,5 +1,7 @@
 /* The editor's module: the engine and the window, both written in Blood. */
 const STACK = 16 << 20;
+/** The worker that counts light is let go after this long without work (ms). */
+const LIGHT_IDLE = 30000;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
@@ -73,23 +75,37 @@ export class Editor {
   /** Gives the window a file it asked for. */
   file(name, content) {
     const head = encoder.encode(name);
-    const whole = new Uint8Array(head.length + content.byteLength);
-    whole.set(head);
-    whole.set(new Uint8Array(content), head.length);
-    this.put(whole);
+    // Written straight into the engine's memory: a copy joined here first would be as large as the file.
+    const at = Number(this.wasm.desk_room(this.handle, head.length + content.byteLength));
+    const room = new Uint8Array(this.wasm.memory.buffer, at, head.length + content.byteLength);
+    room.set(head);
+    room.set(new Uint8Array(content), head.length);
     this.wasm.desk_file(this.handle, head.length);
   }
 
   /** Gives the light of the scene to a worker to count; `onLight` is called when some of it came. */
   countApart(module, onLight) {
+    this.lighting = { module, onLight };
+    this.startLight();
+  }
+
+  /** A worker that counts light; it is let go after a while without work and started again for the next. */
+  startLight() {
+    const { module, onLight } = this.lighting;
     const worker = new Worker(new URL('./light-worker.js', import.meta.url), { type: 'module' });
+    this.worker = worker;
+    this.ready = false;
     worker.onmessage = ({ data }) => {
       if (data.ready) {
-        // Until now, and always when there is no worker, the editor counts light itself.
-        this.worker = worker;
-        this.wasm.desk_light_apart(this.handle);
+        this.ready = true;
+        // Until the first one is ready, and always when there is no worker, the editor counts light itself.
+        if (!this.apart) this.wasm.desk_light_apart(this.handle);
+        this.apart = true;
+        this.restLater();
         return onLight();
       }
+      // The answer to a task that another one has followed says nothing about the later one.
+      if (data.last && data.ticket === this.sent) this.restLater();
       this.put(data.light);
       this.wasm.desk_light_came(this.handle, data.ticket);
       onLight();
@@ -98,15 +114,28 @@ export class Editor {
     worker.postMessage({ module });
   }
 
+  restLater() {
+    clearTimeout(this.resting);
+    this.resting = setTimeout(() => {
+      this.worker.terminate();
+      this.worker = null;
+    }, LIGHT_IDLE);
+  }
+
   /** Sends the worker its next task, when there is one. */
   sendLight() {
-    const ticket = this.worker ? this.wasm.desk_light_ticket(this.handle) : 0;
+    const ticket = this.apart ? this.wasm.desk_light_ticket(this.handle) : 0;
     if (!ticket) return;
+    if (!this.worker) this.startLight();
+    // The task waits in the window until the worker can take it.
+    if (!this.ready) return;
+    clearTimeout(this.resting);
     const task = [Float64Array, Float64Array, Float64Array, Uint32Array, Uint8Array].map((Numbers, which) => {
       const answer = BigInt.asUintN(64, this.wasm.desk_light_part(this.handle, which));
       return new Numbers(this.wasm.memory.buffer, Number(answer & 0xffffffffn), Number(answer >> 32n)).slice();
     });
     this.wasm.desk_light_sent(this.handle);
+    this.sent = ticket;
     this.worker.postMessage({ ticket, task }, task.map((part) => part.buffer));
   }
 

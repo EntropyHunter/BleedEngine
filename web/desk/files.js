@@ -8,14 +8,30 @@ function usualSide(images) {
   return [...times].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0]?.[0] ?? 128;
 }
 
+/** The engine's copy that reads the packs is let go after this long without work (ms). */
+const IDLE = 10000;
+/** How many decoded pictures of textures are kept for lists and drawers; those not used for longest go first. */
+const KEPT = 256;
+
 export class Files {
   constructor() {
     this.textures = [];
+    /** What the graphics card is filled from, by layer: whole only from reading until `dropPictures`. */
     this.pictures = [];
+    /** By layer: the file of the texture, and the size of its picture. */
+    this.textureFiles = [];
+    this.sizes = [];
+    /** Pictures the person painted in this session, by layer: they stand for their files. */
+    this.painted = new Map();
+    /** Decoded pictures by layer, the one used longest ago first. */
+    this.kept = new Map();
+    /** Pictures being decoded: layer → who waits for it. */
+    this.coming = new Map();
   }
 
-  async open(packs, module) {
-    await Packs.open(packs, { engine: module });
+  async open(packs) {
+    // The small engine: its copy can be let go when nothing is read and started again at once.
+    await Packs.open(packs, { engine: 'bleed-engine.wasm', idle: IDLE });
   }
 
   /**
@@ -31,18 +47,86 @@ export class Files {
     return this.dataFolder ? inData : name;
   }
 
-  /** Reads all textures; gives what the window wants to know about them. */
+  /** Reads all textures; gives what the window wants to know about them. Call `dropPictures` once the window has heard it. */
   async readTextures() {
     const list = Packs.list('textures/').map((file) => ({ file, ...Packs.info(file) })).sort((a, b) => a.layer - b.layer);
     const images = await Promise.all(list.map(({ file }) => Packs.image(file)));
+    this.textureFiles = [];
+    this.sizes = [];
+    this.painted.clear();
+    this.forget();
     const textures = list.map(({ file, layer, texture, coverage }, i) => {
       const name = texture ?? file.slice('textures/'.length, -'.png'.length);
       this.pictures[layer] = images[i];
+      this.textureFiles[layer] = file;
+      this.sizes[layer] = { width: images[i].width, height: images[i].height };
       return { name, layer, coverage: coverage ?? 1, file, width: images[i].width, height: images[i].height };
     });
-    for (let i = 0; i < this.pictures.length; i++) this.pictures[i] ??= images[0];
+    for (let i = 0; i < this.pictures.length; i++) {
+      this.pictures[i] ??= images[0];
+      this.textureFiles[i] ??= list[0]?.file;
+      this.sizes[i] ??= this.sizes[list[0]?.layer];
+    }
     this.side = usualSide(images);
     return textures;
+  }
+
+  /** Lets go of the decoded pictures once the card has them: a thousand of them are some 70 MB. */
+  dropPictures() {
+    for (const picture of this.pictures) picture?.close?.();
+    this.pictures.length = 0;
+  }
+
+  /**
+   * Gives `use` the picture of a layer: at once when it is kept, else when it has been decoded. `use` must draw it and
+   * not hold on to it.
+   */
+  picture(layer, use) {
+    const painted = this.painted.get(layer);
+    if (painted) return use(painted);
+    const known = this.kept.get(layer);
+    if (known) {
+      this.kept.delete(layer);
+      this.kept.set(layer, known);
+      return use(known);
+    }
+    const waiting = this.coming.get(layer);
+    if (waiting) {
+      waiting.push(use);
+      return;
+    }
+    const uses = [use];
+    const coming = this.coming;
+    coming.set(layer, uses);
+    Packs.image(this.textureFiles[layer]).then(
+      (picture) => {
+        // The textures were read anew meanwhile: those who wait get the picture as it is now.
+        if (coming !== this.coming) {
+          picture.close();
+          for (const one of uses) this.picture(layer, one);
+          return;
+        }
+        coming.delete(layer);
+        this.kept.set(layer, picture);
+        for (const one of uses) one(picture);
+        for (const [old, image] of this.kept) {
+          if (this.kept.size <= KEPT) break;
+          image.close();
+          this.kept.delete(old);
+        }
+      },
+      (error) => {
+        coming.delete(layer);
+        console.warn(error);
+      },
+    );
+  }
+
+  /** Drops what was kept and what is on the way. */
+  forget() {
+    for (const picture of this.kept.values()) picture.close();
+    this.kept.clear();
+    this.coming = new Map();
   }
 
   /** The points of a texture, row by row. */
@@ -57,12 +141,17 @@ export class Files {
     return { width: picture.width, height: picture.height, bytes };
   }
 
-  /** Puts the painted picture on its layer; `save` writes it into the packs too. Gives the list of textures. */
+  /**
+   * Puts the painted picture on its layer; `save` writes it into the packs too. Gives the list of textures; the window
+   * hears it and then `dropPictures` is called.
+   */
   async wear(name, layer, painted, save) {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = this.side;
     canvas.getContext('2d').drawImage(painted, 0, 0, this.side, this.side);
     this.pictures[layer] = canvas;
+    this.painted.set(layer, canvas);
+    this.sizes[layer] = { width: this.side, height: this.side };
     if (save) {
       const png = await new Promise((done) => painted.toBlob(done, 'image/png'));
       Packs.put(name, new Uint8Array(await png.arrayBuffer()), Packs.info(name));
@@ -70,7 +159,7 @@ export class Files {
     }
     return Packs.list('textures/').map((file) => {
       const { texture, layer, coverage } = Packs.info(file);
-      const { width, height } = this.pictures[layer];
+      const { width, height } = this.sizes[layer];
       return { name: texture ?? file.slice(9, -4), layer, coverage: coverage ?? 1, file, width, height };
     });
   }

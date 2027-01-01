@@ -54,7 +54,7 @@ async function count(ticket, task) {
         whole.set(part, to);
         to += part.length;
       }
-      postMessage({ ticket, light: whole }, [whole.buffer]);
+      postMessage({ ticket, light: whole, last: done === all }, [whole.buffer]);
       parts = [];
       gathered = 0;
     }

@@ -26,14 +26,29 @@ class PackDesk {
   static stubs = new Proxy({}, { get: (_, name) => (name.startsWith('js_address') ? (at) => at : () => 0) });
 
   /** A desk of a module of any size: a page may not start one above 8 MB without waiting for it. */
-  static async start(module) {
-    return new PackDesk(module, await WebAssembly.instantiate(module, { env: PackDesk.stubs }));
+  static async start(module, idle) {
+    return new PackDesk(module, await WebAssembly.instantiate(module, { env: PackDesk.stubs }), idle);
   }
 
-  /** `module` is the compiled bleed-engine.wasm, `instance` what was started from it already. */
-  constructor(module, instance) {
+  /** Lets the instance and its memory go until the next call. */
+  rest() {
+    clearTimeout(this.timer);
+    this.wasm = null;
+  }
+
+  /**
+   * `module` is the compiled bleed-engine.wasm, `instance` what was started from it already. With `idle` the instance
+   * is let go after so many ms without a call, and the next call starts another: only for a module small enough to be
+   * started without waiting.
+   */
+  constructor(module, instance, idle = 0) {
     this.module = module;
-    this.wasm = (instance ?? new WebAssembly.Instance(module, { env: PackDesk.stubs })).exports;
+    this.idle = idle;
+    this.start(instance);
+  }
+
+  start(instance) {
+    this.wasm = (instance ?? new WebAssembly.Instance(this.module, { env: PackDesk.stubs })).exports;
     const stack = 1 << 20;
     this.wasm.stack.value = ((this.wasm.blood_alloc(stack, 16) + stack) & ~15) >>> 0;
     this.desk = this.wasm.bleed_engine_pack_new();
@@ -41,6 +56,12 @@ class PackDesk {
 
   /** Writes a request, calls, and gives a copy of the answer; a refusal is thrown with the engine's message. */
   call(name, request, ...args) {
+    if (!this.wasm) this.start();
+    if (this.idle) {
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.rest(), this.idle);
+      this.timer.unref?.();
+    }
     const at = this.wasm.bleed_engine_pack_room(this.desk, request.length) >>> 0;
     new Uint8Array(this.wasm.memory.buffer).set(request, at);
     const result = this.wasm[name](this.desk, ...args);
@@ -183,10 +204,11 @@ class OpenPack {
     return held.bytes;
   }
 
-  static letGo() {
+  /** Lets go the pieces unused for `unused` ms. */
+  static letGo(unused = OpenPack.UNUSED) {
     const now = performance.now();
     for (const pack of OpenPack.holding) {
-      for (const [number, held] of pack.pieces) if (now - held.used > OpenPack.UNUSED) pack.pieces.delete(number);
+      for (const [number, held] of pack.pieces) if (now - held.used >= unused) pack.pieces.delete(number);
       if (!pack.pieces.size) OpenPack.holding.delete(pack);
     }
     if (OpenPack.holding.size) return;
@@ -489,13 +511,13 @@ const Packs = (() => {
   }
 
   /** Reads packs.json. `engine` is bleed-engine.wasm: its address or the compiled module. */
-  async function open(address, { engine = 'bleed-engine.wasm' } = {}) {
+  async function open(address, { engine = 'bleed-engine.wasm', idle = 0 } = {}) {
     url = new URL(address, document.baseURI).href;
     base = url.slice(0, url.lastIndexOf('/') + 1);
     const [module, answer] = await Promise.all([engineModule(engine), fetch(url)]);
     if (!answer.ok) throw new Error(`There is no list of containers ${address} (${answer.status})`);
     const text = await answer.text();
-    desk = await PackDesk.start(module);
+    desk = await PackDesk.start(module, idle);
     signature = hash(text);
     manifest = JSON.parse(text);
     published = manifest;
@@ -729,7 +751,7 @@ const Packs = (() => {
     const record = await stored('readonly', (store) => store.get(url));
     if (record && (conflicts.size || problem)) await backUp(record, 'reset');
     await stored('readwrite', (store) => store.delete(url));
-    await open(url, { engine: desk.module });
+    await open(url, { engine: desk.module, idle: desk.idle });
   }
 
   // ---- conflicts ----
@@ -946,8 +968,15 @@ const Packs = (() => {
     return result;
   }
 
+  /** Lets go of what reading has left behind: the pieces of the containers and an engine that can be started again. */
+  function rest() {
+    OpenPack.letGo(0);
+    if (desk?.idle) desk.rest();
+  }
+
   return {
     open,
+    rest,
     info,
     isFirst,
     list,

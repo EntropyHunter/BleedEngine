@@ -1,0 +1,130 @@
+namespace bleed_engine.editor
+
+const SHOP: str = r#"{"light":{"ambient":0.6},"flags":[],"extra":{},
+"persons":{"clerk":{"firstName":"Clerk","x":1.25,"z":-0.1,"talk":"shop.clerk","when":{"sawNothing":true}}},
+"actors":[{"name":"till","model":"till","at":[0.1,1e20,-3]},{"name":"sign","text":"Zamknięte \"now\"\n","run":"openDoor"}]}"#
+
+fn shop() -> Document fails { bleed_engine.data.BadData } {
+    Document.new(bleed_engine.data.parse(std.bytes.of_str(SHOP))?)
+}
+
+fn problems_of(d: Document) -> str {
+    let p = bleed_engine.project.Project.new()
+    p.set_file("scripts/a.bleed", "function other() {\n}\n")
+    p.set_read("scenes/shop.json", d.with_tree { tree => tree.write() }, d.duplicate())
+    let _ = p.work(1000000)
+    let out = ""
+    for x in p.problems(bleed_engine.project.Known.new()) { out = "$out${x.file} ${x.path}: ${x.message};" }
+    out
+}
+
+test "a packed scene reads as the open one" {
+    let open = shop()?
+    let d = shop()?
+    d.pack("scenes/shop.json")
+    assert d.is_packed() && !d.is_changed()
+    assert d.with_tree { tree => tree.write() } == open.tree().write()
+    assert d.with_tree { tree => tree.write_tight() } == open.tree().write_tight()
+    assert d.is_packed()
+    assert d.duplicate() == open.duplicate()
+    let problems = problems_of(open)
+    assert problems.contains("openDoor")
+    assert problems_of(d) == problems
+    d.wake()
+    assert !d.is_packed() && d.tree().write() == open.tree().write()
+}
+
+test "a new name reaches a packed scene and can be taken back after it was packed again" {
+    let d = shop()?
+    let before = d.tree().write()
+    d.pack("scenes/shop.json")
+    let p = bleed_engine.project.Project.new()
+    p.set_file("scripts/a.bleed", "function openDoor() {\n}\n")
+    p.set_read("scenes/shop.json", d.with_tree { tree => tree.write() }, d.duplicate())
+    let _ = p.work(1000000)
+    let changes = (try p.rename(bleed_engine.project.Sort.Function, "openDoor", "openGate")).ok() ?? []
+    assert changes.len() == 2
+    for c in changes {
+        if c.path != "scenes/shop.json" { continue }
+        d.start("rename", false)
+        assert d.put("", bleed_engine.data.parse(std.bytes.of_str(c.text))?)
+        d.finish()
+    }
+    assert !d.is_packed() && d.is_changed()
+    assert d.tree().write() == before.replace("openDoor", "openGate")
+    d.mark_saved()
+    d.pack("scenes/shop.json")
+    assert d.undo()
+    assert d.tree().write() == before
+    d.pack("scenes/shop.json")
+    assert d.redo()
+    assert d.tree().write() == before.replace("openDoor", "openGate")
+}
+
+const OTHER: str = r#"{"light":{"ambient":0.2},"actors":[]}"#
+
+fn document(text: str) -> Document fails { bleed_engine.data.BadData } {
+    Document.new(bleed_engine.data.parse(std.bytes.of_str(text))?)
+}
+
+test "a value of a packed scene is read as from the open one" {
+    let open = shop()?
+    let d = shop()?
+    d.pack("scenes/shop.json")
+    for path in ["", "persons", "persons/clerk/when", "persons/nobody", "movements", "light/ambient", "actors/0/at", "actors/9"] {
+        assert d.value_at(path) == open.value_at(path)
+    }
+    assert d.is_packed()
+}
+
+test "only scenes out of the view with nothing unsaved are packed" {
+    assert may_pack("scenes/a.json", "scenes/b.json", false)
+    assert !may_pack("scenes/a.json", "scenes/a.json", false)
+    assert !may_pack("scenes/a.json", "scenes/b.json", true)
+    assert !may_pack("models/a.json", "scenes/b.json", false)
+    assert arrives_packed("scenes/a.json", "scenes/b.json")
+    assert !arrives_packed("scenes/b.json", "scenes/b.json") && !arrives_packed("scenes/a.json", "") && !arrives_packed("talks/a.json", "scenes/b.json")
+
+    let names = ["scenes/shown.json", "scenes/board.json", "scenes/changed.json", "scenes/left.json", "models/till.json"]
+    let documents: Vec<Document> = []
+    for _ in 0..names.len() { documents.push(document(OTHER)?) }
+    documents[1].pack(names[1])
+    documents[2].start("t", false)
+    assert documents[2].put("light/ambient", bleed_engine.data.number(1.0))
+    settle(names, mut documents, "scenes/shown.json", ["scenes/board.json"])
+    assert [d.is_packed() for d in documents] == [false, false, false, true, false]
+    // Looked at again, and the one left behind goes.
+    settle(names, mut documents, "scenes/left.json", ["scenes/left.json"])
+    assert [d.is_packed() for d in documents] == [true, true, false, false, false]
+}
+
+test "a scene told to the index as it arrives is the same to it packed or not" {
+    let words: Vec<str> = []
+    for large in [false, true] {
+        for packed in [false, true] {
+            let d = shop()?
+            d.large = large
+            let p = bleed_engine.project.Project.new()
+            p.set_file("scripts/a.bleed", "function other() {\n}\n")
+            if packed { d.pack("scenes/shop.json") }
+            d.tell_index("scenes/shop.json", d.with_tree { tree => tree.write() }, mut p)
+            assert d.is_packed() == packed
+            let _ = p.work(1000000)
+            let out = ""
+            for x in p.problems(bleed_engine.project.Known.new()) { out = "$out${x.file} ${x.path}: ${x.message};" }
+            words.push(out)
+        }
+    }
+    assert words[0].contains("openDoor")
+    for w in words { assert w == words[0] }
+}
+
+test "models lent to a building come back" {
+    let names = ["scenes/a.json", "models/till.json", "models/sign.json"]
+    let documents: Vec<Document> = []
+    for _ in 0..names.len() { documents.push(document(SHOP)?) }
+    let lent = lend_models(names, mut documents)
+    assert lent.len() == 2 && documents[0].tree().has("actors")
+    return_models(names, mut documents, move lent)
+    for d in documents { assert d.tree() == shop()?.tree() }
+}

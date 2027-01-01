@@ -3,24 +3,61 @@ namespace bleed_engine.project
 // Triggers of the scenes that lead nowhere: the function they run, the text they say, what they are fastened to.
 // Their sounds and the flags and checks of their conditions are looked for like those of any other data.
 
-fn Project.trigger_problems(p: Project, f: File, mut out: Vec<Problem>) {
-    if !in_folder(f.path, "scenes") || !f.text.contains("\"triggers\"") { return }
-    let .Ok(scene) = (try bleed_engine.data.parse(std.bytes.of_str(f.text))) else { return }
-    let .Some(triggers) = scene.find("triggers") else { return }
+/// What a trigger of a scene leads to, taken when the scene is read.
+struct Trigger {
+    name: str,
+    run: str,
+    say: str,
+    think: str,
+    near: str,
+    /// `near` is a person, place, thing or named solid of the scene file itself.
+    near_here: bool
+}
+
+fn triggers_of(scene: bleed_engine.data.Value) -> Vec<Trigger> {
+    let out: Vec<Trigger> = []
+    let .Some(k) = scene.where_is("triggers") else { return out }
+    let triggers = scene.items[k]
     for i in 0..triggers.items.len() {
-        let t = triggers.items[i].clone()
-        let name = step_name(triggers, i)
-        let run = t.text_or("run", "")
-        if run != "" && p.only_named(run) && !p.in_scripts("TriggerFunctions.$run =") {
-            out.push(trigger_problem(f, name, "run", "“$run” is not a trigger function: no script sets TriggerFunctions.$run."))
-        }
-        for field in ["say", "think"] {
-            let key = t.text_or(field, "")
-            if key != "" && !p.has_text_key(key) { out.push(trigger_problem(f, name, field, "There is no text “$key”.")) }
-        }
+        let t = triggers.items[i]
         let near = t.text_or("near", "")
-        if near != "" && !p.stands_in(scene, near) {
-            out.push(trigger_problem(f, name, "near", "Nothing called “$near” stands in this scene."))
+        let near_here = near != "" && stands_in(scene, near)
+        out.push(Trigger { name: step_name(triggers, i), run: t.text_or("run", ""), say: t.text_or("say", ""), think: t.text_or("think", ""), near, near_here })
+    }
+    out
+}
+
+/// A person, place or thing of the scene file, or a named solid.
+fn stands_in(scene: bleed_engine.data.Value, name: str) -> bool {
+    for list in ["persons", "places", "things"] {
+        if scene.where_is(list) is .Some(k) && scene.items[k].has(name) { return true }
+    }
+    if scene.where_is("actors") is .Some(k) {
+        for a in scene.items[k].items { if a.text_or("name", "") == name { return true } }
+    }
+    false
+}
+
+/// Every path under the value.
+fn paths_in(v: bleed_engine.data.Value, path: str, mut out: Vec<str>) {
+    for i in 0..v.items.len() {
+        let own = bleed_engine.data.join(path, step_name(v, i))
+        out.push(own.clone())
+        paths_in(v.items[i], own, mut out)
+    }
+}
+
+fn Project.trigger_problems(p: Project, f: File, mut out: Vec<Problem>) {
+    for t in f.facts.triggers {
+        if t.run != "" && p.only_named(t.run) && !p.in_scripts("TriggerFunctions.${t.run} =") {
+            out.push(trigger_problem(f, t.name, "run", "“${t.run}” is not a trigger function: no script sets TriggerFunctions.${t.run}."))
+        }
+        for (field, key) in [("say", t.say.clone()), ("think", t.think.clone())] {
+            if key != "" && !p.has_text_key(key) { out.push(trigger_problem(f, t.name, field, "There is no text “$key”.")) }
+        }
+        // Or something a script names in its scene.
+        if t.near != "" && !t.near_here && !p.in_scripts("scene.${t.near} =") {
+            out.push(trigger_problem(f, t.name, "near", "Nothing called “${t.near}” stands in this scene."))
         }
     }
 }
@@ -47,18 +84,7 @@ fn Project.has_text_key(p: Project, key: str) -> bool {
     let path = parts[1].clone()
     for i in 2..parts.len() { path = bleed_engine.data.join(path, parts[i]) }
     for f in p.files {
-        if !f.path.ends_with("texts/${parts[0]}.json") { continue }
-        let .Ok(texts) = (try bleed_engine.data.parse(std.bytes.of_str(f.text))) else { return false }
-        return texts.find(path) is .Some(_)
+        if f.path.ends_with("texts/${parts[0]}.json") { return f.facts.keys.contains(path) }
     }
     false
-}
-
-/// A person, place or thing of the scene file, a named solid, or something a script names in its scene.
-fn Project.stands_in(p: Project, scene: bleed_engine.data.Value, name: str) -> bool {
-    for list in ["persons", "places", "things"] { if scene.find("$list/$name") is .Some(_) { return true } }
-    if scene.find("actors") is .Some(actors) {
-        for a in actors.items { if a.text_or("name", "") == name { return true } }
-    }
-    p.in_scripts("scene.$name =")
 }

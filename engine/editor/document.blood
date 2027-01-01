@@ -19,8 +19,14 @@ struct Change {
 /// Changes that belong together: they are taken back at once.
 struct Move { title: str, changes: Vec<Change> }
 
+/// What a document holds in place of its tree while nothing needs it: the compact form, and the notes that answer
+/// what is asked of every scene.
+struct Packed { bytes: Vec<u8>, notes: SceneNotes }
+
 pub struct Document {
-    pub value: bleed_engine.data.Value,
+    /// The file as a tree, nothing while it is packed. Read through `tree` or `with_tree`.
+    held: bleed_engine.data.Value,
+    packed: Option<Packed> = .None,
     past: Vec<Move>,
     future: Vec<Move>,
     /// How long the past was when the file was saved; -1 when that state is lost.
@@ -29,14 +35,11 @@ pub struct Document {
     /// Grows with every change.
     pub version: u64,
     /// The file came as megabytes of text: it is written back without indents.
-    pub large: bool = false,
-    /// The large file as text and the version it was written from: writing megabytes takes long.
-    pub written: str = "",
-    pub written_version: u64 = 0
+    pub large: bool = false
 }
 
 pub fn Document.new(move value: bleed_engine.data.Value) -> Document {
-    Document { value: move value, past: [], future: [], saved: 0, open: false, version: 1 }
+    Document { held: move value, past: [], future: [], saved: 0, open: false, version: 1 }
 }
 
 /// A file that is not on the disk yet: it counts as changed until it is saved.
@@ -44,6 +47,63 @@ pub fn Document.unsaved(move value: bleed_engine.data.Value) -> Document {
     let d = Document.new(move value)
     d.saved = -1
     d
+}
+
+/// The file as a tree, lent. Only of a document that is not packed: a packed one would read as empty.
+pub fn Document.tree(d: Document) -> view bleed_engine.data.Value {
+    assert d.packed is .None
+    d.held
+}
+
+/// Reads the tree for one question. A packed document stays packed and unpacks a tree that is dropped afterwards.
+pub fn Document.with_tree<R>(d: Document, f: |bleed_engine.data.Value| -> R) -> R {
+    if d.packed is .Some(p) { f(unpack(p.bytes)) } else { f(d.held) }
+}
+
+/// A copy of the tree, to keep.
+pub fn Document.duplicate(d: Document) -> bleed_engine.data.Value {
+    if d.packed is .Some(p) { unpack(p.bytes) } else { d.held.clone() }
+}
+
+/// A copy of the value at `path`; nothing when there is none. An empty path is the whole tree.
+pub fn Document.value_at(d: Document, path: str) -> bleed_engine.data.Value {
+    if path.len() == 0 { return d.duplicate() }
+    // What the notes hold whole needs no tree.
+    if d.packed is .Some(p) && in_notes(path) { return p.notes.outline.find(path) ?? bleed_engine.data.nothing() }
+    d.with_tree { tree => tree.find(path) ?? bleed_engine.data.nothing() }
+}
+
+/// Gives the index of the project the new text of the file. A large one goes with the tree, so that the index doesn't
+/// parse it.
+pub fn Document.tell_index(d: Document, file: str, move text: str, mut index: bleed_engine.project.Project) {
+    if !d.large { index.set_file(file, move text) }
+    else if d.is_packed() { index.set_read(file, move text, d.duplicate()) }
+    else { index.set_read(file, move text, d.held) }
+}
+
+pub fn Document.is_packed(d: Document) -> bool { d.packed is .Some(_) }
+
+/// Lets the tree go until it is needed; `file` is the name of the document. What was done to it stays.
+pub fn Document.pack(mut d: Document, file: str) {
+    if d.is_packed() { return }
+    let grown = bleed_engine.data.write_binary(d.held)
+    let bytes: Vec<u8> = Vec.with_capacity(grown.len())
+    bytes.append_copy(grown)
+    d.packed = .Some(Packed { bytes: move bytes, notes: scene_notes(file, d.held) })
+    d.held = bleed_engine.data.nothing()
+}
+
+/// Makes the tree again; every change does this by itself.
+pub fn Document.wake(mut d: Document) {
+    if d.packed is .Some(p) { d.held = unpack(p.bytes) }
+    d.packed = .None
+}
+
+fn unpack(bytes: [u8]) -> bleed_engine.data.Value {
+    let read = (try bleed_engine.data.read_binary(bytes)).ok()
+    // It was written by `pack`.
+    assert read is .Some(_)
+    read ?? bleed_engine.data.nothing()
 }
 
 pub fn Document.never_saved(d: Document) -> bool { d.saved == -1 }
@@ -63,6 +123,7 @@ pub fn Document.redo_title(d: Document) -> str { if d.future.len() > 0 { d.futur
 /// Starts a move; the changes that follow are taken back together. With `go_on` they join the last move of the same
 /// title, for example while a slider is being dragged.
 pub fn Document.start(mut d: Document, title: str, go_on: bool) {
+    d.wake()
     let last = d.past.len()
     if go_on && d.open && last > 0 && d.past[last - 1].title == title { return }
     if d.saved > last.to_i64() { d.saved = -1 }
@@ -101,37 +162,41 @@ fn Document.remember(mut d: Document, move c: Change) {
 
 /// Sets what lies under the path. `false`: there is no such place.
 pub fn Document.put(mut d: Document, path: str, move x: bleed_engine.data.Value) -> bool {
-    let old = d.value.find(path)
+    d.wake()
+    let old = d.held.find(path)
     let fresh = old is .None
     let before = old.unwrap_or(bleed_engine.data.nothing())
     if !fresh && before == x { return true }
-    if !d.value.put(path, x.clone()) { return false }
+    if !d.held.put(path, x.clone()) { return false }
     d.remember(Change { deed: Deed.Put, path: path.clone(), field: 0, before: move before, after: move x, fresh })
     true
 }
 
 /// Inserts into a list before the element named by the path, or adds a field to a record.
 pub fn Document.insert(mut d: Document, path: str, move x: bleed_engine.data.Value) -> bool {
-    if !d.value.insert(path, x.clone(), .None) { return false }
+    d.wake()
+    if !d.held.insert(path, x.clone(), .None) { return false }
     let field = d.field_number(path)
     d.remember(Change { deed: Deed.Insert, path: path.clone(), field, before: bleed_engine.data.nothing(), after: move x, fresh: true })
     true
 }
 
 pub fn Document.take(mut d: Document, path: str) -> Option<bleed_engine.data.Value> {
+    d.wake()
     let field = d.field_number(path)
-    let .Some(old) = d.value.take(path) else { return .None }
+    let .Some(old) = d.held.take(path) else { return .None }
     d.remember(Change { deed: Deed.Take, path: path.clone(), field, before: old.clone(), after: bleed_engine.data.nothing(), fresh: false })
     .Some(old)
 }
 
 fn Document.field_number(d: Document, path: str) -> u64 {
-    let .Some(parent) = d.value.find(bleed_engine.data.parent_path(path)) else { return 0 }
+    let .Some(parent) = d.held.find(bleed_engine.data.parent_path(path)) else { return 0 }
     parent.where_is(bleed_engine.data.last_step(path)).unwrap_or(0)
 }
 
 /// Takes back the last move. `false`: there was none.
 pub fn Document.undo(mut d: Document) -> bool {
+    d.wake()
     d.finish()
     let .Some(m) = d.past.try_pop() else { return false }
     let i = m.changes.len()
@@ -139,9 +204,9 @@ pub fn Document.undo(mut d: Document) -> bool {
         i -= 1
         let path = m.changes[i].path.clone()
         match m.changes[i].deed {
-            .Put => if m.changes[i].fresh { let _ = d.value.take(path) } else { let _ = d.value.put(path, m.changes[i].before.clone()) }
-            .Insert => { let _ = d.value.take(path) }
-            .Take => { let _ = d.value.insert(path, m.changes[i].before.clone(), .Some(m.changes[i].field)) }
+            .Put => if m.changes[i].fresh { let _ = d.held.take(path) } else { let _ = d.held.put(path, m.changes[i].before.clone()) }
+            .Insert => { let _ = d.held.take(path) }
+            .Take => { let _ = d.held.insert(path, m.changes[i].before.clone(), .Some(m.changes[i].field)) }
         }
     }
     d.future.push(m)
@@ -151,13 +216,14 @@ pub fn Document.undo(mut d: Document) -> bool {
 
 /// Does again what was taken back.
 pub fn Document.redo(mut d: Document) -> bool {
+    d.wake()
     let .Some(m) = d.future.try_pop() else { return false }
     for i in 0..m.changes.len() {
         let path = m.changes[i].path.clone()
         match m.changes[i].deed {
-            .Put => { let _ = d.value.put(path, m.changes[i].after.clone()) }
-            .Insert => { let _ = d.value.insert(path, m.changes[i].after.clone(), .Some(m.changes[i].field)) }
-            .Take => { let _ = d.value.take(path) }
+            .Put => { let _ = d.held.put(path, m.changes[i].after.clone()) }
+            .Insert => { let _ = d.held.insert(path, m.changes[i].after.clone(), .Some(m.changes[i].field)) }
+            .Take => { let _ = d.held.take(path) }
         }
     }
     d.past.push(m)

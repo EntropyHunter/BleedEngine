@@ -71,9 +71,24 @@ pub fn Known.add_recordings(mut k: Known, v: bleed_engine.data.Value) {
 }
 
 pub fn Project.problems(p: Project, known: Known) -> Vec<Problem> {
+    let found: Vec<FoundPath> = []
+    p.problems_with(known, mut found) { _, _ => .None }
+}
+
+/// Where a value of one file stands, found while the problems were counted.
+pub struct FoundPath { file: u64, at: u32, path: str }
+
+/// Keeps the paths for the next count, until the text of their file changes.
+pub fn Project.keep_paths(mut p: Project, move found: Vec<FoundPath>) {
+    for one in move found { p.files[one.file].paths.insert(one.at, one.path.clone()) }
+}
+
+/// The same for an owner of the trees of the files: `path_at` gives the path of the value with that number in a file, so
+/// that the file is not parsed for it. `.None` when the owner has no tree that fits the text the index read.
+pub fn Project.problems_with(p: Project, known: Known, mut found: Vec<FoundPath>, path_at: |str, u32| -> Option<str>) -> Vec<Problem> {
     let out: Vec<Problem> = []
     for f in p.files { if f.trouble != "" { out.push(broken(f)) } }
-    p.lost_names(known, mut out)
+    p.lost_names(known, path_at, mut out, mut found)
     for f in p.files {
         if !f.is_data() || f.trouble != "" { continue }
         p.lost_entrances(f, mut out)
@@ -96,7 +111,10 @@ struct FileFacts {
     /// The entrances of a scene.
     entrances: Vec<str> = [],
     lines: Vec<Spoken> = [],
-    stages: Vec<Problem> = []
+    stages: Vec<Problem> = [],
+    triggers: Vec<Trigger> = [],
+    /// Every path of a file of texts, to ask whether a key is there.
+    keys: Vec<str> = []
 }
 
 fn file_facts(path: str, v: bleed_engine.data.Value) -> FileFacts {
@@ -105,6 +123,8 @@ fn file_facts(path: str, v: bleed_engine.data.Value) -> FileFacts {
     if in_folder(path, "scenes") { for x in (v.find("entrances") ?? bleed_engine.data.nothing()).names { out.entrances.push(x.clone()) } }
     if in_folder(path, "talks") || in_folder(path, "scenes") { lines_in(v, "", mut out.lines) }
     if v.has("stages") { lost_stages(path, v, mut out.stages) }
+    if in_folder(path, "scenes") { out.triggers = triggers_of(v) }
+    if in_folder(path, "texts") { paths_in(v, "", mut out.keys) }
     out
 }
 
@@ -156,11 +176,12 @@ fn Project.makers(p: Project) -> Vec<Vec<bool>> {
     rows
 }
 
-fn Project.lost_names(p: Project, known: Known, mut out: Vec<Problem>) {
+fn Project.lost_names(p: Project, known: Known, path_at: |str, u32| -> Option<str>, mut out: Vec<Problem>, mut found: Vec<FoundPath>) {
     let made = p.makers()
     let sounds = as_set(known.sounds)
     let textures = as_set(known.textures)
-    for f in p.files {
+    for k in 0..p.files.len() {
+        let f = p.files[k]
         if f.is_script() && f.trouble == "" { p.script_names(known, made, sounds, textures, f, mut out) }
         if !f.is_data() { continue }
         let data: Option<bleed_engine.data.Value> = .None
@@ -178,8 +199,20 @@ fn Project.lost_names(p: Project, known: Known, mut out: Vec<Problem>) {
                 _ => ""
             }
             if message == "" { continue }
-            if data is .None { data = (try bleed_engine.data.parse(std.bytes.of_str(f.text))).ok() }
-            let path = path_of(data ?? bleed_engine.data.nothing(), u.at)
+            let path = match (try f.paths.get(u.at)).ok() {
+                .Some(kept) => kept.clone()
+                .None => {
+                    let path = match path_at(f.path, u.at) {
+                        .Some(given) => given.clone()
+                        .None => {
+                            if data is .None { data = (try bleed_engine.data.parse(std.bytes.of_str(f.text))).ok() }
+                            match data { .Some(v) => path_of(v, u.at), .None => "" }
+                        }
+                    }
+                    found.push(FoundPath { file: k, at: u.at, path: path.clone() })
+                    path
+                }
+            }
             out.push(Problem { weight: Weight.Wrong, message, file: f.path.clone(), path, at: 0, line: 0, instead: p.nearest(name, u.sort, known) })
         }
     }
@@ -214,13 +247,17 @@ pub fn Project.nearest(p: Project, name: str, sort: Sort, known: Known) -> str {
         }
         return best
     }
-    let good: Vec<bool> = []
-    for _ in 0..p.names.len() { good.push(false) }
-    for f in p.files { for u in f.uses { if u.sort == sort && u.deed != Deed.Read { good[u.name.to_u64()] = true } } }
-    for i in 0..good.len() {
-        if !good[i] { continue }
-        let d = distance(name, p.names[i], least)
-        if d > 0 && d < least { least = d; best = p.names[i].clone() }
+    // In the order of the files, not of the numbers of the names: those depend on the order the files were read in.
+    let seen: Vec<bool> = []
+    for _ in 0..p.names.len() { seen.push(false) }
+    for f in p.files {
+        for u in f.uses {
+            let i = u.name.to_u64()
+            if u.sort != sort || u.deed == Deed.Read || seen[i] { continue }
+            seen[i] = true
+            let d = distance(name, p.names[i], least)
+            if d > 0 && d < least { least = d; best = p.names[i].clone() }
+        }
     }
     best
 }
