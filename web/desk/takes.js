@@ -130,7 +130,8 @@ export class Takes {
       Packs.put(to, bytes, info);
     }
     await Packs.save();
-    this.tell(writes.flatMap((write) => [write.from, write.to]).filter(Boolean));
+    // A copied file is as it was: only names that hold other bytes than before are said to have changed.
+    this.tell(writes.flatMap((write) => [write.how === 'move' ? write.from : '', write.to]).filter(Boolean));
   }
 
   async measure({ names }) {

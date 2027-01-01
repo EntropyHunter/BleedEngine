@@ -2,12 +2,12 @@ namespace desk
 
 // The boundary with the page: the page brings events, files and time; it takes back requests and the picture.
 
-struct Desk { app: App, surface: ui.web.Surface<Msg>, room: Vec<u8>, answer: Vec<u8> }
+struct Desk { app: App, surface: ui.web.Surface<Msg>, room: Vec<u8>, answer: Vec<u8>, past: FieldPast }
 
 @export("desk_open")
 pub fn desk_open(width: f32, height: f32) -> u64 {
     provide { bleed_engine.gl.Gl } {
-        let desk = Desk { app: App.new(), surface: ui.web.Surface.open<Msg>(width, height, false), room: [], answer: [] }
+        let desk = Desk { app: App.new(), surface: ui.web.Surface.open<Msg>(width, height, false), room: [], answer: [], past: FieldPast.new() }
         // The chart of the performance overlay is some hundreds of small marks.
         desk.surface.win.reserve_paint(2048u64)
         std.hot.box_new(move desk)
@@ -42,8 +42,38 @@ pub fn desk_step(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32,
             if d.app.area_at(d.app.pointer_x, d.app.pointer_y) is .Some(node) && node != d.app.active { d.app.activate(node) }
         }
         let h = d.surface.step_with(mut d.app, now_ns, kind, mods, a, b, draw, { app, move msg, move cmds => update(mut app, move msg, move cmds) })
-        ui.web.write_header(h, mut header)
+        let written = ui.web.write_header(h, mut header)
+        // The field that holds the keys is the 14th and 15th word.
+        let field = header[14u64].to_u64() | (header[15u64].to_u64() << 32u64)
+        let made = d.app.studio.changes_made()
+        if d.past.stale(field, made) { d.past.watch(field, said_of(d.surface, field).1, made) }
+        written
     }
+}
+
+/// What the field says of itself (its name to a screen reader, which is also its hint while it is empty) and the words
+/// in it. The words are read where the page reads them: `focus_value` does not give those of a field that searches.
+fn said_of(surface: ui.web.Surface<Msg>, field: u64) -> (str, str) {
+    let typed = surface.focus_value() ?? ""
+    if field == 0u64 { return ("", typed) }
+    let none = ui.engine.A11yNode { id: 0u64, parent: 0u64, x: 0.0, y: 0.0, w: 0.0, h: 0.0, label_at: 0u32, label_len: 0u32, value_at: 0u32, value_len: 0u32, pos_in_set: 0u32, set_size: 0u32, role: 0u8, flags: 0u8, reserved: 0u16, pad: 0u32 }
+    let nodes: Vec<ui.engine.A11yNode> = Vec.filled(4096u64, none)
+    let names: Vec<u8> = Vec.filled(131072u64, 0u8)
+    let count = surface.copy_controls(mut nodes)
+    let _ = surface.copy_names(mut names)
+    for i in 0..count.to_u64() {
+        if i >= nodes.len() { break }
+        if nodes[i].id != field { continue }
+        return (text_at(names, nodes[i].label_at, nodes[i].label_len), text_at(names, nodes[i].value_at, nodes[i].value_len))
+    }
+    ("", typed)
+}
+
+fn text_at(names: Vec<u8>, at: u32, len: u32) -> str {
+    let start = at.to_u64()
+    let end = start + len.to_u64()
+    if end > names.len() { return "" }
+    try { std.text.from_utf8_slice(names.view_of()[start..end])? } catch { std.Malformed => "" }
 }
 
 @export("desk_edit")
@@ -51,7 +81,20 @@ pub fn desk_edit(handle: u64, id: u64, now_ns: u64, basis: u64, command: u32, an
     let .Some(d) = std.hot.try_box_take<Desk>(handle) else { return 0u32 }
     defer { std.hot.box_put<Desk>(handle, move d) }
     provide { bleed_engine.gl.Gl } {
-        let done = d.surface.edit_with(mut d.app, id, now_ns, basis, command, anchor, caret, data, draw, { app, move msg, move cmds => update(mut app, move msg, move cmds) })
+        // 6 and 7 are Undo and Redo in `ui`'s numbers of edits. Typing is the field's; those two may be the editor's.
+        let past = (command == 6u32 || command == 7u32) && {
+            let (hint, words) = said_of(d.surface, id)
+            d.past.is_projects(id, words, hint)
+        }
+        let done = if past {
+            let msg = d.app.past_msg(id, command == 7u32)
+            // What an update asks of the window afterwards is left out: the field keeps the keys.
+            let _ = update(mut d.app, move msg, ui.Cmds.new<Msg>())
+            d.surface.win.invalidate()
+            true
+        } else {
+            d.surface.edit_with(mut d.app, id, now_ns, basis, command, anchor, caret, data, draw, { app, move msg, move cmds => update(mut app, move msg, move cmds) })
+        }
         if done { 1u32 } else { 0u32 }
     }
 }

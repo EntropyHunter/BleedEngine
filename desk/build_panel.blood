@@ -23,7 +23,7 @@ fn App.build_lines(s: App) -> u64 {
         if path.len() > 0 && s.instance_shown() {
             let parts = s.instance_parts(path).len()
             let changes = s.studio.changes_of(path).items.len()
-            n += 2 + (if parts < PARTS_SHOWN { parts } else { PARTS_SHOWN }) + (if changes < CHANGES_SHOWN { changes } else { CHANGES_SHOWN })
+            n += 1 + s.model_rows() + (if parts < PARTS_SHOWN { parts } else { PARTS_SHOWN }) + (if changes < CHANGES_SHOWN { changes } else { CHANGES_SHOWN }) * s.change_rows()
         }
         return n
     }
@@ -33,6 +33,12 @@ fn App.build_lines(s: App) -> u64 {
     else if s.studio.chosen.len() > 0 && !s.walls_on() { n += 1 }
     n
 }
+
+/// The buttons for the whole model go on in a second row where the panel is narrow.
+fn App.model_rows(s: App) -> u64 { flow_rows([wide("Revert to model") + 16.0, wide("Apply to model") + 16.0], s.right_width - 16.0, 4.0) }
+
+/// A narrow panel says what was changed on a row of its own, over the change's buttons.
+fn App.change_rows(s: App) -> u64 { if s.right_width < 250.0 { 2 } else { 1 } }
 
 /// With the page about a thing, what it takes from its model is shown with the technical rows.
 fn App.instance_shown(s: App) -> bool { !s.card_shown() || s.section_open("shut:technical") }
@@ -70,7 +76,13 @@ fn tool_line(s: App, mut v: ui.View<Msg>, key: str, inside: |mut ui.View<Msg>| -
 
 fn label(mut v: ui.View<Msg>, key: str, words: str, width: f32, colour: u32) {
     let style = v.style(ui.Style { color: .Some(rgb(colour)), font: face(12.5, false), clip_children: true })
-    v.text_box(key, words, ui.Sizing.Fixed { pt: width }, ui.Sizing.Hug, style)
+    let shown = fitted_to(words, width, 12.5)
+    v.text_box(key, shown, ui.Sizing.Fixed { pt: width }, ui.Sizing.Hug, style)
+    say_whole(mut v, words, shown)
+}
+
+fn tool_press(label: str, on: bool, move msg: Msg) -> Press {
+    Press { label: label.clone(), wide: wide(label) + 16.0, look: plain_look(on), msg }
 }
 
 /// What one step of a stepper does.
@@ -113,10 +125,7 @@ fn wall_part(s: App, mut v: ui.View<Msg>) {
     stepper(s, mut v, "tile", "tile (m)", if tile == 0.0 { "–" } else { "$tile" }, 100u32)
     stepper(s, mut v, "su", "offset sideways", "${s.wall_shift(0)}", 101u32)
     stepper(s, mut v, "sv", "offset up", "${s.wall_shift(1)}", 102u32)
-    tool_line(s, mut v, "plain") { mut v =>
-        small(mut v, "plain", "No tile or offset", false, Msg.PlainWall)
-        small(mut v, "shelf", "Texture shelf", false, Msg.Left(Tab.Textures))
-    }
+    press_rows(mut v, "plain", s.right_width - 16.0, 4.0, [tool_press("No tile or offset", false, Msg.PlainWall), tool_press("Texture shelf", false, Msg.Left(Tab.Textures))])
 }
 
 fn layer_named(s: App, name: str) -> u64 {
@@ -125,12 +134,9 @@ fn layer_named(s: App, name: str) -> u64 {
 }
 
 fn arrange_part(s: App, mut v: ui.View<Msg>) {
-    tool_line(s, mut v, "edge") { mut v =>
-        label(mut v, "name", "Align to", 90.0, DIM)
-        small(mut v, "low", "start", s.build.edge == "low", Msg.Edge("low"))
-        small(mut v, "middle", "middle", s.build.edge == "middle", Msg.Edge("middle"))
-        small(mut v, "high", "end", s.build.edge == "high", Msg.Edge("high"))
-    }
+    tool_line(s, mut v, "align") { mut v => label(mut v, "name", "Align to", 90.0, DIM) }
+    press_rows(mut v, "edge", s.right_width - 16.0, 4.0, [
+        tool_press("start", s.build.edge == "low", Msg.Edge("low")), tool_press("middle", s.build.edge == "middle", Msg.Edge("middle")), tool_press("end", s.build.edge == "high", Msg.Edge("high"))])
     tool_line(s, mut v, "lineup") { mut v =>
         label(mut v, "name", "Line up", 90.0, DIM)
         button(mut v, "x", "X", 34.0, false, Msg.LineUp("x"))
@@ -167,10 +173,7 @@ fn instance_part(s: App, mut v: ui.View<Msg>, path: str) {
     let changes = s.studio.changes_of(path)
     let parts = s.instance_parts(path)
     tool_line(s, mut v, "of") { mut v => label(mut v, "a", "Instance of model “${node.text_or("model", "")}” – own changes: ${changes.items.len()}", s.right_width - 20.0, INK) }
-    tool_line(s, mut v, "all") { mut v =>
-        small(mut v, "revert", "Revert to model", false, Msg.Revert(""))
-        small(mut v, "keep", "Apply to model", false, Msg.ToModel(""))
-    }
+    press_rows(mut v, "all", s.right_width - 16.0, 4.0, [tool_press("Revert to model", false, Msg.Revert("")), tool_press("Apply to model", false, Msg.ToModel(""))])
     let most = if parts.len() > PARTS_SHOWN { parts.len() - PARTS_SHOWN } else { 0 }
     let first = if s.build.part_first < most { s.build.part_first } else { most }
     v.col("parts", ui.Box { w: ui.Sizing.Fixed { pt: s.right_width - 16.0 }, h: ui.Sizing.Hug }) { mut v =>
@@ -195,8 +198,12 @@ fn instance_part(s: App, mut v: ui.View<Msg>, path: str) {
         let c = changes.items[k].clone()
         let where = c.text_or("path", "")
         let now = c.find("now") ?? bleed_engine.data.nothing()
-        v.row_ix(1000 + k, ui.Box { w: ui.Sizing.Fixed { pt: s.right_width - 16.0 }, h: ui.Sizing.Fixed { pt: LINE_HIGH }, gap: 4.0, align: ui.Align.Center }) { mut v =>
-            label(mut v, "what", "• ${bleed_engine.data.last_step(where)} = ${now.write_short()}", s.right_width - 165.0, INK)
+        let said = "• ${bleed_engine.data.last_step(where)} = ${now.write_short()}"
+        let narrow = s.change_rows() > 1
+        let width = s.right_width - 16.0
+        if narrow { v.row_ix(2000 + k, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: LINE_HIGH }, align: ui.Align.Center }) { mut v => label(mut v, "what", said, width - 4.0, INK) } }
+        v.row_ix(1000 + k, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: LINE_HIGH }, gap: 4.0, align: ui.Align.Center }) { mut v =>
+            if !narrow { label(mut v, "what", said, s.right_width - 165.0, INK) }
             small(mut v, "back", "revert", false, Msg.Revert(where.clone()))
             small(mut v, "up", "to model", false, Msg.ToModel(where.clone()))
         }

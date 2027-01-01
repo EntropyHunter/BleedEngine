@@ -11,6 +11,10 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
     }
     // The bar under the mouse changes only the overlay: no panel is read again and the view is not drawn for it.
     if msg is .PerfHover(i) { s.perf.hover = i; return move cmds }
+    if msg is .FieldFile(field, file) { s.field_file_of = field; s.field_file = file.clone(); return move cmds }
+    // What only changes what the Talks screen shows reads nothing of the project again: each letter of its search
+    // would cost as much as a change of the scene.
+    if msg is .Talks(what) && only_shows(what) { s.talks_update(what.clone()); return move cmds }
     // Moves of the mouse over the view come with every frame: they cost only what they change.
     if msg is .Move(x, y, shift, ctrl, alt) && s.adding_picked() && !s.drawer.held && !s.looking {
         if x >= 0.0 && y >= 0.0 { s.studio.adding_move(x.to_f64(), y.to_f64(), shift) } else { s.studio.adding_out() }
@@ -34,7 +38,15 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
     if msg is .TextureDrag(x, y, side) { s.texture_drag(x, y, side); return move cmds }
     // Whatever else happens, what was typed into a script is in it first.
     if s.code.pending && !is_of_text(msg) { s.text_flush(); s.code.joining = false }
+    if msg is .Talks(what) && what is .Rested(n) && n != s.talks.typed {
+        // Letters came since the pause was asked for: it starts again.
+        cmds.after(std.time.seconds(TYPING_PAUSE), Msg.Talks(TalkMsg.Rested(s.talks.typed)))
+        return move cmds
+    }
+    // Whatever ends the typing of a line, its recordings are carried first.
+    if s.talks.carry_at.len() > 0 && !goes_on_typing(msg) { s.talks_carry() }
     let said = s.message_number
+    let typing = types_line(msg)
     let quiet = leaves_picture(msg)
     if !quiet && !moves_only(msg) { s.others_serial += 1u64 }
     if s.menu != Menu.Closed && closes_menu(msg) && !(s.menu == Menu.Colour && sets_colour(msg)) && !(s.menu == Menu.Shading && sets_shading(msg)) && !((s.menu == Menu.Magnet || s.menu == Menu.Overlays) && sets_view(msg)) { s.menu = Menu.Closed }
@@ -46,6 +58,8 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Tune(what) => s.tune_update(what)
         .Takes(what) => s.takes_update(what)
         .Noop => ()
+        .PastOf(file, forward) => s.file_past(file, forward)
+        .FieldFile(_, _) => ()
         .Menu(m) => { s.menu = m; s.menu_x = 0.0 }
         .CloseMenu => s.menu = Menu.Closed
         .PickSound(i) => { s.menu = Menu.Closed; if s.made.picking_sound { s.made_sound_put(i) } else { s.put_sound(i) } }
@@ -418,6 +432,19 @@ pub fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg
         .Message(n) => { if n == s.message_number && !s.bad { s.message = "" } }
     } }
     // Whatever asks for the old menu of additions gets the drawer.
+    // While a line is typed only the talk on the screen follows; the rest of the project is read again once the field
+    // is left (any other message does it) or after a short pause.
+    if typing && s.talk_stays(said) {
+        s.talks.typed += 1u64
+        s.tell_unsaved()
+        // A timer asked for while a field is edited counts from the last step of the window: after a quiet second it
+        // would come at once. Number 0 matches no letter, so its arrival only starts the real pause.
+        if !s.talks.resting {
+            s.talks.resting = true
+            cmds.after(std.time.seconds(TYPING_PAUSE), Msg.Talks(TalkMsg.Rested(0u64)))
+        }
+        return move cmds
+    }
     if s.menu == Menu.Add { s.menu = Menu.Closed; s.open_drawer() }
     s.list_drawer()
     s.finish_adding_to()
@@ -492,6 +519,7 @@ fn closes_menu(msg: Msg) -> bool {
         .AreaMenu(_, _, _, _) => false
         .Tip(_, _, _) => false
         .TipOff => false
+        .Talks(what) => !(what is .Rested(_))
         .BoardUp(_, _, _) => false
         .Palette => false
         .PinTyped(_) => false
@@ -529,6 +557,7 @@ fn keeps_typing(msg: Msg) -> bool {
         .NavLeave => true
         .Tip(_, _, _) => true
         .TipOff => true
+        .Talks(what) => what is .Rested(_)
         _ => false
     }
 }
@@ -580,6 +609,44 @@ fn moves_only(msg: Msg) -> bool {
     if msg is .PieMove(_, _, _) || msg is .PieLit(_) { return true }
     match msg {
         .Move(_, _, _, _, _) | .Wheel(_, _, _, _, _) | .TextureDrag(_, _, _) => true
+        _ => false
+    }
+}
+
+/// Talks messages that change nothing but what is listed or where the screen is scrolled to.
+/// Seconds without a letter after which the rest of the project is read again.
+const TYPING_PAUSE: i64 = 1
+
+/// A letter of the same line, or what comes by itself while it is typed.
+fn goes_on_typing(msg: Msg) -> bool {
+    match msg {
+        .Talks(what) => match what {
+            .Type(_) | .Row(_, _) | .SideRow(_, _) => true
+            _ => false
+        }
+        .Tip(_, _, _) | .TipOff | .Noop | .Message(_) | .Move(_, _, _, _, _) => true
+        _ => false
+    }
+}
+
+/// A letter in the words of a line.
+fn types_line(msg: Msg) -> bool {
+    match msg {
+        .Talks(what) => match what {
+            .Type(_) | .Row(_, _) | .SideRow(_, _) | .Head(_, _) => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Nothing but the words changed: no list opened, nothing to focus, nothing to say.
+fn App.talk_stays(s: App, said: u64) -> bool { s.talks.slot.len() == 0 && !s.talks.focus && s.message_number == said }
+
+fn only_shows(what: TalkMsg) -> bool {
+    match what {
+        .Search(_) | .Chip(_) | .Tab(_) | .ListWheel(_) | .Wheel(_) | .AllBars | .SlotWords(_) | .SlotMore
+            | .Keys(_) | .Zoom(_, _, _) | .PanStart(_, _) | .PanMove(_, _) | .PanEnd | .OverStage(_, _, _, _) | .OffStage => true
         _ => false
     }
 }
