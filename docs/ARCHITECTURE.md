@@ -202,6 +202,20 @@ A wavering of the world is also done on the card: `surroundings.wave` and `surro
 (how many metres, how fast, from what distance, how far walls move). The same piece of program bends the scene, the
 snow and the particles, so they stay together.
 
+## Memory of a big scene
+
+The memory of a WebAssembly program only grows, so what counts is the highest point, and the highest point is the making
+of a scene. Structures that are small from the start keep it low:
+
+- **Long lists of numbers** (`engine/data/packed.blood`, `engine/vm/packed_lists.blood`) are packed in pieces of 2000
+  triangles that know nothing of each other. Two pieces are open at a time; the one used longest ago is packed again, if
+  it changed. Everything that walks the vertices takes them a piece at a time.
+- **The cubes of the baked light** (`engine/geo/voxels.blood`) are kept in blocks of 8 × 8 × 8, and a block exists only
+  where something stands. What the bake remembers of neighbouring points lies in blocks that never move.
+- **The editor** keeps the tree of the scene that is shown; every other scene is its packed text and a few notes
+  (names, uses, problems), and is opened again when somebody goes there. Textures stay packed too, except those on the
+  screen.
+
 ## Data layout and SIMD
 
 The header of a script object takes exactly one processor cache line (64 bytes). The values of the fields of all
@@ -314,7 +328,7 @@ Using the editor is described in [EDITOR.md](EDITOR.md), the commands it sends t
 | `node tools/test-data-binary.js` | the compact form of data agrees with `JSON.parse` |
 | `node tools/test-packs.js` | containers, projects and carrying changes to a new version |
 | `tools/check-boards.sh <scripts>` | every function goes to a board and back without changing |
-| `node tools/check-scripts.js <game>` | every script compiles; listed scripts, sequences and cues exist; each scene file holds what its build asks for |
+| `node tools/check-scripts.js <game>` | every script compiles; listed scripts, sequences and cues exist; angles are in degrees; each scene file holds what its build asks for |
 | `tools/pack-game.sh <game> [<out>]` | checks the scripts, copies the engine, editor and page, packs the rest, writes the offline list |
 | `tools/pack-game.sh <game> --unpack <folder> [--all]` | takes textures and sounds (with `--all` also scripts and data) out of the containers |
 | `node tools/make-packs.js <folder> <out>` | packs any folder tree into containers |

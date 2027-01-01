@@ -9,16 +9,19 @@ scripts, the timeline and a Play button. No account, no server, nothing to insta
 
 ![The editor with a cellar scene](docs/pictures/editor.png)
 
-BleedEngine is made for moody, low-resolution first-person games: brick, lamplight and long shadows, in the spirit of the
-first PlayStation. The engine and the editor are both written in [Blood](https://github.com/anomalyco/blood) and
-compiled to WebAssembly. The engine is 3.4 MB, the editor 9 MB, and neither uses a JavaScript framework or any npm package.
+BleedEngine is made for moody, low-resolution first-person games: brick, lamplight and long shadows, in the spirit of
+the first PlayStation. The engine and the editor are both written in [Blood](https://github.com/anomalyco/blood) and
+compiled to WebAssembly. The engine is 4 MB and the editor 12.5 MB, compressed on the way to 1.5 and 4.7 MB. Neither
+uses a JavaScript framework or any npm package.
 
 | | |
 |---|---|
 | ![The example running inside the editor](docs/pictures/play.png) | ![A script as a list of steps](docs/pictures/steps.png) |
-| Play inside the editor. This example is five short scripts and one scene file | A script reads as a list of steps, in sentences |
+| Play inside the editor. This example is one scene file and a few short scripts | A script reads as a list of steps, in sentences |
 | ![A wheel of tools around a crate](docs/pictures/wheel.png) | ![The same script as a board of nodes](docs/pictures/nodes.png) |
 | Right click: the five things you do most with what is under the mouse | The same script as a board of nodes |
+| ![A door swinging open, with its path in the room and its strip of time](docs/pictures/animation.png) | ![A talk with two answers](docs/pictures/talks.png) |
+| A movement is drawn in the room. Pull its dot, and the door opens wider | A talk reads like a script, with the answers side by side |
 | ![Fire in the editor of particles](docs/pictures/particles.png) | ![A drawer of things to add under the view](docs/pictures/drawer.png) |
 | Particles change while you drag their numbers | A drawer of things to add: your own, ready basics, or glTF and OBJ files |
 
@@ -29,6 +32,8 @@ compiled to WebAssembly. The engine is 3.4 MB, the editor 9 MB, and neither uses
 - **Scenes are text.** Walls, lamps, people and movements are readable JSON, so a change of a scene is a readable diff.
 - **A script has three looks.** Steps, a board of nodes and coloured text show one and the same `.bleed` file. Change it
   in any of them and the others follow.
+- **Movement is data too.** A door, a clock hand, a flickering lamp, a person's gesture or a whole cutscene is keyframes in
+  a file. You see it in the room and change it there, without touching a script.
 - **It tells you what happens.** Click a thing and the panel says what the player sees, hears and starts there, with the
   line of the script behind it.
 - **Scripts stay short.** Light, shadows, walking, ropes, snow and sound are counted by the engine. A script says *what*:
@@ -44,16 +49,17 @@ compiled to WebAssembly. The engine is 3.4 MB, the editor 9 MB, and neither uses
 
 ## What is in the box
 
-**Picture.** Light baked into the geometry with soft shadows and dark corners; lamps that flicker by rhythms written as
-data; moving shadows from every lamp in reach; a torch; fog, glows and light shafts; a low-resolution picture
-stretched pixel by pixel; wavering air. Particles live on the graphics card and take any model as their shape: smoke and
-sparks, but also leaves, debris or a flock of birds. The picture is clean by default; an old television is a shader in
-`library/` that you may add.
+**Picture.** Light baked into the geometry with soft shadows and dark corners; lamps with their brightness in lux, that
+flicker by rhythms written as data; moving shadows from every lamp in reach; a torch; fog, glows and light shafts; a
+low-resolution picture stretched pixel by pixel; wavering air. Particles live on the graphics card and take any model as
+their shape: smoke and sparks, but also leaves, debris or a flock of birds. The picture is clean by default; an old
+television is a shader in `library/` that you may add.
 
-**World.** Boxes, tubes, lathes and models built from data; walking, stairs and obstacles; bodies with weight, ice and
-friction; ropes, hinges and sledges; wind, falling and lying snow with footprints in it.
+**World.** Boxes, tubes, lathes and models built from data; walking, stairs and obstacles, and the way around them;
+bodies with weight, ice and friction; ropes, hinges and sledges; wind, falling and lying snow with footprints in it.
 
-**People.** Jointed figures that walk, sit, hold things, turn their heads and move their mouths, with poses you can edit.
+**People.** Jointed figures that walk, sit, hold things, turn their heads and move their mouths, with poses and
+animations of your own. A hand can keep hold of a chosen thing, and feet find the stairs they stand on.
 
 **Time and sound.** Keyframes for cameras, people, lamps and any property; cutscenes with sound, voice and music on the
 same timeline; hearing that knows about walls and distance.
@@ -66,24 +72,28 @@ same timeline; hearing that knows about walls and distance.
 - a drawer of things to add: furniture, people, lamps, action spots, sounds, effects. With one block from `library/` even
   a new person with a talk comes into the game without a script of its own
 - tools that build rooms and cut doors and windows, also in walls that are already there
+- a list of everything that moves in a scene and what starts it: ready movements with dials, movements recorded by moving
+  a thing by hand, and animations of your own, which work in every place that uses them
+- a timeline with blocks, moments and curves, where cameras, people, lamps, lines and sounds share one strip
+- a screen for talks: who says what as a script or as joined blocks, recording a line with a microphone and choosing among
+  the takes, and trying a talk without the game
 - scripts as steps, nodes or text, with suggestions while you type and names checked before you play
 - a live view of a running script: values in the rows, glowing wires, stops, and a slider that goes back over the last steps
-- textures you can drag onto anything, and see large with Space; a texture painter
+- textures you can drag onto anything, and see large with Space; a texture painter; a sound editor with filters
 - an editor of particles with a live preview and ready smoke, fire, sparks, dust, drops, debris, fireflies and birds
 - import of glTF and OBJ models, pictures and sounds by dropping them on the window, and a set of basics to start from
-- a screen for talks: who says what as a script or as joined blocks, recordings of lines, and trying a talk without the
-  game; a timeline with curves and a sound editor with filters
 - areas you can split and join, workspaces, undo history, search across the project and a list of problems that takes you
   to each one
-- Play from the entrance or from the camera, with pause, single steps, slow motion, a free camera and a profiler
+- Play from the entrance or from the camera, with pause, single steps, slow motion, a free camera and an overlay with
+  frame times and memory
 
 **Files.** Textures, sounds, scripts and data travel in `.pak` containers of at most 16 MB, so a game with thousands of
 recordings is a handful of files.
 
 ## Try it
 
-In the browser, with nothing to install: [the editor](https://entropyhunter.github.io/BleedEngine/editor.html) with a small
-example, or [the example alone](https://entropyhunter.github.io/BleedEngine/). Your changes stay in your browser.
+In the browser, with nothing to install: [the editor](https://entropyhunter.github.io/BleedEngine/editor.html) with a
+small example, or [the example alone](https://entropyhunter.github.io/BleedEngine/). Your changes stay in your browser.
 
 On your own computer you need [node](https://nodejs.org) and any web server. The engine is already built: clone the
 repository, or take a zip from [Releases](https://github.com/EntropyHunter/BleedEngine/releases). The zip with the
@@ -116,7 +126,7 @@ command packs it into static files that you can put on any host, GitHub Pages in
 | [Play mode](docs/PLAY.md) | how the editor talks to a running game |
 
 `library/` holds things to copy: basic models, textures and sounds, ready particles and lamp rhythms, walking somewhere,
-lights on a time switch, an old television.
+things that open and close, talks, lights on a time switch, an old television.
 
 ## Build the engine
 
@@ -130,8 +140,8 @@ Only if you change the engine itself. You need [Blood](https://github.com/anomal
 
 ## Where it stands
 
-BleedEngine grew out of one long game and was then taken out of it, so it is proven in that kind of game and young in every
-other. Before you build on it, know that:
+BleedEngine grew out of one long game and was then taken out of it, so it is proven in that kind of game and young in
+every other. Before you build on it, know that:
 
 - it draws on one thread, and people, bodies and ropes are simple by design;
 - the format of data and the names of script functions may still change between versions;

@@ -381,11 +381,16 @@ the cubes that give shadows), `above`, `below`, `sun` (`direction`, `color`), an
 The editor's view bakes from these settings. A game's script calls `Geo.fillVoxels` and `Geo.bake` with options of
 its own, which it may or may not take from the file.
 
-A big scene takes much memory while it is made, and the engine's memory never gets smaller again. Three things keep the
-peak low: `Draw.bake(vertices, lamps, light, covers, options, side)` lights the vertices part by part straight into
-meshes of the graphics card, instead of `Draw.squares(Geo.bake(…), side)`; `Draw.part(vertices, ranges)` does the same
-for some ranges; and `Geo.fold(vertices, true)` packs the vertices to about a sixth and empties the list. What it gives
-goes to `Geo.fillVoxels` and `Draw.bake` as it is, and `Geo.unfold` makes the array again, bit for bit.
+A big scene takes much memory while it is made, and the engine's memory never gets smaller again. These keep the peak low:
+
+- A long list of vertices is packed by the engine while it grows, to about a sixth. A script sees an ordinary
+  `Float32Array`: it reads, writes, pushes and takes parts of it as of any other. Walk it from one end to the other;
+  jumping about in it is slow. `Geo.vertexList(count)` makes such a list of zeros.
+- `Geo.split(vertices, chosen, stride)` parts a list in two in one walk, by one flag for each group of numbers.
+- `Draw.bake(vertices, lamps, light, covers, options, side)` lights the vertices part by part straight into meshes of the
+  graphics card, instead of `Draw.squares(Geo.bake(…), side)`; `Draw.part(vertices, ranges)` does the same for some ranges.
+- `Geo.fold(vertices, true)` closes a list for good: nothing can be added to it, and it goes to `Geo.fillVoxels` and
+  `Draw.bake` as it is. `Geo.unfold` makes a list again, bit for bit.
 
 ## Conditions (`when`)
 
