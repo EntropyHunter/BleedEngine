@@ -1,12 +1,15 @@
 namespace bleed_engine.geo
 
 // The scene in little cubes: they give the shadows of furniture, trees and cars and the dark corners. A cube holds how
-// dense it is, 0 empty to 255 full. After the bake only the blocks of 8×8×8 cubes that hold something are kept.
+// dense it is, 0 empty to 255 full. Most of a scene is air, so only the blocks of 8×8×8 cubes that hold something are
+// kept; the full array of all cubes is made only for who asks for it.
 
 /// Cubes along one side of a block.
 const BLOCK: u64 = 8
 /// Bytes of one block.
 pub const BLOCK_BYTES: u64 = 512
+/// Blocks filled before room is made for more: 64 KB, so that what is filled is never moved.
+const CHUNK: u64 = 128
 /// Numbers of the outdoor limits used when a scene gives none.
 pub const OUTDOOR_LIMITS: [f64; 6] = [-108.0, -0.2, -3.0, 108.0, 8.5, 143.0]
 
@@ -75,8 +78,43 @@ fn steps_along(length: f64, step: f64) -> f64 {
     lower(60.0, if n == 0.0 || n != n { 1.0 } else { n })
 }
 
+/// Cubes being filled: for every block its place among the kept ones, or -1, and the kept blocks.
+pub struct Blocks {
+    pub numbers: Vec<i32>
+    chunks: Vec<Vec<u8>> = [],
+    count: u64 = 0
+}
+
+pub fn Blocks.new(g: Grid) -> Blocks { Blocks { numbers: Vec.filled(g.blocks(), -1i32) } }
+
+/// Makes the cube at least this dense.
+@inline
+@overflow(wrap)
+fn Blocks.mark(mut b: Blocks, g: Grid, x: u64, y: u64, z: u64, density: u8) {
+    let block = (x >> 3) + g.blocks_x * ((y >> 3) + g.blocks_y * (z >> 3))
+    if b.numbers[block] < 0 {
+        if b.count % CHUNK == 0 { b.chunks.push(Vec.filled(CHUNK * BLOCK_BYTES, 0u8)) }
+        b.numbers[block] = b.count.to_i32()
+        b.count += 1
+    }
+    let n = b.numbers[block].to_u64()
+    let at = (n % CHUNK) * BLOCK_BYTES + ((z & 7) << 6) + ((y & 7) << 3) + (x & 7)
+    if b.chunks[n / CHUNK][at] < density { b.chunks[n / CHUNK][at] = density }
+}
+
+/// The kept blocks one after another, in the order in which they were first filled; `numbers` tells where each one is.
+pub fn Blocks.joined(mut b: Blocks) -> Vec<u8> {
+    let full: Vec<u8> = Vec.filled(b.count * BLOCK_BYTES, 0u8)
+    for c in 0..b.chunks.len() {
+        let some = std.num.min(CHUNK, b.count - c * CHUNK) * BLOCK_BYTES
+        full.copy_from_slice(c * CHUNK * BLOCK_BYTES, b.chunks[c], 0, some)
+        b.chunks[c] = []
+    }
+    full
+}
+
 /// Marks the cubes every triangle goes through. `density_of[layer]` says how full a texture is (0–255).
-pub fn fill(g: Grid, mut cells: [u8], vertices: [f64], outdoors: bool, density_of: [u8]) {
+pub fn fill_blocks(g: Grid, mut into: Blocks, vertices: [f64], outdoors: bool, density_of: [u8]) {
     let count = vertices.len() / VERTEX
     let step = g.side * 0.72
     let i: u64 = 0
@@ -87,12 +125,12 @@ pub fn fill(g: Grid, mut cells: [u8], vertices: [f64], outdoors: bool, density_o
         let layer = vertices[a + 5].to_u64()
         let density: u8 = if layer < density_of.len() { density_of[layer] } else { 255 }
         if density < 20 { continue }
-        fill_triangle(g, mut cells, vertices, a, density, step)
+        fill_triangle(g, mut into, vertices, a, density, step)
     }
 }
 
 @overflow(wrap)
-fn fill_triangle(g: Grid, mut cells: [u8], vertices: [f64], a: u64, density: u8, step: f64) {
+fn fill_triangle(g: Grid, mut into: Blocks, vertices: [f64], a: u64, density: u8, step: f64) {
     let b = a + VERTEX
     let c = b + VERTEX
     let ax = vertices[a]
@@ -117,30 +155,19 @@ fn fill_triangle(g: Grid, mut cells: [u8], vertices: [f64], a: u64, density: u8,
             let y = ((ay + ab[1] * part_ab + ac[1] * part_ac - g.box[1]) / g.side).floor()
             let z = ((az + ab[2] * part_ab + ac[2] * part_ac - g.box[2]) / g.side).floor()
             if x < 0.0 || y < 0.0 || z < 0.0 || x >= nx || y >= ny || z >= nz { continue }
-            let j = x.to_u64() + g.nx * (y.to_u64() + g.ny * z.to_u64())
-            if cells[j] < density { cells[j] = density }
+            into.mark(g, x.to_u64(), y.to_u64(), z.to_u64(), density)
         }
         s += 1.0
     }
 }
 
-/// Marks in `near` the blocks round which there is anything that could hide the sky.
-pub fn mark_near(g: Grid, cells: [u8], mut near: [u8]) {
-    let taken: Vec<u8> = Vec.filled(g.blocks(), 0u8)
-    let j: u64 = 0
-    for z in 0..g.nz {
-        for y in 0..g.ny {
-            let row = g.blocks_x * ((y >> 3) + g.blocks_y * (z >> 3))
-            for x in 0..g.nx {
-                if cells[j] != 0 { taken[(x >> 3) + row] = 1 }
-                j += 1
-            }
-        }
-    }
+/// Marks in `near` the blocks round which there is anything that could hide the sky. `numbers` has a place or -1 for
+/// every block.
+pub fn mark_near(g: Grid, numbers: [i32], mut near: [u8]) {
     for z in 0..g.blocks_z {
         for y in 0..g.blocks_y {
             for x in 0..g.blocks_x {
-                if taken[x + g.blocks_x * (y + g.blocks_y * z)] != 0 { mark_round(g, mut near, x, y, z) }
+                if numbers[x + g.blocks_x * (y + g.blocks_y * z)] >= 0 { mark_round(g, mut near, x, y, z) }
             }
         }
     }
@@ -194,6 +221,13 @@ fn block_number(numbers: [u8], k: u64) -> i32 { std.bytes.load_u32_le(numbers, k
 
 /// Puts the full array of cubes back.
 pub fn unsqueeze(g: Grid, numbers: [u8], full: [u8]) -> Vec<u8> {
+    let table: Vec<i32> = Vec.filled(g.blocks(), -1i32)
+    for k in 0..g.blocks() { table[k] = block_number(numbers, k) }
+    whole(g, table, full)
+}
+
+/// The full array of cubes from the kept blocks, with a place or -1 for every block.
+pub fn whole(g: Grid, numbers: [i32], full: [u8]) -> Vec<u8> {
     let cells: Vec<u8> = Vec.filled(g.cells(), 0u8)
     let j: u64 = 0
     for z in 0..g.nz {
@@ -201,13 +235,22 @@ pub fn unsqueeze(g: Grid, numbers: [u8], full: [u8]) -> Vec<u8> {
             let row = g.blocks_x * ((y >> 3) + g.blocks_y * (z >> 3))
             let inside = ((z & 7) << 6) + ((y & 7) << 3)
             for x in 0..g.nx {
-                let n = block_number(numbers, row + (x >> 3))
+                let n = numbers[row + (x >> 3)]
                 if n >= 0 { cells[j] = full[n.to_u64() * BLOCK_BYTES + inside + (x & 7)] }
                 j += 1
             }
         }
     }
     cells
+}
+
+/// The cube `a`, `b`, `c` of a grid. `cells` is the full array when `numbers` is empty, else the kept blocks.
+@inline
+@overflow(wrap)
+fn cube_at(g: Grid, cells: [u8], numbers: [u8], a: u64, b: u64, c: u64) -> u8 {
+    if numbers.len() == 0 { return cells[a + g.nx * (b + g.ny * c)] }
+    let n = block_number(numbers, (a >> 3) + g.blocks_x * ((b >> 3) + g.blocks_y * (c >> 3)))
+    if n < 0 { 0 } else { cells[n.to_u64() * BLOCK_BYTES + ((c & 7) << 6) + ((b & 7) << 3) + (a & 7)] }
 }
 
 /// How dense the cube at a point is, 0–1. `cells` is the full array when `numbers` is empty, else the kept blocks.
@@ -218,12 +261,7 @@ pub fn density(g: Grid, cells: [u8], numbers: [u8], x: f64, y: f64, z: f64) -> f
     let j = ((y - g.box[1]) / g.side).floor()
     let k = ((z - g.box[2]) / g.side).floor()
     if i < 0.0 || j < 0.0 || k < 0.0 || i >= g.nx.to_f64() || j >= g.ny.to_f64() || k >= g.nz.to_f64() { return 0.0 }
-    let a = i.to_u64()
-    let b = j.to_u64()
-    let c = k.to_u64()
-    if numbers.len() == 0 { return cells[a + g.nx * (b + g.ny * c)].to_f64() / 255.0 }
-    let n = block_number(numbers, (a >> 3) + g.blocks_x * ((b >> 3) + g.blocks_y * (c >> 3)))
-    if n < 0 { 0.0 } else { cells[n.to_u64() * BLOCK_BYTES + ((c & 7) << 6) + ((b & 7) << 3) + (a & 7)].to_f64() / 255.0 }
+    cube_at(g, cells, numbers, i.to_u64(), j.to_u64(), k.to_u64()).to_f64() / 255.0
 }
 
 /// How much light gets from one point to another (0–1); the two skips are metres at the ends that are not counted.
@@ -276,9 +314,9 @@ pub fn nothing_near(g: Grid, near: [u8], x: f64, y: f64, z: f64) -> bool {
     near[a + g.blocks_x * (b + g.blocks_y * c)] == 0
 }
 
-/// How much a point with normal `n` sees of the sky: 1 open, 0 a dark corner. `cells` is the full array.
+/// How much a point with normal `n` sees of the sky: 1 open, 0 a dark corner. `cells` and `numbers` as for `density`.
 @overflow(wrap)
-pub fn openness(g: Grid, cells: [u8], near: [u8], dirs: Directions, p: [f64; 3], n: [f64; 3], reach: f64) -> f64 {
+pub fn openness(g: Grid, cells: [u8], numbers: [u8], near: [u8], dirs: Directions, p: [f64; 3], n: [f64; 3], reach: f64) -> f64 {
     if reach < g.side * 7.4 && nothing_near(g, near, p[0], p[1], p[2]) { return 1.0 }
     let per_cube = 1.0 / g.side
     let start_x = (p[0] + n[0] * 0.1 - g.box[0]) * per_cube
@@ -305,7 +343,7 @@ pub fn openness(g: Grid, cells: [u8], near: [u8], dirs: Directions, p: [f64; 3],
             let y = (start_y + j * far[s]).floor()
             let z = (start_z + k * far[s]).floor()
             if x < 0.0 || y < 0.0 || z < 0.0 || x >= nx || y >= ny || z >= nz { continue }
-            let found = cells[x.to_u64() + g.nx * (y.to_u64() + g.ny * z.to_u64())]
+            let found = cube_at(g, cells, numbers, x.to_u64(), y.to_u64(), z.to_u64())
             if found != 0 { hidden += weight * strength[s] * found.to_f64() }
         }
     }

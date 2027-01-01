@@ -14,7 +14,7 @@ namespace bleed_engine.data
 const FOLD_BITS: u32 = 14
 const NOT_MET: u32 = 0xFFFF_FFFF
 /// Words of one piece: 2000 triangles of a scene.
-const PIECE: u64 = 78_000
+pub const PIECE: u64 = 78_000
 const FOLD_HEAD: u64 = 8
 
 fn put_count(mut out: Vec<u8>, count: u64) {
@@ -27,7 +27,17 @@ fn put_count(mut out: Vec<u8>, count: u64) {
 }
 
 /// Reads a count at `at` and moves past it; past the end of the bytes it gives zeros.
+@inline
 fn take_count(from: [u8], mut at: u64) -> u64 {
+    // Nearly every count is one byte.
+    if at < from.len() && from[at] < 128 {
+        at += 1
+        return from[at - 1].to_u64()
+    }
+    take_long_count(from, mut at)
+}
+
+fn take_long_count(from: [u8], mut at: u64) -> u64 {
     let x: u64 = 0
     let shift: u64 = 0
     while at < from.len() && shift < 56 {
@@ -141,28 +151,65 @@ pub fn unfold_words(folded: [u8], from: u64, to: u64) -> Option<Vec<u8>> {
 
 /// Unpacks piece `n` into words `start..count` of `out`; tells where it ended.
 fn unfold_piece(folded: [u8], n: u64, mut out: Vec<u8>, start: u64, count: u64) -> Option<u64> {
+    let (at, end) = piece_span(folded, n)
+    if end > folded.len() || !unpack_steps(folded, at, end, mut out, start, count) { return .None }
+    .Some(end)
+}
+
+/// Where piece `n` lies in the packed form.
+fn piece_span(folded: [u8], n: u64) -> (u64, u64) {
     let pieces = pieces_of(std.bytes.load_u32_le(folded, 4).to_u64())
     let at = if n == 0 { FOLD_HEAD + pieces * 4 } else { std.bytes.load_u32_le(folded, FOLD_HEAD + (n - 1) * 4).to_u64() }
-    let end = std.bytes.load_u32_le(folded, FOLD_HEAD + n * 4).to_u64()
-    if end > folded.len() { return .None }
-    let to = start
+    (at, std.bytes.load_u32_le(folded, FOLD_HEAD + n * 4).to_u64())
+}
+
+/// Unpacks the steps `from[at..end]` into words `start..stop` of `out`, which they have to fill; false when they are not
+/// a packed piece.
+fn unpack_steps(from: [u8], begin: u64, end: u64, mut out: Vec<u8>, start: u64, stop: u64) -> bool {
+    let at = begin
+    let count = stop - start
+    let base = start * 4
+    let to: u64 = 0
     let last: u64 = 1
     while to < count {
-        let head = take_count(folded, mut at)
-        let again = take_count(folded, mut at)
+        let head = take_count(from, mut at)
+        let again = take_count(from, mut at)
         let fresh = head >> 1
-        if head & 1 == 0 { last = take_count(folded, mut at) }
-        if (fresh == 0 && again == 0) || fresh > count - to || again > count - to - fresh || at + fresh * 4 > end { return .None }
-        out.copy_from_slice(to * 4, folded, at, fresh * 4)
+        if head & 1 == 0 { last = take_count(from, mut at) }
+        if (fresh == 0 && again == 0) || fresh > count - to || again > count - to - fresh || at + fresh * 4 > end { return false }
+        // A call that copies costs more than the few words there are most of the time.
+        if fresh > 4 {
+            out.copy_from_slice(base + to * 4, from, at, fresh * 4)
+        } else {
+            for k in 0..fresh {
+                let word = std.bytes.load_u32_le(from, at + k * 4)
+                std.bytes.store_u32_le_slice(mut out, base + (to + k) * 4, word)
+            }
+        }
         at += fresh * 4
         to += fresh
-        if again != 0 && (last == 0 || last > to - start) { return .None }
-        for k in to..to + again {
-            let word = word_at(out, k - last)
-            std.bytes.store_u32_le_slice(mut out, k * 4, word)
-        }
+        if again != 0 && (last == 0 || last > to) { return false }
+        repeat_words(mut out, start + to, last, again)
         to += again
     }
-    if at != end { return .None }
-    .Some(end)
+    at == end
+}
+
+/// Writes `count` words from word `to` on, each the same as the one `back` before it; two at a time where they don't lean
+/// on each other, which takes half the time.
+fn repeat_words(mut out: Vec<u8>, to: u64, back: u64, count: u64) {
+    let at = to * 4
+    let stop = (to + count) * 4
+    if back >= 2 {
+        while at + 8 <= stop {
+            let two = std.bytes.load_u64_le(out, at - back * 4)
+            std.bytes.store_u64_le_slice(mut out, at, two)
+            at += 8
+        }
+    }
+    while at < stop {
+        let word = std.bytes.load_u32_le(out, at - back * 4)
+        std.bytes.store_u32_le_slice(mut out, at, word)
+        at += 4
+    }
 }

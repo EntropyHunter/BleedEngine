@@ -16,7 +16,7 @@ pub enum GeoFun {
     Scene
     /// model(mesh, name, changes): Builds a model where the mesh is now, with changes of this one if there are any.
     Model
-    /// vertexList(): An empty list for the vertices of a mesh: numbers of 32 bits, which grow at the end (`push`) and can be cut (`length`).
+    /// vertexList(count): A list for the vertices of a mesh, empty or of `count` zeros: numbers of 32 bits, which grow at the end (`push`) and can be cut (`length`).
     VertexList
     /// quad(mesh, leftBottom, rightBottom, rightTop, leftTop, layer, options): One flat face with four corners.
     Quad
@@ -42,7 +42,7 @@ pub enum GeoFun {
     LookedAt
     /// lineBlocked(fromX, fromY, fromZ, toX, toY, toZ, covers): Whether a wall stands between two points.
     LineBlocked
-    /// fillVoxels(voxels, vertices, side, outdoors, coverage): Fills small cubes with the walls of a mesh; light is counted on them.
+    /// fillVoxels(voxels, vertices, side, outdoors, coverage): Fills small cubes with the walls of a mesh; light is counted on them. Only the blocks that hold something are kept (`blockIndex`, `fullBlocks`), as after `squeeze`; `unsqueeze` gives the whole array `densities`.
     FillVoxels
     /// squeeze(voxels): Packs the cubes so that they take less memory.
     Squeeze
@@ -73,7 +73,9 @@ pub enum GeoFun {
     /// standingOnMesh(groups, vertices): Of the groups (each with an `outline`) those with ground in the mesh under them.
     StandingOnMesh
     /// gather(vertices, ranges): Place and texture of the vertices of the ranges, ready to be a lit mesh.
-    Gather
+    Gather,
+    /// split(numbers, chosen, stride): Two lists that can grow, as a pair: the groups of `stride` numbers of a `Float32Array` whose place in `chosen` is not 0, and the others.
+    Split
 }
 
 /// Every field name of the script objects, in one place. They are the names the scripts use.
@@ -314,7 +316,11 @@ fn Vm.native_geo(mut vm: Vm, f: GeoFun, at: u64, n: u64) -> u64 needs { Page } f
     let a: [u64; 12] = [UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF]
     for i in 0..(if n < 12 { n } else { 12 }) { a[i] = vm.regs[at + i] }
     match f {
-        .VertexList => vm.growing_floats()
+        .VertexList => {
+            let count = if n > 0 && a[0] != UNDEF { vm.num_arg(at, n, 0)? } else { 0.0 }
+            if count < 0.0 || count > 1_000_000_000.0 { fail vm.error("Bad length of a list of vertices") }
+            vm.zero_floats(count.to_u64())
+        }
         .Quad => vm.geo_quad(a[0], [a[1], a[2], a[3], a[4]], a[5], a[6])?
         .Textures => { vm.keep("textures", a[0]); UNDEF }
         .Notes => vm.geo_notes(a[0], a[1])?
@@ -352,6 +358,7 @@ fn Vm.native_geo(mut vm: Vm, f: GeoFun, at: u64, n: u64) -> u64 needs { Page } f
         .Touching => vm.geo_touching(a[0], a[1], vm.number_of(a[2])?, vm.number_of(a[3])?)?
         .StandingOnMesh => vm.geo_standing(a[0], a[1])?
         .Gather => vm.geo_gather(a[0], a[1])?
+        .Split => vm.geo_split(a[0], a[1], vm.num_arg(at, n, 2)?)?
     }
 }
 
@@ -473,8 +480,15 @@ fn Vm.covers_of_list(mut vm: Vm, v: u64) -> Vec<f64> needs { Page } fails { Thro
     out
 }
 
-/// Where the bytes of a typed array lie: buffer, first byte and end; empty for anything else.
-fn Vm.byte_range(vm: Vm, v: u64) -> (u64, u64, u64) {
+/// Where the bytes of a typed array lie, to be read there in one piece: buffer, first byte and end; empty for anything else.
+fn Vm.byte_range(mut vm: Vm, v: u64) -> (u64, u64, u64) {
+    let span = vm.span_of(v)
+    if span.2 != span.1 { vm.unpack_buffer(span.0) }
+    span
+}
+
+/// The same for who reads with `copy_of` and `write_over`, which leave a packed array packed.
+fn Vm.span_of(vm: Vm, v: u64) -> (u64, u64, u64) {
     if vm.kind_of(v) != Kind.Typed { return (0, 0, 0) }
     let o = id_of(v).to_u64()
     let from = vm.objs[o].off.to_u64()
@@ -559,6 +573,33 @@ fn Vm.geo_sheet(mut vm: Vm, mesh: u64, grid: u64, heights: u64, marks: u64, laye
     mesh
 }
 
+/// Parts the groups of a list of numbers between two new lists, walking it once.
+fn Vm.geo_split(mut vm: Vm, numbers: u64, chosen: u64, stride: f64) -> u64 needs { Page } fails { Thrown } {
+    let (buf, from, to) = vm.float_span(numbers)?
+    let count = (to - from) / 4
+    if stride < 1.0 || stride > 100_000.0 || count % stride.to_u64() != 0 { fail vm.error("The list is not made of groups of this many numbers") }
+    let group = stride.to_u64()
+    if vm.list_length(chosen)? != count / group { fail vm.error("There has to be one flag for each group") }
+    let first = vm.growing_floats()
+    let second = vm.growing_floats()
+    let groups_at_once = std.num.max(1, bleed_engine.data.PIECE / group)
+    let k: u64 = 0
+    while k < count / group {
+        let some = std.num.min(groups_at_once, count / group - k)
+        let bytes = vm.copy_of(buf, from + k * group * 4, from + (k + some) * group * 4)
+        let yes: Vec<u8> = Vec.with_capacity(bytes.len())
+        let no: Vec<u8> = Vec.with_capacity(bytes.len())
+        for i in 0..some {
+            let one = vm.entry(chosen, k + i)?
+            if vm.truthy(one) { yes.push_bytes(bytes[i * group * 4..(i + 1) * group * 4]) } else { no.push_bytes(bytes[i * group * 4..(i + 1) * group * 4]) }
+        }
+        vm.grow_by_bytes(id_of(first), yes)?
+        vm.grow_by_bytes(id_of(second), no)?
+        k += some
+    }
+    vm.array([first, second])
+}
+
 /// Takes triangles out of a list of vertices and moves the rest together.
 fn Vm.geo_cut(mut vm: Vm, vertices: u64, area: u64, should_discard: u64) -> u64 needs { Page } fails { Thrown } {
     let low = [vm.number_at(area, 0)?, vm.number_at(area, 1)?]
@@ -571,34 +612,45 @@ fn Vm.geo_cut(mut vm: Vm, vertices: u64, area: u64, should_discard: u64) -> u64 
         let is_near = x > low[0] && x < high[0] && z > low[1] && z < high[1]
         goes.push(is_near && vm.truthy(vm.call(should_discard, UNDEF, [vertices, int(k * TRIANGLE)])?))
     }
-    let (buf, from, _) = vm.float_bytes(vertices)?
+    let (buf, from, _) = vm.float_span(vertices)?
     let slots: Vec<u64> = Vec.with_capacity(goes.len() + 1)
-    let kept: u64 = 0
-    for k in 0..goes.len() {
-        slots.push(int(kept * TRIANGLE))
-        if goes[k] { continue }
-        if kept != k {
-            for word in 0..TRIANGLE {
-                let bits = std.bytes.load_u32_le(vm.bufs[buf].bytes, from + (k * TRIANGLE + word) * 4)
-                std.bytes.store_u32_le_slice(mut vm.bufs[buf].bytes, from + (kept * TRIANGLE + word) * 4, bits)
-            }
-        }
-        kept += 1
-    }
+    let kept = vm.close_up(buf, from, goes, mut slots)
     slots.push(int(kept * TRIANGLE))
     vm.typed_shorten(id_of(vertices), kept * TRIANGLE)
     vm.array(move slots)
 }
 
+/// Moves the triangles that stay over those that go, a span at a time; gives how many stay, and in `slots` where each
+/// one starts now.
+fn Vm.close_up(mut vm: Vm, buf: u64, from: u64, goes: Vec<bool>, mut slots: Vec<u64>) -> u64 {
+    let bytes = TRIANGLE * 4
+    let kept: u64 = 0
+    for (first, end) in parts_of(goes.len() * TRIANGLE) {
+        let some = vm.copy_of(buf, from + first * 4, from + end * 4)
+        let stay: Vec<u8> = Vec.with_capacity(some.len())
+        let before = kept
+        for k in first / TRIANGLE..end / TRIANGLE {
+            slots.push(int(kept * TRIANGLE))
+            if goes[k] { continue }
+            let at = k * bytes - first * 4
+            stay.push_bytes(some[at..at + bytes])
+            kept += 1
+        }
+        if kept != end / TRIANGLE { vm.write_over(buf, from + before * bytes, stay) }
+    }
+    kept
+}
+
 /// Looks at the first corner of every quad.
 fn Vm.geo_places(mut vm: Vm, vertices: u64, layers: Vec<f64>, lowest: f64, apart: f64) -> u64 needs { Page } fails { Thrown } {
-    let (buf, from, to) = vm.float_bytes(vertices)?
+    let (buf, from, to) = vm.float_span(vertices)?
     let known: Vec<(i64, i64)> = []
     let out: Vec<u64> = []
     let at = from
     while at + TRIANGLE * 4 <= to {
         let read: [f64; 4] = [0.0; 4]
-        for (k, part) in [(0u64, 5u64), (1, 0), (2, 1), (3, 2)] { read[k] = std.f32.from_bits(std.bytes.load_u32_le(vm.bufs[buf].bytes, at + part * 4)).to_f64() }
+        let corner = vm.copy_of(buf, at, at + bleed_engine.geo.VERTEX * 4)
+        for (k, part) in [(0u64, 5u64), (1, 0), (2, 1), (3, 2)] { read[k] = std.f32.from_bits(std.bytes.load_u32_le(corner, part * 4)).to_f64() }
         at += TRIANGLE * 8
         if read[2] <= lowest || !layers.contains(read[0]) { continue }
         let square = (std.f64.floor(read[1] / apart + 0.5).to_i64(), std.f64.floor(read[3] / apart + 0.5).to_i64())
@@ -748,14 +800,15 @@ fn Vm.geo_fill(mut vm: Vm, voxels: u64, vertices: u64, side: u64, outdoors: u64,
     }
     let density: Vec<u8> = []
     let known: Vec<bool> = []
-    let cells: Vec<u8> = Vec.filled(grid.cells(), 0u8)
+    let blocks = bleed_engine.geo.Blocks.new(grid)
     for (from, to) in parts {
         let points = vm.floats_between(vertices, from, to)?
         vm.densities(points, outside, coverage, mut density, mut known)?
-        bleed_engine.geo.fill(grid, mut cells, points, outside, density)
+        bleed_engine.geo.fill_blocks(grid, mut blocks, points, outside, density)
     }
     let near: Vec<u8> = Vec.filled(grid.blocks(), 0u8)
-    bleed_engine.geo.mark_near(grid, cells, mut near)
+    bleed_engine.geo.mark_near(grid, blocks.numbers, mut near)
+    let full = blocks.joined()
     let o = id_of(voxels)
     vm.put_own(o, vm.geo.cube, side)
     let extent = vm.numbers_value(grid.box)
@@ -763,13 +816,13 @@ fn Vm.geo_fill(mut vm: Vm, voxels: u64, vertices: u64, side: u64, outdoors: u64,
     vm.put_own(o, vm.geo.nx, int(grid.nx))
     vm.put_own(o, vm.geo.ny, int(grid.ny))
     vm.put_own(o, vm.geo.nz, int(grid.nz))
-    let cell_array = vm.typed_of(1, move cells)
-    vm.put_own(o, vm.geo.cells, cell_array)
+    vm.put_own(o, vm.geo.cells, NULL)
     vm.put_own(o, vm.geo.blocks_x, int(grid.blocks_x))
     vm.put_own(o, vm.geo.blocks_y, int(grid.blocks_y))
     vm.put_own(o, vm.geo.blocks_z, int(grid.blocks_z))
     let near_array = vm.typed_of(1, move near)
     vm.put_own(o, vm.geo.near, near_array)
+    vm.put_blocks(voxels, blocks.numbers, move full)?
     voxels
 }
 
@@ -780,14 +833,19 @@ fn Vm.geo_squeeze(mut vm: Vm, voxels: u64) -> u64 needs { Page } fails { Thrown 
     let (buf, from, to) = vm.byte_range(cells)
     if to - from != grid.cells() { fail vm.error("Bad size of the voxel array") }
     let (numbers, full) = bleed_engine.geo.squeeze(grid, vm.bufs[buf].bytes[from..to])
+    vm.put_blocks(voxels, numbers, move full)?
+    vm.set(voxels, vm.geo.cells, NULL)?
+    voxels
+}
+
+/// The kept blocks of the cubes as the arrays `blockIndex` and `fullBlocks` of the script.
+fn Vm.put_blocks(mut vm: Vm, voxels: u64, numbers: [i32], move full: Vec<u8>) needs { Page } fails { Thrown } {
     let bytes: Vec<u8> = Vec.filled(numbers.len() * 4, 0u8)
     for k in 0..numbers.len() { std.bytes.store_u32_le_slice(mut bytes, k * 4, numbers[k].to_u32()) }
     let numbers_array = vm.typed_of(5, move bytes)
     vm.set(voxels, vm.geo.block_numbers, numbers_array)?
     let full_array = vm.typed_of(1, move full)
     vm.set(voxels, vm.geo.full_blocks, full_array)?
-    vm.set(voxels, vm.geo.cells, NULL)?
-    voxels
 }
 
 fn Vm.geo_unsqueeze(mut vm: Vm, voxels: u64) -> u64 needs { Page } fails { Thrown } {
@@ -807,12 +865,22 @@ fn Vm.geo_unsqueeze(mut vm: Vm, voxels: u64) -> u64 needs { Page } fails { Throw
 fn Vm.geo_fold(mut vm: Vm, numbers: u64, and_empty: u64) -> u64 needs { Page } fails { Thrown } {
     if vm.kind_of(numbers) != Kind.Typed { fail vm.error("Only the numbers of a typed array can be folded") }
     let o = id_of(numbers).to_u64()
-    let (buf, from, to) = vm.byte_range(numbers)
+    let (buf, from, to) = vm.span_of(numbers)
     let count = vm.objs[o].len
-    let packed = vm.typed_of(1, bleed_engine.data.fold(vm.bufs[buf].bytes[from..to], vm.objs[o].y.to_u8()))
+    let kind = vm.objs[o].y.to_u8()
+    // An array that is packed already, and whole, is only put together.
+    let list = vm.bufs[buf].packed.to_u64()
+    let folded = if list != 0 && from == 0 && vm.packs[list].words() * 4 == to {
+        vm.packs[list].joined(kind)
+    } else {
+        vm.unpack_buffer(buf)
+        bleed_engine.data.fold(vm.bufs[buf].bytes[from..to], kind)
+    }
+    let packed = vm.typed_of(1, move folded)
     if vm.truthy(and_empty) {
         if vm.objs[o].off != 0 || vm.bufs[buf].mirror != 0 { fail vm.error("This typed array is a view of another and cannot be emptied") }
         vm.objs[o].len = 0
+        vm.drop_pack(buf)
         vm.bufs[buf].bytes = []
     }
     let out = vm.plain()
@@ -823,6 +891,7 @@ fn Vm.geo_fold(mut vm: Vm, numbers: u64, and_empty: u64) -> u64 needs { Page } f
 
 fn Vm.geo_unfold(mut vm: Vm, folded: u64) -> u64 needs { Page } fails { Thrown } {
     let (buf, from, to) = vm.byte_range(vm.of(folded, vm.geo.folded)?)
+    if vm.unfold_packed(buf, from, to) is .Some(value) { return value }
     match bleed_engine.data.unfold(vm.bufs[buf].bytes[from..to]) {
         .Some(found) => {
             let (kind, bytes) = move found
@@ -837,6 +906,13 @@ fn Vm.folded_in(mut vm: Vm, v: u64) -> Option<u64> needs { Page } fails { Thrown
     if vm.kind_of(v) != Kind.Plain { return .None }
     let inside = vm.of(v, vm.geo.folded)?
     if vm.kind_of(inside) == Kind.Typed { .Some(inside) } else { .None }
+}
+
+/// Fails when the arrays of cubes don't fit the grid.
+fn Vm.check_cubes(mut vm: Vm, grid: bleed_engine.geo.Grid, cells: (u64, u64, u64), numbers: (u64, u64, u64)) needs { Page } fails { Thrown } {
+    let (held, table) = (cells.2 - cells.1, numbers.2 - numbers.1)
+    if table == 0 && held != grid.cells() { fail vm.error("Bad size of the voxel array") }
+    if table != 0 && table != grid.blocks() * 4 { fail vm.error("Bad size of the table of blocks") }
 }
 
 /// The arrays a squeezed or full grid is read from: cells (or kept blocks) and block numbers (or none).
@@ -891,12 +967,11 @@ fn Vm.geo_openness(mut vm: Vm, voxels: u64, p: [u64; 3], normal: [u64; 3], reach
     let a = [vm.number_of(p[0])?, vm.number_of(p[1])?, vm.number_of(p[2])?]
     let n = [vm.number_of(normal[0])?, vm.number_of(normal[1])?, vm.number_of(normal[2])?]
     let far = vm.number_of(reach)?
-    let cells = vm.of(voxels, vm.geo.cells)?
+    let (c, b) = vm.geo_cube_arrays(voxels)?
     let near = vm.of(voxels, vm.geo.near)?
-    let (cb, cf, ct) = vm.byte_range(cells)
     let (nb, nf, nt) = vm.byte_range(near)
-    if ct - cf != grid.cells() { fail vm.error("The voxels are compressed; expand them first") }
-    num(bleed_engine.geo.openness(grid, vm.bufs[cb].bytes[cf..ct], vm.bufs[nb].bytes[nf..nt], bleed_engine.geo.Directions.new(), a, n, far))
+    vm.check_cubes(grid, c, b)?
+    num(bleed_engine.geo.openness(grid, vm.bufs[c.0].bytes[c.1..c.2], vm.bufs[b.0].bytes[b.1..b.2], vm.bufs[nb].bytes[nf..nt], bleed_engine.geo.Directions.new(), a, n, far))
 }
 
 // ---- light ----
@@ -942,7 +1017,7 @@ fn Vm.geo_sky(mut vm: Vm, light: u64) -> bleed_engine.geo.Sky needs { Page } fai
 }
 
 /// All that the light of a mesh depends on besides its vertices, read once for all its parts.
-pub struct LightJob { baker: bleed_engine.geo.Baker, boxes: Vec<f64>, cells: (u64, u64, u64), near: (u64, u64, u64) }
+pub struct LightJob { baker: bleed_engine.geo.Baker, boxes: Vec<f64>, cells: (u64, u64, u64), numbers: (u64, u64, u64), near: (u64, u64, u64) }
 
 fn Vm.light_job(mut vm: Vm, lamps: u64, light: u64, covers: u64, options: u64) -> LightJob needs { Page } fails { Thrown } {
     let boxes = vm.covers_of_list(covers)?
@@ -957,13 +1032,14 @@ fn Vm.light_job(mut vm: Vm, lamps: u64, light: u64, covers: u64, options: u64) -
     let voxels = vm.of(options, vm.geo.voxels)?
     let grid: Option<bleed_engine.geo.Grid> = .None
     let cells: (u64, u64, u64) = (0, 0, 0)
+    let numbers: (u64, u64, u64) = (0, 0, 0)
     let near: (u64, u64, u64) = (0, 0, 0)
     if vm.truthy(voxels) {
-        let _ = vm.geo_unsqueeze(voxels)?
         grid = .Some(vm.geo_grid(voxels)?)
-        let cell_array = vm.of(voxels, vm.geo.cells)?
+        let arrays = vm.geo_cube_arrays(voxels)?
+        cells = arrays.0
+        numbers = arrays.1
         let near_array = vm.of(voxels, vm.geo.near)?
-        cells = vm.byte_range(cell_array)
         near = vm.byte_range(near_array)
         // Cubes with a `path` of a script, not the engine's, let all light through: ground lit by the open sky does.
         let way = vm.of(voxels, vm.geo.path)?
@@ -971,15 +1047,17 @@ fn Vm.light_job(mut vm: Vm, lamps: u64, light: u64, covers: u64, options: u64) -
     }
     let list = vm.geo_lamps(lamps, options, grid is .Some(_), settings.outdoors)?
     let sky = vm.geo_sky(light)?
-    if grid is .Some(g) && cells.2 - cells.1 != g.cells() { fail vm.error("Bad size of the voxel array") }
-    let baker = bleed_engine.geo.Baker.new(0, list, sky, boxes, settings, grid, vm.bufs[cells.0].bytes[cells.1..cells.2])
-    LightJob { baker: move baker, boxes: move boxes, cells, near }
+    if grid is .Some(g) { vm.check_cubes(g, cells, numbers)? }
+    let baker = bleed_engine.geo.Baker.new(0, list, sky, boxes, settings, grid, vm.bufs[cells.0].bytes[cells.1..cells.2],
+        vm.bufs[numbers.0].bytes[numbers.1..numbers.2])
+    LightJob { baker: move baker, boxes: move boxes, cells, numbers, near }
 }
 
 /// The light of some vertices, on its own.
 fn Vm.light_part(vm: Vm, mut job: LightJob, vertices: [f64]) -> bleed_engine.geo.Baked {
-    let (cells, near) = (job.cells, job.near)
-    job.baker.light_part(vertices, job.boxes, vm.bufs[cells.0].bytes[cells.1..cells.2], vm.bufs[near.0].bytes[near.1..near.2])
+    let (cells, numbers, near) = (job.cells, job.numbers, job.near)
+    job.baker.light_part(vertices, job.boxes, vm.bufs[cells.0].bytes[cells.1..cells.2], vm.bufs[numbers.0].bytes[numbers.1..numbers.2],
+        vm.bufs[near.0].bytes[near.1..near.2])
 }
 
 /// Gives a `Float32Array` of lit vertices with `lampIndex` and `textureBrightnesses`.

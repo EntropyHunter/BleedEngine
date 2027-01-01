@@ -1,0 +1,98 @@
+namespace bleed_engine.vm
+
+// A long growing `Float32Array`, like the vertices of a scene, keeps its bytes packed (`bleed_engine.data.Packed`): the
+// buffer is then empty and `packed` tells which list holds it. Indexing, appending and whatever reads it span by span
+// work on the list; for anything that needs the bytes in one piece the buffer gets them back.
+
+/// An array that grows to so many numbers is packed from then on.
+const PACK_FROM: u64 = 1 << 19
+
+/// Packs the first `len` numbers of a buffer of a growing array.
+fn Vm.pack_buffer(mut vm: Vm, buf: u64, len: u64) {
+    let list = bleed_engine.data.Packed.new()
+    list.append(vm.bufs[buf].bytes[0..len * 4])
+    vm.bufs[buf].bytes = []
+    vm.put_pack(buf, move list)
+}
+
+/// A growing array of `count` zeros.
+fn Vm.zero_floats(mut vm: Vm, count: u64) -> u64 {
+    if count < PACK_FROM { return vm.typed_of(7, Vec.filled(count * 4, 0u8)) }
+    let list = bleed_engine.data.Packed.new()
+    let zeros: Vec<u8> = Vec.filled(1 << 16, 0u8)
+    let left = count * 4
+    while left > 0 {
+        let some = std.num.min(left, zeros.len())
+        list.append(zeros[0..some])
+        left -= some
+    }
+    vm.packed_floats(move list)
+}
+
+/// The growing array that holds the numbers of a list, which stays packed.
+fn Vm.packed_floats(mut vm: Vm, move list: bleed_engine.data.Packed) -> u64 {
+    let count = list.words()
+    let value = vm.growing_floats()
+    let o = id_of(value).to_u64()
+    vm.put_pack(vm.objs[o].x.to_u64(), move list)
+    vm.objs[o].len = count.to_u32()
+    value
+}
+
+/// What `fold` packed, as a packed array, if it is a long array of `Float32Array`: then it is not unpacked for that.
+fn Vm.unfold_packed(mut vm: Vm, buf: u64, from: u64, to: u64) -> Option<u64> {
+    let folded: [u8] = vm.bufs[buf].bytes[from..to]
+    if folded.len() < 8 || folded[0] != 7 || std.bytes.load_u32_le(folded, 4).to_u64() < PACK_FROM { return .None }
+    let list = bleed_engine.data.Packed.from_folded(folded)?
+    .Some(vm.packed_floats(move list))
+}
+
+/// Gives a buffer its list.
+fn Vm.put_pack(mut vm: Vm, buf: u64, move list: bleed_engine.data.Packed) {
+    let at: u64 = vm.packs.len()
+    if vm.free_packs.try_pop() is .Some(free) {
+        at = free.to_u64()
+        vm.packs[at] = move list
+    } else {
+        vm.packs.push(move list)
+    }
+    vm.bufs[buf].packed = at.to_u32()
+}
+
+/// Lets go of the list of a buffer.
+fn Vm.drop_pack(mut vm: Vm, buf: u64) {
+    let at = vm.bufs[buf].packed
+    if at == 0 { return }
+    vm.packs[at.to_u64()] = bleed_engine.data.Packed.new()
+    vm.free_packs.push(at)
+    vm.bufs[buf].packed = 0
+}
+
+/// Gives a packed buffer its bytes in one piece again.
+fn Vm.unpack_buffer(mut vm: Vm, buf: u64) {
+    let at = vm.bufs[buf].packed.to_u64()
+    if at == 0 { return }
+    let bytes: Vec<u8> = Vec.filled(vm.packs[at].words() * 4, 0u8)
+    vm.packs[at].read(0, mut bytes)
+    vm.drop_pack(buf)
+    vm.bufs[buf].bytes = move bytes
+}
+
+/// A copy of the bytes `from..to` of a buffer; a packed one stays so, and `from` and `to` are whole numbers then.
+fn Vm.copy_of(mut vm: Vm, buf: u64, from: u64, to: u64) -> Vec<u8> {
+    let at = vm.bufs[buf].packed.to_u64()
+    if at == 0 { return vm.bufs[buf].bytes[from..to].to_vec() }
+    let out: Vec<u8> = Vec.filled(to - from, 0u8)
+    vm.packs[at].read(from / 4, mut out)
+    out
+}
+
+/// Writes `bytes` over those of a buffer from byte `from` on.
+fn Vm.write_over(mut vm: Vm, buf: u64, from: u64, bytes: Vec<u8>) {
+    let at = vm.bufs[buf].packed.to_u64()
+    if at == 0 {
+        vm.bufs[buf].bytes.copy_from_slice(from, bytes, 0, bytes.len())
+        return
+    }
+    vm.packs[at].write(from / 4, bytes)
+}

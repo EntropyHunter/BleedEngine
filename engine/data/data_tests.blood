@@ -153,3 +153,65 @@ test "lists and records of any length keep their order when their spare room is 
     assert v.put("d/0", number(7.0)) && v.insert("d/3", number(4.0), .None)
     assert (v.find("d") ?? nothing()).write_short() == "[7,2,3,4]"
 }
+
+/// Words that repeat here and there, like vertices.
+fn some_words(count: u64, first: u64) -> Vec<u8> {
+    let seed = first
+    let out: Vec<u8> = Vec.with_capacity(count * 4)
+    for i in 0..count {
+        seed = (seed * 48271) % 2147483647
+        out.push_u32_le((if i % 7 < 4 { i % 91 } else { seed % 100000 }).to_u32())
+    }
+    out
+}
+
+test "a packed list reads and writes like a plain one" {
+    let plain = some_words(200_000, 5)
+    let p = Packed.new()
+    p.append(plain[0..12])
+    p.append(plain[12..plain.len()])
+    assert p.words() == 200_000
+    let seed: u64 = 9
+    for step in 0..600 {
+        seed = (seed * 48271) % 2147483647
+        let at = seed % 200_000
+        if step % 3 == 0 {
+            std.bytes.store_u32_le_slice(mut plain, at * 4, seed.to_u32())
+            p.set_word(at, seed.to_u32())
+        } else if step % 3 == 1 {
+            let n = std.num.min(200_000 - at, if step % 30 == 1 { 100_000 } else { 39 })
+            let words = some_words(n, seed)
+            plain.copy_from_slice(at * 4, words, 0, n * 4)
+            p.write(at, words)
+        } else {
+            let n = std.num.min(200_000 - at, if step % 30 == 2 { 170_000 } else { 39 })
+            let out: Vec<u8> = Vec.filled(n * 4, 0u8)
+            p.read(at, mut out)
+            assert out == plain[at * 4..(at + n) * 4].to_vec()
+        }
+        assert p.word(at) == std.bytes.load_u32_le(plain, at * 4)
+    }
+    assert p.joined(7) == fold(plain, 7)
+}
+
+test "a packed list is cut, grows again and comes back from its packed form" {
+    let plain = some_words(160_000, 3)
+    let p = Packed.new()
+    p.append(plain)
+    p.set_word(77_999, 4)
+    std.bytes.store_u32_le_slice(mut plain, 77_999 * 4, 4u32)
+    for cut in [159_000u64, 78_000, 70_000] {
+        p.truncate(cut)
+        plain.truncate(cut * 4)
+        let more = some_words(500, cut)
+        p.append(more)
+        plain.append_copy(more)
+        assert p.words() == plain.len() / 4
+        assert p.joined(7) == fold(plain, 7)
+    }
+    let packed = fold(plain, 7)
+    if Packed.from_folded(packed) is .Some(back) { assert back.joined(7) == packed } else { assert false }
+    let none = Packed.new()
+    assert none.joined(7) == fold([], 7)
+    if Packed.from_folded(fold([], 7)) is .Some(empty) { assert empty.words() == 0 } else { assert false }
+}

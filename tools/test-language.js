@@ -36,6 +36,54 @@ const MOVEMENTS = fs.readFileSync(path.join(__dirname, '../library/scripts/movem
 const RHYTHMS = JSON.stringify(JSON.parse(fs.readFileSync(path.join(__dirname, '../library/data/lampRhythms.json'), 'utf8')));
 
 const TESTS = {
+    'a long vertex list, which is kept packed, reads and writes like any other': {
+        code: `
+            let list = Geo.vertexList()
+            let plain = new Float32Array(700000)
+            for i in 0..50000 { list.push(i, 1, 2, 3, i % 7, 5, 6, 7, 8, 9, 10, 11, 12) }
+            for i in 0..650000 { plain[i] = list[i] }
+            for x in [list.length, list[0], list[13 * 45000], list[13 * 45000 + 4]] { log(x) }
+            for i in [5, 300001, 649999] {
+                list[i] = -i
+                plain[i] = -i
+            }
+            list.set([1.5, 2.5], 200000)
+            plain.set([1.5, 2.5], 200000)
+            let part = list.subarray(299999, 300003)
+            for x in [part[0], part[2], list.slice(200000, 200002)[1]] { log(x) }
+            list.push(4, 4)
+            log(list.length)
+            log(list[650001])
+            let back = Geo.unfold(Geo.fold(list))
+            log(back.length)
+            log(back.subarray(0, 650000).every((x, i) => x == plain[i]))
+            let folded = Geo.fold(list, true)
+            log(list.length)
+            let again = Geo.unfold(folded)
+            log(again.every((x, i) => x == back[i]))
+            let filled = Geo.vertexList(650002)
+            log(filled[650001])
+            filled.set(again.subarray(0, 650002), 0)
+            filled.push(3)
+            log(filled.length)
+            log(filled.subarray(0, 650002).every((x, i) => x == back[i]))
+            log(Geo.vertexList(3).length)
+            let chosen = new Uint8Array(50000)
+            for i in 0..50000 { chosen[i] = i % 3 == 0 ? 1 : 0 }
+            let [yes, no] = Geo.split(back.subarray(0, 650000), chosen, 13)
+            log(yes.length)
+            log(no.length)
+            let at = [0, 0]
+            let same = true
+            for i in 0..50000 {
+                let from = chosen[i] ? yes : no
+                let which = chosen[i] ? 0 : 1
+                for k in 0..13 { same = same and from[at[which] + k] == back[i * 13 + k] }
+                at[which] += 13
+            }
+            log(same)`,
+        expect: [650000, 0, 45000, 4, 11, -300001, 2.5, 650002, 4, 650002, true, 0, true, 0, 650003, true, 3, 216671, 433329, true],
+    },
     'brightness may grow with a field of another thing': {
         code: `
             let door = { ry: 0 }

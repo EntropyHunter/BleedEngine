@@ -1,0 +1,237 @@
+namespace bleed_engine.data
+
+// A long list of words of 4 bytes, like the vertices of a scene, that stays packed while it is built and used. It is cut
+// into the pieces of `fold`; every full piece is packed at once, and only the last, unfinished one and the two used last
+// lie unpacked. So a list of tens of megabytes takes a sixth of that, and `joined` gives what `fold` would give for it
+// without ever making it whole.
+
+const NO_PIECE: u64 = 0xFFFF_FFFF_FFFF
+const PIECE_BYTES: u64 = PIECE * 4
+
+/// A full piece, unpacked.
+struct Open {
+    bytes: Vec<u8> = [],
+    at: u64 = NO_PIECE,
+    /// It was written to and has to be packed again.
+    changed: bool = false
+}
+
+pub struct Packed {
+    sealed: Vec<Vec<u8>> = [],
+    /// The words after the last full piece.
+    tail: Vec<u8> = [],
+    /// Two of the full pieces: who reads one and writes another, as when triangles are moved together, doesn't pack
+    /// and unpack at every step.
+    first: Open,
+    second: Open,
+    /// The second was used after the first.
+    second_last: bool = false,
+    /// Where `fold_piece` saw words last; kept, not made for every piece.
+    met: Vec<u32> = []
+}
+
+pub fn Packed.new() -> Packed { Packed { first: Open {}, second: Open {} } }
+
+pub fn Packed.words(p: Packed) -> u64 { p.sealed.len() * PIECE + p.tail.len() / 4 }
+
+/// About how many bytes the list takes now.
+pub fn Packed.held(p: Packed) -> u64 {
+    let sum = p.tail.len() + p.first.bytes.len() + p.second.bytes.len()
+    for i in 0..p.sealed.len() { sum += p.sealed[i].len() }
+    sum
+}
+
+/// Puts the words at the end.
+pub fn Packed.append(mut p: Packed, bytes: [u8]) {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let some = std.num.min(PIECE_BYTES - p.tail.len(), bytes.len() - done)
+        p.tail.push_bytes(bytes[done..done + some])
+        done += some
+        if p.tail.len() < PIECE_BYTES { break }
+        let sealed = seal(mut p.met, p.tail)
+        p.sealed.push(move sealed)
+        p.tail.truncate(0)
+    }
+}
+
+/// One piece packed.
+fn seal(mut met: Vec<u32>, piece: [u8]) -> Vec<u8> {
+    if met.len() == 0 { met = Vec.filled(1 << FOLD_BITS.to_u64(), NOT_MET) }
+    for i in 0..met.len() { met[i] = NOT_MET }
+    let out: Vec<u8> = []
+    fold_piece(mut out, mut met, piece, 0, piece.len() / 4)
+    out[0..out.len()].to_vec()
+}
+
+/// Packs the open pieces again that were written to.
+fn Packed.flush(mut p: Packed) {
+    put_back(mut p.sealed, mut p.met, mut p.first)
+    put_back(mut p.sealed, mut p.met, mut p.second)
+}
+
+fn put_back(mut sealed: Vec<Vec<u8>>, mut met: Vec<u32>, mut open: Open) {
+    if !open.changed { return }
+    let packed = seal(mut met, open.bytes)
+    sealed[open.at] = move packed
+    open.changed = false
+}
+
+fn open_piece(mut sealed: Vec<Vec<u8>>, mut met: Vec<u32>, mut open: Open, n: u64) {
+    put_back(mut sealed, mut met, mut open)
+    if open.bytes.len() != PIECE_BYTES { open.bytes = Vec.filled(PIECE_BYTES, 0u8) }
+    let _ = unpack_steps(sealed[n], 0, sealed[n].len(), mut open.bytes, 0, PIECE)
+    open.at = n
+}
+
+fn Packed.is_open(p: Packed, n: u64) -> bool { p.first.at == n || p.second.at == n }
+
+/// Opens full piece `n`, in place of the one used longer ago; true when it is the second.
+fn Packed.load(mut p: Packed, n: u64) -> bool {
+    if p.first.at == n {
+        p.second_last = false
+    } else if p.second.at == n {
+        p.second_last = true
+    } else if p.second_last {
+        open_piece(mut p.sealed, mut p.met, mut p.first, n)
+        p.second_last = false
+    } else {
+        open_piece(mut p.sealed, mut p.met, mut p.second, n)
+        p.second_last = true
+    }
+    p.second_last
+}
+
+/// The word `k`.
+pub fn Packed.word(mut p: Packed, k: u64) -> u32 {
+    let n = k / PIECE
+    let i = k - n * PIECE
+    if n == p.sealed.len() { return word_at(p.tail, i) }
+    if p.load(n) { word_at(p.second.bytes, i) } else { word_at(p.first.bytes, i) }
+}
+
+pub fn Packed.set_word(mut p: Packed, k: u64, word: u32) {
+    let n = k / PIECE
+    let i = k - n * PIECE
+    if n == p.sealed.len() {
+        std.bytes.store_u32_le_slice(mut p.tail, i * 4, word)
+    } else if p.load(n) {
+        std.bytes.store_u32_le_slice(mut p.second.bytes, i * 4, word)
+        p.second.changed = true
+    } else {
+        std.bytes.store_u32_le_slice(mut p.first.bytes, i * 4, word)
+        p.first.changed = true
+    }
+}
+
+/// Fills `out` with the words from number `from` on. A piece that is read whole goes straight there and the open one stays.
+pub fn Packed.read(mut p: Packed, from: u64, mut out: Vec<u8>) {
+    let done: u64 = 0
+    while done < out.len() {
+        let k = from + done / 4
+        let n = k / PIECE
+        let start = (k - n * PIECE) * 4
+        let some = std.num.min(PIECE_BYTES - start, out.len() - done)
+        if n == p.sealed.len() {
+            out.copy_from_slice(done, p.tail, start, some)
+        } else if some == PIECE_BYTES && !p.is_open(n) {
+            let _ = unpack_steps(p.sealed[n], 0, p.sealed[n].len(), mut out, done / 4, done / 4 + PIECE)
+        } else if p.load(n) {
+            out.copy_from_slice(done, p.second.bytes, start, some)
+        } else {
+            out.copy_from_slice(done, p.first.bytes, start, some)
+        }
+        done += some
+    }
+}
+
+/// Writes the words over those from number `from` on; the list does not grow.
+pub fn Packed.write(mut p: Packed, from: u64, bytes: [u8]) {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let k = from + done / 4
+        let n = k / PIECE
+        let start = (k - n * PIECE) * 4
+        let some = std.num.min(PIECE_BYTES - start, bytes.len() - done)
+        if n == p.sealed.len() {
+            p.tail.copy_from_slice(start, bytes, done, some)
+        } else if some == PIECE_BYTES && !p.is_open(n) {
+            let packed = seal(mut p.met, bytes[done..done + some])
+            p.sealed[n] = move packed
+        } else if p.load(n) {
+            p.second.bytes.copy_from_slice(start, bytes, done, some)
+            p.second.changed = true
+        } else {
+            p.first.bytes.copy_from_slice(start, bytes, done, some)
+            p.first.changed = true
+        }
+        done += some
+    }
+}
+
+/// Drops the words from number `words` on.
+pub fn Packed.truncate(mut p: Packed, words: u64) {
+    if words >= p.words() { return }
+    let full = words / PIECE
+    let rest = (words - full * PIECE) * 4
+    if full == p.sealed.len() {
+        p.tail.truncate(rest)
+        return
+    }
+    p.tail = if p.load(full) { p.second.bytes[0..rest].to_vec() } else { p.first.bytes[0..rest].to_vec() }
+    p.sealed.truncate(full)
+    forget(mut p.first, full)
+    forget(mut p.second, full)
+}
+
+/// Drops an open piece that is cut off.
+fn forget(mut open: Open, full: u64) {
+    if open.at >= full {
+        open.at = NO_PIECE
+        open.changed = false
+    }
+}
+
+/// The whole list as `fold` would pack it.
+pub fn Packed.joined(mut p: Packed, kind: u8) -> Vec<u8> {
+    p.flush()
+    let count = p.words()
+    let last: Vec<u8> = []
+    if p.tail.len() != 0 { last = seal(mut p.met, p.tail) }
+    let size = FOLD_HEAD + pieces_of(count) * 4 + last.len()
+    for i in 0..p.sealed.len() { size += p.sealed[i].len() }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    out.push(kind)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push_u32_le(count.to_u32())
+    let end = FOLD_HEAD + pieces_of(count) * 4
+    for i in 0..p.sealed.len() {
+        end += p.sealed[i].len()
+        out.push_u32_le(end.to_u32())
+    }
+    if p.tail.len() != 0 { out.push_u32_le((end + last.len()).to_u32()) }
+    for i in 0..p.sealed.len() { out.append_copy(p.sealed[i]) }
+    out.append_copy(last)
+    out
+}
+
+/// The list that `fold` or `joined` packed, without unpacking more than its unfinished piece. Nothing for anything else,
+/// also for bytes that are not a whole number of words.
+pub fn Packed.from_folded(folded: [u8]) -> Option<Packed> {
+    let (count, rest) = folded_size(folded)?
+    if rest != 0 { return .None }
+    let p = Packed.new()
+    for n in 0..pieces_of(count) {
+        let (at, end) = piece_span(folded, n)
+        if at > end || end > folded.len() { return .None }
+        if (n + 1) * PIECE <= count {
+            p.sealed.push(folded[at..end].to_vec())
+        } else {
+            p.tail = Vec.filled((count - n * PIECE) * 4, 0u8)
+            if !unpack_steps(folded, at, end, mut p.tail, 0, count - n * PIECE) { return .None }
+        }
+    }
+    .Some(move p)
+}
