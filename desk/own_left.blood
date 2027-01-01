@@ -8,17 +8,21 @@ pub struct PoseTile { pub name: str, pub label: str, pub shape: bleed_engine.peo
 
 const POSES_GAP: f64 = 6.0
 const SECTION_HEAD: f64 = 28.0
-const MOVE_ROW: f64 = 26.0
+const MOVE_ROW: f64 = 42.0
+const NOTE_ROW: f64 = 22.0
+const MOVE_PICTURE: f64 = 36.0
 const MOVES_SHOWN: u64 = 6
 
 /// What stands where in the panel, counted before scrolling.
 enum LeftPlace {
-    Head { title: str }
+    Head { title: str, count: str }
     Ready { i: u64 }
     Mine { i: u64 }
     Keep
     Taken { i: u64 }
-    Movement { file: str, name: str }
+    Movement { file: str, name: str, length: f64, picture: u64 }
+    /// The next movement, standing for all the ones not listed.
+    More { file: str, name: str, others: u64 }
     Note { text: str }
 }
 
@@ -54,7 +58,8 @@ pub fn App.own_lists(mut s: App) {
         for i in 0..all.names.len() {
             let entry = all.items[i].clone()
             let mine = entry.truth_or("mine", false)
-            let label = if mine { entry.text_or("label", all.names[i]) } else { pose_word(all.names[i]) }
+            // "called" is what the panel calls a pose when its name alone does not say it well.
+            let label = if mine { entry.text_or("label", all.names[i]) } else { entry.text_or("called", pose_word(all.names[i])) }
             let tile = PoseTile { name: all.names[i].clone(), label, shape: bleed_engine.people.Shape.from(entry) }
             if mine { s.line.own.mine.push(move tile) } else { s.line.own.ready.push(move tile) }
         }
@@ -72,17 +77,50 @@ pub fn App.own_lists(mut s: App) {
 }
 
 /// The movements of a body, those that match the search.
-fn App.own_movements(s: App) -> Vec<(str, str)> {
+fn App.own_movements(s: App) -> Vec<(str, str, f64)> {
     let wanted = s.line.own.search.lower()
-    let out: Vec<(str, str)> = []
+    let out: Vec<(str, str, f64)> = []
     for m in s.moving.moves {
         let body = false
         for t in m.tracks { if t.kind == "body" { body = true } }
         if !body || movement_path(m.file) == s.line.file { continue }
         if wanted.len() > 0 && !m.name.lower().contains(wanted) && !m.file.lower().contains(wanted) { continue }
-        out.push((movement_path(m.file), m.name.clone()))
+        out.push((movement_path(m.file), m.name.clone(), m.length))
     }
     out
+}
+
+/// The movements that stand with a picture: the chosen one first; then those the search finds or, without a search,
+/// the one whose name is nearest to the name of the animation being made.
+pub fn App.own_rows(s: App) -> Vec<(str, str, f64)> {
+    let moves = s.own_movements()
+    let out: Vec<(str, str, f64)> = []
+    for one in moves { if one.0 == s.line.own.from { out.push((one.0.clone(), one.1.clone(), one.2)) } }
+    if s.line.own.search.len() == 0 {
+        if nearest_named(moves, s.line.strip.title, s.line.own.from) is .Some(i) { out.push((moves[i].0.clone(), moves[i].1.clone(), moves[i].2)) }
+        return out
+    }
+    let shown: u64 = 0
+    for one in moves {
+        if one.0 == s.line.own.from { continue }
+        if shown == MOVES_SHOWN { break }
+        out.push((one.0.clone(), one.1.clone(), one.2))
+        shown += 1
+    }
+    out
+}
+
+/// The first movement whose name shares a word with `title`, else the first one; the one at `skip` never.
+fn nearest_named(moves: Vec<(str, str, f64)>, title: str, skip: str) -> Option<u64> {
+    let words: Vec<str> = []
+    for w in title.lower().split(" ") { if w.len() > 3 { words.push("$w") } }
+    for i in 0..moves.len() {
+        if moves[i].0 == skip { continue }
+        let name = moves[i].1.lower()
+        for w in words { if name.contains(w) { return .Some(i) } }
+    }
+    for i in 0..moves.len() { if moves[i].0 != skip { return .Some(i) } }
+    .None
 }
 
 fn found_pose(tile: PoseTile, wanted: str) -> bool { wanted.len() == 0 || tile.label.lower().contains(wanted) }
@@ -94,38 +132,45 @@ fn App.own_left_items(s: App, width: f64) -> Vec<LeftItem> {
     let wanted = s.line.own.search.lower()
     let y: f64 = 4.0
     let row = TileRow { column: 0, y: 0.0, wide, tall }
-    out.push(LeftItem { what: LeftPlace.Head { title: "Poses ${s.line.own.ready.len()}" }, x: 8.0, y, w: width - 16.0, h: SECTION_HEAD })
+    out.push(LeftItem { what: LeftPlace.Head { title: "Poses", count: "${s.line.own.ready.len()}" }, x: 8.0, y, w: width - 16.0, h: SECTION_HEAD })
     y += SECTION_HEAD
+    out.push(LeftItem { what: LeftPlace.Note { text: "Click: the chosen moment takes this pose." }, x: 8.0, y, w: width - 16.0, h: NOTE_ROW })
+    y += NOTE_ROW
     row.y = y
     for i in 0..s.line.own.ready.len() { if found_pose(s.line.own.ready[i], wanted) { row.put(mut out, LeftPlace.Ready { i }) } }
     y = row.end()
-    out.push(LeftItem { what: LeftPlace.Head { title: "My poses" }, x: 8.0, y, w: width - 16.0, h: SECTION_HEAD })
+    out.push(LeftItem { what: LeftPlace.Head { title: "My poses", count: "${s.line.own.mine.len()}" }, x: 8.0, y, w: width - 16.0, h: SECTION_HEAD })
     y += SECTION_HEAD
     row.y = y
     for i in 0..s.line.own.mine.len() { if found_pose(s.line.own.mine[i], wanted) { row.put(mut out, LeftPlace.Mine { i }) } }
     row.put(mut out, LeftPlace.Keep)
     y = row.end()
-    out.push(LeftItem { what: LeftPlace.Head { title: "From another movement" }, x: 8.0, y, w: width - 16.0, h: SECTION_HEAD })
-    y += SECTION_HEAD
     let moves = s.own_movements()
-    // The chosen one stands first with its poses under it.
-    for one in moves {
-        if one.0 != s.line.own.from { continue }
-        out.push(LeftItem { what: LeftPlace.Movement { file: one.0.clone(), name: one.1.clone() }, x: 8.0, y, w: width - 16.0, h: MOVE_ROW })
+    out.push(LeftItem { what: LeftPlace.Head { title: "From another movement", count: "${moves.len()}" }, x: 8.0, y, w: width - 16.0, h: SECTION_HEAD })
+    y += SECTION_HEAD
+    let rows = s.own_rows()
+    for n in 0..rows.len() {
+        out.push(LeftItem { what: LeftPlace.Movement { file: rows[n].0.clone(), name: rows[n].1.clone(), length: rows[n].2, picture: n }, x: 8.0, y, w: width - 16.0, h: MOVE_ROW })
         y += MOVE_ROW
+        // The chosen one stands first with its poses under it.
+        if rows[n].0 != s.line.own.from { continue }
         row.y = y
         for i in 0..s.line.own.taken.len() { row.put(mut out, LeftPlace.Taken { i }) }
         y = row.end()
     }
-    let shown: u64 = 0
-    for one in moves {
-        if one.0 == s.line.own.from { continue }
-        if shown == MOVES_SHOWN { break }
-        out.push(LeftItem { what: LeftPlace.Movement { file: one.0.clone(), name: one.1.clone() }, x: 8.0, y, w: width - 16.0, h: MOVE_ROW })
-        y += MOVE_ROW
-        shown += 1
+    if moves.len() <= rows.len() { return out }
+    let others = moves.len() - rows.len()
+    if wanted.len() > 0 {
+        out.push(LeftItem { what: LeftPlace.Note { text: "$others more: type more of the name" }, x: 8.0, y, w: width - 16.0, h: NOTE_ROW })
+        return out
     }
-    if moves.len() > shown + 1 { out.push(LeftItem { what: LeftPlace.Note { text: "${moves.len() - shown} more: find one above" }, x: 8.0, y, w: width - 16.0, h: MOVE_ROW }) }
+    for one in moves {
+        let listed = false
+        for r in rows { if r.0 == one.0 { listed = true } }
+        if listed { continue }
+        out.push(LeftItem { what: LeftPlace.More { file: one.0.clone(), name: one.1.clone(), others: others - 1 }, x: 8.0, y, w: width - 16.0, h: MOVE_ROW })
+        break
+    }
     out
 }
 
@@ -147,7 +192,7 @@ const SEARCH_HIGH: f32 = 30.0
 pub fn own_left(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
     let field = v.style(ui.Style { bg: .Some(rgb(TEXT_FIELD)), radius: 4.0, color: .Some(rgb(INK)), font: face(12.0, false), pad: ui.Insets.xy(8.0, 3.0) })
     v.row("find", ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: SEARCH_HIGH }, align: ui.Align.Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-        v.field("search-poses", "Find a pose or a movement", s.line.own.search, ui.FieldSpec { w: ui.Sizing.Fixed { pt: width - 16.0 }, h: ui.Sizing.Fixed { pt: 22.0 }, style: field }, { move t => Msg.Typed("@line/own/search", t.clone()) })
+        v.field("search-poses", "Find a pose, or a movement", s.line.own.search, ui.FieldSpec { w: ui.Sizing.Fixed { pt: width - 16.0 }, h: ui.Sizing.Fixed { pt: 22.0 }, style: field }, { move t => Msg.Typed("@line/own/search", t.clone()) })
     }
     let high = (height - SEARCH_HIGH).max(20.0)
     let ground = v.style(ui.Style { clip_children: true })
@@ -168,6 +213,14 @@ pub fn own_left(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
                 let y = items[n].y - by
                 if y < -4.0 || y + items[n].h > high.to_f64() + 20.0 { continue }
                 let slot: u64 = match items[n].what { .Ready { i } => own_ready_slot(i), .Mine { i } => own_mine_slot(i), .Taken { i } => own_taken_slot(i), _ => 0u64 }
+                match items[n].what {
+                    .Movement { file, name, length, picture } => {
+                        v.col_ix(n, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: (items[n].x + 3.0).to_f32(), top: (y + 3.0).to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.surface("portrait", own_row_slot(picture).to_u32(), ui.Sizing.Fixed { pt: MOVE_PICTURE.to_f32() }, ui.Sizing.Fixed { pt: MOVE_PICTURE.to_f32() })
+                        }
+                    }
+                    _ => ()
+                }
                 if slot == 0 { continue }
                 v.col_ix(n, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, pad: ui.Insets { left: (items[n].x + 4.0).to_f32(), top: (y + 3.0).to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
                     let side = (items[n].w - 8.0).to_f32()
@@ -189,7 +242,10 @@ pub fn own_left(s: App, mut v: ui.View<Msg>, width: f32, height: f32) {
 
 fn paint_left_item(s: App, mut v: ui.View<Msg>, one: LeftItem, y: f64) {
     match one.what {
-        .Head { title } => say(mut v, "▾ $title", one.x, y + 7.0, one.w, 12.5, 0xFFFFFF, true)
+        .Head { title, count } => {
+            say(mut v, "▾ $title", one.x, y + 7.0, one.w - 34.0, 12.5, 0xFFFFFF, true)
+            say(mut v, count, one.x + one.w - text_wide(count, 11.5, false).to_f64(), y + 8.0, 40.0, 11.5, DIM, false)
+        }
         .Ready { i } => paint_pose_tile(mut v, one, y, s.line.own.ready[i].label)
         .Mine { i } => paint_pose_tile(mut v, one, y, s.line.own.mine[i].label)
         .Taken { i } => paint_pose_tile(mut v, one, y, s.line.own.taken[i].label)
@@ -200,10 +256,20 @@ fn paint_left_item(s: App, mut v: ui.View<Msg>, one: LeftItem, y: f64) {
             say(mut v, "Keep this", one.x + 10.0, y + one.h / 2.0 + 2.0, one.w - 14.0, 11.5, 0x9CC0F5, false)
             say(mut v, "pose", one.x + one.w / 2.0 - 12.0, y + one.h / 2.0 + 18.0, one.w - 14.0, 11.5, 0x9CC0F5, false)
         }
-        .Movement { file, name } => {
+        .Movement { file, name, length, picture } => {
             let on = file == s.line.own.from
             strip_paint(mut v, one.x, y + 1.0, one.w, one.h - 2.0, if on { 0x35547F } else { 0x3A3A3A }, 5.0)
-            say(mut v, "${if on { "▾" } else { "▸" }} $name", one.x + 8.0, y + 5.0, one.w - 14.0, 12.0, 0xFFFFFF, false)
+            let long = bleed_engine.timeline.seconds_said(length)
+            let wide = text_wide(long, 11.0, false).to_f64()
+            say(mut v, name, one.x + 46.0, y + 6.0, one.w - 54.0 - wide, 12.0, 0xFFFFFF, false)
+            say(mut v, "take its poses, one by one", one.x + 46.0, y + 22.0, one.w - 50.0, 11.0, DIM, false)
+            say(mut v, long, one.x + one.w - wide - 6.0, y + 6.0, wide + 6.0, 11.0, DIM, false)
+        }
+        .More { file, name, others } => {
+            strip_paint(mut v, one.x, y + 1.0, one.w, one.h - 2.0, 0x3A3A3A, 5.0)
+            moving_tile(mut v, "more", MOVES_PERSON, (one.x + 3.0).to_f32(), (y + 3.0).to_f32(), MOVE_PICTURE.to_f32())
+            say(mut v, name, one.x + 46.0, y + 6.0, one.w - 50.0, 12.0, 0xFFFFFF, false)
+            say(mut v, if others > 0 { "and $others more, by what is done" } else { "take its poses, one by one" }, one.x + 46.0, y + 22.0, one.w - 50.0, 11.0, DIM, false)
         }
         .Note { text } => say(mut v, text, one.x + 4.0, y + 6.0, one.w, 11.5, DIM, false)
     }
@@ -228,7 +294,11 @@ pub fn App.own_left_down(mut s: App, x: f64, y: f64, width: f32, high: f32) {
             .Mine { i } => s.own_take(s.line.own.mine[i].shape.again())
             .Taken { i } => s.own_take(s.line.own.taken[i].shape.again())
             .Keep => s.own_keep_pose()
-            .Movement { file, name } => {
+            .More { file, name, others } => {
+                s.line.own.from = file.clone()
+                if !s.studio.has_file(file) && s.file_number(file) is .Some(_) { s.order(file_deed("read", file.clone())) }
+            }
+            .Movement { file, name, length, picture } => {
                 s.line.own.from = if s.line.own.from == file { "" } else { file.clone() }
                 if s.line.own.from.len() > 0 && !s.studio.has_file(file) && s.file_number(file) is .Some(_) { s.order(file_deed("read", file.clone())) }
             }
@@ -259,6 +329,7 @@ fn App.own_keep_pose(mut s: App) {
     // A pose taken from the project may still carry the label it had there.
     let entry = s.line.own.run[0].steps[s.own_pose()].shape.to()
     let _ = entry.take("label")
+    let _ = entry.take("called")
     let _ = entry.put("label", bleed_engine.data.text("My pose $n"))
     let _ = entry.put("mine", bleed_engine.data.truth(true))
     let _ = s.studio.put(file, "myPose$n", move entry, "Keep a pose", false)

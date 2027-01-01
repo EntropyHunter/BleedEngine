@@ -73,7 +73,12 @@ pub struct Running {
     pub paces: Vec<f64> = [],
     pub lags: Vec<f64> = [],
     /// For how long what holds each has held it.
-    pub stood: Vec<f64> = []
+    pub stood: Vec<f64> = [],
+    /// Whether a sequence with a loop goes round in it until it is stopped. Otherwise it plays once to its end.
+    pub goes_round: bool = false,
+    /// Which round this is, and what is left of the rest before the next one.
+    round: u64 = 0,
+    resting: f64 = 0.0
 }
 
 /// Starts at the given moment; what is before it does not happen.
@@ -81,8 +86,48 @@ pub fn Running.new(move sequence: Sequence, from: f64) -> Running {
     Running { sequence: move sequence, position: from, done_to: from, given: [] }
 }
 
-/// Moves on to the moment `to`.
+/// Moves on to the moment `to`; one that goes round goes on for as long as that is from where it stands.
 pub fn Running.advance(mut r: Running, to: f64) -> Due {
+    if !r.goes_round || r.sequence.loop_to <= r.sequence.loop_from { return r.step_to(to) }
+    let end = r.sequence.loop_to - 2.0 * AT
+    let left = (to - r.position).max(0.0)
+    let due = Due { sounds: [], happenings: [], finished: false }
+    // After a long stop of the page a few rounds are enough; the rest of the time is let go.
+    for _ in 0..4 {
+        if r.resting > 0.0 {
+            let spent = left.min(r.resting)
+            r.resting -= spent
+            left -= spent
+            if r.resting > 0.0 { return due }
+            r.begin_round()
+        }
+        let from = r.position
+        let part = r.step_to((from + left).min(end))
+        for a in part.sounds { due.sounds.push(a.clone()) }
+        for h in part.happenings { due.happenings.push(h) }
+        if r.gate >= 0.0 || from + left < end { return due }
+        left -= (end - from).max(0.0)
+        r.round += 1
+        let rest = if r.sequence.rest is .Some(range) { range.low + (range.high - range.low) * share_of(r.take * 977 + r.round) } else { 0.0 }
+        r.resting = rest.max(AT)
+    }
+    due
+}
+
+/// Back to where the loop begins: what is in it happens and sounds again.
+fn Running.begin_round(mut r: Running) {
+    r.resting = 0.0
+    r.position = r.sequence.loop_from
+    r.done_to = r.sequence.loop_from
+    let kept: Vec<(u64, u64)> = []
+    for i in 0..r.given.len() {
+        let (track, clip) = r.given[i]
+        if r.sequence.tracks[track].clips[clip].start < r.sequence.loop_from { kept.push((track, clip)) }
+    }
+    r.given = move kept
+}
+
+fn Running.step_to(mut r: Running, to: f64) -> Due {
     let to = to
     if r.gate < 0.0 && r.next_wait() is .Some(found) {
         let (start, end) = found
@@ -100,13 +145,17 @@ pub fn Running.advance(mut r: Running, to: f64) -> Due {
         if track_plays(r.sequence, h.track) { happenings.push(h) }
     }
     r.done_to = limit
+    // Sounds are given out a little ahead, but not past a place where time may stop.
+    let reach = r.position + AHEAD
+    if r.gate >= 0.0 { reach = reach.min(r.gate + AT) } else if r.next_wait() is .Some(next) { reach = reach.min(next.1 + AT) }
+    let last = if r.goes_round && r.sequence.loop_to > r.sequence.loop_from { r.sequence.loop_to } else { r.sequence.length }
     let sounds: Vec<Audible> = []
     for t in 0..r.sequence.tracks.len() {
         if !track_plays(r.sequence, t) { continue }
         for i in 0..r.sequence.tracks[t].clips.len() {
             if !is_heard(r.sequence.tracks[t].clips[i]) || r.was_given(t, i) { continue }
             let start = r.sequence.tracks[t].clips[i].start
-            if start >= r.position + AHEAD || start >= r.sequence.length { continue }
+            if start >= reach || start >= last { continue }
             r.given.push((t, i))
             // A clip of clips may draw its rests longer than written; each of its sounds is asked by itself.
             if r.sequence.tracks[t].clips[i].clips.len() == 0 && start + r.sequence.tracks[t].clips[i].length <= r.position { continue }

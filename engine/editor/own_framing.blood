@@ -5,6 +5,7 @@ namespace bleed_engine.editor
 
 /// Turns the camera to a thing that has just been given an animation, when it is out of the picture.
 pub fn Studio.bring_into_view(mut s: Studio, path: str) {
+    s.stage_back = .None
     let b = s.thing_bounds(path)
     if b.is_nothing() { return }
     if s.seen_at(b.middle()) is .Some(at) && at[0] > 0.1 && at[0] < 0.9 && at[1] > 0.1 && at[1] < 0.9 { return }
@@ -12,8 +13,15 @@ pub fn Studio.bring_into_view(mut s: Studio, path: str) {
     s.look_around_walls(b)
 }
 
-/// The head, the chest, the hips, the knees, the hands and the feet of a person who stands, counted from between the feet, for a person of height 1.
-const BODY_ENDS: [[f64; 3]; 9] = [[0.0, 1.62, 0.0], [0.0, 1.1, 0.12], [0.0, 0.85, 0.12], [-0.12, 0.45, 0.08], [0.12, 0.45, 0.08], [-0.3, 0.8, 0.05], [0.3, 0.8, 0.05], [-0.12, 0.06, 0.05], [0.12, 0.06, 0.05]]
+/// Points all over a person who stands, counted from between the feet, for a person of height 1: from the feet to the
+/// head with no gap that a table top or a rail could hide in, three across, and the hands.
+fn body_points() -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = [[0.0, 1.62, 0.0], [-0.3, 0.8, 0.05], [0.3, 0.8, 0.05]]
+    for height in [0.06f64, 0.2, 0.34, 0.48, 0.62, 0.76, 0.9, 1.05, 1.2, 1.35, 1.5] {
+        for side in [-0.14f64, 0.0, 0.14] { out.push([side, height, 0.1]) }
+    }
+    out
+}
 
 /// Ways round the person that still show their front, as steps of a sixteenth of a turn: straight on first.
 const ROUND: [f64; 5] = [0.0, 1.0, -1.0, 2.0, -2.0]
@@ -24,15 +32,17 @@ const STAGE_ROOM: f64 = 0.45
 
 /// Shows the whole person from the front. Whatever stands well before them (a wall the camera is behind) is left out of
 /// the view, not of the scene, until `leave_stage`. Of five ways round and two distances the first is taken from which
-/// the head, the body, the hands and the feet are then all seen; when there is none, they are shown straight on and
-/// what stands in between is left out of the view too.
+/// nothing covers any of them; when there is none, they are shown straight on and what stands in between is left out
+/// of the view too.
 pub fn Studio.show_person(mut s: Studio, path: str) {
     s.stage_clear = []
+    s.stage_person = path.clone()
+    if s.stage is .None { s.stage_back = .Some((s.viewer.camera, s.viewer.middle)) }
     let record = s.value_at(s.scene, path)
     let at: [f64; 3] = [record.number_or("x", 0.0), record.number_or("y", 0.0), record.number_or("z", 0.0)]
     let stance = s.stance_of(record.text_or("character", ""), at, record.number_or("rotation", 0.0))
     let ends: Vec<bleed_engine.space.Vec3> = []
-    for p in BODY_ENDS { let q = stance.point(p[0], p[1], p[2]); ends.push(bleed_engine.space.Vec3.new(q[0], q[1], q[2])) }
+    for p in body_points() { let q = stance.point(p[0], p[1], p[2]); ends.push(bleed_engine.space.Vec3.new(q[0], q[1], q[2])) }
     let feet = stance.point(0.0, 0.0, 0.0)
     let ahead = stance.point(0.0, 0.0, 1.0)
     let top = stance.point(0.0, 1.8, 0.0)
@@ -54,7 +64,7 @@ pub fn Studio.show_person(mut s: Studio, path: str) {
             s.viewer.camera.at = s.viewer.middle.plus(s.viewer.camera.at.minus(s.viewer.middle).times(near))
             let from = s.viewer.camera.at.minus(s.viewer.middle).length() - room
             let free = true
-            for end in ends { if s.in_the_way(end, from).len() > 0 { free = false; break } }
+            for end in ends { if s.covering(path, end, from).len() > 0 { free = false; break } }
             if free {
                 s.stage = .Some((s.viewer.middle, room))
                 return
@@ -66,26 +76,69 @@ pub fn Studio.show_person(mut s: Studio, path: str) {
     // From straight on, everything that hides a part of them is left out, a thing with all its parts.
     let near = s.viewer.camera.at.minus(s.viewer.middle).length() - height * STAGE_ROOM
     for end in ends {
-        for piece in s.in_the_way(end, near) {
+        for piece in s.covering(path, end, near) {
             let whole = if s.things.of(piece) is .Some(t) { s.things.all[t].path.clone() } else { piece.clone() }
             if !s.stage_clear.contains(whole) { s.stage_clear.push(whole) }
         }
     }
+    s.clear_what_rests(path)
 }
 
+/// A thing is left out together with what stands or lies on it, or that would hang in the air.
+fn Studio.clear_what_rests(mut s: Studio, person: str) {
+    let found = true
+    let rounds: u64 = 0
+    while found && rounds < 3 {
+        found = false
+        rounds += 1
+        for k in 0..s.stage_clear.len() {
+            let lower = s.thing_bounds(s.stage_clear[k])
+            if lower.is_nothing() { continue }
+            for i in 0..s.built.pieces.len() {
+                let piece = s.built.pieces[i].path.clone()
+                if piece == person || piece.starts_with("$person/") || !rests_on(s.built.pieces[i].bounds, lower) { continue }
+                let whole = if s.things.of(piece) is .Some(t) { s.things.all[t].path.clone() } else { piece.clone() }
+                if !s.stage_clear.contains(whole) { s.stage_clear.push(whole); found = true }
+            }
+        }
+    }
+}
+
+/// Stands or lies on the other: it starts in the upper half of it or just above, over its ground, and is smaller.
+fn rests_on(upper: bleed_engine.space.Bounds, lower: bleed_engine.space.Bounds) -> bool {
+    if upper.is_nothing() { return false }
+    let middle = upper.middle()
+    let high = lower.high.y - lower.low.y
+    upper.low.y >= lower.low.y + high * 0.5 && upper.low.y <= lower.high.y + high * 0.15
+        && middle.x >= lower.low.x && middle.x <= lower.high.x && middle.z >= lower.low.z && middle.z <= lower.high.z
+        && upper.high.x - upper.low.x < lower.high.x - lower.low.x && upper.high.z - upper.low.z < lower.high.z - lower.low.z
+}
+
+/// Ends showing a person whole: the camera goes back to where it was, unless something else was brought into view since.
 pub fn Studio.leave_stage(mut s: Studio) {
+    if s.stage_back is .Some(before) {
+        s.viewer.camera = before.0
+        s.viewer.middle = before.1
+    }
+    s.stage_back = .None
     s.stage = .None
     s.stage_clear = []
+    s.stage_person = ""
 }
 
 /// Where in the mesh the things left out of the view are, in order.
 fn Studio.cleared_ranges(s: Studio) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
-    if s.stage_clear.len() == 0 { return out }
+    let gone = [p.clone() for p in s.stage_clear]
+    // While a figure is drawn in the staged person's stead, they are not drawn a second time as the scene has them.
+    if s.stage_person.len() > 0 {
+        for i in 0..s.motion.figures.len() { if !s.motion.figures[i].faint { gone.push(s.stage_person.clone()); break } }
+    }
+    if gone.len() == 0 { return out }
     for i in 0..s.built.pieces.len() {
         let piece = s.built.pieces[i].path.clone()
         if s.built.pieces[i].to <= s.built.pieces[i].from { continue }
-        for p in s.stage_clear {
+        for p in gone {
             if piece == p || piece.starts_with("$p/") { out.push((s.built.pieces[i].from.to_u32(), s.built.pieces[i].to.to_u32())); break }
         }
     }
@@ -111,6 +164,11 @@ fn Studio.stage_lens(s: Studio) -> bleed_engine.draw.Camera {
     lens
 }
 
+/// What hides a point of a person: whatever is in the way but the person.
+fn Studio.covering(s: Studio, person: str, to: bleed_engine.space.Vec3, from: f64) -> Vec<str> {
+    [piece.clone() for piece in s.in_the_way(to, from) if piece != person && !piece.starts_with("$person/")]
+}
+
 /// The solid pieces between the camera and a point, farther from the camera than `from`.
 fn Studio.in_the_way(s: Studio, to: bleed_engine.space.Vec3, from: f64) -> Vec<str> {
     let out: Vec<str> = []
@@ -130,4 +188,21 @@ fn Studio.in_the_way(s: Studio, to: bleed_engine.space.Vec3, from: f64) -> Vec<s
             && s.hit_vertices(piece_from, piece_to, start, way) is .Some(d) && d < rest { out.push(s.built.pieces[i].path.clone()) }
     }
     out
+}
+
+test "the points of a person leave no gap in height that a flat top could hide in" {
+    let heights = [p[1] for p in body_points()]
+    heights.sort_by_key { h => (h * 1000.0).to_u64() }
+    assert heights[0] < 0.1 && heights[heights.len() - 1] > 1.55
+    for i in 1..heights.len() { assert heights[i] - heights[i - 1] < 0.16 }
+}
+
+fn box_of(x: f64, y: f64, w: f64, h: f64) -> bleed_engine.space.Bounds { bleed_engine.space.Bounds { low: bleed_engine.space.Vec3.new(x, y, 0.0), high: bleed_engine.space.Vec3.new(x + w, y + h, w) } }
+
+test "what stands on a thing rests on it, what stands beside or under it does not" {
+    let table = box_of(0.0, 0.0, 2.0, 0.8)
+    assert rests_on(box_of(0.5, 0.8, 0.2, 0.3), table)
+    assert !rests_on(box_of(0.5, 0.0, 0.2, 0.3), table)
+    assert !rests_on(box_of(3.0, 0.8, 0.2, 0.3), table)
+    assert !rests_on(box_of(0.0, 0.8, 5.0, 0.3), table)
 }

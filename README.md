@@ -71,7 +71,8 @@ same timeline; hearing that knows about walls and distance.
 - textures you can drag onto anything, and see large with Space; a texture painter
 - an editor of particles with a live preview and ready smoke, fire, sparks, dust, drops, debris, fireflies and birds
 - import of glTF and OBJ models, pictures and sounds by dropping them on the window, and a set of basics to start from
-- talks as boards, a timeline with curves, a sound editor with filters
+- a screen for talks: who says what as a script or as joined blocks, recordings of lines, and trying a talk without the
+  game; a timeline with curves and a sound editor with filters
 - areas you can split and join, workspaces, undo history, search across the project and a list of problems that takes you
   to each one
 - Play from the entrance or from the camera, with pause, single steps, slow motion, a free camera and a profiler

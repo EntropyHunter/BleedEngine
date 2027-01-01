@@ -34,7 +34,8 @@ pub fn App.talks_update(mut s: App, move what: TalkMsg) needs { bleed_engine.gl.
         .AddVersion(stage) => { s.tip = ""; s.talks_add_version(stage) }
         .Choose(path) => s.talks_choose(path)
         .Type(said) => s.talks_type(said)
-        .Head(path, said) => s.talks_setting(path, said)
+        .Head(path, said) => s.talks_type_setting(path, said)
+        .AddSetting(path, name) => s.talks_add_setting(path, name)
         .Who(name) => s.talks_speaker(name)
         .Naming => s.talks.naming = !s.talks.naming
         .Next(list, at) => s.talks_new_line(list, at)
@@ -42,21 +43,22 @@ pub fn App.talks_update(mut s: App, move what: TalkMsg) needs { bleed_engine.gl.
         .Remove => s.talks_remove()
         .Kind => s.talks_narration()
         .Slot(list, at) => s.talks_open_slot(list, at)
+        .SlotHere => s.talks_slot_here()
         .SlotWords(words) => s.talks.slot_words = words
         .SlotPick(key) => s.talks_add(key)
         .SlotClose => s.talks.slot = ""
         .SlotMore => s.talks.slot_more = true
         .Answer(question) => s.talks_add_answer(question)
         .Toggle(name) => { s.tip = ""; s.talks_toggle(name) }
-        .When(line) => s.talks_setting("${s.talks.chosen}/when", line)
+        .When(line) => s.talks_type_setting("${s.talks.chosen}/when", line)
         .Important => s.talks_important()
         .Shot(name) => s.talks_shot(name)
         .Hold(path) => { s.talks.held = path; s.talks.held_at = s.pointer_y }
         .Drop(x, y) => s.talks_drop(x, y)
         .NewTalk => s.talks_new()
         .Uses(name) => s.show_uses(name, bleed_engine.project.Sort.Flag)
-        .Try => { s.talks_end_typing(); s.talks_try(.None) }
-        .TryStop => { s.talks.trying = false; s.trial.play = [] }
+        .Try => s.talks_try_here()
+        .TryStop => { s.talks.trying = false; s.trial.play = []; s.order(deed("hush")) }
         .TryNext => s.talks_try_next()
         .StageAt(i) => s.talks_stage(i)
         .TryAnswer(k) => s.talks_try_answer(k)
@@ -126,6 +128,20 @@ pub fn App.talks_type(mut s: App, said: str) {
 }
 
 /// A field other than the words of a line: an answer, a condition, a setting of a step.
+fn App.talks_type_setting(mut s: App, path: str, said: str) {
+    s.talks_setting(path, said)
+    s.talks.draft_at = path.clone()
+    s.talks.draft = said.clone()
+    s.talks.draft_over = s.stored_text(path)
+}
+
+fn App.stored_text(s: App, path: str) -> str { if s.talk_data().find(path) is .Some(v) { v.write_short() } else { "" } }
+
+/// What a setting's field shows: what was just typed there, until the file changes some other way.
+pub fn App.typed_or(s: App, path: str, stored: str) -> str {
+    if s.talks.draft_at == path && s.talks.draft_over == s.stored_text(path) { s.talks.draft.clone() } else { stored.clone() }
+}
+
 fn App.talks_setting(mut s: App, path: str, said: str) {
     let file = s.talk_file()
     if path.ends_with("/when") {
@@ -139,12 +155,39 @@ fn App.talks_setting(mut s: App, path: str, said: str) {
         }
         return
     }
+    let name = bleed_engine.data.last_step(path)
+    if said.trim().len() == 0 && s.talk_setting_optional(path) {
+        if s.talk_data().find(path) is .Some(_) { let _ = s.studio.take(file, [path.clone()]) }
+        return
+    }
     let was = s.talk_data().find(path).unwrap_or(bleed_engine.data.nothing())
-    let value = if was.kind == bleed_engine.data.Kind.Text || was.kind == bleed_engine.data.Kind.Nothing { bleed_engine.data.text(said.clone()) }
+    // A place is a name or a point, so what is typed decides.
+    let plain = if name == "at" { !said.trim().starts_with("[") }
+        else { was.kind == bleed_engine.data.Kind.Text || was.kind == bleed_engine.data.Kind.Nothing }
+    let value = if plain { bleed_engine.data.text(said.clone()) }
         else {
             match (try bleed_engine.data.parse(std.bytes.of_str(said))) { .Ok(v) => v, .Err(_) => return }
         }
     let _ = s.studio.put(file, path, value, "Change the talk", true)
+}
+
+/// Whether the step can do without the setting at this place.
+fn App.talk_setting_optional(s: App, path: str) -> bool {
+    let step = s.talk_data().find(bleed_engine.data.parent_path(path)).unwrap_or(bleed_engine.data.nothing())
+    let kinds = s.catalog.rules.steps
+    let .Some(k) = kinds.place(step) else { return false }
+    let name = bleed_engine.data.last_step(path)
+    for x in kinds.all[k].may { if x.name == name { return true } }
+    false
+}
+
+fn App.talks_add_setting(mut s: App, path: str, name: str) {
+    let step = s.talk_data().find(path).unwrap_or(bleed_engine.data.nothing())
+    let kinds = s.catalog.rules.steps
+    let .Some(k) = kinds.place(step) else { return }
+    for x in kinds.all[k].may {
+        if x.name == name { let _ = s.studio.put(s.talk_file(), "$path/$name", x.usual.clone(), "Change the talk", true) }
+    }
 }
 
 fn App.talks_speaker(mut s: App, name: str) {
@@ -204,6 +247,14 @@ fn App.talks_open_slot(mut s: App, list: str, at: u64) {
     s.talks.slot_at = at
     s.talks.slot_words = ""
     s.talks.slot_more = false
+    s.talks.focus = true
+}
+
+/// "/" with the keyboard in no field: the list opens after the chosen line, else at the end of the talk.
+fn App.talks_slot_here(mut s: App) {
+    let .Some(version) = s.talk_version() else { return }
+    if bleed_engine.talks.place_of(s.talks.chosen) is .Some((list, n)) { s.talks_open_slot(list, n + 1) }
+    else { s.talks_open_slot(version.list, LIST_END) }
 }
 
 /// Adds what was picked in the list of steps.

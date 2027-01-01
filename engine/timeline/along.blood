@@ -10,28 +10,45 @@ const TURNING: f64 = 0.25
 
 /// A key of an `at` channel whose value is { along, speed, stride, sound, turns }: from that key the thing goes along
 /// those points.
-struct Walk { track: u64, key: u64, time: f64, speed: f64, stride: f64, sounds: Vec<str>, turns: bool, points: Vec<[f64; 3]>, long: f64 }
+struct Walk { track: u64, key: u64, time: f64, speed: f64, stride: f64, sounds: Vec<str>, turns: bool, beside: bool, turning: f64, volume: f64, sound_speed: (f64, f64), range: f64, stride_high: f64, points: Vec<[f64; 3]>, long: f64 }
 
 /// The same sequence with every such key written out as keys, at a steady speed, with a sound at every `stride` metres
 /// and the face turned the way it goes. What comes after the key in the sequence comes that much later. `points` are
-/// those given by name; a walk whose points are not known stays as one key.
-pub fn walked(move s: Sequence, points: bleed_engine.data.Value) -> Sequence {
-    let walks = found_walks(s, points)
-    if walks.len() == 0 { return s }
-    let later: f64 = 0.0
-    let i: u64 = 0
-    while i < walks.len() {
-        // Walks that start together go side by side: the rest waits for the longest.
-        let end = i
+/// those given by name; a walk whose points are not known stays as one key. Gaps between steps written [low, high]
+/// are drawn from `seed`: the same seed gives the same steps.
+pub fn walked(move s: Sequence, points: bleed_engine.data.Value, seed: u64 = 1) -> Sequence {
+    let drawn = if seed == 0 { 1 } else { seed }
+    for _ in 0..4 { let _ = next_share(mut drawn) }
+    // A walk that is laid out is no longer a key with `along`: what is found is what is left, in the order of the moments.
+    while true {
+        let walks = found_walks(s, points)
+        if walks.len() == 0 { break }
+        let at = walks[0].time
+        // Walks that start together go side by side: the rest waits for the longest of those it waits for.
+        let end: u64 = 0
         let longest: f64 = 0.0
-        while end < walks.len() && (walks[end].time - walks[i].time).abs() < 0.000001 { longest = longest.max(walks[end].long); end += 1 }
-        let at = walks[i].time + later
-        delay_after(mut s, at, longest)
-        for n in i..end { lay_out(mut s, walks[n], at) }
-        later += longest
-        i = end
+        while end < walks.len() && (walks[end].time - at).abs() < 0.000001 {
+            if !walks[end].beside { longest = longest.max(walks[end].long) }
+            end += 1
+        }
+        delay_for(mut s, at, longest, walks, end)
+        for n in 0..end { lay_out(mut s, walks[n], at, mut drawn) }
     }
     s
+}
+
+/// Whether some walk of the sequence leaves the gaps between its steps to chance.
+pub fn draws_steps(s: Sequence) -> bool {
+    for track in s.tracks {
+        for channel in track.channels {
+            for key in channel.keys {
+                if key.place.kind != bleed_engine.data.Kind.Record { continue }
+                let span = span_of(key.place, "stride", 0.0)
+                if key.place.find("along") is .Some(_) && span.1 > span.0 { return true }
+            }
+        }
+    }
+    false
 }
 
 /// The names of the ways a sequence goes along: only those are asked of whoever plays it.
@@ -68,6 +85,7 @@ fn found_walks(s: Sequence, points: bleed_engine.data.Value) -> Vec<Walk> {
 pub fn walk_delays(s: Sequence, points: bleed_engine.data.Value) -> Vec<(f64, f64)> {
     let out: Vec<(f64, f64)> = []
     for w in found_walks(s, points) {
+        if w.beside { continue }
         if out.len() > 0 && (out[out.len() - 1].0 - w.time).abs() < 0.000001 {
             let last = out.len() - 1
             out[last] = (out[last].0, out[last].1.max(w.long))
@@ -124,29 +142,56 @@ fn walk_of(s: Sequence, t: u64, c: u64, k: u64, points: bleed_engine.data.Value)
         if sound.kind == bleed_engine.data.Kind.Text { sounds.push(sound.s.clone()) }
         for n in 0..sound.items.len() { sounds.push(sound.items[n].s.clone()) }
     }
-    .Some(Walk { track: t, key: k, time: key.time, speed, stride: key.place.number_or("stride", 0.0), sounds: move sounds, turns: key.place.truth_or("turns", true), points: move way, long: far / speed })
+    // `stride` and `soundSpeed` are one number or [low, high].
+    let stride = span_of(key.place, "stride", 0.0)
+    .Some(Walk { track: t, key: k, time: key.time, speed, stride: stride.0, stride_high: stride.1, sounds: move sounds, turns: key.place.truth_or("turns", true), beside: key.place.truth_or("beside", false),
+        turning: key.place.number_or("turning", 0.0), volume: key.place.number_or("volume", 1.0), sound_speed: span_of(key.place, "soundSpeed", 1.0),
+        range: key.place.number_or("range", 0.0), points: move way, long: far / speed })
+}
+
+/// A field that is one number or [low, high].
+fn span_of(v: bleed_engine.data.Value, name: str, otherwise: f64) -> (f64, f64) {
+    let .Some(x) = v.find(name) else { return (otherwise, otherwise) }
+    if x.kind == bleed_engine.data.Kind.List && x.items.len() == 2 { return (x.items[0].x, x.items[1].x) }
+    let one = v.number_or(name, otherwise)
+    (one, one)
 }
 
 fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2])).sqrt()
 }
 
-/// Everything after a moment comes `by` seconds later.
-fn delay_after(mut s: Sequence, at: f64, by: f64) {
+/// Whose a track is: the one it moves, or the one a sound stays with.
+fn belongs(t: Track, walker: str) -> bool { walker.len() > 0 && (t.target == walker || t.near == walker) }
+
+/// After a moment everything comes `by` seconds later; what belongs to the walker of a `beside` walk comes later by
+/// that walk's own length instead, and nothing else waits for it.
+fn delay_for(mut s: Sequence, at: f64, by: f64, walks: Vec<Walk>, count: u64) {
     let after = at + 0.000001
+    let end = s.length + by
     for t in 0..s.tracks.len() {
-        for c in 0..s.tracks[t].channels.len() {
-            for k in 0..s.tracks[t].channels[c].keys.len() { if s.tracks[t].channels[c].keys[k].time > after { s.tracks[t].channels[c].keys[k].time += by } }
+        let own = by
+        for n in 0..count {
+            if !walks[n].beside { continue }
+            let walker = s.tracks[walks[n].track].target.clone()
+            if t == walks[n].track || belongs(s.tracks[t], walker) { own = walks[n].long }
         }
-        for c in 0..s.tracks[t].clips.len() { if s.tracks[t].clips[c].start > after { s.tracks[t].clips[c].start += by } }
-        for e in 0..s.tracks[t].events.len() { if s.tracks[t].events[e].time > after { s.tracks[t].events[e].time += by } }
+        for c in 0..s.tracks[t].channels.len() {
+            for k in 0..s.tracks[t].channels[c].keys.len() {
+                if s.tracks[t].channels[c].keys[k].time > after { s.tracks[t].channels[c].keys[k].time += own; end = end.max(s.tracks[t].channels[c].keys[k].time) }
+            }
+        }
+        for c in 0..s.tracks[t].clips.len() { if s.tracks[t].clips[c].start > after { s.tracks[t].clips[c].start += own; end = end.max(s.tracks[t].clips[c].start) } }
+        for e in 0..s.tracks[t].events.len() { if s.tracks[t].events[e].time > after { s.tracks[t].events[e].time += own; end = end.max(s.tracks[t].events[e].time) } }
     }
+    // The sequence lasts at least as long as every walk in it.
+    for n in 0..count { end = end.max(at + walks[n].long) }
     for m in 0..s.markers.len() { if s.markers[m].time > after { s.markers[m].time += by } }
     if s.loop_to > after { s.loop_to += by }
     if s.loop_from > after { s.loop_from += by }
     if s.repeat_to > after { s.repeat_to += by }
     if s.repeat_from > after { s.repeat_from += by }
-    s.length += by
+    s.length = end
 }
 
 fn number_key(time: f64, move numbers: Vec<f64>, ease: Ease) -> Key {
@@ -154,7 +199,7 @@ fn number_key(time: f64, move numbers: Vec<f64>, ease: Ease) -> Key {
 }
 
 /// Puts the keys of one walk that starts at `at` in the place of its key.
-fn lay_out(mut s: Sequence, w: Walk, at: f64) {
+fn lay_out(mut s: Sequence, w: Walk, at: f64, mut seed: u64) {
     let t = w.track
     let c: u64 = 0
     for n in 0..s.tracks[t].channels.len() { if s.tracks[t].channels[n].name == "at" { c = n } }
@@ -178,7 +223,11 @@ fn lay_out(mut s: Sequence, w: Walk, at: f64) {
         let dz = w.points[n + 1][2] - w.points[n][2]
         if dx.abs() + dz.abs() < 0.000001 { continue }
         let yaw = std.f64.atan2(dx, dz) * 57.29577951308232
-        if turned.len() == 0 { turned.push(number_key(time, [yaw], Ease.Line)) }
+        if w.turning > 0.0 {
+            let key = number_key(time, [yaw], Ease.Line)
+            key.turning = w.turning
+            turned.push(move key)
+        } else if turned.len() == 0 { turned.push(number_key(time, [yaw], Ease.Line)) }
         else {
             let before = turned[turned.len() - 1].value.numbers[0]
             turned.push(number_key(time, [before], Ease.Line))
@@ -188,13 +237,23 @@ fn lay_out(mut s: Sequence, w: Walk, at: f64) {
     for key in rest { keys.push(key.clone()) }
     s.tracks[t].channels[c].keys = move keys
     if w.turns && turned.len() > 0 { put_turns(mut s, t, move turned, at, at + w.long) }
-    if w.stride > 0.0 && w.sounds.len() > 0 { put_steps(mut s, w, at) }
+    if w.stride > 0.0 && w.sounds.len() > 0 { put_steps(mut s, w, at, mut seed) }
 }
 
 /// The turns of a walk, unless the track already says where it faces meanwhile.
 fn put_turns(mut s: Sequence, t: u64, move turned: Vec<Key>, from: f64, to: f64) {
     let c = s.tracks[t].channels.len()
     for n in 0..s.tracks[t].channels.len() { if s.tracks[t].channels[n].name == "turn" { c = n } }
+    // A walker that turns at a rate turns from the way it faces; when nothing earlier says which, the stage does.
+    let said = c < s.tracks[t].channels.len() && s.tracks[t].channels[c].keys.len() > 0 && s.tracks[t].channels[c].keys[0].time <= from + 0.000001
+    if !said && turned.len() > 0 && turned[0].turning > 0.0 {
+        let now = number_key(turned[0].time, [turned[0].value.numbers[0]], Ease.Hold)
+        now.place = bleed_engine.data.record().with("of", bleed_engine.data.text("now"))
+        now.cut = true
+        let all: Vec<Key> = [move now]
+        for key in turned { all.push(key.clone()) }
+        turned = move all
+    }
     if c == s.tracks[t].channels.len() { s.tracks[t].channels.push(Channel { name: "turn", keys: move turned }); return }
     for k in 0..s.tracks[t].channels[c].keys.len() {
         let time = s.tracks[t].channels[c].keys[k].time
@@ -207,11 +266,18 @@ fn put_turns(mut s: Sequence, t: u64, move turned: Vec<Key>, from: f64, to: f64)
 }
 
 /// The sounds of the steps, on a track of their own that stays with the walker; the recordings take turns.
-fn put_steps(mut s: Sequence, w: Walk, at: f64) {
+fn put_steps(mut s: Sequence, w: Walk, at: f64, mut seed: u64) {
     let clips: Vec<Clip> = []
     let count = (w.long * w.speed / w.stride + 0.000001).trunc().to_u64()
-    for n in 0..count {
-        clips.push(Clip { start: at + (n + 1).to_f64() * w.stride / w.speed, length: STEP_LASTS, sounds: [w.sounds[n % w.sounds.len()].clone()] })
+    let gone: f64 = 0.0
+    let n: u64 = 0
+    while true {
+        // A gap between [low, high] is drawn for every step.
+        gone += if w.stride_high > w.stride { draw(mut seed, Range { low: w.stride, high: w.stride_high }) } else { w.stride }
+        if gone > w.long * w.speed + 0.000001 || (w.stride_high <= w.stride && n >= count) { break }
+        clips.push(Clip { start: at + gone / w.speed, length: STEP_LASTS, sounds: [w.sounds[n % w.sounds.len()].clone()],
+            volume_low: w.volume, volume_high: w.volume, speed_low: w.sound_speed.0, speed_high: w.sound_speed.1, range: w.range })
+        n += 1
     }
     let target = s.tracks[w.track].target.clone()
     s.tracks.push(Track { kind: "sound", name: "${s.tracks[w.track].name} steps", target: "", channels: [], clips: move clips, events: [], near: target })

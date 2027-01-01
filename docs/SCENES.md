@@ -165,6 +165,20 @@ differences, by path; a part is named by its `name`, or by its number, and `null
 {"model": "door", "at": [1, 0, 2], "changes": {"parts/handle/turn": 40, "parts/3/box/tint": [1, 0, 0]}}
 ```
 
+### Named colours
+
+A model that comes in many colours is one file. Its `colors` gives names their colour, and `"tint": "<name>"` on a
+shape, a side of a box, a group of a mesh or the value of an `item` takes it:
+
+```json
+{"colors": {"paint": [0.75, 0.22, 0.16]},
+ "parts": [{"box": {"from": [-0.7, 0.2, -1.5], "to": [0.7, 0.9, 1.5], "texture": "paintwork", "tint": "paint"}}]}
+```
+
+An instance gives its own colour as a change like any other, `"changes": {"colors/paint": [0.35, 0.5, 0.62]}`; the
+editor shows the model's named colours as swatches on the chosen instance. A name is looked up in the file that writes
+it, not in the models around it.
+
 ## Moving things
 
 A node with `"moving": true` and an `id` is not baked into the scene. `Geo.scene` returns it in `moving`, around its
@@ -621,7 +635,7 @@ The names of targets, channels, sounds and functions in this example are the gam
 |---|---|
 | sequence | `scene`, `length` (else to the last thing in it), `once`, `loop` (`[from, to]`), `repeat`, `markers` (`time`, `name`), `fade`, `givesWay`, `tracks` |
 | track | `kind`, `name`, `target`, `mute`, `solo`, `lock`, `pick` (`"one"`: one clip or group plays; `"other"`: never the same twice running), `channels`, `clips`, `events`, `at`, `near`, `range` (sound tracks: how far, in metres, what has a place is heard; a clip may say its own), `yields` (below) |
-| key of a channel | `time`, `value` (number, list, word, `null`, or a place only the game knows), `ease` (`hold`, `line`, `smooth`, `in`, `out`, `inOut`, `curve`, `turn`), `handles`, `cut` |
+| key of a channel | `time`, `value` (number, list, word, `null`, or a place only the game knows), `ease` (`hold`, `line`, `smooth`, `in`, `out`, `inOut`, `curve`, `turn`), `handles`, `cut`, `turning` (below) |
 | clip | `start`, `length` (the whole recording if missing), `sound` (a name or a list to pick from), `from`, `volume`, `speed`, `fadeIn`, `fadeOut`, `side`, `loop`, `volumeKeys`, `speedKeys`, `lowpassKeys`, `who`, `text`, `talk`, [notes](#notes-and-chatter), [syllables](#notes-and-chatter) |
 | event | `time`, `call`, `arguments`, `wait` (time waits until the function is done), `seconds` |
 
@@ -656,7 +670,7 @@ An `actor` or `person` track that goes over the floor may give way:
 ```
 
 It slows to a halt while somebody stands ahead of it (no further than `within` metres along the way it goes, inside a way
-`width` wide), braking by `braking` metres a second each second (0: at once), and goes on from the same place. With
+`width` wide), braking by `braking` metres a second each second (0: at once), and goes on from the same place, picking up speed by `gaining` (0: as it brakes). With
 `talking` it also waits while its person talks or looks. Only this track falls behind, or with `all` the whole sequence
 waits with it. The stage answers: `others(target)` gives the points `[x, y, z]` of those who can stand in the way, and
 `engaged(target)` whether the one moved is busy. It counts for `Sequence.play`, and for a scene's movement that goes `always` when the script gives `Movements.of` an
@@ -751,6 +765,21 @@ every `stride` metres, the recordings in turn. The points are `[[x, z] or [x, y,
 in the sequence that comes after the key comes that much later. A walk whose points nobody gives stays a key at its
 `shown`.
 
+With `"beside": true` nothing else waits for the walk: only what is the walker's own (the tracks that move it, and
+sounds that stay `near` it) comes later by the walk's length, so several walkers can set off at different moments, and
+others can act while they are on their way.
+
+The steps may say how they sound: `volume`, `soundSpeed` (the playing speed, one number or `[low, high]`, drawn for each
+step; `speed` is the walk's own), `range` in metres, and `stride` may be `[low, high]`: each gap is drawn when the
+sequence is played, as other chances are (a seeded game draws the same again; a pose or a test gets one fixed draw).
+With `"turning": 4` the walker does not snap round in a quarter of a second at the start and
+at the corners but turns at that rate, from the way it faces.
+
+A key with `turning` above 0 is turned towards from its moment: every sixtieth of a second by `turning / 60` of what is
+left (the shorter way round for an angle), as a person walking turns at rate 4. It starts from where the key before had
+got to; on a `toward` or `live` key, whose goal moves, it follows it frame by frame by `passed * turning` of the way
+(a head or a body that catches up softly). Give a run of such keys, each at the moment its goal changes; the next ordinary key is taken at its own time.
+
 ### On several sets at once
 
 `Sequence.play(name, {on: {"curtain": "curtain 2", "man": "man 2"}})` plays the sequence on other things: the names on
@@ -806,6 +835,7 @@ wavers) and `number` (which one of many) as a lamp has them. A sound of a cue wi
 moment it starts.
 
 A sequence that goes round (`loop`) may stand between its rounds: `"rest": [low, high]` seconds, at the end of a round.
+Played with `Sequence.play` it goes round, calls and sounds included, until `Sequence.stop`.
 
 ### Notes and chatter
 
@@ -880,9 +910,20 @@ A file of `data/talks/` is a record of talks by name (who or where, then what). 
 | `{"variants": [{"when", "steps"}]}`, `{"descriptions": [...]}` | a way by condition, or the next one each time |
 | `{"remember": {"flag": 1}}` | writes flags |
 | `{"pause"}`, `{"sound"}`, `{"backdrop"}`, `{"effect"}`, `{"fadeOut"}`, `{"fadeIn"}`, `{"camera"}`, `{"shot"}`, `{"dolly"}`, `{"closeUp"}`, `{"hold"}`, `{"player"}`, `{"card"}`, `{"subtitle"}`, `{"badge"}`, `{"go"}`, `{"run"}`, `{"save"}` | what they say; the game does them |
+| `{"sequence": "name"}` | plays a sequence of the timeline; with `"wait": false` the talk goes on at once |
 | `{"end": true}` | ends the talk |
 
 Any step takes `when`. `{name}` in a text is filled from the values the talk is played with.
+
+A `sound` step may say where it is heard from: `"at"` is a point `[x, y, z]` or the name of a place, a thing or a
+person of the scene, and `"range"` how far it carries, in metres. `"sound": "cue:<name>"` plays a cue. With `at`
+naming a sound source of the scene the sound comes out of that source, and with `"sound": ""` the source sounds its
+own signal. The game's deed does this.
+
+A `sequence` step is waited for unless it says `"wait": false`; do not wait for one that goes round (`loop`), which
+never ends. `"given"` is what the sequence is played with: `cast` (names of things for its roles), `points` and the
+like. Lines and questions in the sequence's `talk` events can use the values the talk was played with. A sequence
+whose first camera key is `{"of": "now"}` turns the camera from where it is.
 
 What only one game has it describes in `data/steps.json`, by the field of the step:
 
@@ -898,7 +939,7 @@ What only one game has it describes in `data/steps.json`, by the field of the st
 `when`, each with its usual value, `colour` a name (green, red, amber, violet, blue, teal, grey) or `#RRGGBB`, `says`
 the words on its mark. `changes` says what it does to the state conditions ask about: `set` a field (a record of
 names is written into a record), `add` to a number, `put` a name into a record or `take` it out. The editor reads
-both files; so does its rehearsal of a talk.
+both files; so does **Try it** on its Talks screen.
 
 `library/scripts/talks.bleed` plays talks. A game gives it its deeds (how a line is said, what a `sound` does) and
 the two files; a step with `changes` needs no deed. See the block's head, and `examples/cellar/scripts/talking.bleed`.

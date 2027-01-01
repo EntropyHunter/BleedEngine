@@ -6,6 +6,7 @@
  * Also checks that every script on the list in scripts.json is there, that a sequence or cue named literally in a script
  * exists and is on its list, that no sequence or cue file is left off the lists (such a file is never read, and
  * playing its name does nothing), and that each scene's file holds the things its build asks for (check-scene-things.js).
+ * Warns of angles in sequences that look like radians.
  */
 'use strict';
 const fs = require('fs');
@@ -52,6 +53,29 @@ function listedByScenes(game) {
     if (!fs.existsSync(folder)) return [];
     return fs.readdirSync(folder).filter((file) => file.endsWith('.json'))
         .flatMap((file) => (JSON.parse(fs.readFileSync(path.join(folder, file), 'utf8')).movements || []).map((entry) => entry.sequence));
+}
+
+/**
+ * Keys of `turn`, `pitch`, `yaw` and `roll` that look like radians: files write angles in degrees. Properties are left out:
+ * they are written to the script's own field as they are, in radians if the field is.
+ */
+function radianWarnings(game) {
+    const folder = path.join(game, NAMED.sequences.folder);
+    if (!fs.existsSync(folder)) return [];
+    const angle = /^(turn|pitch|yaw|roll)$/;
+    // A multiple (but zero) of a half, a quarter or a third of pi, within a full turn.
+    const radians = (value) => typeof value === 'number' && Math.abs(value) > 0.5 && Math.abs(value) < 2 * Math.PI + 0.002
+        && [2, 3, 4].some((part) => Math.abs(value - Math.round(value * part / Math.PI) * Math.PI / part) <= 0.002);
+    return fs.readdirSync(folder).filter((file) => file.endsWith('.json')).sort().flatMap((file) => {
+        const { tracks = [] } = JSON.parse(fs.readFileSync(path.join(folder, file), 'utf8'));
+        return tracks.filter(({ kind }) => ['person', 'camera', 'actor'].includes(kind))
+            .flatMap(({ kind, target = '', channels = {} }) => Object.entries(channels).flatMap(([channel, keys]) => {
+                if (!angle.test(channel)) return [];
+                const found = keys.filter(({ value }) => radians(value)).map(({ time, value }) => `${value} at ${time} s`);
+                if (!found.length) return [];
+                return [`Warning: sequences/${file}, ${kind} ${target || 'track'}, ${channel}: looks like radians: ${found.join(', ')}`];
+            }));
+    });
 }
 
 /** Names used in scripts that no list reads, and files that are on no list, as lines of text. */
@@ -115,6 +139,7 @@ async function problemsOf(game) {
     console.log(`Scripts compiled: ${files.length - refused.length} of ${files.length}, ${listed.length} on the list.`);
     const things = fs.existsSync(path.join(game, 'data/scenes')) ? sceneThingsOf(game) : { problems: [], summary: '' };
     if (things.summary) console.log(things.summary);
+    for (const line of radianWarnings(game)) console.warn(line);
     return [...missing, ...refused, ...nameProblems(game, files, helpers), ...things.problems];
 }
 

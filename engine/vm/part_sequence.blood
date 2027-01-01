@@ -520,7 +520,9 @@ fn Vm.start_playback(mut vm: Vm, name_value: u64, options: u64) -> u64 needs { P
     if others.len() > 0 { sequence = bleed_engine.timeline.retargeted(move sequence, others) }
     // Walks along points that are given now.
     let ways = vm.ways_of(sequence, options)?
-    sequence = bleed_engine.timeline.walked(move sequence, ways)
+    // Drawn steps come from the game's chance, so a seeded game walks the same again.
+    let steps = if bleed_engine.timeline.draws_steps(sequence) { (vm.random() * 4_000_000_000_000.0).to_u64() } else { 1 }
+    sequence = bleed_engine.timeline.walked(move sequence, ways, steps)
     let camera = bleed_engine.timeline.has_camera(sequence)
     let moves_player = bleed_engine.timeline.moves_player(sequence)
     if camera && vm.camera_taken() { return vm.settled(FALSE)? }
@@ -543,6 +545,7 @@ fn Vm.start_playback(mut vm: Vm, name_value: u64, options: u64) -> u64 needs { P
     vm.set_index(promises, int(handle), obj_value(promise))?
     let running = bleed_engine.timeline.Running.new(move sequence, from)
     running.take = handle
+    running.goes_round = true
     let entry = Playback {
         handle, name: name.clone(), key: key.clone(), on: move on_said, running: move running, skipped: false,
         camera, moves_player, skippable: skippable == UNDEF || vm.truthy(skippable), clock, paused: false, volume
@@ -764,7 +767,11 @@ fn Vm.resolve_places(mut vm: Vm, i: u64, position: f64, passed: f64) needs { Pag
                     let given = vm.given_now()?
                     let points = if is_obj(given) { vm.field(given, "points")? } else { UNDEF }
                     if vm.aim_of(key.place, target, channel, own, points)? is .Some(angle) {
-                        vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k].value = bleed_engine.timeline.Sample { numbers: [angle] }
+                        if key.turning > 0.0 {
+                            vm.follow_key(i, t, c, k, [angle], position, passed)
+                        } else {
+                            vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k].value = bleed_engine.timeline.Sample { numbers: [angle] }
+                        }
                     }
                     continue
                 }
@@ -814,13 +821,26 @@ fn Vm.resolve_places(mut vm: Vm, i: u64, position: f64, passed: f64) needs { Pag
                         vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k].place = move seen
                     }
                 }
-                vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k].value = bleed_engine.timeline.Sample { numbers: move numbers }
+                if key.turning > 0.0 && key.place.truth_or("live", false) {
+                    vm.follow_key(i, t, c, k, move numbers, position, passed)
+                } else {
+                    vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k].value = bleed_engine.timeline.Sample { numbers: move numbers }
+                }
                 if !key.place.truth_or("live", false) {
                     vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k].place = bleed_engine.data.nothing()
                 }
             }
         }
     }
+}
+
+/// A `turning` key at something that moves takes its turn while it is the one in force.
+fn Vm.follow_key(mut vm: Vm, i: u64, t: u64, c: u64, k: u64, move goal: Vec<f64>, position: f64, passed: f64) {
+    let count = vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys.len()
+    if position < vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k].time { return }
+    if k + 1 < count && position >= vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys[k + 1].time { return }
+    let angle = bleed_engine.timeline.is_angle(vm.shelf.playing[i].running.sequence.tracks[t].channels[c].name)
+    bleed_engine.timeline.follow(mut vm.shelf.playing[i].running.sequence.tracks[t].channels[c].keys, k, goal, passed, angle)
 }
 
 fn Vm.gather(vm: Vm, i: u64, handle: u64, move due: bleed_engine.timeline.Due) -> SequenceStep {

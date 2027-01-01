@@ -1,7 +1,8 @@
 namespace bleed_engine.people
 
 // Hands that touch things: a movement may lead a hand to a place of a thing and keep it there while the thing or the
-// person moves. The arm bends by itself; when the place is too far for it, the trunk leans and turns and the knees bend.
+// person moves. The arm bends by itself; when the place is too far for it, the trunk leans and turns and the knees bend,
+// no farther than a standing person does. A place out of reach even so is let go of, softly.
 
 /// A place in the world a hand is led to, and how much it counts, from 0 to 1.
 @derive(Copy)
@@ -10,8 +11,13 @@ pub struct Touch { pub at: [f64; 3] = [0.0; 3], pub weight: f64 = 0.0 }
 /// How far from the shoulder a hand is still at ease; a straight arm is a little longer.
 const AT_EASE: f64 = 0.565
 
-/// The most the trunk leans, turns to the side and goes down, for a person of height 1.
-const MOST_LEAN: f64 = 1.25
+/// The length of the straight arm, and how much farther than that a place has to be before a hand has let go of it.
+const STRAIGHT: f64 = 0.62
+const LETTING_GO: f64 = 0.25
+
+/// The most the trunk leans (with the pose's own lean: about 50 degrees, beyond which it comes off the hips), turns
+/// and goes down, for a person of height 1.
+const MOST_LEAN: f64 = 0.87
 const MOST_TWIST: f64 = 0.7
 const MOST_DROP: f64 = 0.42
 
@@ -102,20 +108,23 @@ fn Body.lacks(b: Body, e: Effort, person: Mat, build: Frame, side: u64, at: [f64
     larger(0.0, build.from_shoulder(side, chest, at) - AT_EASE)
 }
 
+/// How much of a touch stays when the shoulder is this far from its place: all of it within a straight arm.
+fn kept(distance: f64) -> f64 {
+    let gone = clamp((distance - STRAIGHT) / LETTING_GO, 0.0, 1.0)
+    1.0 - gone * gone * (3.0 - 2.0 * gone)
+}
+
 /// How willingly the body leans, turns and goes down.
 const WILLING: [f64; 3] = [10.0, 5.0, 1.2]
 
-/// Makes the hands reach what they touch and sends them there. `person` is the matrix of the whole person.
-pub fn Body.reach_out(mut b: Body, person: Mat, build: Frame, touches: [Touch; 2]) {
-    let most = larger(touches[0].weight, touches[1].weight)
-    if most <= 0.0 { return }
-    let start = b.clone()
+/// What the body does for these places; `share` says how much each hand is listened to, from 0 to 1.
+fn Body.effort(start: Body, person: Mat, build: Frame, touches: [Touch; 2], share: [f64; 2]) -> Effort {
     let e = Effort { lean: 0.0, twist: 0.0, drop: 0.0 }
     // Steps towards the place, each along the ways that bring the shoulder nearer, as much as each is willing.
     for _ in 0..10 {
         let done = true
         for i in 0..2 {
-            if touches[i].weight <= 0.0 { continue }
+            if touches[i].weight <= 0.0 || share[i] <= 0.0 { continue }
             let lacks = start.lacks(e, person, build, i, touches[i].at)
             if lacks < 0.002 { continue }
             done = false
@@ -128,17 +137,35 @@ pub fn Body.reach_out(mut b: Body, person: Mat, build: Frame, touches: [Touch; 2
                 gains[k] = (lacks - start.lacks(Effort { lean: tried[0], twist: tried[1], drop: tried[2] }, person, build, i, touches[i].at)) / 0.01
                 whole += WILLING[k] * gains[k] * gains[k]
             }
-            for k in 0..3 { x[k] += WILLING[k] * gains[k] * lacks / whole }
+            for k in 0..3 { x[k] += share[i] * WILLING[k] * gains[k] * lacks / whole }
             e = start.at_most(x)
         }
         if done { break }
     }
+    e
+}
+
+/// Makes the hands reach what they touch and sends them there. `person` is the matrix of the whole person.
+pub fn Body.reach_out(mut b: Body, person: Mat, build: Frame, touches: [Touch; 2]) {
+    if touches[0].weight <= 0.0 && touches[1].weight <= 0.0 { return }
+    let start = b.clone()
+    let e = start.effort(person, build, touches, [1.0, 1.0])
+    // What stays out of reach with all the bending is let go of.
+    let chest = start.bent(e).trunk(person, 0.0, 0.0, 0.0, 0.0).chest
+    let keep: [f64; 2] = [0.0; 2]
+    for i in 0..2 { if touches[i].weight > 0.0 { keep[i] = kept(build.from_shoulder(i, chest, touches[i].at)) } }
+    let best = larger(keep[0], keep[1])
+    if best <= 0.0 { return }
+    // A hand that lets go no longer pulls the body away from the other one.
+    if keep[0] != keep[1] && touches[0].weight > 0.0 && touches[1].weight > 0.0 { e = start.effort(person, build, touches, [keep[0] / best, keep[1] / best]) }
+    let most = larger(touches[0].weight * keep[0], touches[1].weight * keep[1])
     b = start.bent(Effort { lean: e.lean * most, twist: e.twist * most, drop: e.drop * most })
     let chest = b.trunk(person, 0.0, 0.0, 0.0, 0.0).chest
     for i in 0..2 {
-        if touches[i].weight <= 0.0 { continue }
+        let weight = touches[i].weight * keep[i]
+        if weight <= 0.0 { continue }
         let at = chest.within(touches[i].at)
         at[1] -= b.breath * 0.003
-        b.goals[i] = .Toward { at, weight: touches[i].weight }
+        b.goals[i] = .Toward { at, weight }
     }
 }

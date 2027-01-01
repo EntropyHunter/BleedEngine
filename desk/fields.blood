@@ -15,6 +15,11 @@ pub fn App.field_value(s: App, path: str) -> f64 {
         let (colour, part) = hsv_path(path)
         return s.colour_parts(colour)[part]
     }
+    if path.starts_with("@paint/") {
+        let (node, name, part) = paint_path(path)
+        for (one, colour) in s.studio.paints_of(node) { if one == name { return colour[part] } }
+        return 0.0
+    }
     if s.is_effect_path(path) { return s.effect_number(path) }
     s.studio.value_at(s.file, path).x
 }
@@ -34,12 +39,34 @@ fn App.set_field(mut s: App, path: str, value: f64) {
         let parts = s.colour_parts(colour)
         parts[part] = value
         let rgb_parts = bleed_engine.editor.rgb_of_hsv(parts[0], parts[1], parts[2])
+        if colour.starts_with("@paint/") { for i in 0..3u64 { s.set_field("$colour/$i", (rgb_parts[i] * 1000.0).round() / 1000.0) }; return }
         if s.is_effect_path(colour) { for i in 0..3u64 { s.set_effect_number("$colour/$i", (rgb_parts[i] * 1000.0).round() / 1000.0) }; return }
         for i in 0..3u64 { let _ = s.studio.put(s.file, "$colour/$i", bleed_engine.data.number((rgb_parts[i] * 1000.0).round() / 1000.0), "Change value", true) }
         return
     }
+    if path.starts_with("@paint/") {
+        let (node, name, part) = paint_path(path)
+        for (one, colour) in s.studio.paints_of(node) {
+            if one != name { continue }
+            let now = colour
+            now[part] = value
+            let _ = s.studio.paint_instance(node, name, now)
+            return
+        }
+        return
+    }
     if s.is_effect_path(path) { s.set_effect_number(path, value); return }
     let _ = s.studio.put(s.file, path, bleed_engine.data.number(value), "Change value", true)
+}
+
+/// "@paint/<path of the instance>~<name of the colour>/<part>": a colour of one instance, which the scene file may not
+/// have written yet.
+fn paint_path(path: str) -> (str, str, u64) {
+    let rest = path[7..path.len()].clone()
+    let halves = rest.split("~")
+    let last = halves[1].split("/")
+    let part: u64 = if last[1] == "0" { 0 } else if last[1] == "1" { 1 } else { 2 }
+    (halves[0].clone(), last[0].clone(), part)
 }
 
 /// "@hsv/<path of the colour>#<part>".
@@ -66,6 +93,7 @@ fn field_of(path: str) -> str {
 
 /// One step of the arrows of a field, and the round steps of a drag with Ctrl.
 fn step_of(path: str) -> f64 {
+    if path.starts_with("@paint/") { return 0.05 }
     let name = field_of(path)
     if name == "turn" || name == "rotation" || name == "tilt" { return 5.0 }
     for one in ["id", "number", "count", "sides", "rings"] { if name == one { return 1.0 } }
@@ -138,13 +166,13 @@ fn App.scrub_end(mut s: App, mut cmds: ui.Cmds<Msg>) {
 fn App.give_up_field(mut s: App) -> bool {
     if s.dragging == Dragging.Number {
         // The fields of the view and of the last change write no step of their own that could be taken back.
-        if s.scrub.moved && !(s.scrub.paths.len() > 0 && s.scrub.paths[0].starts_with("@")) { s.studio.end_step(s.file); let _ = s.studio.undo(s.file) }
+        if s.scrub.moved && !(s.scrub.paths.len() > 0 && s.scrub.paths[0].starts_with("@") && !s.scrub.paths[0].starts_with("@paint/")) { s.studio.end_step(s.file); let _ = s.studio.undo(s.file) }
         s.dragging = Dragging.Nothing
         s.scrub.paths = []
         return true
     }
     if s.editing.len() > 0 {
-        if s.typing_joins && !s.editing.starts_with("@") { s.studio.end_step(s.file); let _ = s.studio.undo(s.file) }
+        if s.typing_joins && (!s.editing.starts_with("@") || s.editing.starts_with("@paint/")) { s.studio.end_step(s.file); let _ = s.studio.undo(s.file) }
         s.editing = ""
         s.renaming = ""
         s.typing_joins = false

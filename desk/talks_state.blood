@@ -9,8 +9,8 @@ pub struct Speaker {
     /// What stands beside them there, "" when nothing named does.
     pub near: str,
     pub versions: Vec<bleed_engine.talks.Version>,
-    /// Everything they say, in small letters, to search in.
-    pub words: str,
+    /// Their name, place and everything they say, in small letters, to search in.
+    pub words: Vec<str>,
     pub asks: bool,
     pub unrecorded: bool
 }
@@ -41,6 +41,10 @@ pub struct Talks {
     pub slot: str,
     pub slot_at: u64,
     pub slot_words: str,
+    // What is being typed into a setting, where it is not yet what the file holds ("tru", "1.", half a condition).
+    pub draft_at: str,
+    pub draft: str,
+    pub draft_over: str,
     pub slot_more: bool,
     /// Folded cards of the right side that were opened.
     pub open: Vec<str>,
@@ -76,7 +80,7 @@ pub struct Talks {
 
 pub fn Talks.new() -> Talks {
     Talks { people: [], stamp: "", stages: [], player: "", who: "", version: 0, chosen: "", places: false, chip: 0u32, words: "", first: 0, scroll: 0.0,
-        blocks: false, zoom: 1.0, pan: 0.0, panning: .None, all_bars: false, slot: "", slot_at: 0, slot_words: "", slot_more: false, open: [], naming: false, held: "", held_at: 0.0,
+        blocks: false, zoom: 1.0, pan: 0.0, panning: .None, all_bars: false, slot: "", slot_at: 0, slot_words: "", draft_at: "", draft: "", draft_over: "", slot_more: false, open: [], naming: false, held: "", held_at: 0.0,
         trying: false, seen: [], answered: [], focus: false, rows: [], rows_of: "", unnamed: 0, large: false, quiet: false, missing: 0, side: [], side_of: "", card: [], card_of: "", over: .None, began: bleed_engine.data.nothing() }
 }
 
@@ -97,6 +101,8 @@ pub enum TalkMsg {
     PanEnd,
     /// Tries the talk up to the chosen line.
     TryHere,
+    /// The key that asks for something else than a line.
+    SlotHere,
     AllBars,
     /// A version of the talk for one stage of the story.
     AddVersion(u64),
@@ -106,6 +112,8 @@ pub enum TalkMsg {
     Choose(str),
     Type(str),
     Head(str, str),
+    /// Adds a setting to a step, with its usual value: (path of the step, name).
+    AddSetting(str, str),
     Who(str),
     Naming,
     Next(str, u64),
@@ -241,6 +249,8 @@ fn scene_refs(v: bleed_engine.data.Value, scene: str, mut out: Vec<bleed_engine.
 fn App.speakers_of(s: App, refs: Vec<bleed_engine.talks.Ref>, heard: Set<str>, mut missing: Set<str>) -> Vec<Speaker> {
     let out: Vec<Speaker> = []
     let at: Map<str, u64> = Map.new()
+    let scenes = bleed_engine.talks.kept()
+    let called = s.flags_called()
     for f in s.files {
         if !f.name.starts_with("talks/") || !s.studio.has(f.name) { continue }
         let data = s.studio.value_at(f.name, "")
@@ -252,7 +262,7 @@ fn App.speakers_of(s: App, refs: Vec<bleed_engine.talks.Ref>, heard: Set<str>, m
             if parts.len() == 0 { continue }
             let id = base.clone()
             for p in parts { id = "$id.$p" }
-            let versions = bleed_engine.talks.versions(data, f.name, path, n, s.catalog.rules.facts, s.talks.stages, s.flags_called())
+            let versions = bleed_engine.talks.versions(data, f.name, path, n, s.catalog.rules.facts, s.talks.stages, called)
             // What is said in every version of it.
             let blocks: Vec<bleed_engine.talks.Block> = []
             for v in versions { for b in bleed_engine.talks.blocks_of(data, v.list, s.catalog.rules.steps) { blocks.push(b.clone()) } }
@@ -266,13 +276,13 @@ fn App.speakers_of(s: App, refs: Vec<bleed_engine.talks.Ref>, heard: Set<str>, m
             if scene.len() == 0 && found is .Some((_, where_)) { scene = where_.clone() }
             let i = (try at.get(name)).ok() ?? out.len()
             if i == out.len() {
-                out.push(Speaker { name: name.clone(), scene: scene.clone(), near: "", versions: [], words: "${name.lower()} ${bleed_engine.things.readable(scene).lower()}", asks: false, unrecorded: false })
+                out.push(Speaker { name: name.clone(), scene: scene.clone(), near: "", versions: [], words: ["${name.lower()} ${bleed_engine.things.readable(scene).lower()}"], asks: false, unrecorded: false })
                 let _ = at.insert(name.clone(), i)
             }
             // Somebody met in several places is listed under the open one.
             if scene == short_name(s.studio.scene) { out[i].scene = scene.clone() }
             for b in all {
-                if b.text.len() > 0 { out[i].words = "${out[i].words}\n${b.text.lower()}" }
+                if b.text.len() > 0 { out[i].words.push(b.text.lower()) }
                 if b.shape == bleed_engine.talks.Shape.Question { out[i].asks = true }
                 if s.wants_voice(b) {
                     let key = bleed_engine.project.voice_key(b.who, b.text)
@@ -284,28 +294,50 @@ fn App.speakers_of(s: App, refs: Vec<bleed_engine.talks.Ref>, heard: Set<str>, m
                 // Without a limit of its own it is said when the scene has the one who says it.
                 if !bleed_engine.talks.asks_stage(version.when, s.catalog.rules.facts) {
                     let placed = bleed_engine.talks.placed_when(id, refs)
-                    if placed.kind == bleed_engine.data.Kind.Nothing { placed = bleed_engine.talks.person_when(s.studio.value_at("scenes/$scene.json", ""), name) }
+                    if placed.kind == bleed_engine.data.Kind.Nothing {
+                        let at = scenes.number(scene, { asked => bleed_engine.data.record().with("persons", s.studio.value_at("scenes/$asked.json", "persons")) })
+                        placed = bleed_engine.talks.person_when(scenes.all[at], name)
+                    }
                     if placed.kind != bleed_engine.data.Kind.Nothing { version.stages_when = placed }
                 }
                 out[i].versions.push(version)
             }
         }
     }
-    for i in 0..out.len() {
-        s.tell_apart(mut out[i].versions)
-        for file in s.files {
-            if !file.name.starts_with("scenes/") || !s.studio.has(file.name) || short_name(file.name) != out[i].scene { continue }
-            out[i].near = bleed_engine.talks.near_of(s.studio.value_at(file.name, ""), out[i].name, { model => s.solid_model(model) })
-        }
-    }
+    for i in 0..out.len() { s.tell_apart(mut out[i].versions) }
+    s.place_people(mut out)
     out
 }
 
-/// Whether a model of the project has something that stops the player.
-fn App.solid_model(s: App, model: str) -> bool {
-    let data = s.studio.value_at("models/$model.json", "")
-    for part in (data.find("parts") ?? bleed_engine.data.nothing()).items { if part.has("solid") { return true } }
+/// Where each of them stands; every scene and model is read once.
+fn App.place_people(s: App, mut people: Vec<Speaker>) {
+    let solid = s.solid_models()
+    for file in s.files {
+        if !file.name.starts_with("scenes/") || !s.studio.has(file.name) { continue }
+        let here: Vec<u64> = [i for i in 0..people.len() if people[i].scene == short_name(file.name)]
+        if here.len() == 0 { continue }
+        let scene = s.studio.value_at(file.name, "")
+        let around = bleed_engine.talks.around(scene, { model => solid.contains(model) })
+        for i in here { people[i].near = around.near(scene, people[i].name) }
+    }
+}
+
+/// Whether one of the lines holds the typed words.
+fn holds_words(lines: Vec<str>, words: str) -> bool {
+    for l in lines { if l.contains(words) { return true } }
     false
+}
+
+/// The models of the project that have something that stops the player.
+fn App.solid_models(s: App) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for f in s.files {
+        if !f.name.starts_with("models/") || !f.name.ends_with(".json") || !s.studio.has(f.name) { continue }
+        for part in s.studio.value_at(f.name, "parts").items {
+            if part.has("solid") { let _ = out.insert(f.name[7..f.name.len() - 5].clone()); break }
+        }
+    }
+    out
 }
 
 /// A line that somebody says aloud. Narration has nobody, and the voices the project marks as silent are not recorded.
@@ -329,8 +361,8 @@ fn App.tell_apart(s: App, mut versions: Vec<bleed_engine.talks.Version>) {
         let same = 0u64
         for n in names { if n == names[i] { same += 1 } }
         if same < 2 || names[i].starts_with("“") { continue }
-        let data = s.studio.value_at(versions[i].file, "")
-        versions[i].name = "${names[i]} · ${bleed_engine.talks.quoted(data.find(versions[i].list) ?? bleed_engine.data.nothing())}"
+        let said = s.studio.value_at(versions[i].file, versions[i].list)
+        versions[i].name = "${names[i]} · ${bleed_engine.talks.quoted(said)}"
     }
     let said: Vec<str> = [v.name.clone() for v in versions]
     for i in 0..versions.len() {
@@ -350,7 +382,7 @@ pub fn App.talks_listed(s: App) -> Vec<u64> {
         if s.talks.chip == 1u32 && s.talks.people[i].scene != scene { continue }
         if s.talks.chip == 2u32 && !s.talks.people[i].asks { continue }
         if s.talks.chip == 3u32 && !s.talks.people[i].unrecorded { continue }
-        if words.len() > 0 && !s.talks.people[i].words.contains(words) { continue }
+        if words.len() > 0 && !holds_words(s.talks.people[i].words, words) { continue }
         out.push(i)
     }
     if words.len() == 0 { return out }
@@ -362,8 +394,37 @@ pub fn App.talks_listed(s: App) -> Vec<u64> {
 
 pub fn App.talks_person(mut s: App, move name: str) {
     s.talks.who = name
+    // Somebody found by what is said opens at that line.
+    if s.found_line() is .Some((version, line)) {
+        s.talks_show(version)
+        s.talks_choose(line)
+        s.talks_reveal()
+        return
+    }
     let first = s.first_dated()
     s.talks_show(first)
+}
+
+/// The version and the line of the chosen person that say the searched words; nothing when the words are in their name
+/// or place, or nothing is searched for.
+fn App.found_line(s: App) -> Option<(u64, str)> {
+    let words = s.talks.words.lower()
+    let .Some(p) = s.talk_who() else { return .None }
+    if words.len() == 0 || s.talks.people[p].words[0].contains(words) { return .None }
+    for k in 0..s.talks.people[p].versions.len() {
+        let data = s.studio.value_at(s.talks.people[p].versions[k].file, "")
+        let blocks = bleed_engine.talks.blocks_of(data, s.talks.people[p].versions[k].list, s.catalog.rules.steps)
+        if bleed_engine.talks.first_saying(blocks, words) is .Some(line) { return .Some((k, line)) }
+    }
+    .None
+}
+
+/// Scrolls so that the chosen line is in sight.
+fn App.talks_reveal(mut s: App) {
+    let (_, middle, _) = talk_widths(s.width)
+    for p in s.talk_pieces(middle) {
+        if p.path == s.talks.chosen { s.talks.scroll = (p.y - 120.0).max(0.0); return }
+    }
 }
 
 /// The version of the chosen person to show first: one said in some stages only, those of the open scene before the

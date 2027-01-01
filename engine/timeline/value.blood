@@ -18,13 +18,14 @@ pub fn value_at(keys: Vec<Key>, time: f64, angle: bool) -> Option<Sample> {
     if n == 0 { return .None }
     if time < keys[0].time { return if keys[0].cut { .None } else { .Some(keys[0].value.clone()) } }
     let i = last_key_before(keys, time)
+    if keys[i].turning > 0.0 && keys[i].value.numbers.len() > 0 { return .Some(chased(keys, i, time, angle)) }
     // The next word grows out of this one, or from nothing when it does not begin with it.
     if i + 1 < n && keys[i].ease == Ease.Write && !keys[i + 1].cut && keys[i + 1].value.word.len() > 0 {
         let long = keys[i + 1].time - keys[i].time
         let share = if long > 0.0 { (time - keys[i].time) / long } else { 1.0 }
         return .Some(Sample { word: written_so_far(keys[i].value.word, keys[i + 1].value.word, share) })
     }
-    if i + 1 == n || keys[i].ease == Ease.Hold || keys[i + 1].cut || keys[i].value.numbers.len() == 0 {
+    if i + 1 == n || keys[i].ease == Ease.Hold || keys[i + 1].cut || keys[i + 1].turning > 0.0 || keys[i].value.numbers.len() == 0 {
         return .Some(keys[i].value.clone())
     }
     let span = keys[i + 1].time - keys[i].time
@@ -42,6 +43,47 @@ pub fn value_at(keys: Vec<Key>, time: f64, angle: bool) -> Option<Sample> {
         }
     }
     .Some(Sample { numbers: move numbers })
+}
+
+/// Where a run of `turning` keys up to key `i` has got to: each takes over from where the one before had come, the
+/// first from the value of the key before it.
+fn chased(keys: Vec<Key>, i: u64, time: f64, angle: bool) -> Sample {
+    let first = i
+    while first > 0 && keys[first - 1].turning > 0.0 { first -= 1 }
+    let start = if first > 0 { first - 1 } else { first }
+    let now: Vec<f64> = [n for n in keys[start].value.numbers]
+    for k in first..i + 1 {
+        if keys[k].followed { now = [n for n in keys[k].value.numbers]; continue }
+        let until = if k < i { keys[k + 1].time } else { time }
+        let left = std.f64.pow(1.0 - (keys[k].turning / 60.0).min(1.0), 60.0 * (until - keys[k].time))
+        for c in 0..keys[k].value.numbers.len() {
+            let goal = keys[k].value.numbers[c]
+            if c >= now.len() { now.push(goal); continue }
+            let d = if angle { short_turn(now[c], goal) } else { goal - now[c] }
+            now[c] = goal - d * left
+        }
+    }
+    Sample { numbers: move now }
+}
+
+/// One frame of a `turning` key `k` whose goal moves: from where it had got to (the first time, from where the keys
+/// before it had) by `passed * turning` of the way to `goal`, all of it at most.
+pub fn follow(mut keys: Vec<Key>, k: u64, goal: Vec<f64>, passed: f64, angle: bool) {
+    let now: Vec<f64> = []
+    if keys[k].followed {
+        now = [n for n in keys[k].value.numbers]
+    } else if k > 0 {
+        let before = [keys[n].clone() for n in 0..k]
+        if value_at(before, keys[k].time, angle) is .Some(v) { now = [n for n in v.numbers] }
+    }
+    let share = (passed * keys[k].turning).max(0.0).min(1.0)
+    for c in 0..goal.len() {
+        if c >= now.len() { now.push(goal[c]); continue }
+        let d = if angle { short_turn(now[c], goal[c]) } else { goal[c] - now[c] }
+        now[c] += d * share
+    }
+    keys[k].value = Sample { numbers: move now }
+    keys[k].followed = true
 }
 
 /// The part of `to` that stands after the share of the time: what both begin with is there from the start.

@@ -47,7 +47,7 @@ walls and floors, clicks and loops. They come from [library/](../library), under
 The window is a tree of areas. The first button in an area's header chooses what it shows:
 
 - **3D viewport**, **Outliner**, **Properties**, **Story map**, **Problems**, **History**, **Section and time**
-- **Timeline**, **Talk rehearsal**, **Talks**
+- **Timeline**, **Talks**
 - **Node graph**, **Graphs**, **Usages**
 - **Data**, **Models**, **Textures**, **Sounds**
 
@@ -315,7 +315,8 @@ A script's function is one column of boxes read from the top down, under a card 
 it and what it calls. Each box says its step in words. Settings that follow one another share a box, each line chosen on
 its own. A talk shows its first line. A `stop here if …` has its way out at the right. What `try`, `if` or a loop holds
 stands under it in a dashed frame; the ways of an either-or stand side by side. A function given inside a call is drawn
-in the call's box; click **… N more** to open it. Talks keep their left-to-right boards.
+in the call's box; click **… N more** to open it. Talks keep their left-to-right boards; **Open in Talks ▸** above a
+board shows that talk on the **Talks** screen, which is where it is tried.
 
 Click a box to choose it: it shows its pins and what can be added. Click a value to type in place; **Enter** keeps it,
 **Tab** goes to the next one, and only that place in the text changes. **+** on the white wire under the mouse adds a step
@@ -432,6 +433,7 @@ While the **Animation** workspace is shown, its list, panel and bottom are about
   player stand in a group of their own, with their length. The chips narrow the list, the field searches it, and
   *All things* shows the list of the Layout workspace instead. What the scene itself sets moving (`motion` of a
   record, `rhythm` of a light) is listed too.
+  A thing that moves all the time and also on a press or when you come near has a line for each.
 - **In the view**, the things that move carry their names. Point at one for a card with *Play here* and *Open*.
 - **A click on a thing** that moves opens its movement in the timeline; **Space** plays it, **Esc** lets go of the
   thing and closes it. The panel on the right has a card for each way the thing moves, who starts it (a script's line
@@ -480,6 +482,9 @@ all** opens the animation itself, which changes it everywhere; **Make a copy for
 the view says so and how they differ in height. Where a talk of the person would win over a press, the card says it
 under **When does it start?**. A kept animation of one thing keeps the card of that place; press a piece in the strip for
 the card of pieces.
+
+The card of a kept movement of a person shows its poses under the view, to be looked at; **Change it** (or **Change all**) opens them.
+Whatever would cover the person is left out of the view until the movement is closed.
 
 A kept movement still has its dials (*Movement: …*). Turning one writes the keys again. If the keys were edited by
 hand, the card says so and offers to make them from the dials again; **Turn into moments** forgets the dials.
@@ -558,7 +563,13 @@ pose by pose and tried on that person.
 - **In the view** pull the balls (hands, elbows, head, chest, hips, knees, feet): only the chosen pose changes, and
   one pull is one step back. The pose before is drawn in blue, the one after in orange, each with its number.
 - **On the left** are the project's poses, *My poses* (**+ Keep this pose** adds the chosen one to the project's file
-  of poses) and the poses of any other movement, to take one by one.
+  of poses) and the poses of any other movement, to take one by one. A pose is called by its name in the file, or by
+  its optional `called` when the name alone does not say it well. Of the other movements the one nearest by name
+  stands with its picture, then one more with how many there are besides; type in the search to see others.
+- **Over the view** the path ends with the person and the name of the animation.
+- **A thing that is taken and carried** cannot be made by pulling a hand: the thing stays where it stands. It takes a
+  track of the kind `held` in the movement's file (a thing the person's record names, with its place and turn in the
+  hand); the strip shows and moves such a track, but does not add one.
 - **On the right** are the name, the chosen pose's picture with *Mirror*, *Duplicate*, *Remove*, *Feet stay on the
   ground* (a standing foot keeps its place between the poses) and *Looks at the player* (in the running game the head
   turns after the player as far as the neck reaches), then how long and how softly they go to the next pose, *Repeat*
@@ -567,11 +578,13 @@ pose by pose and tried on that person.
   the player comes near, or they do it all the time). The head turning after the player is not shown in the editor.
 - **The view** shows the person whole and from the front, in plain textures (*Textured*), while one of their movements
   is made or put on: what stands well before them (a wall the camera would be behind) is not drawn, and the scene keeps
-  it. Where no way from the front is free, what stands between is left out too. The shading chosen before comes back afterwards. The camera moves only when the person changes, so it can be turned.
+  it. Where no way from the front is free, what stands between is left out too. The shading and the camera of before come back
+  afterwards. The camera moves only when the person changes, so it can be turned.
 - A new animation of a person starts with *How many times*, *How long* and *How high the hand goes* (or *How far it
   goes*) ticked.
 - **Hands that hold things**: pull a hand's ball onto a thing and let go. From this pose on the hand stays on it, also
-  while the thing moves; the trunk leans and the knees bend by themselves. While the ball is over a thing it is
+  while the thing moves; the trunk leans and the knees bend by themselves, no farther than a person standing would
+  (about 50° forward, 40° of turn), and the hand lets go softly of what is still out of reach. While the ball is over a thing it is
   outlined and the status line says what a release would do; hold **Alt** to never take hold. A held ball is green, with
   the thing's name. Pull it away, or press **Let go** on the card, to free the hand from that pose on. Under the poses
   each held stretch is a bar: drag its ends (they keep to poses, **Shift** puts them anywhere), or choose it and press
@@ -740,7 +753,7 @@ A recording is never overwritten: the editor stores the steps to apply to it (`d
 every time it plays.
 
 1. Open the sound window: **edit** or a double click in **Sounds**; **Edit sound…** in the menu of a clip on the
-   timeline; **Edit recording** in the rehearsal; or the **Edit sound** buttons under a selected node.
+   timeline; **Open in Sound** on a recording in **Talks**; or the **Edit sound** buttons under a selected node.
 2. Add steps with **+ Add** (type to search, **Enter** adds) or **Presets** (telephone, radio, television, through a
    wall, stairwell, church, old tape, distant whisper, monster, dreamlike). A preset is made of ordinary steps: each can
    be changed, switched off (**✓**), moved (**≡** or the arrows) or removed (**×**).
@@ -773,11 +786,14 @@ chosen line at the right.
   stage. A talk with no `title` and no condition is named by its first words.
 - **Script** shows the talk as it is said; **Blocks** shows the same talk as joined blocks on a board: the
   **wheel** zooms, dragging the bare board moves it, **Home** shows all of it, **Tab** goes back to Script and **Space**
-  tries the talk up to the chosen line. Click a line to change its
+  tries the talk. Click a line to change its
   words where they stand. **Enter** writes the next line (the other speaker), in Script **Tab** turns it into narration and back,
-  **Backspace** in an empty line removes it, **/** (or the **/** button) opens the list of other steps: a question,
-  a sound, a memory and whatever the project describes in `data/steps.json`. Drag a line to move it. **Ctrl+Z** takes a
-  change back.
+  **Backspace** in an empty line removes it, **/** (the **/** button, the key in an
+  empty line, or the key while no field is typed into) opens the list of other steps: a question,
+  a sound, a memory, a sequence (under **More…** or by searching) and whatever the project describes in
+  `data/steps.json`. Drag a line to move it. **Ctrl+Z** takes a change back.
+  A chosen step's settings stand at the right; **+ at**, **+ range**, **+ wait** and the others add one, and an emptied
+  field takes it away again.
 - In **Layout** a person chosen in the list is shown from the front, drawn in their pose, with their talks listed in
   the order of the stages. A condition that asks only about the stage (**There when**) is said with the names of the
   stages and picked from them.
@@ -787,8 +803,8 @@ chosen line at the right.
   speaker marked `"player": true` in `speakers.json`).
 - A flag is shown in the project's words, `"called": { "metAnna": "she has met Anna" }` under `flags` in
   `data/facts.json`; without them its name is written apart. **Name it…** writes the words there.
-- **▶ Try it** (or **Space**) plays the talk without the game, from the talk's own stage and with what its condition
-  asks for. **Space** says the next line, **1**–**9** answer, **←**
+- **▶ Try it** (or **Space**) plays the talk without the game, up to the chosen line (from the start when none is
+  chosen; **From the start** goes back there), from the talk's own stage and with what its condition asks for, with the sounds and sequences of its steps heard (the picture does not move). **Space** says the next line, **1**–**9** answer, **←**
   goes one step back, **Esc** stops. At the right are the place as one before the person sees it, with the person in the pose of their `posture`
   (`data/poses.json`) and the box of the talk over it (**Bigger**), what has
   already happened, which you can change, the stage of the story, ready situations, what was remembered since the start

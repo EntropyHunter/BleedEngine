@@ -310,6 +310,8 @@ test "what is shown at a moment" {
     assert close(shown[0].values[0].numbers[0], 3.141592653589793)
     assert shown[0].values[1].word == "sit" && shown_at(s, 1.0)[0].values[1].word == "stand"
     assert has_camera(read(sample()?))
+    // the camera may come in later
+    assert has_camera(read_sequence(tree("{\"length\":3,\"tracks\":[{\"kind\":\"camera\",\"channels\":{\"at\":[{\"time\":0.7,\"value\":[1,2,3]}]}}]}")?))
 }
 
 test "rows and clicks on the timeline" {
@@ -376,6 +378,47 @@ test "time waits for a short waiting call" {
         let due = r.advance(r.position + 0.05)
     }
     assert r.position < 3.44
+}
+
+test "a sound right after a waiting call waits for it too" {
+    let s = read_sequence(tree("{\"length\": 3, \"tracks\": [{\"kind\": \"events\", \"events\": [{\"time\": 1, \"call\": \"a\", \"wait\": true}]}, {\"kind\": \"sound\", \"clips\": [{\"start\": 1, \"sound\": \"with\", \"length\": 0.5}, {\"start\": 1.01, \"sound\": \"after\", \"length\": 0.5}]}]}")?)
+    let r = Running.new(s, 0.0)
+    let heard: Vec<str> = []
+    for i in 0..40 {
+        let due = r.advance(r.position + 0.05)
+        for a in due.sounds { heard.push(a.name.clone()) }
+    }
+    assert heard.len() == 1 && heard[0] == "with"
+    r.release()
+    let due = r.advance(r.position + 0.05)
+    assert due.sounds.len() == 1 && due.sounds[0].name == "after"
+}
+
+/// What a sequence that goes round does in so many steps of 0.05 s: its sounds, its calls, whether it ended.
+fn goes_on(s: Sequence, steps: u64) -> (u64, u64, bool) {
+    let r = Running.new(s.clone(), 0.0)
+    r.goes_round = true
+    let sounds: u64 = 0
+    let calls: u64 = 0
+    let ended = false
+    for _ in 0..steps {
+        let due = r.advance(r.position + 0.05)
+        sounds += due.sounds.len()
+        calls += due.happenings.len()
+        if due.finished { ended = true }
+    }
+    (sounds, calls, ended)
+}
+
+test "a playing sequence with a loop goes round until it is stopped" {
+    let s = read_sequence(tree("{\"length\": 1, \"loop\": [0.5, 1], \"tracks\": [{\"kind\": \"events\", \"events\": [{\"time\": 0, \"call\": \"once\"}, {\"time\": 0.5, \"call\": \"each\"}]}, {\"kind\": \"sound\", \"clips\": [{\"start\": 0.7, \"sound\": \"tick\", \"length\": 0.1}]}]}")?)
+    // 2.96 s: the start once, then rounds from 0.5, 1, 1.5, 2 and 2.5.
+    let (sounds, calls, ended) = goes_on(s, 59)
+    assert sounds == 5 && calls == 6 && !ended
+    s.rest = .Some(Range { low: 1.0, high: 1.0 })
+    // Rounds from 0.5, 2 and 3.5 now.
+    let (rested_sounds, rested_calls, over) = goes_on(s, 59)
+    assert rested_sounds == 2 && rested_calls == 3 && !over
 }
 
 test "a turning gaze turns the angle evenly" {
